@@ -4,6 +4,7 @@ import {
   Code2,
   Cpu,
   FolderGit2,
+  Layers,
   MessageSquarePlus,
   RefreshCw,
   X,
@@ -42,6 +43,7 @@ const QUICK_NAV = [
 
 function actionIcon(item, resolvedTheme, projectsById) {
   switch (item.kind) {
+    case 'open-deck': return <Layers size={14} />
     case 'new-topic': return <MessageSquarePlus size={14} />
     case 'new-todo': return <OrbitPlusIcon size={14} />
     case 'new-project': return <FolderGit2 size={14} />
@@ -73,6 +75,7 @@ export default function CommandPalette({
   onSelectTopic,
   onSelectProject,
   onCreateTopic,
+  onOpenDeck,
   onOpenCreateTodo,
   onAddProject,
   onSelectModel,
@@ -148,6 +151,7 @@ export default function CommandPalette({
   const runAction = item => {
     if (!item) return
     switch (item.kind) {
+      case 'open-deck': onOpenDeck?.(); break
       case 'new-topic': onCreateTopic?.(); break
       case 'new-todo': onOpenCreateTodo?.(); break
       case 'new-project': onAddProject?.(); break

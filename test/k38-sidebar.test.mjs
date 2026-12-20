@@ -8,13 +8,16 @@ import path from 'node:path'
 import {
   SIDEBAR_ICON_X,
   SIDEBAR_PAD_LEFT,
+  SIDEBAR_PROJECTS_COLLAPSED_KEY,
   SIDEBAR_RAIL_STORAGE_KEY,
   SIDEBAR_RAIL_WIDTH,
   SIDEBAR_ROW_HEIGHT,
   SIDEBAR_ROW_PAD,
   SIDEBAR_WIDTH,
   railFlyoutPosition,
+  readSidebarProjectsCollapsed,
   readSidebarRail,
+  writeSidebarProjectsCollapsed,
   writeSidebarRail,
 } from '../frontend/src/lib/sidebar.js'
 
@@ -69,6 +72,20 @@ test('storage failures never throw (private mode / quota)', () => {
   const broken = { getItem() { throw new Error('denied') }, setItem() { throw new Error('quota') } }
   assert.equal(readSidebarRail(broken), false)
   assert.doesNotThrow(() => writeSidebarRail(true, broken))
+  assert.equal(readSidebarProjectsCollapsed(broken), false)
+  assert.doesNotThrow(() => writeSidebarProjectsCollapsed(true, broken))
+})
+
+test('#244 projects section collapse state defaults expanded, round-trips through storage, only literal 1 collapses', () => {
+  const store = memoryStore()
+  assert.equal(readSidebarProjectsCollapsed(store), false, 'default is expanded')
+  writeSidebarProjectsCollapsed(true, store)
+  assert.equal(store.map.get(SIDEBAR_PROJECTS_COLLAPSED_KEY), '1')
+  assert.equal(readSidebarProjectsCollapsed(store), true)
+  writeSidebarProjectsCollapsed(false, store)
+  assert.equal(store.map.get(SIDEBAR_PROJECTS_COLLAPSED_KEY), '0')
+  assert.equal(readSidebarProjectsCollapsed(store), false)
+  assert.equal(readSidebarProjectsCollapsed(memoryStore({ [SIDEBAR_PROJECTS_COLLAPSED_KEY]: 'yes' })), false)
 })
 
 test('rail tooltip / flyout sit right of the aside and stay inside the viewport', () => {

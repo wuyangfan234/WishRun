@@ -64,6 +64,7 @@ function sseStatusLabel(status) {
 }
 import { matchesSidebarToggleKey } from './lib/workbench-layout.js'
 import { matchesShortcutsKey } from './lib/shortcuts.js'
+import { matchesDeckToggleKey } from './lib/card-deck.js'
 import { withTopicParam } from './lib/topic-locator.js'
 import { installGlobalImeGuard } from './lib/ime.js'
 import { applyPalette, readStoredPalette } from './lib/theme.js'
@@ -104,6 +105,7 @@ import {
 } from './components/BrandIllustrations.jsx'
 import AgentsView from './components/AgentsView.jsx'
 import ApprovalInbox from './components/ApprovalInbox.jsx'
+import CardDeckStage from './components/CardDeckStage.jsx'
 import CommandPalette from './components/CommandPalette.jsx'
 import { describeModelSwitch } from './lib/model-picker.js'
 import { useConfirm } from './components/ConfirmDialog.jsx'
@@ -248,7 +250,40 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   const [activeProjectId, setActiveProjectId] = useState('')
   const [activeTopicId, setActiveTopicId] = useState(() => new URLSearchParams(window.location.search).get('topic') || '')
   const [selectedTodoId, setSelectedTodoId] = useState(() => new URLSearchParams(window.location.search).get('todo') || '')
-  const closeRemovedTodo = useCallback(id => setSelectedTodoId(current => current === id ? '' : current), [])
+  const deckCardsRef = useRef([])
+  const deckRefreshTimerRef = useRef(null)
+  const refreshDeckCards = useCallback(async () => {
+    try {
+      const res = await rpc('list-cards', { includeClosed: false, limit: 200 })
+      if (Array.isArray(res?.cards)) {
+        deckCardsRef.current = res.cards
+        setDeckCards(res.cards)
+      }
+      if (res?.counts && typeof res.counts === 'object') setDeckCardCounts(res.counts)
+    } catch {
+      // Non-fatal: workbench keeps working if cards list fails transiently.
+    }
+  }, [])
+
+  const scheduleDeckRefresh = useCallback(() => {
+    if (deckRefreshTimerRef.current) clearTimeout(deckRefreshTimerRef.current)
+    deckRefreshTimerRef.current = setTimeout(() => {
+      deckRefreshTimerRef.current = null
+      void refreshDeckCards()
+    }, 120)
+  }, [refreshDeckCards])
+
+  const closeRemovedTodo = useCallback(id => {
+    setSelectedTodoId(current => current === id ? '' : current)
+    if (id) {
+      setDeckCards(prev => {
+        const next = prev.filter(c => c.todoId !== id)
+        deckCardsRef.current = next
+        return next
+      })
+      scheduleDeckRefresh()
+    }
+  }, [scheduleDeckRefresh])
   // #80 Topic list scope is the user's explicit choice ('all' by default, persisted); picking a project
   // never switches it, so the topic list does not move under the user.
   const [topicScope, setTopicScopeState] = useState(() => readTopicScope())
@@ -281,6 +316,10 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   const topbarToolsClosing = isMobile && topbarToolsPresence.closing
   const topbarToolsRef = useRef(null)
   const [cmdOpen, setCmdOpen] = useState(false)
+  const [deckOpen, setDeckOpen] = useState(() => Boolean(new URLSearchParams(window.location.search).get('card')))
+  const [deckFocusCardId, setDeckFocusCardId] = useState(() => new URLSearchParams(window.location.search).get('card') || '')
+  const [deckCards, setDeckCards] = useState([])
+  const [deckCardCounts, setDeckCardCounts] = useState(null)
   const [projectModal, setProjectModal] = useState({ open: false, project: null })
   const [createTodoOpen, setCreateTodoOpen] = useState(false)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
@@ -449,12 +488,26 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   // IME guard for every input/textarea: the Enter that commits a Chinese candidate never submits.
   useEffect(() => installGlobalImeGuard(document), [])
 
-  // Global Cmd+K / Ctrl+K shortcut, Cmd+B sidebar toggle (non-Alt), Cmd+/ cheat sheet & Esc handler
+  const openDeck = useCallback((cardId = '') => {
+    setDeckFocusCardId(typeof cardId === 'string' ? cardId : '')
+    setDeckOpen(true)
+    void refreshDeckCards()
+  }, [refreshDeckCards])
+
+  // Global Cmd+K / Ctrl+K shortcut, Cmd+B sidebar toggle (non-Alt), Cmd+Shift+D card deck, Cmd+/ cheat sheet & Esc handler
   useEffect(() => {
     const onKeyDown = e => {
       if (matchesShortcutsKey(e)) {
         e.preventDefault()
         setShortcutsOpen(v => !v)
+      } else if (matchesDeckToggleKey(e)) {
+        e.preventDefault()
+        setDeckFocusCardId('')
+        setDeckOpen(v => {
+          const next = !v
+          if (next) void refreshDeckCards()
+          return next
+        })
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         setCmdOpen(v => !v)
@@ -468,7 +521,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [toggleSidebarRail])
+  }, [toggleSidebarRail, refreshDeckCards])
 
   // #67 Snapshot diff → popup (the toasts above) / chime / desktop notification. Every snapshot enters through
   // applySnapshot (SSE refreshes are already debounced to one get-state per burst), so the diff runs once per
@@ -531,6 +584,13 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     }
     // #59: a topic that arrives with only its newest message keeps the chat window seen earlier.
     const next = mergeTopicWindows(snap, windowCacheRef.current)
+    // Recover deck cards if a missed delete/update event removed a bound todo or topic from the live snapshot.
+    if (Array.isArray(next.todos) && deckCardsRef.current.length > 0 && !next.page?.todos?.liveTruncated) {
+      const liveTodoIds = new Set(next.todos.map(t => t.id))
+      if (deckCardsRef.current.some(c => c.todoId && !liveTodoIds.has(c.todoId))) {
+        scheduleDeckRefresh()
+      }
+    }
     setState(prev => ({
       ...next,
       quotaProviders: mergeQuotaRows(next.quotaProviders || [], { providers: prev?.quotaProviders }),
@@ -540,7 +600,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
       return snap.projects?.[0]?.id || ''
     })
     setActiveTopicId(prev => nextActiveTopicId(prev, snap))
-  }, [notify, openNotificationTarget, confirmSettings, syncGlobalDoneAchievements])
+  }, [notify, openNotificationTarget, confirmSettings, syncGlobalDoneAchievements, scheduleDeckRefresh])
 
   applySnapshotRef.current = applySnapshot
 
@@ -566,6 +626,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
       rpc('get-state', {}),
       fetchSystemInfo().catch(() => null),
       syncGlobalDoneAchievements(true),
+      refreshDeckCards(),
     ]).then(([snap, info]) => {
       if (!active) return
       applySnapshot(snap)
@@ -602,6 +663,28 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
           }
           return
         }
+        if (type.startsWith('core.card.')) {
+          const incoming = evt?.data?.card
+          if (incoming?.id) {
+            setDeckCards(prev => {
+              const filtered = prev.filter(c => c.id !== incoming.id)
+              const next = (incoming.status === 'open' || incoming.status === 'put_aside')
+                ? [incoming, ...filtered]
+                : filtered
+              deckCardsRef.current = next
+              return next
+            })
+          }
+          scheduleDeckRefresh()
+        } else if (
+          type === 'core.todo.question'
+          || type === 'core.topic.waiting'
+          || type === 'core.todo.deleted'
+          || type === 'core.topic.deleted'
+          || type === 'core.project.deleted'
+        ) {
+          scheduleDeckRefresh()
+        }
         // RunLogPanel consumes `core.todo.runlog.appended` directly; skip redundant full get-state fetches.
         if (type === 'core.todo.runlog.appended') return
         // #188 Every other frame: what changed since the snapshot held is fetched as a delta once per 180 ms window
@@ -621,6 +704,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
             // Frames were lost while the stream was down: only the full snapshot is known to be complete.
             refreshState()
             syncGlobalDoneAchievements(false)
+            void refreshDeckCards()
           }
         }
         reconnecting = status !== 'connected'
@@ -629,9 +713,13 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
 
     return () => {
       active = false
+      if (deckRefreshTimerRef.current) {
+        clearTimeout(deckRefreshTimerRef.current)
+        deckRefreshTimerRef.current = null
+      }
       closeSse()
     }
-  }, [applySnapshot, refreshState, confirmSettings, loadUpdateStatus, closeRemovedTodo, recordAchievementCompletions, syncGlobalDoneAchievements])
+  }, [applySnapshot, refreshState, confirmSettings, loadUpdateStatus, closeRemovedTodo, recordAchievementCompletions, syncGlobalDoneAchievements, refreshDeckCards, scheduleDeckRefresh])
 
   const projects = state?.projects || []
   const topics = state?.topics || []
@@ -1027,11 +1115,13 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
 
           <ApprovalInbox
             state={state}
+            cards={deckCards}
             onSelectTopic={handleJumpToTopic}
             onSelectTodo={id => {
               setView('workbench')
               setSelectedTodoId(id)
             }}
+            onOpenDeck={openDeck}
           />
 
           <button
@@ -1386,6 +1476,8 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
 
       <TodoDetailDrawer
         todoId={selectedTodoId}
+        todos={todos}
+        onSelectTodo={setSelectedTodoId}
         hasQuestion={selectedCard?.hasQuestion}
         missingFromSnapshot={completeList && !selectedCard}
         questionUpdatedAt={selectedCard?.hasQuestion ? selectedCard.updatedAt : undefined}
@@ -1423,6 +1515,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
           setActiveProjectId(id)
         }}
         onCreateTopic={handleCreateTopic}
+        onOpenDeck={() => openDeck('')}
         onOpenCreateTodo={() => setCreateTodoOpen(true)}
         onAddProject={() => setProjectModal({ open: true, project: null })}
         onSelectModel={handlePaletteSelectModel}
@@ -1433,6 +1526,26 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
         }}
         onRefreshHarnesses={handleRefreshHarnesses}
         onNavigate={handleNavigate}
+      />
+
+      <CardDeckStage
+        open={deckOpen}
+        initialCardId={deckFocusCardId}
+        cards={deckCards}
+        counts={deckCardCounts}
+        state={state}
+        onCardsRefresh={refreshDeckCards}
+        onStateUpdated={applySnapshot}
+        onSelectTodo={id => {
+          setView('workbench')
+          setSelectedTodoId(id)
+        }}
+        onSelectTopic={handleJumpToTopic}
+        onClose={() => {
+          setDeckOpen(false)
+          setDeckFocusCardId('')
+        }}
+        notify={notify}
       />
 
       <ShortcutsDialog open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
@@ -1448,7 +1561,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
         <div className="ic-toasts" role="status" aria-live="polite">
           {toasts.map(t => (
             <div key={t.id} className={`ic-toast ${t.tone}`}>
-              <span>{t.message}</span>
+              <span className="ic-toast-text" title={typeof t.message === 'string' ? t.message : undefined}>{t.message}</span>
               {t.openEvent && (
                 <button
                   type="button"

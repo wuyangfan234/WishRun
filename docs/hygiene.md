@@ -11,17 +11,20 @@ WishRun 运行和开发时会留下可再生产物：卡片工作树、测试与
 | 产物 | 生产者 | 位置 | 原有清理 | 归属依据 | #150 策略 |
 | --- | --- | --- | --- | --- | --- |
 | 卡片工作树与分支 | `startBuild` → `ensureWorktree` | `<dataDir>/worktrees/<项目>-<卡号>-<id>` | 合入成功且工作树干净时删除工作树和已合入分支；丢弃、删卡、删项目时删除工作树，分支只删已合入的 | 内核自有根 | 原逻辑不变。根下没有任何卡引用的目录按孤儿处理，见第 3 节 |
-| 门禁 node shim | `src/core/gate-runner.mjs`（`ic-gate-node-*`） | 系统临时目录 | 门禁结束时删除，确认目录已不存在才注销登记；删除失败时登记保留，失败记在门禁结果的 `shimCleanup`；内核在门禁中途被杀会残留 | 登记表（持有者为门禁子进程的整个进程组，另记工作树） | 持有者全部退出 10 分钟后回收；卡片终态时立即回收 |
+| 门禁 node shim | `src/core/gate-runner.mjs`（`ic-gate-node-*`） | 系统临时目录 | 门禁结束时删除，确认目录已不存在才注销登记；删除失败时登记保留，失败记在门禁结果的 `shimCleanup`；内核在门禁中途被杀会残留 | 登记表（`kind: gate-shim`，持有者为门禁子进程的整个进程组，另记工作树与 `todoId`） | 持有者全部退出 10 分钟后回收；卡片终态时立即回收 |
+| 门禁临时目录（`TMPDIR`） | `src/core/gate-runner.mjs`（`ic-k<N>-gate-*` / `ic-<todoId>-gate-*` / `ic-gate-*`） | 系统临时目录 | 每轮门禁创建并作为子进程 `TMPDIR`（Windows 同步设 `TEMP`/`TMP`），正常结束、失败、超时或中止时删除，确认 `lstat` 报 `ENOENT` 才注销登记；删除失败时登记保留，失败记在门禁结果的 `tempCleanup`；内核中途被 SIGKILL 会残留 | 登记表（`kind: test-temp`，持有者为门禁子进程的整个进程组，另记工作树与 `todoId`） | 持有者全部退出 10 分钟后回收；卡片终态时立即回收 |
 | 测试临时根 | `test/**`（用例、`test/helpers/*`、`test/contracts/*`）在系统临时目录建的根（`ic-*`、`infinite-code-*`、`wishrun-*`） | 系统临时目录 | 用例 `t.after` / `finally` 删除；超时、SIGKILL 会残留 | 一律经 `test/helpers/temp-dir.mjs` 的 `makeTempRoot` / `tempDir` 创建并登记（持有者为测试进程，另记工作树），进程正常结束时注销已删除的根；`makeTempRoot` 拒绝非本仓形状的前缀。`k150-hygiene` 的 wiring 用例扫描 `test/**` 下所有 `.mjs` / `.cjs` / `.js`，在系统临时目录直接 `mkdtemp` 的只允许两处显式排除：`test/helpers/evidence-out.mjs`（取证输出，跑完供人查看，有意保留）、`test/helpers/k150-producer.mjs`（模拟把根交给 `launchChromium` 登记的脚本）。未登记的残留无法确认归属 | 登记的在持有者全部退出后回收；未登记的只报告（`unconfirmed-name`），不论名字和年龄都不删 |
 | ACP 测试目录 | `test/harness-acp.test.mjs`（`infinite-code-acp-*`） | 系统临时目录 | 用例删除；中断残留 | 经 `makeTempRoot` 登记 | 同上 |
-| 渲染测试根 | 渲染用例自建的 `mkdtemp` 根，交给 `startKernel` / `launchChromium` | 系统临时目录 | 用例删除；中断残留 | 两个助手把「允许的系统临时根的直属子项、且名称符合 mkdtemp 形状」的祖先登记为 `render-root`。持有者是测试进程，加上助手在这个根上启动的每个进程：内核，以及浏览器（POSIX 上记整个进程组）。启动后立即追加，不覆盖已有持有者。每个 `renderTest` 结束和进程退出时注销已删除的根 | 同上；测试进程被杀而浏览器还在运行时，根保留到浏览器退出 |
+| 渲染测试根 | 渲染用例自建的 `mkdtemp` 根，交给 `startKernel` / `launchChromium`；共享 Chromium 宿主创建的 `ic-shared-chrome-*` | 系统临时目录 | 用例 / 共享宿主退出或收到终止信号时删除；超时、SIGKILL 会残留 | 两个助手把「允许的系统临时根的直属子项、且名称符合 mkdtemp 形状」的祖先登记为 `render-root`（共享浏览器根由 `makeRegisteredTemp('ic-shared-chrome-', { kind: 'render-root' })` 创建并追加浏览器进程组）。持有者是测试进程或宿主进程，加上助手在这个根上启动的每个进程：内核，以及浏览器（POSIX 上记整个进程组）。启动后立即追加，不覆盖已有持有者。每个 `renderTest` 结束、共享宿主关闭和进程退出时注销已删除的根 | 同上；测试/宿主进程被杀而浏览器还在运行时，根保留到浏览器退出 |
 | Chromium 单例目录 | Chromium 自建（`com.google.chrome.for.testing.*`、`org.chromium.Chromium.*`），profile 里的 `SingletonSocket` 软链指向它 | 系统临时目录（macOS 为 `DARWIN_USER_TEMP_DIR`，不跟 `$TMPDIR`） | 浏览器正常退出时自删；被杀时残留 | 只有经 profile 软链定位、且是允许的系统临时根直属子项的才算本仓浏览器；软链指向别处的只记录不碰 | `launchChromium` 登记，持有者为浏览器的进程组；`stop()` 确认浏览器退出后经 `safeRemove` 删除，确认删掉（或已不在）才注销，删除失败保留登记并记在进程上。未登记的（历史残留、其他程序的浏览器）只计数 |
 | 渲染 profile | 渲染用例 | 各用例临时根下 | 随临时根删除 | 同测试临时根 | 同测试临时根 |
 | Node 脚本临时根 | `scripts/replay-map-update.mjs`（`ic-replay-map-update-*`）、`smoke-card.mjs`（`infinite-code-card-*`、`infinite-code-card-ws-*`）、`smoke-engine.mjs`（`infinite-code-smoke-*`、`infinite-code-ws-*`）、`probe-g13-hermes.mjs`（`infinite-code-g13-*`）、`smoke-harness.mjs`（`ic-harness-*`）；只在本机、不进公开树的官网工具也按同样方式登记 | 系统临时目录 | 脚本 `finally` 删除；`--keep` 时有意保留；SIGKILL 残留 | `makeRegisteredTemp` 登记（`script-temp`，持有者为脚本进程，另记仓库）；`--keep` 时注销 | 持有者退出 10 分钟后回收；`--keep` 保留的不再登记，只报告，需人工删除 |
+| 受管临时测试目录助手 | `scripts/run-with-temp.mjs` / `.agents/tools/run-with-temp`（`ic-k<N>-test-*` / `ic-<todoId>-test-*` / `ic-test-*`） | 系统临时目录 | 子命令正常退出、失败或收到 `SIGINT`/`SIGTERM`/`SIGHUP` 时删除并注销；`--keep` 时注销并保留；包装进程被 SIGKILL 时残留 | `makeRegisteredTemp`（`script-temp`）+ 追加子进程组持有者，另记工作树与 `todoId`；卡号自动从 `--card`、环境变量、工作树名或分支推导 | 持有者全部退出 10 分钟后回收；卡片终态时立即回收；`--keep` 保留的注销后只报告 |
+| 通用变异验证副本根 | `scripts/mutate-runner.mjs` / `.agents/tools/mutate`（`ic-k<N>-mutate-*` / `ic-<todoId>-mutate-*` / `ic-mutate-*`） | 系统临时目录 | 正常结束、失败、超时或收到 `SIGINT`/`SIGTERM`/`SIGHUP` 时先杀子进程组，再删除并仅确认 `ENOENT` 后注销；`--keep` 时注销并保留；进程被 SIGKILL 时残留 | `makeRegisteredTemp`（`script-temp`）+ 追加子进程组持有者，另记工作树与 `todoId`；隔离副本与各区间 `TMPDIR` 全部位于该根内 | 持有者全部退出 10 分钟后回收；卡片终态时立即回收；`--keep` 保留的注销后只报告 |
 | Node 脚本渲染根 | `scripts/readme-shots.mjs`（`ic-readme-*`）、`verify-notifications.mjs`（`ic-push-ui-*`），以及只在本机的官网工具的截图根 | 系统临时目录 | 脚本 `finally` 删除；SIGKILL 残留 | 交给 `startKernel` / `launchChromium`，与渲染测试根一样登记为 `render-root` | 同渲染测试根 |
 | Shell 脚本临时目录 | `scripts/evidence.sh`（`ic-evidence.XXXX`，删除中间文件、目录本身作为输出保留）、`scripts/verify-public-tree.sh`（`ic-public-tree.XXXXXX`，结束时删除，`--keep` 保留）、`.agents/tools/render-lock-stress`（`render-lock-stress.XXXXXX` 输出目录保留；`render-lock-clones.XXXXXX` 由 EXIT trap 删除） | 系统临时目录 | 见左；SIGKILL 时 trap 不执行，会残留 | `mktemp` 形状，与手工 scratch 无法区分，无法登记 | 只报告：`ic-*` 前缀的计入手工 scratch，`render-lock-*` 不计入；见第 6 节 |
 | Python 截图临时目录 | `scripts/a3-screenshot.py`（Python `tempfile.mkdtemp`：`infinite-code-a3-*` 内核数据根，`finally` 删除；`infinite-code-ui-*` 截图输出，保留） | 系统临时目录 | 见左；SIGKILL 时 `infinite-code-a3-*` 残留 | 后缀是 8 位 Python 随机串，不符合 Node 6 位规则，也未登记 | 暂不自动回收，计入手工 scratch；见第 6 节 |
-| 渲染锁命名空间 | `test/helpers/real-render.mjs`（#143） | `infinite-code-render-<uid>-<哈希>.lock`、`.lock.queue`、`.lock-XXXXXX` | `sweepRenderLocks` | — | 卫生清扫一律不碰，#143 语义不变 |
+| 渲染锁命名空间 | `test/helpers/real-render.mjs`（#143 / #249 / #253） | `infinite-code-render-<uid>-<哈希>.lock`、`.lock.slot-N`、`.lock.queue`、`.lock[.slot-N]-XXXXXX`、`.lock[.slot-N].browser.json`（及写入中的 `.tmp` / `.init`） | `sweepRenderLocks` / `shutdownSharedBrowser` | — | 卫生清扫一律不碰，#143/#249/#253 语义不变 |
 | npx 缓存 | `src/harness/acp/adapter.mjs`（`ic-npx-cache-<引擎>`） | 系统临时目录 | 无（跨启动复用） | — | 排除，不清理 |
 | 内核 JSONL 日志 | `main.mjs` 的 frame log、`mcp-calls.jsonl`、`runtime-faults.jsonl` | `<KERNEL_HOME>/logs` | 每日超过 50 MB 轮转为 `.1`，`.1` 超过保留天数删除 | 内核自有根 | 当前 `.jsonl` 不按年龄删。JSONL 家族硬上限 256 MB：先从最旧的 `.1` 删起，仍超限就把当前文件从大到小轮转并删掉轮转出的副本，直到收敛 |
 | launchd 日志、部署脚本 | launchd、人工 | `<KERNEL_HOME>/logs/*.log` 等 | 无 | 外部持有 | 只计入容量视图，不改名不删除 |
@@ -29,7 +32,7 @@ WishRun 运行和开发时会留下可再生产物：卡片工作树、测试与
 | SQLite 快照 | 迁移和部署前的人工 `.backup`、快照目录 | `<KERNEL_HOME>/backups` | 无 | 内核备份目录 + 文件头 `SQLite format 3` | 备份保留策略；`-wal`、`-shm`、`-journal` 与主文件同组处理 |
 | 附件 | 上传 | `<dataDir>/attachments` | 保留清理只删过期且未引用的附件 | — | 不变，列为保护路径 |
 | 话题与临时卡工作区 | `<workspace>/adhoc/*` | 工作区 | 设计上保留，需人工清理 | 用户文件 | 不在本卡范围，列为保护路径 |
-| Agent 手工 scratch | 主程、审查、验证会话自行创建（`/tmp/ic-*`、`mktemp -t` 形状的 `ic-*.XXXXXXXX`、无前缀目录） | `/tmp`、系统临时目录 | 无 | 不经本仓代码创建；名字形状与上面 shell、Python 脚本的产物相同，无法区分，归属无法确认 | 只报告，见第 6 节 |
+| Agent 手工 scratch | 主程、审查、验证会话自行创建（`/tmp/ic-*`、`mktemp -t` 形状的 `ic-*.XXXXXXXX`、裸 `mktemp -d` 的 `tmp.*` 无前缀目录） | `/tmp`、系统临时目录 | 无（已禁止裸跑 `TMPDIR=$(mktemp -d) ...`，统一改用 `.agents/tools/run-with-temp` / `scripts/run-with-temp.mjs`） | 不经本仓代码创建；名字形状与上面 shell、Python 脚本的产物相同，无法区分，归属无法确认 | 只报告，见第 6 节 |
 | 仓库 `evidence/` | 已提交取证资产 | 仓库内 | — | Git 跟踪 | 永不删除 |
 | Hermes 数据 | 外部工具 | `~/.hermes/**` | — | 外部 | 永不删除，列为保护路径 |
 
@@ -126,7 +129,7 @@ WishRun 运行和开发时会留下可再生产物：卡片工作树、测试与
 自动清理不处理以下内容，需要时人工确认后删除：
 
 1. 用 `node scripts/hygiene-report.mjs --names` 列出将删除和只报告的条目名称（不含路径）。
-2. Agent 手工 scratch：先确认没有在飞的卡还在用（按卡号对照看板），再删除。只起本仓形状的名字不会被自动回收；需要自动回收的临时目录要用 `makeRegisteredTemp` 或 `registerTemp` 登记。
+2. Agent 手工 scratch：先确认没有在飞的卡还在用（按卡号对照看板），再删除。禁止裸跑 `TMPDIR=$(mktemp -d) npm test`（会产生无归属 `tmp.*` 目录、卫生清扫不会自动删）；需要独立 `TMPDIR` 跑测试或脚本时，统一用 `./.agents/tools/run-with-temp -- <命令>`（或 `node scripts/run-with-temp.mjs -- <命令>`），它会创建带卡号前缀且已登记的目录（`ic-k<N>-test-*`）并在退出时自删；在 Node 代码里需要自动回收的临时目录用 `makeRegisteredTemp` 或 `registerTemp` 登记。只起本仓形状的名字不会被自动回收。
 3. 名字像本仓 mkdtemp 但未登记的目录（报告里的 `unconfirmedName`，多为本卡之前的测试残留）：用 `--names` 列出名称，逐个确认不是 Git 仓库、不含 `evidence/` 或个人文件、没有进程在用，再人工删除。
 4. 历史遗留的 Chromium 单例目录：每个只含 `SingletonSocket` 和 `SingletonCookie`，几乎不占空间，只占 inode。确认没有正在运行的 Chrome for Testing 后可以整批删除。
 5. 数据目录根下的人工 `*.bak-*` 快照不在备份目录里，清扫不处理，需要时手工迁入备份目录或删除。

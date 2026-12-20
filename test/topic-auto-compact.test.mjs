@@ -9,6 +9,9 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCoreEngine } from '../src/core/index.mjs'
+import { showsTopicErrorMark } from '../frontend/src/lib/topic-locator.js'
+import { collectCompletionEvents } from '../frontend/src/lib/notifications.js'
+import { waitUntil } from './helpers/deterministic.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
@@ -186,10 +189,11 @@ test('auto-compact default off: a message sent during a manual compaction is lau
 
 test('auto-compact on: a Chief turn ending at 85% (>= 80%) with an empty queue compacts once in the background', async () => {
   const adapter = fakeAdapter(okCompaction(20000))
-  const h = setup({ adapter })
+  const warnings = []
+  const h = setup({ adapter, log: { ...quiet, warn: msg => warnings.push(msg) } })
   try {
     await h.turn('first', { used: 170000 })
-    await settle()
+    await waitUntil(() => h.auto('completed').length, 'auto-compaction completed')
     assert.equal(adapter.calls.length, 1)
     assert.equal(adapter.calls[0].sessionId, h.engine.db.getTopic(h.topic.id).sessionId)
     const [triggered] = h.auto('triggered')
@@ -199,6 +203,8 @@ test('auto-compact on: a Chief turn ending at 85% (>= 80%) with an empty queue c
     assert.equal(triggered.payload.cooldownMs, COOLDOWN, 'default cooldown is 10 minutes')
     assert.equal(h.auto('completed').length, 1)
     assert.equal(h.auto('failed').length, 0)
+    assert.equal(h.autoEvents().some(e => 'topicCode' in e.payload || 'topicNumber' in e.payload), false)
+    assert.equal(warnings.includes('[core] topic.auto_compact.failed'), false)
     const note = h.engine.db.listTopicMessages(h.topic.id, { limit: 20 }).messages.find(m => m.meta?.kind === 'context.compacted')
     assert.ok(note, 'a system note records the automatic compaction')
     assert.match(note.content, /^上下文已自动压缩/)
@@ -309,22 +315,41 @@ test('auto-compact on: a throw / timeout / non end_turn compaction emits failed,
   process.on('unhandledRejection', onUnhandled)
   try {
     const failures = [
-      async () => { throw new Error('upstream 500: model overloaded') },
-      async () => { throw Object.assign(new Error('ACP request session/prompt timed out after 300000ms'), { code: 'ACP_TIMEOUT' }) },
-      async () => ({ command: '/compress', stopReason: 'cancelled' }),
+      ['COMPACT_FAILED', async () => { throw new Error('upstream 500: model overloaded') }],
+      ['COMPACT_TIMEOUT', async () => { throw Object.assign(new Error('ACP request session/prompt timed out after 300000ms'), { code: 'ACP_TIMEOUT' }) }],
+      ['COMPACT_FAILED', async () => ({ command: '/compress', stopReason: 'cancelled' })],
     ]
-    for (const impl of failures) {
+    for (const [code, impl] of failures) {
       const adapter = fakeAdapter(impl)
-      const h = setup({ adapter })
+      const warnings = []
+      const h = setup({ adapter, log: { ...quiet, warn: (msg, meta) => warnings.push({ msg, meta }) } })
       try {
         await h.turn('a', { used: 170000 })
-        await settle()
+        await waitUntil(() => h.auto('failed').length, 'auto-compaction failed')
         assert.equal(adapter.calls.length, 1)
         const failed = h.auto('failed')
         assert.equal(failed.length, 1)
-        assert.ok(['COMPACT_FAILED', 'COMPACT_TIMEOUT'].includes(failed[0].payload.code), failed[0].payload.code)
-        assert.equal(failed[0].payload.retryInMs, COOLDOWN)
-        assert.equal(h.engine.db.getTopic(h.topic.id).modelState.contextUsed, 170000, 'a failed compaction changes nothing')
+        const { payload } = failed[0]
+        const run = h.rt.runs[0]
+        const locator = { topicId: h.topic.id, topicNumber: 1, topicCode: 'T-01', sessionId: run.sessionId, runId: run.runId }
+        assert.ok(run.prompt.includes(`## 当前话题: T-01 auto compaction (${h.topic.id})`))
+        for (const [field, value] of Object.entries(locator)) assert.equal(payload[field], value, field)
+        assert.equal(payload.code, code)
+        assert.ok(payload.error)
+        assert.equal(payload.retryInMs, COOLDOWN)
+        assert.equal(h.auto('triggered')[0].payload.topicCode, undefined)
+        const logs = warnings.filter(w => w.msg === '[core] topic.auto_compact.failed')
+        assert.deepEqual(logs.map(w => w.meta), [{ ...locator, errorCode: payload.code }])
+        assert.ok(warnings.some(w => w.msg === '[core] topic auto-compact failed' && w.meta.code === payload.code))
+        // Background maintenance must not turn a completed reply into a failed turn or an error notification.
+        const topic = h.engine.db.getTopic(h.topic.id)
+        topic.messages = h.engine.db.listTopicMessages(topic.id, { limit: 20 }).messages
+        assert.equal(topic.modelState.contextUsed, 170000, 'a failed compaction changes nothing')
+        assert.equal(topic.lastError, null)
+        assert.deepEqual(h.events.filter(e => e.type === 'core.topic.run.completed').map(e => e.payload.runId), [run.runId])
+        assert.equal(h.events.some(e => e.type === 'core.topic.run.failed'), false)
+        assert.equal(showsTopicErrorMark(topic), false)
+        assert.equal(collectCompletionEvents({ topics: [h.topic] }, { topics: [topic] }).some(e => e.kind === 'topic-error'), false)
         assert.equal(adapter.listeners.size, 0)
         // Not locked: the next message launches a turn right away, and no retry storm follows.
         const runsBefore = h.rt.runs.length

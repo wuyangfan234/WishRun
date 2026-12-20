@@ -113,7 +113,7 @@ test('#79 RPC：create-topic 回落设置；用户关掉 AUTO 后后续操作不
     assert.equal(saved.settings.newTopicAutopilotDefault, false)
     const { topic: t3 } = await engine.dispatchRpc('create-topic', { title: '新话题 3' })
     assert.equal(t3.autopilot, false)
-    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 43)
+    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 48)
   } finally {
     engine.dispose()
     rmSync(dir, { recursive: true, force: true })

@@ -28,5 +28,5 @@ description: Use when adding or debugging a stream-json (one process per prompt,
 
 ## 改代码后
 
-- 新增错误码字面量必须写成 `code: '<NAME>'` 才会被 `test/errors-registry.test.mjs` 扫到；行号变了跑 `recalc-firstseen.mjs <repo 绝对路径>`。
+- 新增错误码字面量必须写成 `code: '<NAME>'` 才会被 `scripts/errors-registry.mjs` / `test/errors-registry.test.mjs` 扫到；符号改名或首现位置变化时运行 `node scripts/errors-registry.mjs --sync`（纯行号移动无需重算）。
 - `HARNESS_STREAM_ERROR` 是包裹型码（`src/shared/failure-classifier.mjs` WRAPPER 集合）：错误文本先走规则表，所以错误 message 里要带 CLI 原文与 stderr 尾部。

@@ -51,6 +51,7 @@ import {
 } from './helpers/real-render.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
+import { armInPageObserver, reopenMidExit, settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const read = rel => readFileSync(join(ROOT, rel), 'utf8')
@@ -638,8 +639,8 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
 
     // Reload without ?welcome=1 must NOT repeat welcome transition
     await send('Page.navigate', { url: `${kernel.base}/?theme=light` })
-    await wait("Boolean(document.querySelector('[data-testid=board-progress-ring]') && document.querySelector('[data-testid=topic-row-tp-pin]'))")
-    await evaluate('new Promise(r => setTimeout(r, 40))')
+    await wait("Boolean(document.querySelector('[data-testid=board-progress-ring]') && document.querySelector('[data-testid=topic-row-tp-pin]') && window.__icWelcome)")
+    await settleFrames(evaluate, 2)
     assert.equal(await evaluate("Boolean(document.querySelector('[data-testid=welcome-transition]'))"), false)
 
     // 2. ProgressRing unfinished-lane segments (#171 excludes done) + BoardSummary color sync + closing presence
@@ -684,31 +685,27 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
         w: Math.round(el.getBoundingClientRect().width),
       }))
       const list = document.querySelector('[data-testid=topic-list]')
-      const rails = [...list.querySelectorAll('[data-testid^="topic-tree-"]')].map(el => {
-        const trunk = el.querySelector('.ic-topic-tree-trunk').getBoundingClientRect()
-        const node = el.querySelector('.ic-topic-tree-node').getBoundingClientRect()
-        return {
-          id: el.dataset.testid,
-          ariaHidden: el.getAttribute('aria-hidden'),
-          pos: el.dataset.treePos,
-          tier: el.dataset.treeTier,
-          trunkX: Math.round(trunk.left),
-          nodeW: Math.round(node.width),
-        }
-      })
+      const rows = [...list.querySelectorAll('.ic-topic-row')].map(el => ({
+        id: el.dataset.testid,
+        left: Math.round(el.getBoundingClientRect().left),
+        active: el.classList.contains('active'),
+        ariaCurrent: el.getAttribute('aria-current') || '',
+      }))
       return {
         iconCount: icons.length,
         allViewBox20: icons.every(i => i.viewBox === '0 0 20 20'),
-        rails,
+        rows,
+        treeRailCount: list.querySelectorAll('[data-testid^="topic-tree-"], .ic-topic-tree-rail, .ic-topic-tree-node').length,
         listOverflowX: list.scrollWidth - list.clientWidth,
         docOverflowX: document.documentElement.scrollWidth - innerWidth,
       }
     })()`)
     assert.ok(treeAndIcons.iconCount >= 8)
     assert.equal(treeAndIcons.allViewBox20, true)
-    assert.ok(treeAndIcons.rails.length >= 6)
-    assert.ok(treeAndIcons.rails.every(r => r.ariaHidden === 'true'))
-    assert.equal(new Set(treeAndIcons.rails.map(r => r.trunkX)).size, 1)
+    assert.ok(treeAndIcons.rows.length >= 6)
+    assert.equal(treeAndIcons.treeRailCount, 0, '#244 decorative topic tree rail removed')
+    assert.equal(new Set(treeAndIcons.rows.map(r => r.left)).size, 1, 'flat rows share a single left guide')
+    assert.equal(treeAndIcons.rows.filter(r => r.ariaCurrent === 'page').length, 1, 'exactly one active row has aria-current=page')
     assert.equal(treeAndIcons.listOverflowX, 0)
     assert.equal(treeAndIcons.docOverflowX, 0)
     await snap('03-desktop-moon-light-tree-icons')
@@ -993,9 +990,12 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(dirSseGuard.val, '/custom-unsaved-dir/draft', 'SSE re-render must NOT overwrite user-edited path in DirectoryPickerModal')
 
     // Rapid close -> reopen mid-exit -> clean close (underlying ProjectModal stays open!)
-    await key('Escape')
-    await evaluate('new Promise(r => setTimeout(r, 35))')
-    await openDirPicker()
+    const dirMidReopen = await reopenMidExit(evaluate, {
+      selector: '[data-testid=directory-picker-modal]',
+      triggerClose: () => key('Escape'),
+      reopenExpr: "document.querySelector('.ic-modal .ic-input-row button.ic-btn').click()",
+    })
+    assert.equal(dirMidReopen.sawClosing, true, 'DirectoryPickerModal reopen must intercept closing phase')
     await wait("document.querySelector('[data-testid=directory-picker-modal]')?.dataset?.presence === 'open'")
     await armClosingProbe('[data-testid=directory-picker-modal]')
     await key('Escape')
@@ -1013,8 +1013,8 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
       inp.dispatchEvent(new Event('input', { bubbles: true }))
     })()`)
     await key('Escape')
-    await evaluate('new Promise(r => setTimeout(r, 40))')
-    assert.equal(await evaluate("Boolean(document.querySelector('.ic-modal'))"), true, '1st Esc must NOT discard dirty ProjectModal')
+    await wait("document.body.innerText.includes('项目表单有未保存内容')")
+    assert.equal(await evaluate("document.querySelector('.ic-modal')?.dataset?.presence"), 'open', '1st Esc must NOT discard dirty ProjectModal')
     await armClosingProbe('.ic-modal')
     await key('Escape')
     await wait("!document.querySelector('.ic-modal')")
@@ -1030,9 +1030,12 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     const fieldHintEnter = await evaluate("getComputedStyle(document.querySelector('[data-testid=field-hint-pop]')).animationName")
     assert.equal(fieldHintEnter, 'ic-pop-enter', 'Settings FieldHint popover must animate on enter')
     // Rapid close -> reopen mid-exit -> clean Esc close
-    await evaluate("document.querySelector('.ic-field-hint-btn').click()")
-    await evaluate('new Promise(r => setTimeout(r, 35))')
-    await evaluate("document.querySelector('.ic-field-hint-btn').click()")
+    const fieldHintMidReopen = await reopenMidExit(evaluate, {
+      selector: '[data-testid=field-hint-pop]',
+      closeExpr: "document.querySelector('.ic-field-hint-btn').click()",
+      reopenExpr: "document.querySelector('.ic-field-hint-btn').click()",
+    })
+    assert.equal(fieldHintMidReopen.sawClosing, true, 'FieldHint reopen must intercept closing phase')
     await wait("document.querySelector('[data-testid=field-hint-pop]')?.dataset?.presence === 'open'")
     await armClosingProbe('[data-testid=field-hint-pop]')
     await key('Escape')
@@ -1068,9 +1071,12 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     const quotaEnter = await evaluate("getComputedStyle(document.querySelector('[data-testid=quota-provider-modal]')).animationName")
     assert.equal(quotaEnter, 'ic-modal-enter')
     // Click backdrop to start closing, then reopen mid-exit, then close with Esc
-    await evaluate("document.querySelector('.ic-backdrop').click()")
-    await evaluate('new Promise(r => setTimeout(r, 35))')
-    await evaluate(`document.querySelector('${quotaAddSel}').click()`)
+    const quotaMidReopen = await reopenMidExit(evaluate, {
+      selector: '[data-testid=quota-provider-modal]',
+      closeExpr: "document.querySelector('.ic-backdrop').click()",
+      reopenExpr: `document.querySelector(${JSON.stringify(quotaAddSel)}).click()`,
+    })
+    assert.equal(quotaMidReopen.sawClosing, true, 'QuotaProviderModal reopen must intercept closing phase')
     await wait("document.querySelector('[data-testid=quota-provider-modal]')?.dataset?.presence === 'open'")
     await armClosingProbe('[data-testid=quota-provider-modal]')
     await key('Escape')
@@ -1142,9 +1148,12 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await wait("Boolean(document.querySelector('.ic-combobox-menu'))")
     const comboboxEnter = await evaluate("getComputedStyle(document.querySelector('.ic-combobox-menu')).animationName")
     assert.equal(comboboxEnter, 'ic-pop-enter')
-    await evaluate("document.querySelector('.ic-combobox-caret').click()")
-    await evaluate('new Promise(r => setTimeout(r, 30))')
-    await evaluate("document.querySelector('.ic-combobox-caret').click()")
+    const comboMidReopen = await reopenMidExit(evaluate, {
+      selector: '.ic-combobox-menu',
+      closeExpr: "document.querySelector('.ic-combobox-caret').click()",
+      reopenExpr: "document.querySelector('.ic-combobox-caret').click()",
+    })
+    assert.equal(comboMidReopen.sawClosing, true, 'ModelCombobox reopen must intercept closing phase')
     await wait("document.querySelector('.ic-combobox-menu')?.dataset?.presence === 'open'")
     await armClosingProbe('.ic-combobox-menu')
     await key('Escape')
@@ -1159,8 +1168,8 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await wait("Boolean(document.querySelector('[data-testid=kanban-grid]'))")
     sharedEvidenceReport.checks.closingTransitions = closingProbes
 
-    // 7. Mobile 390x844 Moon light & dark topic tree (>= 44px touch targets + alignment + zero overflow)
-    const measureMobileTree = () => evaluate(`(() => {
+    // 7. Mobile 390x844 Moon light & dark minimal topic list (>= 44px touch targets + alignment + zero tree-rail/overflow)
+    const measureMobileList = () => evaluate(`(() => {
       const drawer = document.querySelector('.ic-sidebar')
       const list = document.querySelector('[data-testid=topic-list]')
       const rows = [...list.querySelectorAll('.ic-topic-row')]
@@ -1168,15 +1177,15 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
       const btnHeights = [...list.querySelectorAll('.ic-topic-row .ic-topic-tail button')]
         .filter(b => b.offsetWidth > 0)
         .map(b => Math.round(b.getBoundingClientRect().height))
-      const trunks = rows.map(r => Math.round(r.querySelector('.ic-topic-tree-trunk').getBoundingClientRect().left))
+      const rowLefts = rows.map(r => Math.round(r.getBoundingClientRect().left))
       return {
         palette: document.documentElement.dataset.palette,
         theme: document.documentElement.dataset.theme,
         rows: rows.length,
-        allHaveTree: rows.every(r => Boolean(r.querySelector('[data-testid^="topic-tree-"]'))),
+        treeRailCount: list.querySelectorAll('[data-testid^="topic-tree-"], .ic-topic-tree-rail, .ic-topic-tree-node').length,
         minRowH: Math.min(...rowHeights),
         minBtnH: btnHeights.length ? Math.min(...btnHeights) : 44,
-        trunkAligned: new Set(trunks).size === 1,
+        rowLeftAligned: new Set(rowLefts).size === 1,
         drawerOverflowX: drawer.scrollWidth - drawer.clientWidth,
         listOverflowX: list.scrollWidth - list.clientWidth,
         docOverflowX: document.documentElement.scrollWidth - innerWidth,
@@ -1188,11 +1197,11 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await wait("innerWidth === 390 && Boolean(document.querySelector('.ic-mobile-menu-btn')?.offsetHeight) && Boolean(document.querySelector('.ic-sb-head button:not(.ic-sb-toggle)'))")
     await evaluate("document.querySelector('.ic-mobile-menu-btn').click()")
     await wait("document.querySelector('.ic-sidebar.open')?.getBoundingClientRect().left === 0")
-    const moonMobileDark = await measureMobileTree()
-    assert.equal(moonMobileDark.allHaveTree, true)
+    const moonMobileDark = await measureMobileList()
+    assert.equal(moonMobileDark.treeRailCount, 0)
     assert.ok(moonMobileDark.minRowH >= 44, `moon dark mobile row ${moonMobileDark.minRowH} < 44`)
     assert.ok(moonMobileDark.minBtnH >= 44, `moon dark mobile row btn ${moonMobileDark.minBtnH} < 44`)
-    assert.equal(moonMobileDark.trunkAligned, true)
+    assert.equal(moonMobileDark.rowLeftAligned, true)
     assert.equal(moonMobileDark.drawerOverflowX, 0)
     assert.equal(moonMobileDark.listOverflowX, 0)
     assert.equal(moonMobileDark.docOverflowX, 0)
@@ -1200,15 +1209,15 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await evaluate("document.querySelector('.ic-sb-head button:not(.ic-sb-toggle)').click()")
     await wait("!document.querySelector('.ic-sidebar.open')")
 
-    // Switch Moon to light on mobile 390 -> capture Moon light topic tree
+    // Switch Moon to light on mobile 390 -> capture Moon light minimal topic list
     await evaluate("document.querySelector('[data-testid=topbar-more]').click()")
     await wait("Boolean(document.querySelector('[data-testid=topbar-tools].is-open'))")
     await evaluate("document.querySelector('[data-testid=topbar-theme]').click()")
     await wait("document.documentElement.dataset.theme === 'light' && !document.documentElement.dataset.themeTransition")
     await evaluate("document.querySelector('.ic-mobile-menu-btn').click()")
     await wait("document.querySelector('.ic-sidebar.open')?.getBoundingClientRect().left === 0")
-    const moonMobileLight = await measureMobileTree()
-    assert.ok(moonMobileLight.minRowH >= 44 && moonMobileLight.minBtnH >= 44 && moonMobileLight.trunkAligned && moonMobileLight.drawerOverflowX === 0)
+    const moonMobileLight = await measureMobileList()
+    assert.ok(moonMobileLight.treeRailCount === 0 && moonMobileLight.minRowH >= 44 && moonMobileLight.minBtnH >= 44 && moonMobileLight.rowLeftAligned && moonMobileLight.drawerOverflowX === 0)
     await snap('14a-mobile-390-moon-tree-light')
     await evaluate("document.querySelector('.ic-sb-head button:not(.ic-sb-toggle)').click()")
     await wait("!document.querySelector('.ic-sidebar.open')")
@@ -1274,7 +1283,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
 
       // Resting state (move pointer to safe corner)
       await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 2, y: 2 })
-      await evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
+      await waitCssSettled(evaluate, '[data-testid=topbar-search-trigger]', { extraExpr: '!el.matches(":hover")', label: `${label} search resting` })
       const searchNormal = await readElContrast('[data-testid=topbar-search-trigger]')
       const kbdNormal = await readElContrast('[data-testid=topbar-search-trigger] .ic-kbd')
       const badgeNormal = await readElContrast('.ic-topbar-context .ic-badge.ic-mono')
@@ -1282,14 +1291,14 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
       // Real CDP hover on search pill
       const searchPt = await centerOf('[data-testid=topbar-search-trigger]')
       await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: searchPt.x, y: searchPt.y })
-      await evaluate('new Promise(r => setTimeout(r, 170))')
+      await waitCssSettled(evaluate, '[data-testid=topbar-search-trigger]', { extraExpr: 'el.matches(":hover")', label: `${label} search hover settled` })
       const searchHover = await readElContrast('[data-testid=topbar-search-trigger]')
       const kbdHover = await readElContrast('[data-testid=topbar-search-trigger] .ic-kbd')
 
       // Real CDP hover on topbar context badge
       const badgePt = await centerOf('.ic-topbar-context .ic-badge.ic-mono')
       await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: badgePt.x, y: badgePt.y })
-      await evaluate('new Promise(r => setTimeout(r, 80))')
+      await waitCssSettled(evaluate, '.ic-topbar-context .ic-badge.ic-mono', { extraExpr: 'el.matches(":hover")', label: `${label} badge hover settled` })
       const badgeHover = await readElContrast('.ic-topbar-context .ic-badge.ic-mono')
       await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 2, y: 2 })
 
@@ -1391,8 +1400,8 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await wait("innerWidth === 390 && Boolean(document.querySelector('.ic-mobile-menu-btn')?.offsetHeight) && Boolean(document.querySelector('.ic-sb-head button:not(.ic-sb-toggle)'))")
     await evaluate("document.querySelector('.ic-mobile-menu-btn').click()")
     await wait("document.querySelector('.ic-sidebar.open')?.getBoundingClientRect().left === 0")
-    const tideMobileLight = await measureMobileTree()
-    assert.ok(tideMobileLight.minRowH >= 44 && tideMobileLight.minBtnH >= 44 && tideMobileLight.trunkAligned && tideMobileLight.drawerOverflowX === 0 && tideMobileLight.docOverflowX === 0)
+    const tideMobileLight = await measureMobileList()
+    assert.ok(tideMobileLight.treeRailCount === 0 && tideMobileLight.minRowH >= 44 && tideMobileLight.minBtnH >= 44 && tideMobileLight.rowLeftAligned && tideMobileLight.drawerOverflowX === 0 && tideMobileLight.docOverflowX === 0)
     await snap('14-mobile-390-tide-tree-light')
     await evaluate("document.querySelector('.ic-sb-head button:not(.ic-sb-toggle)').click()")
     await wait("!document.querySelector('.ic-sidebar.open')")
@@ -1416,9 +1425,12 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     const topbarTrayEnter = await evaluate("getComputedStyle(document.querySelector('[data-testid=topbar-tools]')).animationName")
     assert.equal(topbarTrayEnter, 'ic-pop-enter', 'mobile topbar More tray must animate on enter')
     // Rapid close -> reopen mid-exit
-    await evaluate("document.querySelector('[data-testid=topbar-more]').click()")
-    await evaluate('new Promise(r => setTimeout(r, 35))')
-    await evaluate("document.querySelector('[data-testid=topbar-more]').click()")
+    const trayMidReopen = await reopenMidExit(evaluate, {
+      selector: '[data-testid=topbar-tools]',
+      closeExpr: "document.querySelector('[data-testid=topbar-more]').click()",
+      reopenExpr: "document.querySelector('[data-testid=topbar-more]').click()",
+    })
+    assert.equal(trayMidReopen.sawClosing, true, 'mobile topbar tray reopen must intercept closing phase')
     await wait("document.querySelector('[data-testid=topbar-tools]')?.dataset?.presence === 'open'")
     // Esc close must animate ic-pop-exit (display:flex + inert while closing, NOT immediate display:none), then return focus to topbar-more
     await armClosingProbe('[data-testid=topbar-tools]')
@@ -1450,8 +1462,8 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await snap('15-mobile-390-tide-dark')
     await evaluate("document.querySelector('.ic-mobile-menu-btn').click()")
     await wait("document.querySelector('.ic-sidebar.open')?.getBoundingClientRect().left === 0")
-    const tideMobileDark = await measureMobileTree()
-    assert.ok(tideMobileDark.minRowH >= 44 && tideMobileDark.minBtnH >= 44 && tideMobileDark.trunkAligned && tideMobileDark.drawerOverflowX === 0)
+    const tideMobileDark = await measureMobileList()
+    assert.ok(tideMobileDark.treeRailCount === 0 && tideMobileDark.minRowH >= 44 && tideMobileDark.minBtnH >= 44 && tideMobileDark.rowLeftAligned && tideMobileDark.drawerOverflowX === 0)
     await snap('15b-mobile-390-tide-tree-dark')
     await evaluate("document.querySelector('.ic-sb-head button:not(.ic-sb-toggle)').click()")
     await wait("!document.querySelector('.ic-sidebar.open')")
@@ -1558,18 +1570,67 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await send('Page.bringToFront')
     await evaluate("document.querySelector('[data-testid=chat-composer-input]').focus()")
     const focusedBefore = await evaluate("document.activeElement?.dataset?.testid")
-    await rpc(kernel.base, 'todo-action', { todoId: 'td-scope-a', action: 'complete', force: true })
+    // Arm zero-polling in-page MutationObservers on both tabs BEFORE completing the card, race them
+    // concurrently with the RPC (do NOT await rpc before racing!), and freeze the winner immediately
+    // with zero intermediate CDP round-trips so wave 2 (260ms) / wave 3 (560ms) can never expire under load.
+    const obs1 = await armInPageObserver(evaluate, {
+      key: '__icAchWin1',
+      readyExpr: "Boolean(document.querySelector('[data-testid=achievement-celebration]')) && (window.__icFireworks?.liveParticles || 0) > 0 && (window.__icFireworks?.pendingWaves || 0) > 0",
+      timeoutMs: 15_000,
+    })
+    const obs2 = await armInPageObserver(page2.evaluate, {
+      key: '__icAchWin2',
+      readyExpr: "Boolean(document.querySelector('[data-testid=achievement-celebration]')) && (window.__icFireworks?.pendingWaves || 0) > 0",
+      timeoutMs: 15_000,
+    })
+    let firstWinner, winner, loser, rpcPromise
+    try {
+      const w1 = evaluate('window.__icAchWin1.promise').then(r => ({ tab: 1, r }))
+      const w2 = page2.evaluate('window.__icAchWin2.promise').then(r => ({ tab: 2, r }))
+      rpcPromise = rpc(kernel.base, 'todo-action', { todoId: 'td-scope-a', action: 'complete', force: true })
+      firstWinner = await Promise.race([w1, w2])
+      assert.equal(firstWinner.r.ok, true, 'one tab must celebrate milestone 1 via live core.todo.completed SSE')
+      winner = firstWinner.tab === 1 ? page : page2
+      loser = firstWinner.tab === 1 ? page2 : page
 
-    await waitFor(async () => {
-      const [b1, b2] = await Promise.all([
-        evaluate("Boolean(document.querySelector('[data-testid=achievement-celebration]'))"),
-        page2.evaluate("Boolean(document.querySelector('[data-testid=achievement-celebration]'))"),
-      ])
-      return b1 || b2
-    }, 'one tab celebrates milestone 1 via live core.todo.completed SSE')
+      if (firstWinner.tab === 2) {
+        const wave1Obs = await armInPageObserver(winner.evaluate, {
+          key: '__icAchWave1',
+          readyExpr: '!document.hidden && (window.__icFireworks?.liveParticles || 0) > 0 && (window.__icFireworks?.pendingWaves || 0) > 0',
+          timeoutMs: 10_000,
+          pollMs: 5,
+        })
+        try {
+          const wave1P = winner.evaluate('window.__icAchWave1.promise')
+          await winner.send('Page.bringToFront')
+          const w1Res = await wave1P
+          assert.equal(w1Res.ok, true, 'winner wave 1 live with pending waves after foregrounding')
+        } finally {
+          await wave1Obs.cleanup()
+        }
+      }
+      if (evidence) {
+        mkdirSync(evidence, { recursive: true })
+        const { data } = await winner.send('Page.captureScreenshot', { format: 'png' })
+        writeFileSync(join(evidence, '13-achievement-fireworks-light.png'), Buffer.from(data, 'base64'))
+      }
+
+      // Freeze immediately before wave 2 (260ms) / wave 3 (560ms) can fire!
+      await loser.send('Page.bringToFront')
+    } finally {
+      await rpcPromise?.catch(() => {})
+      await Promise.all([obs1.cleanup(), obs2.cleanup()])
+    }
+    await waitFor(() => winner.evaluate('document.hidden === true'), 'winner hidden after tab switch')
+    const fwFrozen0 = await winner.evaluate('({ hidden: document.hidden, ...window.__icFireworks })')
+    assert.equal(fwFrozen0.hidden, true)
+    assert.equal(fwFrozen0.runningTimers, 0, 'visibilitychange must pause pending wave timers immediately')
+    assert.ok(fwFrozen0.liveParticles > 0 && fwFrozen0.pendingWaves > 0)
+
+    // Cross-tab deduplication & focus checks run while winner's wave timers remain safely frozen in background.
+    // Note: winner is intentionally hidden (rAF paused), so only flush frames on the foreground loser tab.
     await waitFor(() => page2.evaluate(`Boolean(document.querySelector('[data-flip-id="td-scope-a"][data-lane="done"]'))`), 'page2 rendered completed td-scope-a')
-    await new Promise(r => setTimeout(r, 80))
-
+    await settleFrames(loser.evaluate, 2)
     const [state1, state2] = await Promise.all([
       evaluate(`(async () => {
         const el = document.querySelector('[data-testid=achievement-celebration]')
@@ -1596,26 +1657,8 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(state1.rec.count, 1, 'same completion key must not double-count across 2 tabs')
     assert.deepEqual(state1.rec.milestones, [1])
     assert.equal(state1.activeFocus, focusedBefore, 'achievement banner must not steal focus')
-
-    const winner = state1.shown ? page : page2
-    const loser = state1.shown ? page2 : page
     const winnerState = state1.shown ? state1 : state2
     assert.equal(winnerState.milestone, 1)
-    await winner.send('Page.bringToFront')
-    await waitFor(() => winner.evaluate('!document.hidden && (window.__icFireworks?.liveParticles || 0) > 0 && (window.__icFireworks?.pendingWaves || 0) > 0'), 'winner wave 1 live with pending waves')
-    if (evidence) {
-      mkdirSync(evidence, { recursive: true })
-      const { data } = await winner.send('Page.captureScreenshot', { format: 'png' })
-      writeFileSync(join(evidence, '13-achievement-fireworks-light.png'), Buffer.from(data, 'base64'))
-    }
-
-    // Fireworks background-tab freeze verification: switch to loser tab so winner becomes document.hidden === true!
-    await loser.send('Page.bringToFront')
-    await waitFor(() => winner.evaluate('document.hidden === true && window.__icFireworks?.runningTimers === 0'), 'winner hidden & wave timers frozen')
-    const fwFrozen0 = await winner.evaluate('({ hidden: document.hidden, ...window.__icFireworks })')
-    assert.equal(fwFrozen0.hidden, true)
-    assert.equal(fwFrozen0.runningTimers, 0)
-    assert.ok(fwFrozen0.liveParticles > 0 && fwFrozen0.pendingWaves > 0)
 
     // Wait across wave 2 (260ms) and wave 3 (560ms) delay checkpoints while hidden -> ZERO new particles or rAF frames!
     await new Promise(r => setTimeout(r, 340))
@@ -1675,8 +1718,8 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
 
     // Scenario 3: Reload Tab 2 -> neither historical done cards (td-done-1..3) nor today's completed cards re-trigger!
     await page2.send('Page.navigate', { url: `${kernel.base}/?theme=light&welcome=0` })
-    await waitFor(() => page2.evaluate("Boolean(window.__sseOpen && document.querySelector('[data-testid=kanban-grid]') && window.__icAchievements)"), 'page2 reloaded & ready')
-    await new Promise(r => setTimeout(r, 220))
+    await waitFor(() => page2.evaluate("Boolean(window.__sseOpen && document.querySelector('[data-testid=kanban-grid]') && window.__icAchievements && (window.__icRpcLog || []).some(r => r.name === 'get-state' && r.ok))"), 'page2 reloaded & initial state applied')
+    await settleFrames(page2.evaluate, 2)
     const afterReload = await page2.evaluate(`(async () => ({
       shown: Boolean(document.querySelector('[data-testid=achievement-celebration]')),
       rec: await window.__icAchievements.readAsync(),
@@ -1730,7 +1773,8 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
       ])
       return d1 && d2
     }, 'both tabs processed td-todo-1 done SSE')
-    await new Promise(r => setTimeout(r, 100))
+    // Tab 1 is foreground while page2 is in the background (rAF paused when hidden).
+    await settleFrames(evaluate, 2)
 
     const [m10Tab1, m10Tab2] = await Promise.all([
       evaluate(`(async () => ({

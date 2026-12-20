@@ -1,11 +1,13 @@
 import { formatEffortLabel } from '../lib/agent-avatar.js'
 import { cardErrorText, gateSummary, kernelText, reviewQuestion } from '../lib/i18n/kernel.js'
 import { localeTag, t as translate, tZh } from '../lib/i18n/index.js'
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { drawerDependencies } from '../lib/drawer-dependencies.js'
 import PaneResizeHandle, { useDrawerWidth } from './PaneResizeHandle.jsx'
 import {
   Activity,
   AlertTriangle,
+  ArrowRight,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -107,6 +109,8 @@ function DiffFileCard({ file, defaultExpanded = true, expandSignal = null, wrap 
 
 export default function TodoDetailDrawer({
   todoId,
+  todos = [],
+  onSelectTodo,
   hasQuestion,
   questionUpdatedAt,
   missingFromSnapshot,
@@ -206,7 +210,17 @@ export default function TodoDetailDrawer({
         }
         return
       }
-      if (!/^core\.todo\.(build|review|merge|model|stall|gate)\./.test(t) && t !== 'core.todo.merged' && t !== 'core.todo.question') return
+      if (t === 'core.todo.progress') {
+        if (evt?.data?.todoId === todoId) {
+          setTodo(prev => (prev && prev.id === todoId ? {
+            ...prev,
+            progress: String(evt.data.progress || ''),
+            progressUpdatedAt: Number(evt.data.progressUpdatedAt || 0),
+          } : prev))
+        }
+        return
+      }
+      if (!/^core\.todo\.(build|review|merge|model|stall|gate)\./.test(t) && t !== 'core.todo.merged' && t !== 'core.todo.completed' && t !== 'core.todo.question') return
       const id = evt?.data?.todo?.id || evt?.data?.todoId
       if (id !== todoId) return
       clearTimeout(timer)
@@ -736,6 +750,7 @@ export default function TodoDetailDrawer({
 
               {tab === 'overview' && (
                 <>
+                  <DrawerDependencies todo={todo} todos={todos} onSelect={onSelectTodo} />
                   {needsDeployApproval && (
                     <div className="ic-card" style={{ borderColor: 'var(--ic-warn-border)', background: 'var(--ic-warn-soft)' }}>
                       <div className="ic-between">
@@ -886,6 +901,20 @@ export default function TodoDetailDrawer({
                         </span>
                       </div>
                       <div>{translate('card.sendCompactOrCompressManuallySwitch')}</div>
+                    </div>
+                  )}
+
+                  {String(todo.progress || '').trim() && !['done', 'closed'].includes(todo.phase) && (
+                    <div className="ic-card ic-todo-progress-card" data-testid="todo-progress-card">
+                      <div className="ic-card-head">
+                        <div className="ic-card-title">{translate('card.workerProgress')}</div>
+                        {Number(todo.progressUpdatedAt || 0) > 0 && (
+                          <span className="ic-todo-progress-time ic-mono" data-testid="todo-progress-time">
+                            {translate('card.progressUpdatedAt', { time: formatShanghaiTime(todo.progressUpdatedAt) })}
+                          </span>
+                        )}
+                      </div>
+                      <div className="ic-todo-progress-text" data-testid="todo-progress-text">{String(todo.progress || '').trim()}</div>
                     </div>
                   )}
 
@@ -1295,6 +1324,63 @@ export default function TodoDetailDrawer({
         onConfirm={() => runAction('delete')}
         testId="confirm-delete-todo"
       />
+    </div>
+  )
+}
+
+function DependencyButton({ card, direction, onSelect }) {
+  // A completed prerequisite outside the current page has only an ID (it is no longer in blockedBy).
+  const [extra, setExtra] = useState(null)
+  useEffect(() => {
+    if (card.number) return
+    let cancelled = false
+    rpc('get-todo-detail', { todoId: card.id }).then(({ todo }) => {
+      if (!cancelled) setExtra({ number: todo.number, title: todo.title })
+    }).catch(() => {}) // The ID remains navigable if the lookup fails.
+    return () => { cancelled = true }
+  }, [card.id, card.number])
+  const { number, title } = card.number ? card : extra || card
+  const label = number ? '#' + number : card.id
+  return (
+    <button
+      type="button"
+      className="ic-drawer-dependency-chip"
+      data-dependency-id={card.id}
+      title={title}
+      aria-label={[direction, label, title].filter(Boolean).join(' ')}
+      onClick={() => onSelect(card.id)}
+    >
+      {label}
+    </button>
+  )
+}
+
+function DrawerDependencies({ todo, todos, onSelect }) {
+  const chain = useMemo(() => drawerDependencies(todos, todo), [todos, todo])
+  if (!chain) return null
+  const { before, after, step, total, waiting } = chain
+  const group = (cards, direction) => (
+    <span className="ic-drawer-dependency-group">
+      {direction}
+      {cards.map(card => (
+        <DependencyButton key={card.id} card={card} direction={direction} onSelect={onSelect} />
+      ))}
+    </span>
+  )
+  return (
+    <div className="ic-drawer-dependencies">
+      <div className="ic-drawer-dependency-path">
+        {before.length > 0 && <>{group(before, translate('card.dependencyBefore'))}<ArrowRight size={14} aria-hidden="true" /></>}
+        <span className="ic-drawer-dependency-chip" aria-current="step">{translate('card.dependencyCurrent')} #{todo.number}</span>
+        {after.length > 0 && <><ArrowRight size={14} aria-hidden="true" />{group(after, translate('card.dependencyNext'))}</>}
+      </div>
+      <span className="ic-drawer-dependency-step">{translate('card.dependencyStep', { step, total })}</span>
+      {waiting.length > 0 && (
+        <div className="ic-drawer-dependency-wait">
+          <Clock size={14} aria-hidden="true" />
+          {translate('card.dependencyWaiting', { cards: new Intl.ListFormat(localeTag()).format(waiting.map(c => '#' + c.number)) })}
+        </div>
+      )}
     </div>
   )
 }

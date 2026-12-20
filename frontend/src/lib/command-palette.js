@@ -24,6 +24,14 @@ export function buildPaletteCommands({
 } = {}) {
   const actions = [
     {
+      id: 'act:open-deck',
+      group: translate('commands.quickActions'),
+      kind: 'open-deck',
+      label: translate('commands.openCardDeck'),
+      subtitle: translate('commands.openCardDeckSub'),
+      keywords: translate('commands.openCardDeckKeywords'),
+    },
+    {
       id: 'act:new-topic',
       group: translate('commands.quickActions'),
       kind: 'new-topic',

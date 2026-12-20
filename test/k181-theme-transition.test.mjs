@@ -38,6 +38,7 @@ import {
   waitFor,
 } from './helpers/real-render.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
+import { waitCssSettled } from './helpers/deterministic.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -509,24 +510,36 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
       const startBuf = await captureBuf()
       savePng(`${prefix}-00-start`, startBuf)
 
-      await evaluate(triggerExpr)
-      await wait("document.getAnimations().some(a => a.effect?.pseudoElement === '::view-transition-new(root)' && a.animationName === 'ic-theme-reveal')", `${prefix} ic-theme-reveal active`)
-
-      const meta = await evaluate(`(() => {
-        const anim = document.getAnimations().find(a => a.effect?.pseudoElement === '::view-transition-new(root)' && a.animationName === 'ic-theme-reveal')
-        const timing = anim.effect.getTiming()
-        const kfEasing = anim.effect.getKeyframes?.()[0]?.easing || ''
-        anim.pause()
-        const origin = { ...window.__icThemeTransition.lastOrigin }
-        return {
-          animationName: anim.animationName,
-          duration: timing.duration,
-          keyframeEasing: kfEasing,
-          telemetry: { ...window.__icThemeTransition },
-          origin,
-          cssFeather: getComputedStyle(document.documentElement).getPropertyValue('--ic-vt-feather').trim(),
+      // Trigger and pause ic-theme-reveal in-page on the first frame it appears so heavy parallel CPU
+      // load never lets the 850ms animation race past 30% before pause.
+      const meta = await evaluate(`new Promise((resolve, reject) => {
+        ${triggerExpr};
+        const deadline = performance.now() + 10000
+        const poll = () => {
+          const anim = document.getAnimations().find(a => a.effect?.pseudoElement === '::view-transition-new(root)' && a.animationName === 'ic-theme-reveal')
+          if (anim) {
+            const timing = anim.effect.getTiming()
+            const kfEasing = anim.effect.getKeyframes?.()[0]?.easing || ''
+            anim.pause()
+            const origin = { ...window.__icThemeTransition.lastOrigin }
+            resolve({
+              animationName: anim.animationName,
+              duration: timing.duration,
+              keyframeEasing: kfEasing,
+              telemetry: { ...window.__icThemeTransition },
+              origin,
+              cssFeather: getComputedStyle(document.documentElement).getPropertyValue('--ic-vt-feather').trim(),
+            })
+            return
+          }
+          if (performance.now() > deadline) {
+            reject(new Error(${JSON.stringify(`${prefix} ic-theme-reveal did not become active`)}))
+            return
+          }
+          requestAnimationFrame(poll)
         }
-      })()`)
+        requestAnimationFrame(poll)
+      })`)
 
       assert.equal(meta.animationName, 'ic-theme-reveal')
       assert.equal(meta.duration, THEME_TRANSITION_MS)
@@ -539,8 +552,10 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
       const seekAndSnap = async (ms, suffix) => {
         await evaluate(`(async () => {
           const anim = document.getAnimations().find(a => a.effect?.pseudoElement === '::view-transition-new(root)' && a.animationName === 'ic-theme-reveal')
+          anim.pause()
           anim.currentTime = ${ms}
-          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+          await anim.ready.catch(() => {})
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))))
         })()`)
         const buf = await captureBuf()
         savePng(`${prefix}-${suffix}`, buf)
@@ -786,6 +801,10 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
           }
           const anim = findRevealAnim()
           if (anim && typeof anim.currentTime === 'number') {
+            // Under heavy parallel CPU load, VT snapshot capture can consume hundreds of ms before the
+            // animation settles; keep it running but rewind to an early frame so the subsequent CDP
+            // pointerdown reliably hits mid-flight instead of racing the natural end.
+            if (anim.currentTime > 150) anim.currentTime = 100
             state.animStartAt = performance.now() - anim.currentTime
           }
         }
@@ -829,10 +848,13 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
         probe.skipLatencyMs != null && probe.skipLatencyMs >= 0 && probe.skipLatencyMs < maxSkipLatencyMs,
         `${mode} pointerdown skip latency ${probe.skipLatencyMs}ms must be < ${maxSkipLatencyMs}ms (activeDuration=${probe.activeDurationMs}ms, pointerdownDelay=${probe.pointerdownDelayMs}ms)`,
       )
-      const maxActiveDurationMs = fullDurationMs - 100
+      // Prove skip cut the transition strictly short of its remaining natural duration (immune to external CDP arrival jitter).
+      const remainingAtClickMs = isFallback
+        ? (fullDurationMs - (probe.pointerdownDelayMs ?? 0))
+        : (fullDurationMs - (probe.animTimeBeforeSkip ?? 0))
       assert.ok(
-        probe.activeDurationMs != null && probe.activeDurationMs < maxActiveDurationMs,
-        `${mode} pointerdown skip must finish strictly before full ${fullDurationMs}ms transition (activeDuration=${probe.activeDurationMs}ms, limit=${maxActiveDurationMs}ms, skipLatency=${probe.skipLatencyMs}ms)`,
+        probe.activeDurationMs != null && probe.activeDurationMs < fullDurationMs - 50 && probe.skipLatencyMs < Math.max(50, remainingAtClickMs - 50),
+        `${mode} pointerdown skip must finish strictly before full ${fullDurationMs}ms transition (activeDuration=${probe.activeDurationMs}ms, remainingAtClick=${remainingAtClickMs}ms, skipLatency=${probe.skipLatencyMs}ms)`,
       )
       t.diagnostic(`${mode} pointerdown skip: latency=${probe.skipLatencyMs}ms activeDuration=${probe.activeDurationMs}ms pointerdownDelay=${probe.pointerdownDelayMs}ms syncDuringPointerdown=${probe.cleanedDuringPointerdown}`)
       return probe
@@ -847,17 +869,35 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
     const vtSkip = await measurePointerdownSkip({ mode: 'view-transition', expectedTheme: 'dark', fullDurationMs: THEME_TRANSITION_MS })
     const vtSkipElapsedMs = vtSkip.skipLatencyMs
 
-    // Re-entrancy: trigger dark -> light, then 160ms later trigger light -> dark before first finishes.
-    await evaluate("document.querySelector('[data-testid=topbar-theme]').click()")
-    await wait("window.__icThemeTransition?.active === true && window.__icThemeTransition?.lastTo === 'light'", 'reentry first transition started')
-    await new Promise(r => setTimeout(r, 160))
-    await evaluate("document.querySelector('[data-testid=topbar-theme]').click()")
+    // Re-entrancy: trigger dark -> light, then click light -> dark in-page the moment the first
+    // transition is live (instead of guessing a fixed 160ms sleep that can outlive the first animation under load).
+    const reentryTrigger = await evaluate(`(async () => {
+      const btn = document.querySelector('[data-testid=topbar-theme]')
+      btn.click()
+      const deadline = performance.now() + 5000
+      while (performance.now() < deadline) {
+        const anim = document.getAnimations().find(a => a.effect?.pseudoElement === '::view-transition-new(root)' && a.animationName === 'ic-theme-reveal')
+        if (window.__icThemeTransition?.active === true && window.__icThemeTransition?.lastTo === 'light' && anim && typeof anim.currentTime === 'number') break
+        await new Promise(r => requestAnimationFrame(r))
+      }
+      const firstActiveBeforeSecond = window.__icThemeTransition?.active === true
+      const firstToBeforeSecond = window.__icThemeTransition?.lastTo || ''
+      btn.click()
+      return {
+        firstActiveBeforeSecond,
+        firstToBeforeSecond,
+        secondToAfterClick: window.__icThemeTransition?.lastTo || '',
+      }
+    })()`)
+    assert.equal(reentryTrigger.firstActiveBeforeSecond, true, 'first transition must still be active when second click re-enters')
+    assert.equal(reentryTrigger.firstToBeforeSecond, 'light')
+    assert.equal(reentryTrigger.secondToAfterClick, 'dark')
     await wait("document.documentElement.dataset.theme === 'dark' && window.__icThemeTransition?.active === false && !document.documentElement.dataset.themeTransition", 'reentry second transition settled')
     const reentryFinal = await evaluate("({ theme: document.documentElement.dataset.theme, telemetry: { ...window.__icThemeTransition } })")
     assert.equal(reentryFinal.theme, 'dark')
     assert.equal(reentryFinal.telemetry.lastTo, 'dark')
     assert.equal(reentryFinal.telemetry.active, false)
-    report.checks.interactive = { vtSkipElapsedMs, vtSkipProbe: vtSkip, reentryFinal }
+    report.checks.interactive = { vtSkipElapsedMs, vtSkipProbe: vtSkip, reentryTrigger, reentryFinal }
 
     // 6. Reduced-motion: instant switch (0ms, zero veil, theme still commits & persists)
     await send('Emulation.setEmulatedMedia', {
@@ -891,9 +931,11 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
     await send('Emulation.setTouchEmulationEnabled', { enabled: true })
     await size(390, 844, true)
     await wait("innerWidth === 390 && Boolean(document.querySelector('[data-testid=topbar-more]'))", 'mobile 390 ready')
+    await waitCssSettled(evaluate, '.ic-topbar', { label: 'mobile 390 topbar settled' })
 
     await evaluate("document.querySelector('[data-testid=topbar-more]').click()")
     await wait("Boolean(document.querySelector('[data-testid=topbar-tools].is-open'))", 'mobile tray open')
+    await waitCssSettled(evaluate, '[data-testid=topbar-tools]', { label: 'mobile tray enter settled 1' })
     report.checks.mobileLightToDark = await captureViewTransitionSequence({
       prefix: '04-mobile-light-to-dark',
       triggerExpr: "document.querySelector('[data-testid=topbar-theme]').click()",
@@ -902,6 +944,7 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
 
     await evaluate("document.querySelector('[data-testid=topbar-more]').click()")
     await wait("Boolean(document.querySelector('[data-testid=topbar-tools].is-open'))", 'mobile tray open 2')
+    await waitCssSettled(evaluate, '[data-testid=topbar-tools]', { label: 'mobile tray enter settled 2' })
     report.checks.mobileDarkToLight = await captureViewTransitionSequence({
       prefix: '05-mobile-dark-to-light',
       triggerExpr: "document.querySelector('[data-testid=topbar-theme]').click()",

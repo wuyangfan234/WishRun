@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
+import { createFileGate } from './helpers/deterministic.mjs'
 import {
   IGNORED_SESSION_UPDATES, MAPPED_SESSION_UPDATES, SESSION_UPDATE_KINDS, TOOL_CALL_STATUSES, mapSessionUpdate,
 } from '../src/harness/acp/map-update.mjs'
@@ -296,7 +297,11 @@ test('G13: kill -9 the agent between runs → next run respawns and resumes the 
 test('G13 (L5): kill -9 during a run → that run fails exactly once, the orphaned turn is cancelled, the next run resumes', async () => {
   const dir = tempDir()
   const agentLog = join(dir, 'agent.jsonl')
-  const adapter = createAcpAdapter({ manifest: manifest(), log: quiet(), env: { FAKE_ACP_LOG: agentLog, FAKE_ACP_BUSY_FILE: join(dir, 'busy') } })
+  const adapter = createAcpAdapter({
+    manifest: manifest({ meta: { timeouts: { reattachRetries: 3, reattachRetryMs: 25 } } }),
+    log: quiet(),
+    env: { FAKE_ACP_LOG: agentLog, FAKE_ACP_BUSY_FILE: join(dir, 'busy'), FAKE_ACP_BUSY_REJECT_COUNT: '1' },
+  })
   const rt = await runtimeWith(adapter)
   try {
     const hung = rt.runtime.run(rt.session.id, 'hang here')
@@ -469,7 +474,8 @@ test('#130 Hermes: after acknowledgement a refused resume opens a new session wi
 test('#130 Hermes: an unanswered cancel holds the session; acknowledgement is refused during the grace, the late original reply confirms it once', async () => {
   const dir = tempDir()
   const agentLog = join(dir, 'agent.jsonl')
-  const adapter = createAcpAdapter({ manifest: gatewayManifest({ cancelMs: 150 }), log: quiet(), env: { FAKE_ACP_LOG: agentLog, FAKE_ACP_CANCEL_DELAY_MS: '700' } })
+  const cancelGate = createFileGate(dir, 'cancel-release')
+  const adapter = createAcpAdapter({ manifest: gatewayManifest({ cancelMs: 150 }), log: quiet(), env: { FAKE_ACP_LOG: agentLog, FAKE_ACP_CANCEL_RELEASE_FILE: cancelGate.releasePath } })
   const rt = await runtimeWith(adapter)
   const other = rt.runtime.createSession({ title: 'busy', cwd: rt.dataDir })
   try {
@@ -486,6 +492,7 @@ test('#130 Hermes: an unanswered cancel holds the session; acknowledgement is re
     assert.deepEqual(terminalsOf(rt, hung.run_id).map(e => e.type), [PLUGIN_EVENTS.stopped])
     assert.deepEqual(rt.runtime.stopStatus(sid).held.map(h => h.reason), ['cancel-unanswered'])
     assert.equal(rt.runtime.stopStatus(sid).acknowledgeable, true)
+    cancelGate.release()
     await rt.runtime.pendingCancellation(sid)
     assert.equal(rt.runtime.pendingCancellation(sid), null)
     assert.equal(adapter.pid, pid, 'the original process answered')

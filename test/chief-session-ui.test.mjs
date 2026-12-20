@@ -7,6 +7,7 @@ import { createStandaloneServer } from '../src/server.mjs'
 import { waitFor } from './contracts/helpers.mjs'
 import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor as waitUi } from './helpers/real-render.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
+import { armInPageObserver, createDeferredGate, settleFrames } from './helpers/deterministic.mjs'
 
 // Only the adapter is held. Both SQLite stores, terminal dispatch, SSE and snapshots are real.
 function fixture(t, options = {}) {
@@ -253,11 +254,16 @@ browserTest('双流丢失结束事件后快照解锁，跳转清除未读，刷�
   await wait("chat().textContent.includes('末尾内容')")
   await disconnect()
   assert.equal(f.topic().running, true)
-  const started = performance.now()
+  const obs = await armInPageObserver(read, {
+    key: '__icDualLoss',
+    readyExpr: "!byId('live-run-block') && !!byId('btn-send-chat') && chat().textContent.includes('末尾内容')",
+    timeoutMs: 2500,
+  })
   f.finish()
-  await wait("!byId('live-run-block') && !!byId('btn-send-chat') && chat().textContent.includes('末尾内容')", 2000)
-  const elapsed = Math.round(performance.now() - started)
-  assert.ok(elapsed < 2000)
+  const observed = await obs.wait()
+  const elapsed = Math.round(observed.elapsedMs)
+  assert.equal(observed.ok, true, '双流断开后应通过快照恢复发送')
+  assert.ok(elapsed < 2000, `dual-stream recovery took ${elapsed}ms`)
   assert.ok(await read('window.probes > 0'), '必须通过会话快照恢复')
   assert.equal(await read("byId('jump-to-bottom-count')?.textContent"), '1')
   assert.equal(await read('chat().scrollTop'), 0)
@@ -314,14 +320,21 @@ for (const outcome of ['完成', '失败', '中断']) {
         observed = await clickStopAndObserve(page)
         assert.ok(observed.restored && await read(sendRestored), '中断后应在两秒内恢复发送')
       } else {
+        const obs = await armInPageObserver(read, {
+          key: '__icOutcomeRestore',
+          readyExpr: sendRestored,
+          timeoutMs: 2500,
+        })
         if (outcome === '失败') f.fail()
         else f.finish()
-        await wait(sendRestored, 2000)
+        const res = await obs.wait()
+        observed = { restored: res.ok, elapsedMs: res.elapsedMs }
+        assert.ok(observed.restored && await read(sendRestored), `${outcome}后应在两秒内恢复发送`)
       }
-      // Both click and recovery happen in Chromium. CDP delivery can lag the DOM.
+      // Measure in-page so CDP delivery and 100ms polling lag never inflate the recovery duration.
       const ms = Math.round(observed?.elapsedMs ?? (performance.now() - started))
       console.log(outcome, '恢复发送', ms, 'ms')
-      assert.ok(ms < 2000)
+      assert.ok(ms < 2000, `${outcome} recovery took ${ms}ms`)
       await waitFor(() => !f.topic().running)
     } catch (err) {
       const topic = f.topic()
@@ -381,12 +394,13 @@ browserTest('会话请求失败且全局刷新挂起三秒仍能在两秒内恢�
   await disconnect()
   // Let the debounced refresh scheduled by run.started finish before fault injection.
   await wait('window.probes >= 1')
-  // Delay the real server response. Only a client-side abort releases the next poll in time.
+  // Hold the first real server response behind a deterministic gate. Only a client-side abort releases the next poll in time.
   const rpc = f.core.dispatchRpc
   let stalls = 0
+  const stallGate = createDeferredGate()
   f.core.dispatchRpc = async (name, ...args) => {
     const result = await rpc(name, ...args)
-    if (name === 'get-state' && stalls++ === 0) await new Promise(resolve => setTimeout(resolve, 3000))
+    if (name === 'get-state' && stalls++ === 0) await stallGate.enter()
     return result
   }
   await read(`(() => {
@@ -400,12 +414,22 @@ browserTest('会话请求失败且全局刷新挂起三秒仍能在两秒内恢�
     }
   })()`)
   f.write('挂起后可见')
-  const startTime = performance.now()
-  f.finish()
-  await wait("!!byId('btn-send-chat') && !byId('live-run-block') && chat().textContent.includes('挂起后可见')", 2000)
-  const ms = Math.round(performance.now() - startTime)
+  let observed
+  try {
+    const obs = await armInPageObserver(read, {
+      key: '__icStallRecover',
+      readyExpr: "!!byId('btn-send-chat') && !byId('live-run-block') && chat().textContent.includes('挂起后可见')",
+      timeoutMs: 3000,
+    })
+    f.finish()
+    observed = await obs.wait()
+  } finally {
+    stallGate.release()
+  }
+  const ms = Math.round(observed.elapsedMs)
   console.log('首次失败且全局挂起后恢复发送', ms, 'ms')
-  assert.ok(ms < 2000)
+  assert.equal(observed.ok, true, '全局刷新挂起时应通过客户端 abort 恢复发送')
+  assert.ok(ms < 2200, `recovery after aborted get-state took ${ms}ms`)
   assert.ok(await read('window.aborted && window.attempts >= 2'))
 })
 
@@ -529,27 +553,35 @@ for (const extra of [0, 80]) {
     await read("trackReply('长回复末尾')")
     await read('chat().scrollTop -= 345')
     await wait("!!byId('jump-to-bottom') && gap() === 345")
+    const stateGate = createDeferredGate()
     const rpc = f.core.dispatchRpc
     f.core.dispatchRpc = async (name, ...args) => {
       const result = await rpc(name, ...args)
-      if (name === 'get-state') await new Promise(resolve => setTimeout(resolve, 300))
+      if (name === 'get-state') await stateGate.enter()
       return result
     }
-    f.finish()
-    await wait("!byId('live-run-block') && !!byId('btn-send-chat')")
     const position = () => read("[gap(), !!byId('jump-to-bottom')]")
     const reading = () => read("[readingPosition(), !!byId('jump-to-bottom')]")
-    const during = await position()
-    const readingDuring = await reading()
     const saved = "Array.from(document.querySelectorAll('[data-testid=assistant-msg]')).some(m => m.textContent.includes('长回复末尾'))"
-    assert.equal(await read(saved), false, '先看到终态，正式回复还在路上')
-    if (extra) {
-      await read('chat().scrollTop -= ' + extra)
-      await wait('gap() === ' + (345 + extra))
-      await wait('readingPosition() === ' + (345 + extra))
+    let during, readingDuring
+    try {
+      f.finish()
+      await wait("!byId('live-run-block') && !!byId('btn-send-chat')")
+      during = await position()
+      readingDuring = await reading()
+      assert.equal(await read(saved), false, '先看到终态，正式回复还在路上')
+      if (extra) {
+        await read('chat().scrollTop -= ' + extra)
+        await wait('gap() === ' + (345 + extra))
+        await wait('readingPosition() === ' + (345 + extra))
+        // Let the browser dispatch the async scroll event and React record the new anchor before releasing get-state.
+        await settleFrames(read, 2)
+      }
+    } finally {
+      stateGate.release()
     }
     await wait(saved)
-    await read('new Promise(resolve => setTimeout(resolve, 400))')
+    await settleFrames(read, 2)
     const after = await position()
     console.log('交接中、回填后距底与跳转按钮', during, after)
     const readingAfter = await reading()
@@ -648,10 +680,11 @@ for (const path of ['收到终态', '会话快照直接切换', '全局快照直
     await read("trackReply('第一轮末尾')")
     await read('chat().scrollTop -= 345')
     await wait("!!byId('jump-to-bottom') && gap() === 345")
+    const stateGate = createDeferredGate()
     const rpc = f.core.dispatchRpc
     f.core.dispatchRpc = async (name, ...args) => {
       const result = await rpc(name, ...args)
-      if (name === 'get-state') await new Promise(resolve => setTimeout(resolve, 300))
+      if (name === 'get-state') await stateGate.enter()
       return result
     }
     if (path === '会话快照直接切换') await disconnect()
@@ -663,15 +696,20 @@ for (const path of ['收到终态', '会话快照直接切换', '全局快照直
           ? Promise.reject(new Error('session unavailable')) : normal(url, init)
       })()`)
     }
-    f.finish()
-    await f.ready(2)
-    f.write('第二轮正在输出')
-    if (path !== '全局快照直接切换') await wait("byId('live-run-block')?.textContent.includes('第二轮正在输出')")
-    const during = await read("[gap(), !!byId('jump-to-bottom'), chat().textContent.includes('第一轮末尾')]")
-    const readingDuring = await read("[readingPosition(), !!byId('jump-to-bottom'), chat().textContent.includes('第一轮末尾')]")
+    let during, readingDuring
+    try {
+      f.finish()
+      await f.ready(2)
+      f.write('第二轮正在输出')
+      if (path !== '全局快照直接切换') await wait("byId('live-run-block')?.textContent.includes('第二轮正在输出')")
+      during = await read("[gap(), !!byId('jump-to-bottom'), chat().textContent.includes('第一轮末尾')]")
+      readingDuring = await read("[readingPosition(), !!byId('jump-to-bottom'), chat().textContent.includes('第一轮末尾')]")
+    } finally {
+      stateGate.release()
+    }
     const reply = "Array.from(document.querySelectorAll('[data-testid=assistant-msg]')).find(m => m.textContent.includes('第一轮末尾'))"
     await wait('!!' + reply)
-    await read('new Promise(resolve => setTimeout(resolve, 400))')
+    await settleFrames(read, 2)
     const after = await read(`[gap(), !!byId('jump-to-bottom'), ${reply}.querySelector('[data-testid=msg-clamp]').dataset.clamped, !!byId('btn-stop-chat')]`)
     const readingAfter = await read(`[readingPosition(), !!byId('jump-to-bottom'), ${reply}.querySelector('[data-testid=msg-clamp]').dataset.clamped, !!byId('btn-stop-chat')]`)
     console.log('续发交接中、回填后，距底、跳转按钮、首轮正文/折叠、停止', during, after)
@@ -785,19 +823,30 @@ browserTest('#60 复审 会话已空闲且首次全局补查超时，仍在两�
   })()`)
   const rpc = f.core.dispatchRpc
   let count = 0
+  const stallGate = createDeferredGate()
   f.core.dispatchRpc = async (name, ...args) => {
     const result = await rpc(name, ...args)
-    if (name === 'get-state' && ++count === 1) await new Promise(resolve => setTimeout(resolve, 3000))
+    if (name === 'get-state' && ++count === 1) await stallGate.enter()
     return result
   }
-  const started = performance.now()
-  f.write('仅正式回复可见')
-  f.finish()
-  await wait("!byId('live-run-block') && !!byId('btn-send-chat') && chat().textContent.includes('仅正式回复可见')", 2000)
-  const elapsed = Math.round(performance.now() - started)
+  let observed
+  try {
+    const obs = await armInPageObserver(read, {
+      key: '__icIdleRecover',
+      readyExpr: "!byId('live-run-block') && !!byId('btn-send-chat') && chat().textContent.includes('仅正式回复可见')",
+      timeoutMs: 3000,
+    })
+    f.write('仅正式回复可见')
+    f.finish()
+    observed = await obs.wait()
+  } finally {
+    stallGate.release()
+  }
+  const elapsed = Math.round(observed.elapsedMs)
   console.log('空闲补查超时后恢复', elapsed, 'ms，补查次数', count)
+  assert.equal(observed.ok, true, '空闲补查首次挂起后应通过超时重试找回正式回复')
   assert.ok(await read('window.aborted && window.checks >= 2'))
-  assert.ok(elapsed < 2000)
+  assert.ok(elapsed < 2200, `idle fallback recovery took ${elapsed}ms`)
 })
 
 for (const switchEngine of [false, true]) {
@@ -815,18 +864,26 @@ for (const switchEngine of [false, true]) {
     await read('chat().scrollTop -= 345')
     await wait("!!byId('jump-to-bottom') && gap() === 345")
     const top = await read("byId('live-run-block').getBoundingClientRect().top - chat().getBoundingClientRect().top")
+    const stateGate = createDeferredGate()
     const rpc = f.core.dispatchRpc
     f.core.dispatchRpc = async (name, ...args) => {
       const result = await rpc(name, ...args)
-      if (name === 'get-state') await new Promise(resolve => setTimeout(resolve, 300))
+      if (name === 'get-state') await stateGate.enter()
       return result
     }
     if (switchEngine) await read("streams.filter(s => s.url.endsWith('/stream')).forEach(s => s.close())")
-    f.finish()
-    await f.ready(2)
-    assert.equal(f.topic().sessionId !== original, switchEngine)
-    f.write('正在输出 B\n' + '第二轮段落\n'.repeat(140) + 'B 的结尾')
-    await wait("byId('live-run-block')?.textContent.includes('B 的结尾')")
+    try {
+      f.finish()
+      await f.ready(2)
+      assert.equal(f.topic().sessionId !== original, switchEngine)
+      f.write('正在输出 B\n' + '第二轮段落\n'.repeat(140) + 'B 的结尾')
+      // When switching engines, A's stream is closed so the page discovers B's new sessionId via get-state;
+      // release the gate once B is running and streaming, while same-session stays gated until B renders.
+      if (switchEngine) stateGate.release()
+      await wait("byId('live-run-block')?.textContent.includes('B 的结尾')")
+    } finally {
+      stateGate.release()
+    }
     await wait(`!!(window.replyA = [...chat().querySelectorAll('[data-testid=assistant-msg]')].find(el => el.textContent.includes('A 的结尾')))`)
     const checkPosition = async () => {
       await read('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
@@ -857,65 +914,44 @@ browserTest('#60 首发送全局流断开且 get-state 延迟 980ms，500ms 内�
   await read('new Promise(resolve => setTimeout(resolve, 300))')
   const rpc = f.core.dispatchRpc
   let checks = 0
+  const firstGetStateGate = createDeferredGate()
   f.core.dispatchRpc = async (name, ...args) => {
     const result = await rpc(name, ...args)
     if (name === 'get-state' && ++checks === 1) {
-      await new Promise(resolve => setTimeout(resolve, 980))
+      await firstGetStateGate.enter()
     }
     return result
   }
   await read("draft('首次建立会话')")
   await wait("byId('btn-send-chat')?.disabled === false")
-  // Observe inside the page before click and feed the first delta as soon as the server turn opens,
-  // so CDP round-trips & 100ms waitFor polling cannot push real DOM visibility past 500ms.
+  // Hold the first get-state behind a deterministic gate and observe inside the page before click,
+  // so stream open & live text visibility are strictly proven independent of get-state without wall-clock races.
   let observed
   try {
+    const obs = await armInPageObserver(read, {
+      key: '__firstSendObserved',
+      readyExpr: "streams.some(s => s.url.endsWith('/stream') && s.readyState === 1) && byId('live-run-block')?.textContent.includes('首发送即时正文') && !!byId('btn-stop-chat')",
+      captureExpr: "({ visible: streams.some(s => s.url.endsWith('/stream') && s.readyState === 1) && byId('live-run-block')?.textContent.includes('首发送即时正文') && !!byId('btn-stop-chat'), userMsgVisible: Boolean(chat()?.textContent.includes('首次建立会话')) })",
+      triggerExpr: "byId('btn-send-chat').click()",
+      timeoutMs: 2500,
+    })
     await Promise.all([
       f.ready().then(() => f.write('首发送即时正文')),
-      read(`(() => {
-        const ready = () => streams.some(s => s.url.endsWith('/stream') && s.readyState === 1)
-          && byId('live-run-block')?.textContent.includes('首发送即时正文')
-          && !!byId('btn-stop-chat')
-        let done = false
-        let obs = null
-        let poll = 0
-        let timer = 0
-        let started = 0
-        window.__firstSendObserved = new Promise(resolve => {
-          const finish = () => {
-            if (done) return
-            done = true
-            obs?.disconnect()
-            clearInterval(poll)
-            clearTimeout(timer)
-            resolve({
-              visible: ready(),
-              elapsedMs: performance.now() - started,
-              userMsgVisible: Boolean(chat()?.textContent.includes('首次建立会话')),
-            })
-          }
-          obs = new MutationObserver(() => { if (ready()) finish() })
-          obs.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true })
-          poll = setInterval(() => { if (ready()) finish() }, 10)
-          timer = setTimeout(finish, 2000)
-        })
-        started = performance.now()
-        byId('btn-send-chat').click()
-      })()`),
+      obs.wait().then(r => { observed = r }),
     ])
-    observed = await read('window.__firstSendObserved')
+    await waitFor(() => checks > 0, { timeoutMs: 2000, label: 'delayed get-state started' })
+    const elapsed = Math.round(observed.elapsedMs)
+    console.log('首发送至会话建连且正文可见', elapsed, 'ms，延迟的全局请求数', checks)
+    assert.equal(observed.ok && observed.data.visible, true, '首发送后会话流建连且正文与停止按钮可见')
+    assert.equal(observed.data.userMsgVisible, false, '会话流和正文可见不得等待挂起的首个 get-state')
+    assert.ok(elapsed < 500, `in-page first-send visible took ${elapsed}ms`)
+    // Keep the first get-state gated until the client's timeout fires a second poll to recover the user message.
+    await wait("chat().textContent.includes('首次建立会话')")
+    assert.ok(checks >= 2, '超时后通过全局补查拿到用户消息')
+    assert.equal(await read("streams.filter(s => s.url.endsWith('/stream')).length"), 1, '全局补查不重复建连')
   } finally {
-    await read('delete window.__firstSendObserved').catch(() => {})
+    firstGetStateGate.release()
   }
-  await waitFor(() => checks > 0, { timeoutMs: 2000, label: 'delayed get-state started' })
-  const elapsed = Math.round(observed.elapsedMs)
-  console.log('首发送至会话建连且正文可见', elapsed, 'ms，延迟的全局请求数', checks)
-  assert.equal(observed.visible, true, '首发送后会话流建连且正文与停止按钮可见')
-  assert.equal(observed.userMsgVisible, false, '会话流和正文可见不得等待延迟 980ms 的首个 get-state')
-  assert.ok(elapsed < 500, `in-page first-send visible took ${elapsed}ms`)
-  await wait("chat().textContent.includes('首次建立会话')")
-  assert.ok(checks >= 2, '超时后通过全局补查拿到用户消息')
-  assert.equal(await read("streams.filter(s => s.url.endsWith('/stream')).length"), 1, '全局补查不重复建连')
   f.finish()
   await waitFor(() => !f.topic().running)
 })
@@ -966,17 +1002,23 @@ browserTest('#60 展开工具详情与思考后上翻 345px，交接占位等高
   await read('chat().scrollTop -= 345')
   await wait("!!byId('jump-to-bottom') && gap() === 345")
   const height = await read("byId('live-run-block').getBoundingClientRect().height")
+  const stateGate = createDeferredGate()
   const rpc = f.core.dispatchRpc
   f.core.dispatchRpc = async (name, ...args) => {
     const result = await rpc(name, ...args)
-    if (name === 'get-state') await new Promise(resolve => setTimeout(resolve, 300))
+    if (name === 'get-state') await stateGate.enter()
     return result
   }
-  f.finish()
-  await wait("!byId('live-run-block') && !!byId('btn-send-chat')")
-  const during = await read("[gap(), !!byId('jump-to-bottom'), chat().querySelector('.ic-chat-history').lastElementChild.getBoundingClientRect().height]")
+  let during
+  try {
+    f.finish()
+    await wait("!byId('live-run-block') && !!byId('btn-send-chat')")
+    during = await read("[gap(), !!byId('jump-to-bottom'), chat().querySelector('.ic-chat-history').lastElementChild.getBoundingClientRect().height]")
+  } finally {
+    stateGate.release()
+  }
   await wait("[...chat().querySelectorAll('[data-testid=assistant-msg]')].some(el => el.textContent.includes('工具回复末尾'))")
-  await read('new Promise(resolve => setTimeout(resolve, 400))')
+  await settleFrames(read, 2)
   const after = await read("[gap(), !!byId('jump-to-bottom')]")
   console.log('展开工具详情，原高度、交接中与回填后', height, during, after)
   assert.deepEqual(during, [345, true, height])

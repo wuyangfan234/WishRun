@@ -124,6 +124,23 @@
   --avatar-shirt-4: #4a7d79;
   --avatar-shirt-5: #645e84;
 
+  /* --- Engine Brand Mark Tokens (Light, >= 3.5:1 graphical contrast on light badge plates) --- */
+  --engine-plate: var(--surface-row);
+  --engine-plate-border: var(--border-subtle);
+  --engine-ink: var(--text-primary);
+  --engine-claude: #c25735;
+  --engine-hermes: #9a5d17;
+  --engine-kimi: #1f5ad6;
+  --engine-antigravity: #2563eb;
+  --engine-antigravity-b: #0f8a6c;
+  --engine-deepseek: #3652d9;
+  --engine-qwen: #5b43d6;
+  --engine-auggie: #1d7a5b;
+  --engine-devin: #147d64;
+  --engine-amp: #c2362a;
+  --engine-qoder: #0d7480;
+  --engine-zcode: #434ec7;
+
   /* --- Whisper Elevation (Soft layered neutral depth, never heavy) --- */
   --shadow-floating: 0 1px 2px rgba(24, 24, 27, 0.05), 0 10px 28px rgba(24, 24, 27, 0.09);
   --shadow-control: 0 1px 2px rgba(24, 24, 27, 0.04);
@@ -377,6 +394,23 @@
   --avatar-shirt-3: #cca562;
   --avatar-shirt-4: #568f8a;
   --avatar-shirt-5: #7a749e;
+
+  /* --- Engine Brand Mark Tokens (Dark, >= 4.5:1 graphical contrast on dark badge plates) --- */
+  --engine-plate: var(--surface-row);
+  --engine-plate-border: var(--border-default);
+  --engine-ink: var(--text-primary);
+  --engine-claude: #ee9272;
+  --engine-hermes: #e8b068;
+  --engine-kimi: #7cb0ff;
+  --engine-antigravity: #78a9ff;
+  --engine-antigravity-b: #5bd6b2;
+  --engine-deepseek: #7e9dff;
+  --engine-qwen: #a799ff;
+  --engine-auggie: #66cfa4;
+  --engine-devin: #55d6b0;
+  --engine-amp: #f27c72;
+  --engine-qoder: #58cfd9;
+  --engine-zcode: #959eff;
 
   /* --- Dark Elevation (Subtle lift without pure black rgb(0,0,0)) --- */
   --shadow-floating: 0 2px 8px rgba(9, 9, 11, 0.42), 0 14px 36px rgba(9, 9, 11, 0.56);

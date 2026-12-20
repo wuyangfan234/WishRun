@@ -1,6 +1,14 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { buildWorkerPrompt, buildFollowUpPrompt, buildReviewPrompt } from '../src/core/prompts.mjs'
+import {
+  VISUAL_DECISION_RULES_HEADING,
+  buildAutomatedWakePrompt,
+  buildChiefInstructions,
+  buildChiefRulesUpdateNotice,
+  buildFollowUpPrompt,
+  buildReviewPrompt,
+  buildWorkerPrompt,
+} from '../src/core/prompts.mjs'
 
 const todo = { id: 'td-example', number: 1, title: '调整路径', kind: 'code' }
 
@@ -23,4 +31,78 @@ for (const [role, build] of [
 test('审查提示词仍要求在末尾独占一行给出裁决', () => {
   const prompt = buildReviewPrompt({ todo })
   assert.match(prompt, /2\. 在回复末尾必须独占一行给出结构化裁决：\n   - 审查通过：`VERDICT: APPROVED`\n   - 需要返工：`VERDICT: CHANGES_REQUESTED`/)
+})
+
+test('#233 主程提示词明确禁止裸跑 TMPDIR=$(mktemp -d) 并指引使用受管入口与带卡号前缀自删', () => {
+  const prompt = buildWorkerPrompt({ todo: { ...todo, number: 233 } })
+  assert.match(prompt, /禁止裸跑 `TMPDIR=\$\(mktemp -d\) \.\.\.`/)
+  assert.match(prompt, /\.agents\/tools\/run-with-temp/)
+  assert.match(prompt, /ic-k233-\*/)
+  assert.match(prompt, /内核门禁会自动准备并回收带卡号前缀的受管 TMPDIR/)
+})
+
+test('#261/#262 主程/方案/返工提示词：通用图形化解释纪律（不限于 UI、不把改 UI 等同必须拍板、不绑定特定用户/仓库、不泄露 create_card）', () => {
+  const project = { id: 'proj-demo', name: 'demo', mode: 'repo' }
+  const cardTodo = { id: 'td-261demo', number: 261, title: '许愿台视觉化', kind: 'code' }
+  for (const [role, prompt] of [
+    ['主程', buildWorkerPrompt({ todo: cardTodo, project })],
+    ['方案', buildWorkerPrompt({ todo: cardTodo, project, withPlan: true })],
+    ['返工', buildFollowUpPrompt({ todo: cardTodo, project })],
+  ]) {
+    assert.match(prompt, /待拍板事项图形化解释纪律/, `${role}: universal heading`)
+    assert.match(prompt, /通用规则不限于 UI，图是主体、文字只做结论与图注/, `${role}: universal figure-first rule`)
+    assert.match(prompt, /方案确认、业务逻辑\/流程\/状态对比、架构\/数据流取舍、交付验收、部署放行/, `${role}: universal domains`)
+    assert.match(prompt, /流程图、状态图、对照图或架构示意图 PNG 图片[\s\S]*不得用纯文字复述代替图示/, `${role}: non-UI visual diagram`)
+    assert.match(prompt, /旧\/新配对真渲染截图[\s\S]*before-\*\.png[\s\S]*after-\*\.png[\s\S]*标注关键差异区域/, `${role}: UI paired before/after`)
+    assert.match(prompt, /仅改 UI 文件本身并不构成必须停卡等待人类拍板的理由/, `${role}: UI edits alone do not force blocking approval`)
+    assert.match(prompt, /evidence\/k261-visual\//, `${role}: neutral card-scoped evidence dir`)
+    assert.match(prompt, /save_document[\s\S]*\/api\/repo-asset\?projectId=proj-demo&path=evidence\/k261-visual\/after-main\.png&todoId=td-261demo/, `${role}: verifiable repo-asset registration`)
+    assert.match(prompt, /ask_user[\s\S]*evidence\[\]/, `${role}: ask_user evidence`)
+    assert.match(prompt, /严禁 HTML\/JS\/iframe.*严禁预选选项.*严禁伪造宿主事实/, `${role}: role & schema redlines`)
+    assert.equal(/\bcreate_card\b/.test(prompt), false, `${role}: must not leak Chief-only create_card`)
+    assert.doesNotMatch(prompt, /UI 必须我看|特定用户|当前仓库专属/, `${role}: must not bind to specific user or repo`)
+  }
+  const wsPrompt = buildWorkerPrompt({ todo: cardTodo, project: { id: 'proj-ws', name: 'ws', mode: 'workspace' } })
+  assert.match(wsPrompt, /evidence\/k261-visual\//)
+  assert.doesNotMatch(wsPrompt, /本卡工作树|独立工作树/)
+  const wsFollow = buildFollowUpPrompt({ todo: cardTodo, project: { id: 'proj-ws', name: 'ws', mode: 'workspace' } })
+  assert.match(wsFollow, /evidence\/k261-visual\//)
+  assert.doesNotMatch(wsFollow, /工作树/)
+})
+
+test('#261/#262 总管首轮指令、规则热更新与自动唤醒：通用待拍板图形化纪律 + 仅对真正需拍板项阻断 + 守住人类拍板与不可伪造边界', () => {
+  const chiefFirst = buildChiefInstructions({ settings: { chiefReplyMaxChars: 1200, charter: '章程正文' } })
+  const chiefNotice = buildChiefRulesUpdateNotice({ settings: { chiefReplyMaxChars: 1200, charter: '章程正文' } })
+  for (const [label, text] of [['首轮指令', chiefFirst], ['热更新', chiefNotice]]) {
+    assert.ok(text.includes(VISUAL_DECISION_RULES_HEADING), `${label}: visual rules section`)
+    assert.match(text, /覆盖全部待拍板卡片类型 `decision` \/ `plan` \/ `delivery`，不限于 UI/, `${label}: covers decision/plan/delivery universally`)
+    assert.match(text, /以图形化表达为主体、文字只做简洁结论与图注，禁止仅用纯文字复述代替图形化解释/, `${label}: figure-first & forbid text-only repetition`)
+    assert.match(text, /流程图、状态图、对照图或架构\/数据流示意图 PNG 图片/, `${label}: flowchart/state/comparison PNG`)
+    assert.match(text, /旧\/新配对真渲染截图[\s\S]*before\/after/, `${label}: UI before/after`)
+    assert.match(text, /仅修改 UI 文件或附带视觉证据本身不是必须人类拍板与阻塞自动合入的理由/, `${label}: UI scope & visual evidence alone do not force blocking`)
+    assert.match(text, /requireUiConfirm/, `${label}: mentions opt-in project policy`)
+    assert.match(text, /get_delivery_snapshot[\s\S]*evidence\.images[\s\S]*save_document[\s\S]*\/api\/repo-asset[\s\S]*create_card/, `${label}: chief verification & backfill`)
+    assert.match(text, /先展示对比图\/图示证据，再给简洁结论、图注与待拍板项/, `${label}: visual before conclusion`)
+    assert.match(text, /严禁伪造 `facts`.*严禁预选选项.*拍板\/暂搁\/拒绝仅由人类用户执行/, `${label}: human-only & no-forge redlines`)
+    assert.doesNotMatch(text, /UI 必须我看|特定用户|当前仓库专属/, `${label}: must not bind to specific user or repo`)
+  }
+  const wakeBuild = buildAutomatedWakePrompt({
+    trigger: 'build_completed',
+    todo: { id: 'td-261w', number: 261, title: '视觉交付', phase: 'review', kind: 'code' },
+    project: { id: 'proj-demo', name: 'demo', mode: 'repo' },
+  })
+  assert.match(wakeBuild, /仅改 UI 或带图本身不阻塞审查与自动合入/)
+  assert.match(wakeBuild, /get_delivery_snapshot[\s\S]*evidence\.images/)
+  const wakePlan = buildAutomatedWakePrompt({
+    trigger: 'plan_ready',
+    todo: { id: 'td-261w', number: 261, title: '方案确认', phase: 'confirm', kind: 'code' },
+    project: { id: 'proj-demo', name: 'demo', mode: 'repo' },
+  })
+  assert.match(wakePlan, /流程图\/状态图\/对照图[\s\S]*图是主体/)
+  const wakeAsk = buildAutomatedWakePrompt({
+    trigger: 'ask_user',
+    todo: { id: 'td-261w', number: 261, title: '视觉决策', phase: 'confirm', kind: 'code' },
+    project: { id: 'proj-demo', name: 'demo', mode: 'repo' },
+  })
+  assert.match(wakeAsk, /流程图、对照图或对比截图[\s\S]*先给图示再给简洁结论与单一决策问句/)
 })

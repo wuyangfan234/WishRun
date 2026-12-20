@@ -23,7 +23,16 @@ Hermes v1.0.4 把回合放在网关里执行，`hermes acp` 进程退出或 Wish
 
 #57 的四轮审查已验证成功、失败、中断和停止的正常路径。以下四项问题仅在运行库（`kernel.sqlite`）与话题库（`infinite-code.sqlite`）结算不同步的极端时序下观察到，包括话题库或运行库遇到写锁、跨库写入期间重启、停止回执迟到或丢失。#57 已停止，未合入 `main`。下文的「当前行为」仅指 #57 分支 `e1e1c38` 的审查结果（知识库内审查文档），不代表主线已复现或已修复。
 
-四项限制的共同根因是两库没有跨库事务。后续建议采用 **outbox**，将结算意图与运行结果在运行库的同一事务中写入，以 `runId` 为幂等键应用到话题库。同步失败只重试，读取终态以运行库为准。此方案尚未实施。
+四项限制的共同根因是两库没有跨库事务。OPT-5 已分两片落地双库 Outbox：
+
+- **OPT-5 切片 1（#254，话题回合与停止暂停意图）**：在 `kernel.sqlite` 新增 `settlement_outbox`（与 `runs` 终态、助手回复和 `stop_intent` 单事务原子落盘），在 `infinite-code.sqlite` 新增 `applied_settlements` 按 `run_id` 幂等消费，并在启动对账时先重放未消费 outbox、以 `runs.session_id` 核对归属且读取终态以运行库为准。下方四项在话题回合路径上已闭环并配有故障注入与单点变异回归。
+- **OPT-5 切片 2（#256，任务卡构建 / 独立审查 / 合入终态与重启对账）**：将同一套 `settlement_outbox` + `applied_settlements`（按 `run_id` 幂等）扩展到任务卡生命周期终态：
+  - 构建（`build`）与独立审查（`review`）的助手回复、工具计数、`runs` 终态与 `settlement_outbox` 在 `kernel.sqlite` 单事务内原子落盘（写锁时整体回滚并入缓冲，未落盘前编排层绝不提前消费）；合入与非 Git 验收收口在 Git 合入 / 收口完成或合入失败后经 `commitExternalOutbox` 单事务写入 `settlement_outbox`（Git 合入成功按 `merge:<todoId>:<mergeCommitSha>` 稳定键去重）。
+  - 编排层在 `infinite-code.sqlite` 单事务（`withTransaction` / 嵌套保存点）内原子写入卡片状态、回复聊天记录、门禁/审查结论、交付/摘要卡、完工流水待同步记录与 `applied_settlements`，再回标 `applied_at`；保留 `reviewSha` 绑定与脏工作树失效校验、`enqueueRepoAutoMerge` 同仓串行合入锁及 `#130` 未确认停止的 fail-closed 占位；启动对账先检核并重放未消费任务卡 outbox（核对 `runs.session_id` / `todo_id` 归属并兼容旧库无 outbox 已完成运行恢复），再处理真正被中断的孤儿运行，避免重启/强杀/写锁下丢失终态或重复派发/重复合入/重复收取审查结论。
+- **当前明确保留的边界（未覆盖项）**：
+  - **Git 合入与写 outbox 之间强杀**：Git 仓库变更与 `kernel.sqlite` 无法组成单个 ACID 事务；若进程恰好在 `git merge` 已推进基准分支之后、`commitExternalOutbox` 写入 `kernel.sqlite` 之前被强杀，库内尚无 `merge_completed` outbox，重启对账将按 `#52` 将该卡退回 `failed` 并提示合入前核对基准分支。
+  - **断电**：与 `#130` 一节相同，macOS 上 SQLite 未开启 `PRAGMA fullfsync`，系统断电时最近一次提交仍可能丢失。
+  - **范围与验证边界**：方案卡一键批判（`activePlanCritiques`）未纳入任务卡主流程 outbox；故障注入与 `SIGKILL` 验证基于可编程适配器、真实 SQLite 写锁、真实 Git 仓库与真实子进程强杀，未在真实在线云端引擎的取消/锁竞争下实测。
 
 ### 1. 停止回执晚于终态，新消息绕过暂停
 
@@ -68,6 +77,6 @@ Hermes v1.0.4 把回合放在网关里执行，`hermes acp` 进程退出或 Wish
 
 ### 核对入口
 
-- [话题编排](../src/core/orchestrator.mjs) 的 `stopTopicRun()`、`drainTopicQueue()` 处理停止与出队，`handleRuntimeEvent()`、`reconcileInterruptedTopicsAtBoot()` 处理终态与重启对账。
-- [会话运行时](../src/session-runtime.mjs) 的 `execute()`、`stop()` 处理运行结果和取消。核对 #57 的实现时，另见该提交的 `commitTerminal()` 和编排器的 `commitTopicSettlement()`。
+- [话题与任务卡编排](../src/core/orchestrator.mjs) 的 `stopTopicRun()`、`finalizeTopicStopLocked()`、`consumeTopicSettlementSync()`、`flushPendingTopicOutbox()`、`drainTopicQueue()`、`consumeBuildSettlement()`、`consumeReviewSettlement()`、`consumeMergeSettlementSync()`、`flushPendingTodoOutbox()`、`flushPendingOutbox()`、`getTodoRunStatus()` 处理话题与任务卡终态消费与防重复派发，`handleRuntimeEvent()`、`replayPendingTopicOutboxAtBoot()`、`replayPendingTodoOutboxAtBootSync()`、`replayPendingTodoOutboxAtBootAsync()`、`reconcileInterruptedRunsAtBoot()`、`reconcileInterruptedTopicsAtBoot()` 处理终态与重启对账。
+- [会话运行时](../src/session-runtime.mjs) 的 `execute()`（`commitTerminalInKernelTx`）、`commitExternalOutbox()`、`stop()`、`recordStopIntent()`、`listPendingOutbox()`、`markOutboxApplied()`、`getAuthoritativeRunState()`、`getLatestRunForSession()` 处理运行库单事务落盘、取消与权威读取。核对 #57 的实现时，另见该提交的 `commitTerminal()` 和编排器的 `commitTopicSettlement()`。
 - [错误码登记表](errors.md#一内核错误码登记表)中的 `STATE_NOT_PERSISTED` 条目仅见于 #57，未随该分支合入主线。在保留该提交的仓库中运行 `git show e1e1c38:docs/errors.md | grep STATE_NOT_PERSISTED` 可查阅原条目。

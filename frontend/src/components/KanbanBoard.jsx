@@ -13,6 +13,7 @@ import {
   PHASE_META,
   TODO_KIND_META,
   formatActiveModelLabel,
+  formatShanghaiTime,
   isCodeKind,
 } from '../lib/api.js'
 import {
@@ -24,6 +25,7 @@ import {
   computeProgressRingSegments,
   doneLaneWindow,
   formatCardLiveActivity,
+  formatCardProgressSummary,
   formatDoneAge,
   formatCardModelName,
   kindFilterOptions,
@@ -43,6 +45,7 @@ import {
 } from '../lib/card-motion.js'
 import { CONFETTI_MAX_PARTICLES, burstAt, prefersReducedMotion, shouldCelebrate } from '../lib/confetti.js'
 import { buildTodoScheduledView, formatScheduleCompact, readScheduledCollapsed, scheduledEntryTooltip, writeScheduledCollapsed } from '../lib/board-scheduled.js'
+import { boardSingleLane, resolveSingleLane } from '../lib/board-single-lane.js'
 
 const LANE_IDS = KANBAN_COLUMNS.map(c => c.id)
 
@@ -433,6 +436,13 @@ function TodoCard({ card, projectsById, laneId = '', fx = false, now = 0, liveNo
     .join(' · ')
   const running = ['building', 'reviewing', 'merging'].includes(card.phase)
   const liveTelemetry = running ? formatCardLiveActivity(card, liveNow) : null
+  const progressText = !['done', 'closed'].includes(card.phase) ? String(card.progress || '').trim() : ''
+  const progressSummary = progressText ? formatCardProgressSummary(progressText) : ''
+  const progressTitle = progressText
+    ? (card.progressUpdatedAt > 0
+        ? translate('board.progressTitleWithTime', { time: formatShanghaiTime(card.progressUpdatedAt), progress: progressText })
+        : translate('board.progressTitle', { progress: progressText }))
+    : ''
   // #80 Which topic the card came from (todoCardStub carries topicId). Own line at the bottom of the card so it
   // never takes width from avatar > owner > model (#54 order); a missing / archived topic says so instead of
   // rendering blank.
@@ -582,6 +592,16 @@ function TodoCard({ card, projectsById, laneId = '', fx = false, now = 0, liveNo
               {liveTelemetry.elapsedText}
             </span>
           )}
+        </div>
+      )}
+      {progressSummary && (
+        <div
+          className="ic-todo-card-progress"
+          title={progressTitle}
+          aria-label={progressTitle}
+          data-testid={`todo-card-progress-${card.id}`}
+        >
+          <span className="ic-todo-card-progress-text" data-testid={`todo-card-progress-text-${card.id}`}>{progressSummary}</span>
         </div>
       )}
       {alerts.length > 0 && (
@@ -734,7 +754,7 @@ function ScheduledTopicItem({ entry, projectsById, activeTopicId = '', nowMs = 0
         <span className="ic-todo-sched-when">{when}</span>
         <span className="ic-todo-sched-topic-name" data-testid={`todo-schedule-topic-name-${schedule.id}`}>
           <MessageSquare size={12} strokeWidth={1.8} aria-hidden="true" />
-          <span>{topicTitle}</span>
+          <span>{[entry.topicCode, topicTitle].filter(Boolean).join(' ')}</span>
         </span>
         {projectsById && project && <ScheduledProjectTag project={project} />}
       </span>
@@ -808,6 +828,7 @@ const KanbanBoard = memo(function KanbanBoard({
   const [now, setNow] = useState(() => Date.now())
   const [liveNow, setLiveNow] = useState(() => Date.now())
   const prevModesRef = useRef(null)
+  const [pickedLane, setPickedLane] = useState('')
   const gridRef = useRef(null)
   const [edges, setEdges] = useState({ left: false, right: false })
 
@@ -875,15 +896,20 @@ const KanbanBoard = memo(function KanbanBoard({
   const fxIds = pickFxCards(lanes.find(l => l.col.id === 'active')?.cards) // #55 ≤6 animated run effects
 
   const counts = Object.fromEntries(lanes.map(l => [l.col.id, l.cards.length]))
-  const modes = resolveLaneModes({ laneIds: LANE_IDS, counts, userFolds, boardWidth, phone, prevModes: prevModesRef.current })
-  prevModesRef.current = modes
+  const singleLane = boardSingleLane(boardWidth, phone)
+  const shownLane = singleLane ? resolveSingleLane(pickedLane, counts, LANE_IDS) : ''
+  // Leave both manual folds and the wide board's auto-rail hysteresis intact while switching lanes.
+  const modes = singleLane
+    ? Object.fromEntries(LANE_IDS.map(id => [id, 'open']))
+    : resolveLaneModes({ laneIds: LANE_IDS, counts, userFolds, boardWidth, phone, prevModes: prevModesRef.current })
+  if (!singleLane) prevModesRef.current = modes
 
   // Deterministic structural key so FLIP layout measurements NEVER fire on unrelated parent renders or 1s ticks.
   const lanesSignature = useMemo(() => {
-    const modeSig = LANE_IDS.map(id => `${id}:${modes[id]}`).join(',')
+    const modeSig = singleLane ? `single:${shownLane}` : LANE_IDS.map(id => `${id}:${modes[id]}`).join(',')
     const cardSig = lanes.map(l => `${l.col.id}[${l.visible.map(c => `${c.id}@${c.phase}:${c.updatedAt || 0}`).join('|')}]`).join(';')
     return `${modeSig}::${cardSig}`
-  }, [lanes, modes])
+  }, [lanes, modes, singleLane, shownLane])
 
   // #55 Burst once per observed completion, after its cross-lane flight.
   const motionRef = useRef(null)
@@ -947,18 +973,41 @@ const KanbanBoard = memo(function KanbanBoard({
   const setDoneWindow = mode => setDoneWindowState(writeDoneWindow(mode))
 
   return (
-    <div className={`ic-kanban-wrap ${edges.left ? 'has-more-left' : ''} ${edges.right ? 'has-more-right' : ''}`}>
+    <div className={`ic-kanban-wrap ${edges.left ? 'has-more-left' : ''} ${edges.right ? 'has-more-right' : ''}${singleLane ? ' is-single-lane' : ''}`}>
+    {singleLane && (
+      <div className="ic-lane-switch" role="tablist" aria-label={translate('boardSingleLane.switchLabel')} data-testid="lane-switch">
+        {lanes.map(({ col }) => (
+          <button
+            key={col.id}
+            type="button"
+            role="tab"
+            aria-selected={col.id === shownLane}
+            className={`ic-lane-switch-btn ${col.id === shownLane ? 'is-active' : ''}`}
+            onClick={() => setPickedLane(col.id)}
+            title={translate('common.labelValue', { label: col.title, value: col.hint || '' })}
+            data-testid={`lane-switch-${col.id}`}
+          >
+            <span className={`ic-lane-dot lane-${col.id}`} aria-hidden="true" />
+            <span className="ic-lane-switch-title">{col.title}</span>
+            <span className="ic-count-pill">{counts[col.id]}</span>
+          </button>
+        ))}
+      </div>
+    )}
     <div
       ref={gridRef}
       className="ic-kanban-grid"
-      style={!phone && LANE_IDS.some(id => modes[id] === 'rail')
-        ? { gridTemplateColumns: laneGridTemplate(LANE_IDS, modes) }
-        : undefined}
+      style={singleLane
+        ? { gridTemplateColumns: 'minmax(0, 1fr)' }
+        : !phone && LANE_IDS.some(id => modes[id] === 'rail')
+          ? { gridTemplateColumns: laneGridTemplate(LANE_IDS, modes) }
+          : undefined}
       onScroll={updateEdges}
       data-testid="kanban-grid"
     >
       <LaneMotion ref={motionRef} gridRef={gridRef} signature={lanesSignature} todos={todos} lanes={lanes} />
       {lanes.map(({ col, cards, visible, total, olderCount }) => {
+        if (singleLane && col.id !== shownLane) return null
         const localRemaining = cards.length - visible.length
         const isActiveCol = col.id === 'active'
         const hasRunning = isActiveCol && cards.length > 0
@@ -1006,7 +1055,7 @@ const KanbanBoard = memo(function KanbanBoard({
                     {doneWindow === 'all' ? translate('common.all') : translate('board.lastWeek')}
                   </button>
                 )}
-                {!phone && (
+                {!phone && !singleLane && (
                   <button
                     type="button"
                     className="ic-lane-fold-btn"

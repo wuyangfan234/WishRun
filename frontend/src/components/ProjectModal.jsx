@@ -62,6 +62,7 @@ export default function ProjectModal({
   const [autoAnswerRoutine, setAutoAnswerRoutine] = useState(false)
   const [autoMergeAfterReview, setAutoMergeAfterReview] = useState(false)
   const [requireHumanForDeploy, setRequireHumanForDeploy] = useState(true)
+  const [requireUiConfirm, setRequireUiConfirm] = useState(false)
   const [pendingAvatarFile, setPendingAvatarFile] = useState(null)
   const [pendingAvatarReset, setPendingAvatarReset] = useState(false)
   const [avatarError, setAvatarError] = useState('')
@@ -152,6 +153,7 @@ export default function ProjectModal({
       setAutoAnswerRoutine(Boolean(project.autoAnswerRoutine))
       setAutoMergeAfterReview(Boolean(project.autoMergeAfterReview))
       setRequireHumanForDeploy(project.requireHumanForDeploy !== false)
+      setRequireUiConfirm(Boolean(project.requireUiConfirm))
     } else {
       setSourceMode('github-list')
       setName('')
@@ -170,6 +172,7 @@ export default function ProjectModal({
       setAutoAnswerRoutine(false)
       setAutoMergeAfterReview(false)
       setRequireHumanForDeploy(true)
+      setRequireUiConfirm(false)
     }
   }, [open, project, defaultCloneRoot, agents])
 
@@ -223,6 +226,7 @@ export default function ProjectModal({
     autoAnswerRoutine,
     autoMergeAfterReview,
     requireHumanForDeploy,
+    requireUiConfirm,
   })
 
   const handleSubmit = async e => {
@@ -679,6 +683,18 @@ export default function ProjectModal({
                   <input type="checkbox" checked={requireHumanForDeploy} onChange={e => setRequireHumanForDeploy(e.target.checked)} />
                   {translate('project.requireManualApprovalForDeployments')}
                 </label>
+                <label className="ic-switch">
+                  <input
+                    type="checkbox"
+                    checked={requireUiConfirm}
+                    onChange={e => setRequireUiConfirm(e.target.checked)}
+                    data-testid="project-require-ui-confirm"
+                  />
+                  {translate('project.requireUiConfirmation')}
+                </label>
+              </div>
+              <div className="ic-hint" data-testid="project-require-ui-confirm-hint">
+                {translate('project.requireUiConfirmationHint')}
               </div>
             </div>
 

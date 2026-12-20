@@ -1,5 +1,7 @@
 import { t as translate } from './i18n/index.js'
 import { topicCode } from './topic-locator.js'
+import { formatShanghaiTime } from './api.js'
+import { parseScheduleRunAt } from './board-scheduled.js'
 // #61 Pure view helpers for the schedules page (target names, retry policy, last result, audit trail).
 // No React here so `node --test` can exercise them directly.
 
@@ -100,9 +102,32 @@ export function runKindLabel(kind) {
   return KIND_LABELS[kind] || kind || '—'
 }
 
+export function formatScheduleTime(ms, options = {}) {
+  return formatShanghaiTime(ms, { year: 'auto', ...options })
+}
+
+// The board and the schedule form share Beijing wall time unless an explicit offset is present.
+export function formatScheduleRunAt(runAtIso, options) {
+  const value = String(runAtIso || '').trim()
+  if (!value) return '—'
+  const ms = parseScheduleRunAt(value)
+  return ms ? formatScheduleTime(ms, options) : value.replace(/(\d)T(\d)/, '$1 $2')
+}
+
+export function scheduleStatusLabel(status) {
+  const value = String(status || '').trim()
+  if (value === 'triggered') return translate('schedule.statusTriggered')
+  if (Object.hasOwn(RESULT_LABELS, value)) return RESULT_LABELS[value]
+  const match = /^(error|disabled)\s*:\s*(.*)$/s.exec(value)
+  if (!match) return value || '—'
+  const [, kind, detail] = match
+  if (kind === 'disabled') return detail ? translate('schedule.statusDisabledWithReason', { detail }) : RESULT_LABELS.disabled
+  return detail ? translate('schedule.statusFailedWithReason', { detail }) : RESULT_LABELS.failed
+}
+
 /** Last result line for the table: tone + text + failure reason + remedy (all optional). */
 export function scheduleResultView(s) {
-  const status = String(s?.lastStatus || '')
+  const status = String(s?.lastStatus || '').trim()
   const last = (s?.recentRuns || [])[0] || null
   let tone = 'muted'
   let text = translate('schedule.neverRun')
@@ -112,8 +137,8 @@ export function scheduleResultView(s) {
     else if (/quota|queued|wait/.test(last.result)) tone = 'warn'
     else tone = 'ok'
   } else if (status) {
-    text = status
-    tone = status.startsWith('error') ? 'danger' : 'ok'
+    text = scheduleStatusLabel(status)
+    tone = /^(error|disabled)/.test(status) ? 'danger' : /quota|queued|wait/.test(status) ? 'warn' : 'ok'
   }
   return {
     tone,

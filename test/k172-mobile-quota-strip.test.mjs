@@ -24,6 +24,7 @@ import { computeQuotaScrollState } from '../frontend/src/lib/quota-strip.js'
 import { openCoreDb } from '../src/core/db.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import { fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, sleep, startKernel, stop, waitFor } from './helpers/real-render.mjs'
+import { settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const REPO = fileURLToPath(new URL('../', import.meta.url))
@@ -323,7 +324,15 @@ renderTest('k172 真渲染：手机竖屏 390/360 多凭据单行横向滑动、
         }
         await waitFor(() => evaluate(`document.querySelectorAll('[data-testid="workbench-quota-strip"] .ic-quota-chip').length === ${expectedChips}`), `chips ${tag}`)
         await evaluate(`document.fonts ? document.fonts.ready.then(() => true) : true`)
-        await sleep(160)
+        await waitCssSettled(evaluate, '[data-testid="workbench-quota-strip"]', { label: `quota strip settled ${tag}` })
+        // Wait for a newly attached ResizeObserver (ordered after QuotaStrip's own ResizeObserver) plus two frames
+        // so React commits scrollState updates after switching from hidden chat panel to visible board panel.
+        await evaluate(`new Promise(resolve => {
+          const el = document.querySelector('[data-testid="quota-strip-chips"]')
+          if (!el || typeof ResizeObserver !== 'function') { requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))); return }
+          const ro = new ResizeObserver(() => { ro.disconnect(); requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))) })
+          ro.observe(el)
+        })`)
       }
 
       const capture = async name => {
@@ -339,7 +348,13 @@ renderTest('k172 真渲染：手机竖屏 390/360 多凭据单行横向滑动、
           el.dispatchEvent(new Event('scroll'))
           return true
         })()`)
-        await sleep(80)
+        await waitFor(() => evaluate(`(() => {
+          const el = document.querySelector('[data-testid="quota-strip-chips"]')
+          const maxS = Math.max(0, el.scrollWidth - el.clientWidth)
+          const clamped = Math.min(Math.max(0, ${target}), maxS)
+          return Math.abs(el.scrollLeft - clamped) <= 1.5
+        })()`), `scrollTrackTo ${target}`)
+        await settleFrames(evaluate, 2)
       }
 
       // 1) Multi-provider matrix: phone portrait 390/360 + desktop 1440 × zh-light / en-dark
@@ -448,7 +463,8 @@ renderTest('k172 真渲染：手机竖屏 390/360 多凭据单行横向滑动、
         await sleep(16)
       }
       await send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
-      await sleep(150)
+      await waitFor(() => evaluate(`document.querySelector('[data-testid="quota-strip-chips"]').scrollLeft > 0`), 'touch swipe scrolled')
+      await settleFrames(evaluate, 2)
       const afterTouchScrollLeft = await evaluate(`document.querySelector('[data-testid="quota-strip-chips"]').scrollLeft`)
       assert.ok(afterTouchScrollLeft > 0, `touch swipe must scroll .ic-quota-chips horizontally (got scrollLeft=${afterTouchScrollLeft})`)
 
@@ -461,7 +477,8 @@ renderTest('k172 真渲染：手机竖屏 390/360 多凭据单行横向滑动、
         await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 })
         await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 })
       }
-      await sleep(80)
+      await waitFor(() => evaluate(`document.querySelector('[data-testid="quota-strip-chips"]').scrollLeft > 0`), 'keyboard ArrowRight scrolled')
+      await settleFrames(evaluate, 2)
       const afterKeyScrollLeft = await evaluate(`document.querySelector('[data-testid="quota-strip-chips"]').scrollLeft`)
       assert.ok(afterKeyScrollLeft > 0, `keyboard ArrowRight on focused track must scroll horizontally (got scrollLeft=${afterKeyScrollLeft})`)
 

@@ -13,6 +13,7 @@ import { matchQuotaProvidersForAgent, quotaExhaustionFromProviders } from '../sr
 import { evaluatePermissionPolicy } from '../src/harness/acp/adapter.mjs'
 import { formatCardLiveActivity } from '../frontend/src/lib/board-view.js'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
+import { createFileGate } from './helpers/deterministic.mjs'
 
 const REPO = fileURLToPath(new URL('..', import.meta.url))
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
@@ -342,6 +343,7 @@ test('Bug #4: messageTodo queued during active gate drains after settlingRuns cl
     log: quiet,
   })
   rt.setEventSink(ev => engine.handleRuntimeEvent(ev))
+  const gateHold = createFileGate(dataDir, 'p5-gate')
   try {
     const builder = engine.db.saveAgent({
       id: 'ag-dev',
@@ -354,7 +356,7 @@ test('Bug #4: messageTodo queued during active gate drains after settlingRuns cl
       name: 'demo',
       repoPath: repoDir,
       ownerAgentId: builder.id,
-      testCommand: 'node -e "setTimeout(() => process.exit(0), 250)"',
+      testCommand: gateHold.nodeWaitCommand({ exitCode: 0 }),
     })
     const { todo } = await engine.dispatchRpc('create-todo', { projectId: project.id, title: 'Settling messageTodo', agentId: builder.id })
     await engine.dispatchRpc('todo-action', { todoId: todo.id, action: 'start_build' })
@@ -368,9 +370,13 @@ test('Bug #4: messageTodo queued during active gate drains after settlingRuns cl
     rt.sessions.get(run1.sessionId).is_running = false
     const settle1 = engine.handleRuntimeEvent({ type: 'chat.run.completed', data: { session_id: run1.sessionId, run_id: run1.runId } })
     await gateStartedPromise
+    await gateHold.waitReady({ label: 'p5 gate process running' })
 
     // Queue a follow-up message while gate is actively running (settlingRuns holds todo.id)
     await engine.dispatchRpc('todo-action', { todoId: todo.id, action: 'message_todo', note: '再补一行注释' })
+    assert.ok(engine.db.getTodoQueueItem(todo.id), 'message_todo must queue while test gate is actively running')
+    // Keep release file present so the replayed turn's test gate exits immediately.
+    gateHold.release()
     await settle1
 
     // Queued messageTodo must have drained right after settlingRuns cleared!
@@ -384,6 +390,7 @@ test('Bug #4: messageTodo queued during active gate drains after settlingRuns cl
     await engine.handleRuntimeEvent({ type: 'chat.run.completed', data: { session_id: run2.sessionId, run_id: run2.runId } })
     assert.equal(engine.db.getTodo(todo.id).phase, 'review')
   } finally {
+    gateHold.release()
     engine.dispose()
     rmSync(dataDir, { recursive: true, force: true })
     rmSync(repoDir, { recursive: true, force: true })

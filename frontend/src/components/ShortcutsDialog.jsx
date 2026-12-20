@@ -1,7 +1,7 @@
 import { t as translate } from '../lib/i18n/index.js'
 import React, { useEffect, useRef } from 'react'
 import { Keyboard, X } from 'lucide-react'
-import { SHORTCUTS } from '../lib/shortcuts.js'
+import { DECK_SHORTCUTS, SHORTCUTS } from '../lib/shortcuts.js'
 import { usePresence } from '../lib/motion.js'
 
 /** ⌘/ cheat sheet of the global shortcuts. Esc or the backdrop closes it. */
@@ -55,6 +55,17 @@ export default function ShortcutsDialog({ open, onClose }) {
         </div>
         <div className="ic-shortcuts-list">
           {SHORTCUTS.map(s => (
+            <div key={s.id} className="ic-shortcut-row" data-testid={`shortcut-${s.id}`}>
+              <span className="ic-shortcut-label">{s.label}</span>
+              <span className="ic-shortcut-keys">
+                {s.keys.map((k, i) => <kbd key={i} className="ic-kbd">{k}</kbd>)}
+              </span>
+            </div>
+          ))}
+        </div>
+        <div className="ic-shortcuts-section-title">{translate('shortcutsDialog.deckSection')}</div>
+        <div className="ic-shortcuts-list">
+          {DECK_SHORTCUTS.map(s => (
             <div key={s.id} className="ic-shortcut-row" data-testid={`shortcut-${s.id}`}>
               <span className="ic-shortcut-label">{s.label}</span>
               <span className="ic-shortcut-keys">

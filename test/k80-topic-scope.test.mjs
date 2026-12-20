@@ -190,12 +190,14 @@ test('#80 真引擎：get-state 的卡片 stub 透出 topicId；update-topic 归
   }
 })
 
-test('#80 接线：侧栏有 全部/本项目 切换与归属入口，看板卡片渲染话题行并可跳转', () => {
+test('#80 / #244 / #259 接线：侧栏有 全部/本项目 切换；归属入口收敛为侧栏右键/菜单（topic-ctx-assign），聊天头与行内不再重复；看板卡片渲染话题行并可跳转', () => {
   const sb = read('frontend/src/components/Sidebar.jsx')
   assert.match(sb, /data-testid="topic-scope-all"/)
   assert.match(sb, /data-testid="topic-scope-project"/)
   assert.match(sb, /本项目 \{projectScopeCount\}/)
-  assert.match(sb, /onClick=\{e => openAssignMenu\(tp, e\)\}/, '归属入口是按钮点击，不依赖 hover / 右键')
+  assert.doesNotMatch(sb, /ic-topic-assign-btn|ic-topic-unassigned|ic-topic-auto/, '侧栏行不再常驻归属按钮、未归属标签与闪电图标')
+  assert.match(sb, /data-testid="topic-ctx-assign"[\s\S]{0,300}openAssignAt\(/, '右键/操作菜单保留完整归属入口')
+  assert.match(sb, /data-testid=\{`topic-more-\$\{tp\.id\}`\}[\s\S]{0,160}openTopicContextMenu\(tp, e\)/, '触屏/移动端经行尾 ⋯ 按钮打开操作菜单')
   assert.match(sb, /onAssignTopic\?\.\(tp, projectId\)/)
   const app = read('frontend/src/App.jsx')
   assert.match(app, /rpc\('update-topic', assignTopicPayload\(topic\.id, projectId\)\)/, '归属复用 update-topic，不新增 RPC')
@@ -203,5 +205,6 @@ test('#80 接线：侧栏有 全部/本项目 切换与归属入口，看板卡�
   assert.match(kb, /resolveCardTopic\(card, topicsById\)/)
   assert.match(kb, /data-testid=\{`todo-card-topic-\$\{card\.id\}`\}/)
   const wb = read('frontend/src/components/WorkbenchView.jsx')
+  assert.doesNotMatch(wb, /<TopicOwnershipPill\b/, '聊天头不再渲染重复归属胶囊，由侧栏右键菜单承担')
   assert.match(wb, /onSelectTopic=\{handleCardTopic\}/)
 })

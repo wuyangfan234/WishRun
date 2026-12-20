@@ -26,6 +26,7 @@ export { MAX_MEMORY_CONTENT_CHARS } from '../shared/memory-budget.mjs'
 export const MAX_MEMORY_TITLE_CHARS = 160
 export const MAX_QUESTION_TEXT_CHARS = 2000
 export const MAX_BRIEF_TEXT_CHARS = 2000
+export const MAX_TODO_PROGRESS_CHARS = 200
 export const MAX_QUEUED_TEXT_CHARS = 12_000
 export const MAX_OPTION_ID_CHARS = 120
 export const MAX_CLONE_ROOT_CHARS = 1000
@@ -305,6 +306,7 @@ export function todoCardStub(todo) {
     title: clampText(todo.title || '', MAX_TITLE_CHARS),
     kind: todo.kind || 'code',
     phase: todo.phase || 'todo',
+    ...(todo.dependsOn?.length ? { dependsOn: todo.dependsOn } : {}),
     topicId: todo.topicId || '',
     agentId: todo.agentId || '',
     reviewerAgentId: todo.reviewerAgentId || '',
@@ -349,6 +351,8 @@ export function todoCardStub(todo) {
     ...(todo.gateOwner ? { gateOwner: todo.gateOwner } : {}),
     ...(todo.stall ? { stall: todo.stall } : {}),
     ...(todo.liveActivity ? { liveActivity: todo.liveActivity } : {}),
+    ...(todo.progress ? { progress: clampText(todo.progress, MAX_TODO_PROGRESS_CHARS) } : {}),
+    ...(Number(todo.progressUpdatedAt || 0) > 0 ? { progressUpdatedAt: Number(todo.progressUpdatedAt) } : {}),
     tags: clampTags(todo.tags || []),
     archived: Boolean(todo.archived),
     laneEnteredAt: Number(todo.laneEnteredAt || todo.createdAt || 0),

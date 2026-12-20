@@ -348,15 +348,25 @@ export function applyThemePref(pref) {
   return { pref: safePref, resolved }
 }
 
-// Explicit Asia/Shanghai 24-hour formatting (host macOS timezone may differ)
-export function formatShanghaiTime(ms, { includeSeconds = false, dateOnly = false } = {}) {
+const yearFormatter = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Shanghai', year: 'numeric' })
+
+export function shanghaiYear(ms) {
+  const date = new Date(Number(ms))
+  return Number.isFinite(date.getTime()) ? Number(yearFormatter.format(date)) : NaN
+}
+
+// Relative years use the Shanghai calendar. Only schedules opt in to 'auto'.
+export function formatShanghaiTime(ms, { includeSeconds = false, dateOnly = false, year = 'never', nowMs = Date.now() } = {}) {
   const n = Number(ms)
-  if (!Number.isFinite(n) || n <= 0) return '—'
+  const date = new Date(n)
+  if (!(date.getTime() > 0)) return '—'
   try {
+    const withYear = year === 'always' || (year === 'auto' && shanghaiYear(n) !== shanghaiYear(nowMs))
     const opts = dateOnly
       ? { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }
       : {
           timeZone: 'Asia/Shanghai',
+          ...(withYear ? { year: 'numeric' } : {}),
           month: '2-digit',
           day: '2-digit',
           hour: '2-digit',
@@ -364,9 +374,9 @@ export function formatShanghaiTime(ms, { includeSeconds = false, dateOnly = fals
           ...(includeSeconds ? { second: '2-digit' } : {}),
           hourCycle: 'h23',
         }
-    return new Intl.DateTimeFormat(localeTag(), opts).format(new Date(n))
+    return new Intl.DateTimeFormat(localeTag(), opts).format(date)
   } catch {
-    return new Date(n).toISOString().slice(0, 16).replace('T', ' ')
+    return date.toISOString().slice(0, 16).replace('T', ' ')
   }
 }
 

@@ -1,7 +1,8 @@
-// Registers all 43 native infinite-code workbench MCP tools into a Map compatible with src/mcp-bridge.mjs.
+// Registers all 48 native infinite-code workbench MCP tools into a Map compatible with src/mcp-bridge.mjs.
 // Each tool entry follows `{ name, description, inputSchema, readOnly, execute(args, run) }`.
 import { isDeployKind, normalizeTodoKind } from './text-deliverable.mjs'
-import { documentIndexHash, documentInInjectionScope, summarizeDocumentContent } from './document-index.mjs'
+import { CARD_KINDS, CARD_STATUSES } from './cards.mjs'
+import { documentIndexHash, documentInInjectionScope, documentInReadScope, summarizeDocumentContent } from './document-index.mjs'
 import { memoryContentHash } from './memory-ops.mjs'
 import {
   BRIEF_SOFT_LIMITS,
@@ -9,6 +10,7 @@ import {
   MAX_TAG_CHARS,
   MAX_TAGS,
   MAX_TITLE_CHARS,
+  MAX_TODO_PROGRESS_CHARS,
   SNAPSHOT_BUDGET,
   TOPIC_MESSAGES_BUDGET,
   clampText,
@@ -17,6 +19,18 @@ import {
 import { countReplyChars, documentReference, documentUrl } from '../shared/reply-length.mjs'
 
 const COMPLETION_REPORT_SUFFIX = '（交付报告）'
+const PROGRESS_TOOL_ARG_KEYS = Object.freeze(new Set(['progress', 'todo_id']))
+const ASK_USER_ARG_KEYS = Object.freeze(new Set([
+  'todo_id', 'topic_id', 'card_id', 'lifecycle_id',
+  'title', 'why', 'summary', 'body', 'recommendation',
+  'options', 'questions', 'evidence', 'risk',
+]))
+const CREATE_CARD_ARG_KEYS = Object.freeze(new Set([
+  'card_id', 'lifecycle_id', 'kind', 'project_id', 'topic_id', 'todo_id',
+  'title', 'summary', 'why', 'body', 'recommendation',
+  'options', 'questions', 'evidence', 'risk', 'actions', 'after_steps', 'reason',
+]))
+const DELIVERY_SNAPSHOT_ARG_KEYS = Object.freeze(new Set(['todo_id', 'project_id', 'topic_id', 'include_completed', 'limit']))
 const DEFAULT_TODO_LIST_LIMIT = 50
 const MAX_TODO_LIST_LIMIT = 100
 const DEFAULT_TOPIC_MESSAGES_LIMIT = 50
@@ -73,6 +87,11 @@ export const NATIVE_MCP_TOOL_NAMES = Object.freeze([
   'get_document',
   'get_topic_messages',
   'delete_todo',
+  'update_todo_progress',
+  'list_cards',
+  'get_card',
+  'create_card',
+  'get_delivery_snapshot',
 ])
 
 function ok(data, content = '') {
@@ -108,6 +127,7 @@ function topicProjectSummary(db, project) {
     autoDispatch: Boolean(project.autoDispatch),
     autoMergeAfterReview: Boolean(project.autoMergeAfterReview),
     requireHumanForDeploy: project.requireHumanForDeploy !== false,
+    requireUiConfirm: Boolean(project.requireUiConfirm),
   }
 }
 
@@ -431,7 +451,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   // 9. get_todo_detail
   register({
     name: 'get_todo_detail',
-    description: '获取任务卡完整详情（含时间线、门禁、审查结论与裁剪后的差异）。',
+    description: '获取任务卡完整详情（含时间线、门禁、审查结论、裁剪后的差异及基准分支前进/落后状态）。',
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -444,7 +464,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   // 10. get_todo_diff
   register({
     name: 'get_todo_diff',
-    description: '实时采集任务卡 worktree 的最新 Git Diff 快照。',
+    description: '实时采集任务卡 worktree 的最新 Git Diff 快照（基于 baseSha / merge-base 对比，附带基准分支前进/落后与冲突预检信息）。',
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -473,18 +493,23 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
     })),
   })
 
-  // 12. ask_user
+  // 12. ask_user (#248 backward-compatible extension: multi-question, pro/con, recommended/default markers only, inline custom fallback, evidence, optional 7-dim risk)
   register({
     name: 'ask_user',
-    description: '向用户发起单一决策提问。注意：传 todo_id 会把该任务卡挂起至 confirm；若仅在话题层面请用户拍板请只传 topic_id（勿传无关 todo_id）。',
+    description: '向用户发起声明式决策提问（支持单题旧契约或 questions[] 多题表单、选项 pro/con 取舍、recommended/default 仅标记不预选、每题行内手写兜底、evidence 对比图/流程图/状态图/对照图/文档引用与可选 7 维 risk 自评；任何需人类拍板的事项均应附图形化 evidence 以图为主、文字做结论与图注，严禁 HTML/JS/iframe 或伪造 facts）。传 todo_id 会把该任务卡挂起至 confirm；若仅在话题层面请用户拍板请只传 topic_id（勿传无关 todo_id）。审查/执行/已退役会话禁止调用。',
     workerAllowed: true,
     inputSchema: {
       type: 'object',
+      additionalProperties: false,
       properties: {
         todo_id: { type: 'string' },
         topic_id: { type: 'string' },
+        card_id: { type: 'string', description: '可选，原地修订同一张活跃决策卡（保留 lifecycle_id 并轮换新 offer_id）' },
+        lifecycle_id: { type: 'string', description: '可选，按不可变 lifecycle_id 原地修订同一张活跃决策卡' },
         title: { type: 'string' },
         why: { type: 'string' },
+        summary: { type: 'string' },
+        body: { type: 'string', description: '可选，结构化纯文本/Markdown 背景说明（严禁 HTML/JS/iframe）' },
         recommendation: { type: 'string' },
         options: {
           type: 'array',
@@ -494,29 +519,116 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
             properties: {
               id: { type: 'string' },
               label: { type: 'string' },
-              recommended: { type: 'boolean', description: '是否为推荐选项' },
+              description: { type: 'string' },
+              pro: { type: 'string', description: '选择该项得到什么（取舍正面）' },
+              con: { type: 'string', description: '选择该项放弃什么（取舍代价）' },
+              recommended: { type: 'boolean', description: '推荐标记（仅标记不预选）' },
+              default: { type: 'boolean', description: '默认/可跳过标记（仅标记不预选）' },
+              as_built: { type: 'boolean', description: '现状标记（仅标记不预选）' },
             },
           },
+        },
+        questions: {
+          type: 'array',
+          description: '可选多题决策表单（最多 8 题；每题强制保留行内手写兜底 allow_custom=true，严禁预选）',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              prompt: { type: 'string' },
+              title: { type: 'string' },
+              why: { type: 'string' },
+              recommendation: { type: 'string' },
+              multi_select: { type: 'boolean' },
+              allow_custom: { type: 'boolean' },
+              custom_placeholder: { type: 'string' },
+              options: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  required: ['label'],
+                  properties: {
+                    id: { type: 'string' },
+                    label: { type: 'string' },
+                    description: { type: 'string' },
+                    pro: { type: 'string' },
+                    con: { type: 'string' },
+                    recommended: { type: 'boolean' },
+                    default: { type: 'boolean' },
+                    as_built: { type: 'boolean' },
+                  },
+                },
+              },
+            },
+          },
+        },
+        evidence: {
+          type: 'array',
+          description: '可选声明式证据引用（attachment / document / repo_image / before_after）',
+          items: { type: 'object' },
+        },
+        risk: {
+          type: 'object',
+          description: '可选 7 维风险自评（blastRadius/behavior/undo/evidence/sensitivity/novelty/dependencies，每项 {level, reason<=100字}，不设总分）',
         },
       },
     },
     execute: async (args, run) => {
+      if (isRetiredWorker(run)) {
+        return fail('权限不足：该任务卡会话已被替换或删除，禁止调用 ask_user')
+      }
+      const sid = callerSessionId(run)
+      const ctx = sid ? orchestrator.sessionContext?.(sid) : null
+      const role = String(ctx?.role || '')
+      if (role === 'reviewer') {
+        return fail('权限不足：审查会话处于只读模式，禁止调用 ask_user')
+      }
       const workerTodo = callerTodoOf(run)
       if (workerTodo) {
-        if (args.todo_id && args.todo_id !== workerTodo.id) {
+        if (workerTodo.reviewSessionId === sid) {
+          return fail('权限不足：审查会话处于只读模式，禁止调用 ask_user')
+        }
+      } else if (!isChiefCaller(run)) {
+        return fail('权限不足：未绑定话题或任务卡的会话无权调用 ask_user')
+      }
+      if (!args || typeof args !== 'object' || Array.isArray(args)) {
+        return fail('ask_user 参数必须是对象')
+      }
+      const extraKeys = Object.keys(args).filter(k => !ASK_USER_ARG_KEYS.has(k))
+      if (extraKeys.length) {
+        return fail(`ask_user 禁止传入额外或未声明参数：${extraKeys.join(', ')}`)
+      }
+      const reqTodoId = args.todo_id !== undefined && args.todo_id !== null ? String(args.todo_id).trim() : ''
+      const reqTopicId = args.topic_id !== undefined && args.topic_id !== null ? String(args.topic_id).trim() : ''
+      if (workerTodo) {
+        if (reqTodoId && reqTodoId !== workerTodo.id) {
           return fail('权限不足：任务卡会话只能针对本卡发起 ask_user')
         }
-        if (args.topic_id && args.topic_id !== workerTodo.topicId) {
+        if (reqTopicId && reqTopicId !== String(workerTodo.topicId || '')) {
           return fail('权限不足：任务卡会话无权挂起其他话题')
         }
       }
+      const resolvedTodoId = workerTodo ? workerTodo.id : reqTodoId
+      const resolvedTopicId = workerTodo
+        ? ''
+        : (reqTopicId || (!resolvedTodoId ? (orchestrator.db.getTopicBySessionId(sid)?.id || '') : ''))
       return ok(await orchestrator.askUser({
-        todoId: args.todo_id || workerTodo?.id || '',
-        topicId: workerTodo ? '' : (args.topic_id || orchestrator.db.getTopicBySessionId(callerSessionId(run))?.id || ''),
+        todoId: resolvedTodoId,
+        topicId: resolvedTopicId,
+        cardId: typeof args.card_id === 'string' ? args.card_id.trim() : '',
+        lifecycleId: typeof args.lifecycle_id === 'string' ? args.lifecycle_id.trim() : '',
         title: args.title || '需要你的决策',
         why: args.why || '',
+        summary: args.summary || '',
+        body: args.body || '',
         recommendation: args.recommendation || '',
         options: Array.isArray(args.options) ? args.options : [],
+        questions: args.questions,
+        evidence: args.evidence,
+        risk: args.risk,
+        caller: workerTodo ? 'worker' : 'chief',
+        callerAgentId: workerTodo?.agentId || '',
+        callerSessionId: sid,
       }))
     },
   })
@@ -1653,6 +1765,18 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
           ...(existing ? {} : { authorSessionId: sid }),
         },
       })
+      if (doc?.todoId) {
+        const linked = db.getTodo(doc.todoId)
+        if (linked && linked.phase === 'review' && orchestrator.syncTodoDeliveryCard) {
+          try {
+            await orchestrator.syncTodoDeliveryCard(doc.todoId, { trigger: 'document_saved' })
+          } catch {}
+        } else if (linked && linked.phase === 'confirm' && orchestrator.syncTodoPlanCard && db.findActiveCard({ todoId: doc.todoId, kind: 'plan' })) {
+          try {
+            await orchestrator.syncTodoPlanCard(doc.todoId, { trigger: 'document_saved' })
+          } catch {}
+        }
+      }
       const charCount = countReplyChars(doc.content)
       const url = documentUrl(doc.id)
       if (!executor && !callerTodo && callerTopic?.id) {
@@ -1695,23 +1819,6 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
     }
     if (role === 'chief' || (sid && orchestrator.db.getTopicBySessionId(sid))) return null
     return { role: 'none' }
-  }
-
-  function documentInReadScope(doc, scope) {
-    if (!doc || !doc.id) return false
-    if (!scope) return true
-    if (scope.role === 'none') return false
-    if (scope.role === 'executor') {
-      return Boolean(scope.topicId) && doc.kind === 'artifact' && !doc.projectId && !doc.todoId && doc.topicId === scope.topicId
-    }
-    if (scope.role === 'card') {
-      if (scope.todoId && doc.todoId === scope.todoId && (!doc.projectId || doc.projectId === scope.projectId)) return true
-      return Boolean(scope.projectId) && doc.projectId === scope.projectId
-    }
-    if (scope.role === 'project') {
-      return Boolean(scope.projectId) && doc.projectId === scope.projectId
-    }
-    return false
   }
 
   // Acknowledge only this chief's own save_document writes to avoid redundant self-echo deltas.
@@ -2064,6 +2171,313 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         },
         ...(res?.workspaceDir ? { workspaceRetained: true } : {}),
       })
+    },
+  })
+
+  // 44. update_todo_progress (#235): builder-only controlled progress write for the caller's own active card.
+  register({
+    name: 'update_todo_progress',
+    description: `仅限正在执行的任务卡构建会话调用。更新当前任务卡的简短执行进展（上限 ${MAX_TODO_PROGRESS_CHARS} 字，超出自动截断，自动脱敏凭据），实时同步至总管与看板；仅可写入本卡 progress 字段，不可修改话题简报、阶段、依赖、验收或其他卡片；审查会话/只读角色/总管不可调用。请在长任务关键阶段切换时低频调用，长报告请用 save_document。`,
+    workerAllowed: true,
+    inputSchema: {
+      type: 'object',
+      required: ['progress'],
+      additionalProperties: false,
+      properties: {
+        progress: {
+          type: 'string',
+          description: `一句话当前阶段进展说明（上限 ${MAX_TODO_PROGRESS_CHARS} 字，勿含凭据、勿写长报告）`,
+        },
+        todo_id: {
+          type: 'string',
+          description: '可选；如传入必须与当前会话所属任务卡 ID 完全一致，留空自动作用于本卡',
+        },
+      },
+    },
+    execute: async (args, run) => {
+      const sid = callerSessionId(run)
+      if (!sid || sid !== sid.trim()) {
+        return fail('权限不足：仅限已绑定的任务卡执行会话可调用 update_todo_progress')
+      }
+      if (isRetiredWorker(run)) {
+        return fail('权限不足：该任务卡会话已被替换或删除，禁止调用写工具 update_todo_progress')
+      }
+      const ctx = orchestrator.sessionContext?.(sid)
+      const role = String(ctx?.role || '')
+      if (role === 'reviewer') {
+        return fail('权限不足：审查会话处于只读模式，禁止更新任务卡进展')
+      }
+      if (role === 'executor') {
+        return fail('执行会话仅可写入本话题产物')
+      }
+      if (role === 'chief') {
+        return fail('权限不足：update_todo_progress 仅限任务卡执行会话调用；总管请使用 update_topic_brief 维护话题简报')
+      }
+      const callerTodo = callerTodoOf(run)
+      if (!callerTodo) {
+        if (orchestrator.db?.getTopicBySessionId?.(sid)) {
+          return fail('权限不足：update_todo_progress 仅限任务卡执行会话调用；总管请使用 update_topic_brief 维护话题简报')
+        }
+        return fail('权限不足：仅限已绑定的任务卡执行会话可调用 update_todo_progress')
+      }
+      if (callerTodo.reviewSessionId === sid) {
+        return fail('权限不足：审查会话处于只读模式，禁止更新任务卡进展')
+      }
+      if (callerTodo.sessionId !== sid) {
+        return fail('权限不足：当前会话不是该任务卡的执行会话')
+      }
+      const extraKeys = Object.keys(args || {}).filter(k => !PROGRESS_TOOL_ARG_KEYS.has(k))
+      if (extraKeys.length) {
+        return fail(`权限不足：update_todo_progress 仅允许更新当前任务卡的 progress 字段，禁止传入额外字段：${extraKeys.join(', ')}`)
+      }
+      if (args.todo_id !== undefined && args.todo_id !== null && args.todo_id !== '') {
+        if (typeof args.todo_id !== 'string') {
+          return fail('todo_id 必须是字符串')
+        }
+        if (args.todo_id.trim() !== callerTodo.id) {
+          return fail('权限不足：任务卡执行会话只能更新本卡进展，禁止跨卡写入')
+        }
+      }
+      if (callerTodo.phase !== 'building') {
+        return fail(`当前任务卡处于 ${callerTodo.phase} 阶段，仅在 building 执行中允许更新进展`)
+      }
+      const res = orchestrator.updateTodoProgress({
+        todoId: callerTodo.id,
+        progress: args.progress,
+      })
+      return ok({
+        ...res,
+        ...(res.truncated ? { hint: `进展已截断至 ${res.maxChars} 字；仅写简短阶段说明，长报告请用 save_document。` } : {}),
+      })
+    },
+  })
+
+  // #248 (OPT-1 Slice 1): caller read scope for declarative cards & delivery snapshots (fail-closed).
+  function cardReadScope(run) {
+    if (isRetiredWorker(run)) return { role: 'none' }
+    const sid = callerSessionId(run)
+    const cardTodo = callerTodoOf(run)
+    if (cardTodo) {
+      return { role: 'card', todoId: cardTodo.id, projectId: cardTodo.projectId || '', topicId: cardTodo.topicId || '' }
+    }
+    const ctx = sid ? orchestrator.sessionContext?.(sid) : null
+    const role = String(ctx?.role || '')
+    if (role === 'executor') {
+      const execTopic = sid ? orchestrator.db.getExecutorTopic(sid) : null
+      return execTopic?.id ? { role: 'executor', topicId: execTopic.id } : { role: 'none' }
+    }
+    if (role === 'builder' || role === 'reviewer') return { role: 'none' }
+    if (role === 'chief' || (sid && orchestrator.db.getTopicBySessionId(sid))) return null
+    return { role: 'none' }
+  }
+
+  function cardInReadScope(card, scope) {
+    if (!card || !card.id) return false
+    if (!scope) return true
+    if (scope.role === 'none') return false
+    if (scope.role === 'executor') {
+      return Boolean(scope.topicId) && card.topicId === scope.topicId && !card.todoId
+    }
+    if (scope.role === 'card') {
+      return Boolean(scope.todoId) && card.todoId === scope.todoId
+    }
+    return false
+  }
+
+  // 45. list_cards (#248): scoped read-only listing of declarative decision/delivery/plan/note cards.
+  register({
+    name: 'list_cards',
+    description: '只读列出声明式卡片（decision / delivery / plan / note），默认返回 open 与 put_aside，可按 project_id / topic_id / todo_id / kind / status / include_closed 过滤。总管可读全部；任务卡会话仅可读本卡卡片；执行会话仅可读本话题卡片；未识别或已退役会话返回空。',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+        topic_id: { type: 'string' },
+        todo_id: { type: 'string' },
+        kind: { type: 'string', enum: [...CARD_KINDS] },
+        status: { type: 'string', enum: [...CARD_STATUSES] },
+        include_closed: { type: 'boolean' },
+        limit: { type: 'integer', minimum: 1, maximum: 100, default: 50 },
+        cursor: { type: 'string' },
+      },
+    },
+    execute: async (args, run) => {
+      const readScope = cardReadScope(run)
+      if (readScope?.role === 'none') {
+        return ok({ ok: true, cards: [], counts: { open: 0, putAside: 0, resolved: 0, declined: 0, total: 0 }, hasMore: false, nextCursor: '' })
+      }
+      let projectId = String(args.project_id || '').trim()
+      let topicId = String(args.topic_id || '').trim()
+      let todoId = String(args.todo_id || '').trim()
+      if (readScope?.role === 'card') {
+        if (todoId && todoId !== readScope.todoId) {
+          return ok({ ok: true, cards: [], counts: { open: 0, putAside: 0, resolved: 0, declined: 0, total: 0 }, hasMore: false, nextCursor: '' })
+        }
+        todoId = readScope.todoId
+        projectId = ''
+        topicId = ''
+      } else if (readScope?.role === 'executor') {
+        if (topicId && topicId !== readScope.topicId) {
+          return ok({ ok: true, cards: [], counts: { open: 0, putAside: 0, resolved: 0, declined: 0, total: 0 }, hasMore: false, nextCursor: '' })
+        }
+        topicId = readScope.topicId
+        todoId = ''
+      }
+      const res = orchestrator.listCards({
+        projectId,
+        topicId,
+        todoId,
+        kind: String(args.kind || '').trim(),
+        status: String(args.status || '').trim(),
+        includeClosed: Boolean(args.include_closed),
+        limit: args.limit ?? 50,
+        cursor: String(args.cursor || '').trim(),
+      })
+      const visible = readScope ? res.cards.filter(c => cardInReadScope(c, readScope)) : res.cards
+      return ok({ ...res, cards: visible })
+    },
+  })
+
+  // 46. get_card (#248): scoped read-only single declarative card lookup.
+  register({
+    name: 'get_card',
+    description: '只读按 card_id 读取单张声明式卡片详情（含不可变 lifecycle_id、当前 offer_id、多题/取舍、证据引用、风险自评、宿主事实快照及可选审计观测记录）。范围外或已删除均按不存在处理。',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      required: ['card_id'],
+      properties: {
+        card_id: { type: 'string' },
+        include_observations: { type: 'boolean' },
+        include_live_facts: { type: 'boolean' },
+      },
+    },
+    execute: async (args, run) => {
+      const cardId = String(args.card_id || '').trim()
+      if (!cardId) return fail('get_card 需要非空 card_id')
+      const readScope = cardReadScope(run)
+      const raw = orchestrator.db.getCard(cardId)
+      if (!raw || (readScope && !cardInReadScope(raw, readScope))) {
+        return fail(`Card not found: ${cardId}`)
+      }
+      return ok(await orchestrator.getCard({
+        cardId,
+        includeObservations: Boolean(args.include_observations),
+        includeLiveFacts: Boolean(args.include_live_facts),
+      }))
+    },
+  })
+
+  // 47. create_card (#248): Chief-only declarative card creation / revision (no HTML/JS/iframe, no forged facts).
+  register({
+    name: 'create_card',
+    description: '仅总管。创建或原地修订一张纯声明式卡片（decision / delivery / plan / note，严禁 HTML/JS/iframe 与预选选项）。创建任意待拍板卡片（decision / plan / delivery）时须确保 evidence 挂载流程图、对照图或 before/after 对比图等图形化解释（图是主体、文字只做结论与图注）。delivery / plan 卡的宿主权威事实快照（facts）由内核从真实数据库与 Git 自动填充，禁止调用方传入或伪造 facts。人类用户拍板/暂搁/拒绝仅经工作台 RPC 执行，Agent 不可代拍板。',
+    inputSchema: {
+      type: 'object',
+      required: ['title'],
+      additionalProperties: false,
+      properties: {
+        card_id: { type: 'string', description: '可选，原地修订既有活跃卡片（保留 lifecycle_id、轮换 offer_id）' },
+        lifecycle_id: { type: 'string' },
+        kind: { type: 'string', enum: [...CARD_KINDS], default: 'decision' },
+        project_id: { type: 'string' },
+        topic_id: { type: 'string' },
+        todo_id: { type: 'string' },
+        title: { type: 'string' },
+        summary: { type: 'string' },
+        why: { type: 'string' },
+        body: { type: 'string' },
+        recommendation: { type: 'string' },
+        options: { type: 'array', items: { type: 'object' } },
+        questions: { type: 'array', items: { type: 'object' } },
+        evidence: { type: 'array', items: { type: 'object' } },
+        risk: { type: 'object' },
+        actions: { type: 'array', items: { type: 'object' } },
+        after_steps: { type: 'array', items: { type: 'string' } },
+        reason: { type: 'string' },
+      },
+    },
+    execute: async (args, run) => {
+      if (!isChiefCaller(run)) {
+        return fail('权限不足：仅总管会话可调用 create_card')
+      }
+      if (!args || typeof args !== 'object' || Array.isArray(args)) {
+        return fail('create_card 参数必须是对象')
+      }
+      const extraKeys = Object.keys(args).filter(k => !CREATE_CARD_ARG_KEYS.has(k))
+      if (extraKeys.length) {
+        return fail(`create_card 禁止传入额外或未声明参数：${extraKeys.join(', ')}`)
+      }
+      const sid = callerSessionId(run)
+      const reqTodoId = typeof args.todo_id === 'string' ? args.todo_id.trim() : ''
+      const reqTopicId = typeof args.topic_id === 'string' ? args.topic_id.trim() : ''
+      const reqProjectId = typeof args.project_id === 'string' ? args.project_id.trim() : ''
+      const resolvedTopicId = reqTopicId || (!reqTodoId && !reqProjectId ? (orchestrator.db.getTopicBySessionId(sid)?.id || '') : '')
+      return ok(await orchestrator.createCard({
+        cardId: typeof args.card_id === 'string' ? args.card_id.trim() : '',
+        lifecycleId: typeof args.lifecycle_id === 'string' ? args.lifecycle_id.trim() : '',
+        kind: args.kind || 'decision',
+        projectId: reqProjectId,
+        topicId: resolvedTopicId,
+        todoId: reqTodoId,
+        title: args.title || '',
+        summary: args.summary || '',
+        why: args.why || '',
+        body: args.body || '',
+        recommendation: args.recommendation || '',
+        options: args.options,
+        questions: args.questions,
+        evidence: args.evidence,
+        risk: args.risk,
+        actions: args.actions,
+        afterSteps: args.after_steps,
+        reason: args.reason || '',
+        caller: 'chief',
+        callerSessionId: sid,
+      }))
+    },
+  })
+
+  // 48. get_delivery_snapshot (#248): read-only host-authoritative delivery facts aggregation.
+  register({
+    name: 'get_delivery_snapshot',
+    description: '只读聚合接口：为任务卡返回宿主权威事实快照（门禁 rc/耗时、独立审查 verdict 与 reviewSha、总与剥离生成文件后的增删行、基准漂移、经宿主核验的图片/文档证据引用——含自动发现的本卡 worktree evidence/k<N>-* 图片——与确定性 snapshotOfferId）。全部数据直接取自内核真实记录，拒绝调用方伪造参数。',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        todo_id: { type: 'string', description: '单卡模式：目标任务卡 ID（任务卡执行/审查会话仅可读本卡）' },
+        project_id: { type: 'string', description: '列表模式（仅总管）：按项目过滤待确认/交付任务卡' },
+        topic_id: { type: 'string', description: '列表模式（仅总管）：按话题过滤' },
+        include_completed: { type: 'boolean', description: '列表模式是否包含已完成（done）任务卡' },
+        limit: { type: 'integer', minimum: 1, maximum: 100, default: 50 },
+      },
+    },
+    execute: async (args, run) => {
+      const extraKeys = Object.keys(args || {}).filter(k => !DELIVERY_SNAPSHOT_ARG_KEYS.has(k))
+      if (extraKeys.length) {
+        return fail(`get_delivery_snapshot 仅接受只读查询参数，禁止传入额外或伪造字段：${extraKeys.join(', ')}`)
+      }
+      const readScope = cardReadScope(run)
+      if (readScope?.role === 'none' || readScope?.role === 'executor') {
+        return fail('权限不足：当前会话无权读取任务卡交付快照')
+      }
+      let todoId = String(args.todo_id || '').trim()
+      if (readScope?.role === 'card') {
+        if (todoId && todoId !== readScope.todoId) {
+          return fail('权限不足：任务卡会话仅可读取本卡交付快照')
+        }
+        todoId = readScope.todoId
+      }
+      return ok(await orchestrator.getDeliverySnapshot({
+        todoId,
+        projectId: readScope ? '' : String(args.project_id || '').trim(),
+        topicId: readScope ? '' : String(args.topic_id || '').trim(),
+        includeCompleted: Boolean(args.include_completed),
+        limit: args.limit,
+      }))
     },
   })
 

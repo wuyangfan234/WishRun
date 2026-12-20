@@ -1,0 +1,391 @@
+// #253 OPT-3 slice 2: configurable multi-slot render semaphore (IC_RENDER_SLOTS), per-slot shared
+// Chromium concurrency, FIFO fairness, non-zero slot crash recovery, multi-slot sweep/teardown,
+// multi-worktree isolation and render-lock-trace observability.
+import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
+import {
+  appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync,
+} from 'node:fs'
+import { basename, join } from 'node:path'
+import { test } from 'node:test'
+import { createFileGate, waitUntil } from './helpers/deterministic.mjs'
+import {
+  runMultiSlotConcurrentProbe,
+  runMultiSlotSigtermProbe,
+  runMultiWorktreeMultiSlotProbe,
+  runPerSlotCrashIsolationProbe,
+} from './helpers/k253-slots-probe.mjs'
+import {
+  acquireRenderLock, defaultRenderSlots, findChromium, renderLockDir, resolveRenderSlots,
+  shouldRetryEnqueueError, shutdownSharedBrowser, slotLockDir, sweepRenderLocks,
+} from './helpers/real-render.mjs'
+import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
+
+const helperUrl = new URL('./helpers/real-render.mjs', import.meta.url).href
+const binary = findChromium()
+const deadPid = () => spawnSync(process.execPath, ['-e', '']).pid
+const pidGone = pid => {
+  try { process.kill(pid, 0); return false } catch (err) { return err?.code === 'ESRCH' }
+}
+
+const tickets = dir => {
+  try { return readdirSync(`${dir}.queue`).sort() } catch (err) {
+    if (err.code === 'ENOENT') return []
+    throw err
+  }
+}
+
+function lockRoot(t, prefix = 'ic-lock-test-') {
+  const root = makeTempRoot(prefix)
+  t.after(() => removeTempRoot(root))
+  return root
+}
+
+// ── 1. Pure unit & semaphore contract tests (no Chromium required) ───────────────────────────────────────────
+
+test('#253 defaultRenderSlots and resolveRenderSlots pick safe local/CI defaults and reject invalid values', () => {
+  // Local conservative scaling by CPU count (default 2 on >=3 cores avoids parallel-worktree CPU saturation;
+  // IC_RENDER_SLOTS=3 remains explicitly configurable for single-worktree runs).
+  assert.equal(defaultRenderSlots({ env: {}, cpus: 1 }), 1)
+  assert.equal(defaultRenderSlots({ env: {}, cpus: 2 }), 1)
+  assert.equal(defaultRenderSlots({ env: {}, cpus: 3 }), 2)
+  assert.equal(defaultRenderSlots({ env: {}, cpus: 4 }), 2)
+  assert.equal(defaultRenderSlots({ env: {}, cpus: 7 }), 2)
+  assert.equal(defaultRenderSlots({ env: {}, cpus: 8 }), 2)
+  assert.equal(defaultRenderSlots({ env: {}, cpus: 10 }), 2)
+  // Degenerate CPU values fall back conservatively to 1
+  assert.equal(defaultRenderSlots({ env: {}, cpus: 0 }), 1)
+  assert.equal(defaultRenderSlots({ env: {}, cpus: -4 }), 1)
+  assert.equal(defaultRenderSlots({ env: {}, cpus: Number.NaN }), 1)
+  // CI scaling: 1 on <=3 cores, 2 on >=4 cores
+  assert.equal(defaultRenderSlots({ env: { CI: 'true' }, cpus: 2 }), 1)
+  assert.equal(defaultRenderSlots({ env: { CI: '1' }, cpus: 3 }), 1)
+  assert.equal(defaultRenderSlots({ env: { CI: 'true' }, cpus: 4 }), 2)
+  assert.equal(defaultRenderSlots({ env: { CI: '1' }, cpus: 16 }), 2)
+  assert.equal(defaultRenderSlots({ env: { CI: 'false' }, cpus: 8 }), 2)
+  assert.equal(defaultRenderSlots({ env: { CI: '0' }, cpus: 4 }), 2)
+
+  // Enqueue transient race retry policy (including macOS APFS rmdir-vs-open EINVAL)
+  assert.equal(shouldRetryEnqueueError({ code: 'ENOENT' }, { platform: 'linux', attempt: 1 }), true)
+  assert.equal(shouldRetryEnqueueError({ code: 'EEXIST' }, { platform: 'linux', attempt: 1 }), true)
+  assert.equal(shouldRetryEnqueueError({ code: 'EINVAL' }, { platform: 'darwin', attempt: 1 }), true)
+  assert.equal(shouldRetryEnqueueError({ code: 'EINVAL' }, { platform: 'darwin', attempt: 50 }), false)
+  assert.equal(shouldRetryEnqueueError({ code: 'EINVAL' }, { platform: 'linux', attempt: 1 }), false)
+  assert.equal(shouldRetryEnqueueError({ code: 'EPERM' }, { platform: 'win32', attempt: 1 }), true)
+  assert.equal(shouldRetryEnqueueError({ code: 'EPERM' }, { platform: 'win32', attempt: 50 }), false)
+  assert.equal(shouldRetryEnqueueError({ code: 'EACCES' }, { platform: 'darwin', attempt: 1 }), false)
+
+  // Explicit IC_RENDER_SLOTS env & override validation
+  assert.equal(resolveRenderSlots({ env: { IC_RENDER_SLOTS: '1' } }), 1)
+  assert.equal(resolveRenderSlots({ env: { IC_RENDER_SLOTS: '2' } }), 2)
+  assert.equal(resolveRenderSlots({ env: { IC_RENDER_SLOTS: ' 3 ' } }), 3)
+  assert.equal(resolveRenderSlots({ env: { IC_RENDER_SLOTS: '16' } }), 16)
+  assert.equal(resolveRenderSlots({ slots: 2, env: { IC_RENDER_SLOTS: 'bad' } }), 2)
+
+  for (const bad of ['', '   ', '0', '-1', '1.5', 'NaN', '17', '2px', 'Infinity', '+2', '0x2', '2e0']) {
+    assert.throws(() => resolveRenderSlots({ env: { IC_RENDER_SLOTS: bad } }), /IC_RENDER_SLOTS/, `rejects ${JSON.stringify(bad)}`)
+  }
+  for (const bad of [0, -1, 1.5, 17, '2', Number.NaN]) {
+    assert.throws(() => resolveRenderSlots({ slots: bad }), /render slots/, `rejects explicit ${JSON.stringify(bad)}`)
+  }
+  assert.throws(() => slotLockDir('/tmp/x.lock', -1), /render slot/)
+  assert.throws(() => slotLockDir('/tmp/x.lock', 1.5), /render slot/)
+})
+
+test('#253 multi-slot semaphore grants up to N concurrent slots, blocks N+1 with multi-owner diagnostics, and prefers lowest free slot', async t => {
+  const root = lockRoot(t)
+  const dir = join(root, 'render.lock')
+
+  const r0 = await acquireRenderLock({ dir, slots: 3, timeoutMs: 3000 })
+  const r1 = await acquireRenderLock({ dir, slots: 3, timeoutMs: 3000 })
+  const r2 = await acquireRenderLock({ dir, slots: 3, timeoutMs: 3000 })
+  assert.equal(r0.slot, 0)
+  assert.equal(r1.slot, 1)
+  assert.equal(r2.slot, 2)
+  assert.equal(r0.slotDir, dir)
+  assert.equal(r1.slotDir, `${dir}.slot-1`)
+  assert.equal(r2.slotDir, `${dir}.slot-2`)
+  assert.equal(existsSync(dir), true)
+  assert.equal(existsSync(`${dir}.slot-1`), true)
+  assert.equal(existsSync(`${dir}.slot-2`), true)
+
+  await assert.rejects(acquireRenderLock({ dir, slots: 3, timeoutMs: 40 }), err => {
+    return err.message.includes('40ms')
+      && err.message.includes('owners(slots=3)=')
+      && err.message.includes(`slot0:${r0.owner}`)
+      && err.message.includes(`slot1:${r1.owner}`)
+      && err.message.includes(`slot2:${r2.owner}`)
+  })
+
+  // Release slot 0: next waiter prefers lowest free slot (slot 0) without disturbing slots 1 and 2.
+  r0()
+  assert.equal(existsSync(dir), false)
+  assert.equal(existsSync(`${dir}.slot-1`), true)
+  const r0Next = await acquireRenderLock({ dir, slots: 3 })
+  assert.equal(r0Next.slot, 0)
+  // Stale late release of r0 must not touch r0Next!
+  r0()
+  assert.deepEqual(readdirSync(dir), [r0Next.owner])
+
+  r0Next()
+  r1()
+  r2()
+  assert.deepEqual(readdirSync(root), [])
+})
+
+test('#253 multi-slot FIFO fairness: cross-process handoff preserves arrival order with zero overtaking even on simultaneous dual-slot release', async t => {
+  const root = lockRoot(t)
+  const dir = join(root, 'render.lock')
+  const orderLog = join(root, 'order.log')
+  const r0 = await acquireRenderLock({ dir, slots: 2, timeoutMs: 3000 })
+  const r1 = await acquireRenderLock({ dir, slots: 2, timeoutMs: 3000 })
+
+  const childCode = `
+    import { appendFileSync, existsSync, renameSync, writeFileSync } from 'node:fs'
+    const o = JSON.parse(process.argv[1])
+    const { acquireRenderLock } = await import(o.helperUrl)
+    const release = await acquireRenderLock({ dir: o.dir, slots: 2, timeoutMs: 25_000 })
+    appendFileSync(o.orderLog, JSON.stringify({ name: o.name, slot: release.slot }) + '\\n')
+    writeFileSync(o.readyPath + '.tmp', String(release.slot))
+    renameSync(o.readyPath + '.tmp', o.readyPath)
+    while (!existsSync(o.releasePath)) await new Promise(r => setTimeout(r, 15))
+    release()
+  `
+  const env = { ...process.env, TMPDIR: root }
+  if (process.platform === 'win32') env.TEMP = env.TMP = root
+  delete env.NODE_TEST_CONTEXT
+  delete env.IC_RENDER_SLOTS
+
+  const gates = {}
+  const kids = []
+  for (const name of ['c1', 'c2', 'c3', 'c4']) {
+    gates[name] = createFileGate(root, `fifo-${name}`)
+    const proc = spawn(process.execPath, ['--input-type=module', '-e', childCode, JSON.stringify({
+      helperUrl, dir, orderLog, name, readyPath: gates[name].readyPath, releasePath: gates[name].releasePath,
+    })], { env, stdio: ['ignore', 'ignore', 'pipe'] })
+    let stderr = ''
+    proc.stderr.on('data', d => { stderr += String(d) })
+    const exit = new Promise(resolve => proc.once('exit', (code, signal) => resolve({ code, signal })))
+    t.after(() => { if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL') })
+    kids.push({ name, proc, exit, stderr: () => stderr })
+    await waitUntil(() => tickets(dir).length === kids.length, { timeoutMs: 15_000, label: `${name} queued` })
+  }
+
+  // Release BOTH slots at once AND enqueue a same-tick late arrival. Only c1 and c2 may enter first.
+  r0()
+  r1()
+  const late = acquireRenderLock({ dir, slots: 2, timeoutMs: 25_000, signal: t.signal }).then(rel => {
+    appendFileSync(orderLog, JSON.stringify({ name: 'late', slot: rel.slot }) + '\n')
+    return rel
+  })
+
+  await Promise.all([
+    gates.c1.waitReady({ timeoutMs: 15_000, label: 'c1 acquired' }),
+    gates.c2.waitReady({ timeoutMs: 15_000, label: 'c2 acquired' }),
+  ])
+  const firstTwo = readFileSync(orderLog, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  assert.deepEqual(firstTwo.map(x => x.name), ['c1', 'c2'], 'c1 and c2 acquire strictly in FIFO order')
+  assert.deepEqual(firstTwo.map(x => x.slot).sort(), [0, 1], 'c1 and c2 concurrently hold distinct slots')
+  assert.equal(gates.c3.isReady(), false, 'c3 remains queued while both slots are held')
+
+  gates.c1.release('go')
+  await gates.c3.waitReady({ timeoutMs: 15_000, label: 'c3 acquired after c1' })
+  assert.equal(gates.c4.isReady(), false, 'c4 waits behind c3')
+
+  gates.c2.release('go')
+  await gates.c4.waitReady({ timeoutMs: 15_000, label: 'c4 acquired after c2' })
+
+  gates.c3.release('go')
+  gates.c4.release('go')
+  const relLate = await late
+  relLate()
+  for (const kid of kids) assert.equal((await kid.exit).code, 0, `${kid.name} failed: ${kid.stderr()}`)
+
+  const all = readFileSync(orderLog, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  assert.deepEqual(all.map(x => x.name), ['c1', 'c2', 'c3', 'c4', 'late'])
+  assert.equal(existsSync(dir), false)
+  assert.equal(existsSync(`${dir}.slot-1`), false)
+  assert.equal(existsSync(`${dir}.queue`), false)
+})
+
+test('#253 non-zero slot crash recovery: process.exit, SIGKILL and expired owner on slot-1 reclaim cleanly without disturbing live slot-0', async t => {
+  const root = lockRoot(t)
+  const dir = join(root, 'render.lock')
+  const slot1Dir = slotLockDir(dir, 1)
+  const r0 = await acquireRenderLock({ dir, slots: 2 })
+  assert.equal(r0.slot, 0)
+  const slot0Owner = r0.owner
+
+  const runSlot1Child = code => spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { acquireRenderLock } from ${JSON.stringify(helperUrl)}
+    const rel = await acquireRenderLock({ dir: process.argv[1], slots: 2, timeoutMs: 3000 })
+    if (rel.slot !== 1) process.exit(99)
+    ${code}
+  `, dir], { timeout: 5000 })
+
+  // 1) process.exit releases slot-1 cleanly while slot-0 stays intact.
+  const exited = runSlot1Child('process.exit(19)')
+  assert.equal(exited.status, 19)
+  assert.equal(existsSync(slot1Dir), false, 'slot-1 removed on process.exit')
+  assert.deepEqual(readdirSync(dir), [slot0Owner], 'slot-0 untouched')
+
+  // 2) SIGKILL leaves dead PID marker on slot-1; next waiter reclaims slot-1 cleanly.
+  const killed = runSlot1Child("process.kill(process.pid, 'SIGKILL')")
+  if (process.platform === 'win32') assert.notEqual(killed.status, 0)
+  else assert.equal(killed.signal, 'SIGKILL')
+  assert.ok(readdirSync(slot1Dir)[0].startsWith(`${killed.pid}-`), 'dead PID marker on slot-1')
+  const r1 = await acquireRenderLock({ dir, slots: 2, timeoutMs: 2000 })
+  assert.equal(r1.slot, 1)
+  assert.deepEqual(readdirSync(dir), [slot0Owner], 'slot-0 still untouched after slot-1 dead-PID reclaim')
+  r1()
+  assert.equal(existsSync(slot1Dir), false)
+
+  // 3) Expired marker with live PID on slot-1 is reclaimed cleanly without touching slot-0.
+  mkdirSync(join(slot1Dir, `${process.pid}-${Date.now() - 180_000}-expired`), { recursive: true })
+  const r1Exp = await acquireRenderLock({ dir, slots: 2, timeoutMs: 2000 })
+  assert.equal(r1Exp.slot, 1)
+  assert.deepEqual(readdirSync(dir), [slot0Owner], 'slot-0 still untouched after slot-1 expired reclaim')
+  r1Exp()
+  r0()
+  assert.deepEqual(readdirSync(root), [])
+})
+
+test('#253 sweepRenderLocks removes dead multi-slot locks, staging dirs and per-slot .browser.json while keeping live slots intact', t => {
+  const root = lockRoot(t, 'ic-k253-sweep-')
+  const prefix = basename(renderLockDir({ identity: 'sweep-k253', root })).replace(/[0-9a-f]{12}\.lock$/, '')
+  const dead = deadPid()
+  const now = Date.now()
+  const mkDirEntry = (name, inner) => {
+    mkdirSync(join(root, name), { recursive: true })
+    if (inner) mkdirSync(join(root, name, inner))
+    return name
+  }
+  const mkFile = (name, content, ageMs = 0) => {
+    const p = join(root, name)
+    writeFileSync(p, content)
+    if (ageMs > 0) {
+      const past = new Date(now - ageMs)
+      utimesSync(p, past, past)
+    }
+    return name
+  }
+
+  // Dead / stale / corrupt entries that MUST be swept
+  mkDirEntry(`${prefix}111111111111.lock.slot-1`, `${dead}-${now}-a`)
+  mkDirEntry(`${prefix}111111111111.lock.slot-2`)
+  mkDirEntry(`${prefix}111111111111.lock.slot-1-Ab12Cd`, `${dead}-${now}-Ab12Cd`)
+  mkFile(`${prefix}111111111111.lock.slot-1.browser.json`, JSON.stringify({ v: 1, slot: 1, brokerPid: dead, browserPid: dead, ownerPid: dead }))
+  mkFile(`${prefix}111111111111.lock.slot-2.browser.json`, '{corrupt', 30_000)
+  mkFile(`${prefix}111111111111.lock.slot-1.browser.json.${dead}.tmp`, '{}')
+  mkFile(`${prefix}111111111111.lock.slot-2.browser.json.${dead}-abcd1234.init`, '{}')
+
+  // Live & unrelated entries that MUST be preserved
+  const keep = [
+    mkDirEntry(`${prefix}222222222222.lock`, `${process.pid}-${now}-s0`),
+    mkDirEntry(`${prefix}222222222222.lock.slot-1`, `${process.pid}-${now}-s1`),
+    mkFile(`${prefix}222222222222.lock.slot-1.browser.json`, JSON.stringify({ v: 1, slot: 1, brokerPid: process.pid, browserPid: process.pid, ownerPid: process.pid })),
+    mkFile(`${prefix}222222222222.lock.slot-2.browser.json.${process.pid}.tmp`, '{}'),
+    mkDirEntry(`${prefix}333333333333.lock.slot-0`, `${dead}-${now}-invalid0`),
+    mkDirEntry(`${prefix}333333333333.lock.bak`, `${dead}-${now}-bak`),
+  ]
+
+  sweepRenderLocks(root)
+  assert.deepEqual(readdirSync(root).sort(), keep.sort())
+})
+
+test('#253 shutdownSharedBrowser targets single slot or stops all owner-matching slots in parallel without disturbing other owners', async t => {
+  const root = lockRoot(t, 'ic-k253-sd-')
+  const lockDir = renderLockDir({ identity: 'k253-sd', root })
+  const dummies = Array.from({ length: 3 }, () => spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }))
+  t.after(() => {
+    for (const p of dummies) { try { p.kill('SIGKILL') } catch {} }
+  })
+
+  const meta0 = `${lockDir}.browser.json`
+  const meta1 = `${lockDir}.slot-1.browser.json`
+  const meta2 = `${lockDir}.slot-2.browser.json`
+  writeFileSync(meta0, JSON.stringify({ v: 1, slot: 0, brokerPid: dummies[0].pid, browserPid: dummies[0].pid, ownerPid: process.pid }) + '\n')
+  writeFileSync(meta1, JSON.stringify({ v: 1, slot: 1, brokerPid: dummies[1].pid, browserPid: dummies[1].pid, ownerPid: process.pid }) + '\n')
+  writeFileSync(meta2, JSON.stringify({ v: 1, slot: 2, brokerPid: dummies[2].pid, browserPid: dummies[2].pid, ownerPid: 999999 }) + '\n')
+
+  // Targeted single-slot shutdown stops ONLY slot 1.
+  const one = await shutdownSharedBrowser({ lockDir, slot: 1, ownerPid: process.pid })
+  assert.equal(one.stopped, true)
+  assert.equal(one.slot, 1)
+  assert.equal(existsSync(meta1), false)
+  assert.equal(pidGone(dummies[1].pid), true)
+  assert.equal(existsSync(meta0), true, 'slot 0 untouched by targeted slot 1 shutdown')
+  assert.equal(pidGone(dummies[0].pid), false)
+  assert.equal(existsSync(meta2), true, 'slot 2 untouched')
+
+  // All-slot shutdown stops remaining matching slot 0 while refusing owner-mismatched slot 2.
+  const all = await shutdownSharedBrowser({ lockDir, ownerPid: process.pid })
+  assert.equal(all.stopped, true)
+  assert.equal(all.count, 1)
+  assert.equal(existsSync(meta0), false)
+  assert.equal(pidGone(dummies[0].pid), true)
+  assert.equal(existsSync(meta2), true, 'foreign-owner slot 2 metadata preserved')
+  assert.equal(pidGone(dummies[2].pid), false, 'foreign-owner slot 2 process preserved')
+})
+
+test('#253 high-frequency multi-process enqueue/release hammering on 2 slots completes with zero EINVAL/ENOENT errors and zero leftovers', async t => {
+  const root = lockRoot(t)
+  const dir = join(root, 'render.lock')
+  const childCode = `
+    const { helperUrl, dir, rounds } = JSON.parse(process.argv[1])
+    const { acquireRenderLock } = await import(helperUrl)
+    for (let i = 0; i < rounds; i++) {
+      const release = await acquireRenderLock({ dir, slots: 2, timeoutMs: 25_000 })
+      if (release.slot !== 0 && release.slot !== 1) throw new Error('unexpected slot ' + release.slot)
+      release()
+    }
+  `
+  const env = { ...process.env, TMPDIR: root }
+  if (process.platform === 'win32') env.TEMP = env.TMP = root
+  delete env.NODE_TEST_CONTEXT
+  const kids = Array.from({ length: 6 }, () => {
+    const proc = spawn(process.execPath, ['--input-type=module', '-e', childCode, JSON.stringify({
+      helperUrl, dir, rounds: 20,
+    })], { env, stdio: ['ignore', 'ignore', 'pipe'] })
+    let stderr = ''
+    proc.stderr.on('data', d => { stderr += String(d) })
+    const exit = new Promise(resolve => proc.once('exit', (code, signal) => resolve({ code, signal })))
+    t.after(() => { if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL') })
+    return { proc, exit, stderr: () => stderr }
+  })
+  const results = await Promise.all(kids.map(k => k.exit))
+  for (let i = 0; i < results.length; i++) {
+    assert.equal(results[i].code, 0, `hammer worker ${i} failed: ${kids[i].stderr()}`)
+  }
+  assert.deepEqual(readdirSync(root), [], 'zero lock/queue/staging leftovers after 120 concurrent handoffs')
+})
+
+// ── 2. Real Chromium multi-slot integration probes ───────────────────────────────────────────────────────────
+
+test('#253 multi-slot real Chromium: IC_RENDER_SLOTS=2 runs concurrent BrowserContexts, reuses 2 hosts, leaves 0 leftovers and accurate trace', {
+  skip: binary ? false : 'Chromium unavailable',
+  timeout: 90_000,
+}, async t => {
+  await runMultiSlotConcurrentProbe(t)
+})
+
+test('#253 multi-slot crash isolation: SIGKILLing peer slot Chromium leaves concurrent slot unaffected and respawns cleanly', {
+  skip: (!binary && 'Chromium unavailable') || (process.platform === 'win32' && 'POSIX signals'),
+  timeout: 90_000,
+}, async t => {
+  await runPerSlotCrashIsolationProbe(t)
+})
+
+test('#253 multi-slot SIGTERM teardown: scripts/run-tests.mjs reaps all concurrent slot Chromium hosts within 1500ms grace', {
+  skip: (!binary && 'Chromium unavailable') || (process.platform === 'win32' && 'POSIX signals'),
+  timeout: 90_000,
+}, async t => {
+  await runMultiSlotSigtermProbe(t)
+})
+
+test('#253 multi-worktree x multi-slot isolation: 2 concurrent worktrees with IC_RENDER_SLOTS=2 under shared TMPDIR stay isolated with 0 leftovers', {
+  skip: binary ? false : 'Chromium unavailable',
+  timeout: 90_000,
+}, async t => {
+  await runMultiWorktreeMultiSlotProbe(t)
+})

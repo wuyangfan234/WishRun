@@ -1,6 +1,6 @@
 // #195 Real Chromium render verification for ported public PR #15 + PR #17:
 // - PR #15: Settings -> Advanced -> Config renders [data-testid="input-chief-reply-max-chars"] with
-//   min=400 / max=4000 / value=1200 from shared constants, clamps out-of-range edits on save, and stays
+//   min=400 / max=10000 / value=1200 from shared constants, clamps out-of-range edits on save, and stays
 //   within viewport bounds on desktop (1440x900) and mobile (390x844) without horizontal overflow.
 // - PR #17: Agents -> Editor renders the built-in assistant's `custom` role as "自定义 / 专项" /
 //   "Custom / specialized" (never misreporting as workspace lead), renders an unknown stored role
@@ -211,9 +211,9 @@ renderTest('#195 真渲染（PR #15 + PR #17）：桌面 1440 与手机 390 下�
       await snap(c.tag)
       report.pr15.viewports.push({ tag: c.tag, ...m })
 
-      // Desktop interactive clamp & save verification (below min -> 400, above max -> 4000, restore -> 1200)
+      // Save a value above the former ceiling, check both bounds and restore the default.
       if (!c.mobile) {
-        for (const [typed, expected] of [['9', MIN_CHIEF_REPLY_MAX_CHARS], ['99999', MAX_CHIEF_REPLY_MAX_CHARS], ['1200', DEFAULT_CHIEF_REPLY_MAX_CHARS]]) {
+        for (const [typed, expected] of [['9', MIN_CHIEF_REPLY_MAX_CHARS], ['5000', 5000], ['99999', MAX_CHIEF_REPLY_MAX_CHARS], ['1200', DEFAULT_CHIEF_REPLY_MAX_CHARS]]) {
           await setControlledInput('[data-testid="input-chief-reply-max-chars"]', typed)
           await wait('Boolean(document.querySelector("[data-testid=btn-save-settings]"))', `savebar for ${typed}`)
           await evaluate('document.querySelector("[data-testid=btn-save-settings]").click(); true')

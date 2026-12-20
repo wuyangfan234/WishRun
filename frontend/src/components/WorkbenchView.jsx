@@ -74,8 +74,7 @@ import { BrandHeroIllustration, NoCardsIllustration, NoTopicsIllustration } from
 import RepoBrowser from './RepoBrowser.jsx'
 import RichContent, { ImageLightbox } from './RichContent.jsx'
 import MessageAttachments, { AttachmentTypeIcon } from './MessageAttachments.jsx'
-import TopicOwnershipPill from './TopicOwnershipPill.jsx'
-import { buildTopicDiagnostic, topicCode, topicLocatorText } from '../lib/topic-locator.js'
+import { buildTopicDiagnostic } from '../lib/topic-locator.js'
 import {
   ATTACHMENT_ACCEPT,
   attachmentCopyLine,
@@ -2051,23 +2050,6 @@ export default function WorkbenchView({
                 className="ic-chat-chief-avatar"
                 testId="chat-header-chief-avatar"
               />
-              {/* Topic number: click copies 「T-70 (topic-id)」, the tooltip shows the full id; absent without a number. */}
-              {activeTopic && topicCode(activeTopic) && !editingTitle && (
-                <button
-                  type="button"
-                  className="ic-topic-code-badge"
-                  title={translate('topicLocator.workbenchBadgeTitle', { id: activeTopic.id })}
-                  aria-label={translate('topicLocator.workbenchBadgeAria', { code: topicCode(activeTopic) })}
-                  data-testid="chat-topic-code"
-                  onClick={async () => {
-                    const text = topicLocatorText(activeTopic)
-                    const ok = await copyText(text)
-                    notify?.(ok ? translate('topicLocator.workbenchBadgeCopied', { text }) : translate('workbench.copyFailedSelectAndCopyManually'), ok ? 'success' : 'error')
-                  }}
-                >
-                  {topicCode(activeTopic)}
-                </button>
-              )}
 
               {editingTitle ? (
                 <input
@@ -2104,11 +2086,6 @@ export default function WorkbenchView({
                   )}
                 </button>
               )}
-              {/* Topic ownership pill (chat header only, never the global top bar): an unassigned topic reads
-                  「Unassigned · auto」 because the lead triages it; a click opens the project menu. */}
-              {activeTopic && !editingTitle && onAssignTopic && (
-                <TopicOwnershipPill topic={activeTopic} projects={state?.projects || []} onAssign={onAssignTopic} />
-              )}
             </div>
 
             <div className="ic-chat-header-actions">
@@ -2135,15 +2112,15 @@ export default function WorkbenchView({
               )}
               <button
                 type="button"
-                className={`ic-btn sm ${rightHidden ? 'ic-panel-restore-btn' : 'ghost'} ic-panel-toggle-btn`}
+                className={`ic-btn icon sm ${rightHidden ? 'ic-panel-restore-btn' : 'ghost'} ic-panel-toggle-btn`}
                 onClick={handleToggleRightPanel}
                 title={rightHidden ? translate('workbench.showRightPanelB') : translate('workbench.hideRightPanelB')}
                 aria-label={rightHidden ? translate('workbench.showRightPanel') : translate('workbench.hideRightPanel')}
                 aria-expanded={!rightHidden}
                 data-testid="btn-toggle-right-panel"
               >
-                {rightHidden ? <PanelRightOpen size={14} /> : <PanelRightClose size={14} />}
-                <span>{rightHidden ? translate('workbench.showPanel') : translate('workbench.hidePanel')}</span>
+                {rightHidden ? <PanelRightOpen size={14} aria-hidden="true" /> : <PanelRightClose size={14} aria-hidden="true" />}
+                <span className="ic-sr-only">{rightHidden ? translate('workbench.showPanel') : translate('workbench.hidePanel')}</span>
               </button>
             </div>
           </div>

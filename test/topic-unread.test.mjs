@@ -24,6 +24,7 @@ import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { settleFrames } from './helpers/deterministic.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const repo = fileURLToPath(new URL('../', import.meta.url))
@@ -270,9 +271,10 @@ test('wiring: App owns the read state, the sidebar draws dot / filter / rail (wi
   has(sb, /data-testid="topic-attention-filter"/)
   has(sb, /disabled=\{!attentionOnly && attention\.attention === 0\}/)
   has(sb, /data-testid="topic-attention-empty"/)
-  // Tree positions are computed over the rows actually listed.
+  // Flat topic rows are rendered directly from listRows without the removed decorative tree-rail.
   has(sb, /const firstTailIndex = listRows\.findIndex\(r => r\.unassignedTail\)/)
-  has(sb, /return listRows\.map\(\(row, i\) => \{/)
+  has(sb, /listRows\.map\(\(row, i\) => \(/)
+  hasNot(sb, /ic-topic-tree-rail|data-tree-pos/, 'decorative tree rail removed')
   has(sb, /data-testid=\{`rail-topic-unread-\$\{tp\.id\}`\}/)
   has(sb, /translate\('topicUnread\.railTip', \{ base: railTopicsTip, unread: attention\.unread \}\)/)
   has(sb, /\{tp\.waiting && <span className="ic-badge warn">\{translate\('sidebar\.pending'\)\}<\/span>\}/, 'pending badge untouched')
@@ -316,8 +318,11 @@ const NAMED = [
 
 function seed(db) {
   db.updateSettings({ onboardingCompleted: true })
-  db.createProject({ id: 'proj-unread', name: 'Unread lab project', githubRepo: 'acme/unread-lab', autoDispatch: false })
+  const projUnread = db.createProject({ id: 'proj-unread', name: 'Unread lab project', githubRepo: 'acme/unread-lab', autoDispatch: false })
   db.createProject({ id: 'proj-other', name: 'Other workspace', autoDispatch: false })
+  // Keep project order deterministic even when Date.now() ticks between the two inserts:
+  // listProjects() sorts by updated_at DESC, created_at DESC and the workbench defaults to projects[0].
+  db.db.prepare("UPDATE projects SET created_at = ?, updated_at = ? WHERE id = 'proj-other'").run(projUnread.createdAt - 60000, projUnread.updatedAt - 60000)
   // Three-digit counts: the 252px head has to fit (or wrap) four segments, and the list is full.
   for (let i = 1; i <= 100; i++) db.createTopic({ title: `Filler topic ${i}`, projectId: i % 2 ? 'proj-unread' : '' })
   db.db.prepare("UPDATE topics SET updated_at = updated_at - 600000 WHERE title LIKE 'Filler topic %'").run()
@@ -352,6 +357,11 @@ renderTest('real page: dot on new replies, filter, read only on a visible workbe
     core = createOrchestrator({ dataDir: root, workspaceDir: root, runtime, log: {}, emitEvent: (type, data) => web?.broadcast({ type, data }) })
     await core.startupRecovery
     web = createStandaloneServer({ core, runtime })
+    // Track live /api/messages SSE handshakes so post() never broadcasts before a reloaded page subscribes.
+    let sseConnects = 0
+    web.server.on('request', req => {
+      if (req.method === 'GET' && (req.url === '/api/messages' || req.url?.startsWith('/api/messages?'))) sseConnects++
+    })
     const ids = seed(core.db)
     const { port } = await web.listen(0)
     const base = `http://127.0.0.1:${port}`
@@ -370,6 +380,14 @@ renderTest('real page: dot on new replies, filter, read only on a visible workbe
           window.__icUnreadErrors.push('console.error: ' + args.map(a => String(a)).join(' '))
           origErr(...args)
         }
+        window.__icStreams = []
+        const OrigEventSource = window.EventSource
+        if (typeof OrigEventSource === 'function') {
+          window.EventSource = class extends OrigEventSource {
+            constructor(...args) { super(...args); window.__icStreams.push(this) }
+          }
+        }
+        window.__icStreamOpen = () => window.__icStreams.length > 0 && window.__icStreams.at(-1).readyState === EventSource.OPEN
       })()`,
     })
 
@@ -404,50 +422,106 @@ renderTest('real page: dot on new replies, filter, read only on a visible workbe
     const gone = sel => evaluate(`!document.querySelector(${JSON.stringify(sel)})`)
     const nav = label => evaluate(`document.querySelector('.ic-sidebar button.ic-rail-btn[aria-label="${label}"]').click(); true`)
     const rows = () => evaluate("[...document.querySelectorAll('.ic-topic-row')].map(r => r.dataset.testid.slice('topic-row-'.length))")
-    const ready = `document.querySelectorAll('.ic-topic-row').length >= 100 && Boolean(localStorage.getItem('${unread.TOPIC_READ_CURSORS_KEY}'))`
-    /** The topic head: nothing past its box, every segment is what a click on its centre hits, the list starts below it. */
+    const ready = `document.querySelectorAll('.ic-topic-row').length >= 100 && Boolean(localStorage.getItem('${unread.TOPIC_READ_CURSORS_KEY}')) && Boolean(window.__icStreamOpen?.())`
+    // Stamp outgoing documents with a monotonic token so reload/navigate never resolves against a dying pre-reload DOM,
+    // wait for the fresh page's /api/messages SSE handshake to register on web.server, and verify EventSource.OPEN in ready.
+    let navSeq = 0
+    const reloadAndWait = async (cond, label) => {
+      const token = ++navSeq
+      const prevSse = sseConnects
+      await evaluate(`window.__icNavGuard = ${token}; true`)
+      await send('Page.reload', {})
+      await waitFor(async () => {
+        if (sseConnects <= prevSse) return false
+        const fresh = await evaluate(`window.__icNavGuard !== ${token}`).catch(() => false)
+        if (!fresh) return false
+        return Boolean(await cond())
+      }, label)
+    }
+    const navigateAndWait = async (url, cond, label) => {
+      const token = ++navSeq
+      const prevSse = sseConnects
+      await evaluate(`window.__icNavGuard = ${token}; true`).catch(() => {})
+      await send('Page.navigate', { url })
+      await waitFor(async () => {
+        if (sseConnects <= prevSse) return false
+        const fresh = await evaluate(`window.__icNavGuard !== ${token}`).catch(() => false)
+        if (!fresh) return false
+        return Boolean(await cond())
+      }, label)
+    }
+    /** The topic head: nothing past its box, every segment is on one row and hittable, the list starts below it. */
     const head = async (what, { oneLine } = {}) => {
       const m = await evaluate(`(() => {
         const h = document.querySelector('.ic-sidebar .ic-topic-section-head')
         const r = h.getBoundingClientRect()
-        const scope = h.querySelector('.ic-topic-scope').getBoundingClientRect()
+        const scopeEl = h.querySelector('.ic-topic-scope')
+        const scope = scopeEl.getBoundingClientRect()
         const label = h.firstElementChild.getBoundingClientRect()
         const list = document.querySelector('[data-testid=topic-list]').getBoundingClientRect()
+        const rects = []
         const chips = [...h.querySelectorAll('.ic-topic-scope-btn')].map(b => {
           const c = b.getBoundingClientRect()
-          return b.contains(document.elementFromPoint(c.x + c.width / 2, c.y + c.height / 2)) && c.left >= r.left - 0.5 && c.right <= r.right + 0.5
+          rects.push(c)
+          const hasCornerBadge = Boolean(b.querySelector('.ic-topic-attn-count'))
+          const svg = b.querySelector('svg')?.getBoundingClientRect()
+          const contentFits = hasCornerBadge
+            ? (!svg || (svg.left >= c.left - 0.5 && svg.right <= c.right + 0.5))
+            : b.scrollWidth <= b.clientWidth + 0.5
+          return b.contains(document.elementFromPoint(c.x + c.width / 2, c.y + c.height / 2))
+            && c.left >= scope.left - 0.5 && c.right <= scope.right + 0.5
+            && c.left >= r.left - 0.5 && c.right <= r.right + 0.5
+            && contentFits
         })
+        const mids = rects.map(c => c.top + c.height / 2)
+        const scopeSameRow = rects.length === 4 && (Math.max(...mids) - Math.min(...mids)) <= 1.5
         const badge = h.querySelector('.ic-topic-attn-count')?.getBoundingClientRect()
-        return { overflow: h.scrollWidth > h.clientWidth, chips, badgeIn: !badge || (badge.right <= r.right + 0.5),
+        return { overflow: h.scrollWidth > h.clientWidth, scopeInHead: scope.left >= r.left - 0.5 && scope.right <= r.right + 0.5,
+          chips, scopeSameRow, badgeIn: !badge || (badge.right <= r.right + 0.5),
           below: list.top >= scope.bottom - 0.5, oneLine: scope.left >= label.right }
       })()`)
-      assert.deepEqual({ overflow: m.overflow, chips: m.chips, badgeIn: m.badgeIn, below: m.below }, { overflow: false, chips: [true, true, true, true], badgeIn: true, below: true }, what)
+      assert.deepEqual(
+        { overflow: m.overflow, scopeInHead: m.scopeInHead, chips: m.chips, scopeSameRow: m.scopeSameRow, badgeIn: m.badgeIn, below: m.below },
+        { overflow: false, scopeInHead: true, chips: [true, true, true, true], scopeSameRow: true, badgeIn: true, below: true },
+        what,
+      )
       if (oneLine !== undefined) assert.equal(m.oneLine, oneLine, `${what}: one line`)
       return m
     }
 
     // First visit: the baseline marks everything read; only the pending decision needs a look.
     await viewport(1440, 900)
-    await send('Page.navigate', { url: `${base}/?theme=light&welcome=0&topic=${ids.main}` })
-    await waitFor(() => exists('.ic-sidebar'), 'app')
+    await navigateAndWait(`${base}/?theme=light&welcome=0&topic=${ids.main}`, () => exists('.ic-sidebar'), 'app')
     await evaluate("localStorage.setItem('infinite-code:locale', 'zh'); localStorage.setItem('infinite-code:sidebar-rail', '0'); localStorage.removeItem('infinite-code:sidebar-width'); localStorage.setItem('infinite-code:topic-scope', 'all'); true")
-    await send('Page.reload', {})
-    await waitFor(() => evaluate(ready), 'rows and baseline')
+    await reloadAndWait(
+      () => evaluate(`(${ready}) && document.documentElement.lang.startsWith('zh')`),
+      'rows and baseline',
+    )
+    assert.equal(await evaluate("document.querySelector('#sidebar-projects .ic-nav-item.active .ic-nav-item-label')?.textContent"), 'Unread lab project', 'proj-unread is active project')
     assert.equal(await evaluate("document.querySelectorAll('.ic-sidebar .ic-unread-dot').length"), 0, 'no dot after the baseline')
     const stored = await evaluate(`JSON.parse(localStorage.getItem('${unread.TOPIC_READ_CURSORS_KEY}'))`)
     assert.ok(stored.floor > 0 && stored.topics[ids.side] && stored.topics[ids.main], 'floor and cursors stored')
     const chip = '[data-testid=topic-attention-filter]'
     assert.deepEqual(await evaluate(`(() => { const b = document.querySelector('${chip}'); return [b.disabled, b.ariaPressed, document.querySelector('[data-testid=topic-attention-count]')?.textContent] })()`), [false, 'false', '1'])
     report.checks.zhHead252 = await head('zh 252 head')
-    // Compatibility smoke: #198 GitHub badge, #210 T-xx topic codes, #211 ownership pill all present.
-    const compat = await evaluate(`({
-      ghBadge: Boolean(document.querySelector('.ic-sidebar .ic-project-gh-badge')),
-      topicCodes: document.querySelectorAll('.ic-sidebar .ic-topic-code').length,
-      ownerPill: Boolean(document.querySelector('[data-testid=chat-topic-owner]')),
-    })`)
+    // Compatibility smoke: #198 GitHub badge, #210 T-xx topic codes, #211 ownership pill, #59 desktop load-more button all present.
+    const compat = await evaluate(`(() => {
+      const loadMore = document.querySelector('[data-testid="topic-load-more"]')
+      const rowMore = document.querySelector('.ic-sidebar .ic-topic-row .ic-topic-more-btn')
+      return {
+        ghBadge: Boolean(document.querySelector('.ic-sidebar .ic-project-gh-badge')),
+        topicCodes: document.querySelectorAll('.ic-sidebar .ic-topic-code').length,
+        ownerPill: Boolean(document.querySelector('[data-testid=chat-topic-owner]')),
+        loadMoreDisplay: loadMore ? getComputedStyle(loadMore).display : '',
+        loadMoreHeight: loadMore ? loadMore.offsetHeight : 0,
+        rowMoreDisplay: rowMore ? getComputedStyle(rowMore).display : '',
+      }
+    })()`)
     assert.equal(compat.ghBadge, true, '#198 GitHub badge present')
     assert.ok(compat.topicCodes >= 100, '#210 topic codes present')
-    assert.equal(compat.ownerPill, true, '#211 ownership pill present')
+    assert.equal(compat.ownerPill, false, '#259 chat ownership pill removed from chat header')
+    assert.ok(compat.loadMoreDisplay && compat.loadMoreDisplay !== 'none' && compat.loadMoreHeight > 0, `#59 desktop load-more button stays visible (${JSON.stringify(compat)})`)
+    assert.equal(compat.rowMoreDisplay, 'none', '#244 desktop row-tail more button stays hidden on hover:hover')
     report.checks.baseline = { unreadDots: 0, attentionCount: '1', compat }
     await snap('01-desktop-1440-light-zh-baseline', { viewport: '1440x900', theme: 'light', locale: 'zh' })
 
@@ -501,11 +575,12 @@ renderTest('real page: dot on new replies, filter, read only on a visible workbe
     await evaluate(`document.querySelector('${chip}').click(); true`)
     await waitFor(async () => (await rows()).length === 4, 'filtered rows in all scope')
     assert.deepEqual(new Set(await rows()), new Set([ids.main, ids.side, ids.pending, ids.other]))
-    const pos = await evaluate("[...document.querySelectorAll('.ic-topic-row')].map(r => r.dataset.treePos)")
-    assert.ok(['first', 'only'].includes(pos[0]) && ['last', 'only'].includes(pos.at(-1)), `tree track ${pos}`)
+    const rowLefts = await evaluate("[...document.querySelectorAll('.ic-topic-row')].map(r => Math.round(r.getBoundingClientRect().left))")
+    assert.equal(new Set(rowLefts).size, 1, `flat filtered rows aligned: ${rowLefts}`)
+    assert.equal(await evaluate("document.querySelectorAll('.ic-topic-tree-rail, .ic-topic-tree-node').length"), 0, 'no decorative tree rail')
     assert.equal(await evaluate(`document.querySelector('${chip}').ariaPressed`), 'true')
     assert.equal(await exists(dot(ids.side)), true)
-    await snap('03-desktop-1440-light-zh-attention-filter', { viewport: '1440x900', theme: 'light', locale: 'zh', rows: await rows(), pos })
+    await snap('03-desktop-1440-light-zh-attention-filter', { viewport: '1440x900', theme: 'light', locale: 'zh', rows: await rows(), rowLefts })
     // Switch scope to 'project' (proj-unread): badge stays 3 (all live topics), filtered list hides ids.other.
     await evaluate("document.querySelector('[data-testid=topic-scope-project]').click(); true")
     await waitFor(async () => (await rows()).length === 3, 'filtered rows in project scope')
@@ -546,16 +621,19 @@ renderTest('real page: dot on new replies, filter, read only on a visible workbe
     } finally {
       await send('Target.closeTarget', { targetId }).catch(() => {})
     }
-    // A reply in the open topic of a visible workbench never shows a dot.
-    post(ids.away)
+    // A reply in the open topic of a visible workbench advances the read cursor and leaves no dot.
+    const liveReply = post(ids.away)
     await settle()
-    assert.equal(await exists(dot(ids.away)), false)
+    await waitFor(
+      () => evaluate(`JSON.parse(localStorage.getItem('${unread.TOPIC_READ_CURSORS_KEY}') || '{}')?.topics?.[${JSON.stringify(ids.away)}]?.id === ${JSON.stringify(liveReply.id)}`),
+      'open topic reply advances read cursor',
+    )
+    await waitFor(() => gone(dot(ids.away)), 'open topic reply leaves no unread dot')
 
     // Cursors survive a reload.
     post(ids.quiet)
     await waitFor(() => exists(dot(ids.quiet)), 'dot on the quiet topic')
-    await send('Page.reload', {})
-    await waitFor(() => evaluate(ready), 'rows after reload')
+    await reloadAndWait(() => evaluate(ready), 'rows after reload')
     await waitFor(() => exists(dot(ids.quiet)), 'dot after reload')
     assert.equal(await exists(dot(ids.away)), false)
 
@@ -573,25 +651,36 @@ renderTest('real page: dot on new replies, filter, read only on a visible workbe
     await waitFor(() => evaluate("!document.querySelector('.ic-sidebar.is-rail')"), 'expanded again')
 
     // Dark theme 1440 zh + #212 narrow 196px sidebar compatibility (with live attention count badge).
-    await send('Page.navigate', { url: `${base}/?theme=dark&welcome=0&topic=${ids.away}` })
-    await waitFor(() => evaluate(ready) && evaluate("document.documentElement.dataset.theme === 'dark'"), 'dark zh page')
+    await navigateAndWait(
+      `${base}/?theme=dark&welcome=0&topic=${ids.away}`,
+      () => evaluate(`(${ready}) && document.documentElement.dataset.theme === 'dark'`),
+      'dark zh page',
+    )
     await waitFor(() => exists(dot(ids.quiet)), 'dark dot visible')
     report.checks.zhDarkHead252 = await head('zh dark 252 head')
     await snap('06-desktop-1440-dark-zh-unread', { viewport: '1440x900', theme: 'dark', locale: 'zh' })
     await evaluate("localStorage.setItem('infinite-code:sidebar-width', '196'); true")
-    await send('Page.reload', {})
-    await waitFor(() => evaluate(`${ready} && Math.round(document.querySelector('.ic-sidebar').getBoundingClientRect().width) === 196`), '196px sidebar')
+    await reloadAndWait(
+      () => evaluate(`(${ready}) && Math.round(document.querySelector('.ic-sidebar')?.getBoundingClientRect().width || 0) === 196`),
+      '196px sidebar',
+    )
     report.checks.zhHead196 = await head('zh 196 narrow sidebar head')
     await evaluate("localStorage.removeItem('infinite-code:sidebar-width'); true")
 
     // English 252px head (light + dark): the switch wraps under the title, stays clickable and inside the column.
     await evaluate("localStorage.setItem('infinite-code:locale', 'en'); true")
-    await send('Page.navigate', { url: `${base}/?theme=light&welcome=0&topic=${ids.away}` })
-    await waitFor(async () => (await evaluate(ready)) && (await evaluate("document.documentElement.lang.startsWith('en')")), 'English light page')
+    await navigateAndWait(
+      `${base}/?theme=light&welcome=0&topic=${ids.away}`,
+      () => evaluate(`(${ready}) && document.documentElement.lang.startsWith('en') && document.documentElement.dataset.theme === 'light'`),
+      'English light page',
+    )
     report.checks.enHead252Light = await head('en 252 light head')
     await snap('07-desktop-1440-light-en-252', { viewport: '1440x900', theme: 'light', locale: 'en' })
-    await send('Page.navigate', { url: `${base}/?theme=dark&welcome=0&topic=${ids.away}` })
-    await waitFor(async () => (await evaluate(ready)) && (await evaluate("document.documentElement.dataset.theme === 'dark'")), 'English dark page')
+    await navigateAndWait(
+      `${base}/?theme=dark&welcome=0&topic=${ids.away}`,
+      () => evaluate(`(${ready}) && document.documentElement.lang.startsWith('en') && document.documentElement.dataset.theme === 'dark'`),
+      'English dark page',
+    )
     report.checks.enHead252Dark = await head('en 252 dark head')
     await snap('08-desktop-1440-dark-en-252', { viewport: '1440x900', theme: 'dark', locale: 'en' })
 
@@ -606,8 +695,7 @@ renderTest('real page: dot on new replies, filter, read only on a visible workbe
       localStorage.setItem('${unread.TOPIC_READ_CURSORS_KEY}', JSON.stringify({ v: 1, floor: 0, topics }))
       return true
     })()`)
-    await send('Page.reload', {})
-    await waitFor(() => evaluate(ready), 'reloaded with 500 cursors')
+    await reloadAndWait(() => evaluate(ready), 'reloaded with 500 cursors')
     await evaluate(`(() => {
       window.__cursorSetItemCount = 0
       const orig = Storage.prototype.setItem
@@ -619,7 +707,11 @@ renderTest('real page: dot on new replies, filter, read only on a visible workbe
     })()`)
     await evaluate(`document.querySelector('[data-testid="topic-row-${ids.main}"]').click(); true`)
     await waitFor(() => evaluate(`document.querySelector('[data-testid="topic-row-${ids.main}"]').classList.contains('active')`), 'old topic opened')
-    await evaluate('new Promise(r => setTimeout(r, 250))')
+    await waitFor(() => evaluate('window.__cursorSetItemCount >= 1'), '500-cursor write settled')
+    // Force a full subsequent snapshot re-render and settled frames: a write loop would increment writes > 1,
+    // while a properly settled cursor store stays strictly at 1 write.
+    await settle()
+    await settleFrames(evaluate, 3)
     const settlement = await evaluate(`(() => {
       const cur = JSON.parse(localStorage.getItem('${unread.TOPIC_READ_CURSORS_KEY}'))
       return {
@@ -640,8 +732,7 @@ renderTest('real page: dot on new replies, filter, read only on a visible workbe
     // Phones: 44px rows (an unread row next to a pending badge keeps its dot), one-line head, no overflow.
     // Re-seed clean cursors so quiet & pending are clearly unread on phones.
     await evaluate(`localStorage.removeItem('${unread.TOPIC_READ_CURSORS_KEY}'); true`)
-    await send('Page.navigate', { url: `${base}/?theme=light&welcome=0&topic=${ids.main}` })
-    await waitFor(() => evaluate(ready), 'clean baseline before phones')
+    await navigateAndWait(`${base}/?theme=light&welcome=0&topic=${ids.main}`, () => evaluate(ready), 'clean baseline before phones')
     post(ids.quiet)
     post(ids.pending)
     await waitFor(async () => (await exists(dot(ids.pending))) && (await exists(dot(ids.quiet))), 'dots ready before phones')
@@ -653,8 +744,10 @@ renderTest('real page: dot on new replies, filter, read only on a visible workbe
     ]) {
       await viewport(w, h)
       await evaluate(`localStorage.setItem('infinite-code:locale', '${locale}'); true`)
-      await send('Page.reload', {})
-      await waitFor(async () => (await evaluate(ready)) && (await exists('.ic-mobile-menu-btn')), `${w}px page`)
+      await reloadAndWait(
+        () => evaluate(`(${ready}) && document.documentElement.lang.startsWith('${locale}') && Boolean(document.querySelector('.ic-mobile-menu-btn'))`),
+        `${w}px page`,
+      )
       await evaluate("document.querySelector('.ic-mobile-menu-btn').click(); true")
       await waitFor(() => evaluate("document.querySelector('.ic-sidebar.open')?.getBoundingClientRect().left === 0"), `${w}px drawer`)
       const m = await evaluate(`(() => {

@@ -8,6 +8,7 @@ import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 
 import {
   Activity,
   ArrowLeft,
+  ArrowUpCircle,
   Bell,
   Check,
   ChevronDown,
@@ -69,14 +70,16 @@ import { useConfirm } from './ConfirmDialog.jsx'
 import DiagnosticsView from './DiagnosticsView.jsx'
 import { QUOTA_VIEW_ID, quotaOverviewText, summarizeQuotaOverview } from '../lib/quota-view.js'
 import DirectoryPickerModal from './DirectoryPickerModal.jsx'
+import EngineLogo from './EngineLogo.jsx'
 import { formatBytes, loadMapsSummary, logFileRows, storageRows } from '../lib/storage-view.js'
 import HarnessMatrix from './HarnessMatrix.jsx'
 import MaintenanceStopNotice from './MaintenanceStopNotice.jsx'
 import {
-  harnessAdapterLabel,
+  HARNESS_UPDATE_UI,
   harnessFollowNotes,
   harnessRunningTitle,
   harnessState,
+  harnessUpdateView,
   isHarnessSelectable,
   harnessVersionLabel,
   nextStepCommand,
@@ -688,9 +691,20 @@ function AgentsEnginesTab({ state, drafts, setDraft, savingKey, saveNow, onState
   const agents = state?.agents || []
   const harnesses = state?.harnesses || []
   const [refreshing, setRefreshing] = useState(false)
+  const [checkingUpdates, setCheckingUpdates] = useState(false)
+  const [updatingIds, setUpdatingIds] = useState(() => new Set())
   const [probingId, setProbingId] = useState('')
   const { installed, missing } = useMemo(() => splitHarnessesByInstall(harnesses), [harnesses])
   const availableCount = installed.filter(h => harnessState(h) === 'available').length
+  const anyUpdating = harnesses.some(h => h?.status?.update?.state === 'updating') || updatingIds.size > 0
+
+  useEffect(() => {
+    let active = true
+    rpc('check-harness-updates', { force: false }).then(res => {
+      if (active && res?.state) onStateUpdated?.(res.state)
+    }).catch(() => {})
+    return () => { active = false }
+  }, [])
 
   const harnessOptions = harnesses.length > 0
     ? [...installed, ...missing]
@@ -713,6 +727,32 @@ function AgentsEnginesTab({ state, drafts, setDraft, savingKey, saveNow, onState
     }
   }
 
+  const handleCheckUpdates = async () => {
+    setCheckingUpdates(true)
+    try {
+      const res = await rpc('check-harness-updates', { force: true })
+      if (res?.state) onStateUpdated?.(res.state)
+      notify?.(HARNESS_UPDATE_UI.checkToast(res?.harnesses || res?.state?.harnesses || []), 'success')
+    } catch (err) {
+      notify?.(kernelText(String(err?.message || err)), 'error')
+    } finally {
+      setCheckingUpdates(false)
+    }
+  }
+
+  const handleUpdateOne = async id => {
+    setUpdatingIds(prev => { const next = new Set(prev); next.add(id); return next })
+    try {
+      const res = await rpc('update-harness', { id })
+      if (res?.state) onStateUpdated?.(res.state)
+      notify?.(HARNESS_UPDATE_UI.startedToast(formatHarnessLabel(id, harnesses)), 'success')
+    } catch (err) {
+      notify?.(kernelText(String(err?.message || err)), 'error')
+    } finally {
+      setUpdatingIds(prev => { const next = new Set(prev); next.delete(id); return next })
+    }
+  }
+
   const handleProbeOne = async id => {
     setProbingId(id)
     try {
@@ -722,7 +762,7 @@ function AgentsEnginesTab({ state, drafts, setDraft, savingKey, saveNow, onState
       const next = await rpc('get-state', {})
       onStateUpdated?.(next)
     } catch (err) {
-      notify?.(String(err?.message || err), 'error')
+      notify?.(kernelText(String(err?.message || err)), 'error')
     } finally {
       setProbingId('')
     }
@@ -788,16 +828,28 @@ function AgentsEnginesTab({ state, drafts, setDraft, savingKey, saveNow, onState
         title={translate('settings.installedEngines')}
         desc={installed.length ? translate('settings.foundLocalClisReadyAfterLogin', { count: installed.length, availableCount }) : translate('settings.noSupportedClisDetected')}
         actions={(
-          <button
-            type="button"
-            className="ic-btn sm"
-            disabled={refreshing || Boolean(probingId)}
-            onClick={handleRefreshAll}
-            data-testid="btn-refresh-harnesses"
-          >
-            <RefreshCw size={13} className={refreshing ? 'ic-spin' : ''} />
-            <span>{refreshing ? translate('knowledge.scanning') : translate('settings.rescan')}</span>
-          </button>
+          <div className="ic-engine-toolbar-actions">
+            <button
+              type="button"
+              className="ic-btn sm"
+              disabled={checkingUpdates || refreshing || anyUpdating}
+              onClick={handleCheckUpdates}
+              data-testid="btn-check-harness-updates"
+            >
+              <ArrowUpCircle size={13} className={checkingUpdates ? 'ic-spin' : ''} />
+              <span>{checkingUpdates ? HARNESS_UPDATE_UI.checkingUpdates : HARNESS_UPDATE_UI.checkUpdates}</span>
+            </button>
+            <button
+              type="button"
+              className="ic-btn sm"
+              disabled={refreshing || Boolean(probingId)}
+              onClick={handleRefreshAll}
+              data-testid="btn-refresh-harnesses"
+            >
+              <RefreshCw size={13} className={refreshing ? 'ic-spin' : ''} />
+              <span>{refreshing ? translate('knowledge.scanning') : translate('settings.rescan')}</span>
+            </button>
+          </div>
         )}
         testId="settings-installed-harnesses"
       >
@@ -807,21 +859,66 @@ function AgentsEnginesTab({ state, drafts, setDraft, savingKey, saveNow, onState
         {installed.map(h => {
           const st = harnessState(h)
           const meta = statusMeta(st)
-          const version = [harnessVersionLabel(h), harnessAdapterLabel(h)].filter(Boolean).join(' · ')
+          const label = formatHarnessLabel(h.id, harnesses)
+          const version = harnessVersionLabel(h)
           const followNotes = harnessFollowNotes(h)
+          const upd = harnessUpdateView(h)
           const modelCount = Number(h.status?.modelCount || 0)
           const busy = probingId === h.id || Boolean(h.status?.probing)
+          const rowUpdating = upd?.state === 'updating' || updatingIds.has(h.id)
           const next = nextStepCommand(h)
           return (
-            <div key={h.id} className="ic-engine-row" data-testid={`engine-row-${h.id}`} data-state={st}>
-              <span className={`ic-engine-dot is-${st}${busy ? ' is-probing' : ''}`} aria-hidden="true" />
+            <div key={h.id} className="ic-engine-row" data-testid={`engine-row-${h.id}`} data-state={st} data-update-state={upd?.state || ''}>
+              <span className={`ic-engine-dot is-${st}${busy || rowUpdating ? ' is-probing' : ''}`} aria-hidden="true" />
+              <EngineLogo harnessId={h.id} engine={h.engine} vendor={h.vendor} name={label} size={26} />
               <div className="ic-engine-main">
                 <div className="ic-engine-title">
-                  <span>{formatHarnessLabel(h.id, harnesses)}</span>
+                  <span>{label}</span>
                   {version && <span className="ic-engine-ver ic-mono" title={harnessRunningTitle(h) || undefined}>{version}</span>}
+                  {upd?.latestLabel && (
+                    <span className="ic-engine-ver-latest ic-mono" data-testid={`engine-latest-${h.id}`}>
+                      {upd.latestLabel}
+                    </span>
+                  )}
                   <span className={`ic-badge ${meta.tone}`}>{busy ? translate('settings.scanning') : meta.label}</span>
+                  {upd?.badge && (
+                    <span
+                      className={`ic-badge ${upd.badge.tone}`}
+                      data-testid={`engine-update-badge-${h.id}`}
+                      data-update-state={upd.state}
+                      title={upd.badge.title || undefined}
+                    >
+                      {upd.badge.text}
+                    </span>
+                  )}
                   {modelCount > 0 && <span className="ic-engine-models">{modelCount} {translate('settings.models')}</span>}
                 </div>
+                {upd?.detail && (
+                  <div className={`ic-engine-sub ic-engine-update-detail${upd.detail.tone ? ` is-${upd.detail.tone}` : ''}`} data-testid={`engine-update-note-${h.id}`} title={upd.detail.title}>
+                    <span>{upd.detail.text}</span>
+                    {upd.detail.outputTail && (
+                      <details className="ic-engine-update-log">
+                        <summary>{HARNESS_UPDATE_UI.viewOutput}</summary>
+                        <pre className="ic-mono">{upd.detail.outputTail}</pre>
+                      </details>
+                    )}
+                  </div>
+                )}
+                {upd?.manualCommand && (
+                  <div className="ic-engine-sub ic-engine-manual-cmd">
+                    <code className="ic-mono" data-testid={`engine-manual-cmd-${h.id}`}>{upd.manualCommand.text}</code>
+                    <button
+                      type="button"
+                      className="ic-btn ghost sm"
+                      onClick={() => handleCopy(upd.manualCommand.text)}
+                      aria-label={translate('harnessMatrix.copyCommand', { kind: upd.manualCommand.kind })}
+                      title={translate('harnessMatrix.copyCommand', { kind: upd.manualCommand.kind })}
+                      data-testid={`engine-manual-copy-${h.id}`}
+                    >
+                      <Copy size={12} />
+                    </button>
+                  </div>
+                )}
                 {followNotes.map(n => (
                   <div key={n.key} className="ic-engine-sub ic-hint" data-testid={`engine-follow-${h.id}-${n.key}`} title={n.title}>
                     <span className={`ic-badge ${n.tone}`}>{n.badge}</span>
@@ -840,16 +937,32 @@ function AgentsEnginesTab({ state, drafts, setDraft, savingKey, saveNow, onState
                   <div className="ic-engine-sub ic-hint" title={kernelText(h.status.reason)}>{kernelText(h.status.reason)}</div>
                 )}
               </div>
-              <button
-                type="button"
-                className="ic-btn ghost sm"
-                disabled={Boolean(probingId) || refreshing}
-                onClick={() => handleProbeOne(h.id)}
-                title={translate('settings.checkWithASingleSession')}
-              >
-                <RefreshCw size={12} className={busy ? 'ic-spin' : ''} />
-                <span>{busy ? translate('settings.testing') : translate('settings.test')}</span>
-              </button>
+              <div className="ic-engine-actions">
+                {upd?.button && (
+                  <button
+                    type="button"
+                    className={`ic-btn sm ${upd.button.primary ? 'primary' : 'ghost'}`}
+                    disabled={upd.button.disabled || rowUpdating || checkingUpdates || busy}
+                    aria-busy={rowUpdating || undefined}
+                    onClick={() => handleUpdateOne(h.id)}
+                    title={upd.button.title}
+                    data-testid={`engine-update-btn-${h.id}`}
+                  >
+                    {rowUpdating ? <RefreshCw size={12} className="ic-spin" /> : <ArrowUpCircle size={12} />}
+                    <span>{upd.button.label}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="ic-btn ghost sm"
+                  disabled={Boolean(probingId) || refreshing || rowUpdating}
+                  onClick={() => handleProbeOne(h.id)}
+                  title={translate('settings.checkWithASingleSession')}
+                >
+                  <RefreshCw size={12} className={busy ? 'ic-spin' : ''} />
+                  <span>{busy ? translate('settings.testing') : translate('settings.test')}</span>
+                </button>
+              </div>
             </div>
           )
         })}
@@ -864,12 +977,14 @@ function AgentsEnginesTab({ state, drafts, setDraft, savingKey, saveNow, onState
           <div className="ic-set-list">
             {missing.map(h => {
               const next = nextStepCommand(h)
+              const label = formatHarnessLabel(h.id, harnesses)
               return (
                 <div key={h.id} className="ic-engine-row is-missing" data-testid={`engine-row-${h.id}`} data-state="not-installed">
                   <span className="ic-engine-dot is-not-installed" aria-hidden="true" />
+                  <EngineLogo harnessId={h.id} engine={h.engine} vendor={h.vendor} name={label} size={24} missing />
                   <div className="ic-engine-main">
                     <div className="ic-engine-title">
-                      <span>{formatHarnessLabel(h.id, harnesses)}</span>
+                      <span>{label}</span>
                       <span className="ic-engine-models">{translate('settings.notInstalled')}</span>
                     </div>
                     {next && (
@@ -878,18 +993,20 @@ function AgentsEnginesTab({ state, drafts, setDraft, savingKey, saveNow, onState
                       </div>
                     )}
                   </div>
-                  {h.status?.canProbePackage && (
-                    <button type="button" className="ic-btn ghost sm" disabled={Boolean(probingId) || refreshing}
-                      title={translate('settings.downloadOnDemandViaNpxAnd')} onClick={() => handleProbeOne(h.id)}>
-                      {probingId === h.id ? translate('harnessMatrix.checking') : translate('harnessMatrix.testViaNpx')}
-                    </button>
-                  )}
-                  {next && (
-                    <button type="button" className="ic-btn ghost sm" onClick={() => handleCopy(next.text)} title={translate('settings.copyInstallCommand')} aria-label={translate('settings.copyInstallCommand2', { value: formatHarnessLabel(h.id, harnesses) })}>
-                      <Copy size={12} />
-                      <span>{translate('common.copy')}</span>
-                    </button>
-                  )}
+                  <div className="ic-engine-actions">
+                    {h.status?.canProbePackage && (
+                      <button type="button" className="ic-btn ghost sm" disabled={Boolean(probingId) || refreshing}
+                        title={translate('settings.downloadOnDemandViaNpxAnd')} onClick={() => handleProbeOne(h.id)}>
+                        {probingId === h.id ? translate('harnessMatrix.checking') : translate('harnessMatrix.testViaNpx')}
+                      </button>
+                    )}
+                    {next && (
+                      <button type="button" className="ic-btn ghost sm" onClick={() => handleCopy(next.text)} title={translate('settings.copyInstallCommand')} aria-label={translate('settings.copyInstallCommand2', { value: label })}>
+                        <Copy size={12} />
+                        <span>{translate('common.copy')}</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
               )
             })}
@@ -1124,6 +1241,7 @@ const PROJECT_SWITCHES = [
   { key: 'autoAnswerRoutine', get title() { return translate('settings.autoAnswerRoutineQuestions') }, get desc() { return translate('settings.letTheLeadAnswerRoutineRequests') }, getter: p => Boolean(p.autoAnswerRoutine) },
   { key: 'autoMergeAfterReview', get title() { return translate('settings.mergeAfterApproval') }, get desc() { return translate('settings.mergeIntoTheDefaultBranchAfter') }, getter: p => Boolean(p.autoMergeAfterReview) },
   { key: 'requireHumanForDeploy', get title() { return translate('settings.manualDeploymentApproval') }, get desc() { return translate('settings.requireYourConfirmationBeforeDeployment') }, getter: p => p.requireHumanForDeploy !== false },
+  { key: 'requireUiConfirm', get title() { return translate('settings.requireUiConfirmation') }, get desc() { return translate('settings.requireUiConfirmationDesc') }, getter: p => Boolean(p.requireUiConfirm) },
 ]
 
 function ProjectsTab({ state, drafts, setDraft, onOpenPicker, onAddProject, onEditProject, onStateUpdated, notify }) {

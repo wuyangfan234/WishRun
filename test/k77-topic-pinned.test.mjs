@@ -139,8 +139,8 @@ test('#77 RPC set-topic-pinned：写库后返回更新后的话题 + state；非
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('#77 不新增 pin 相关 MCP 工具（总计 43 个），且没有任何 MCP 工具名含 pin', () => {
-  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 43)
+test('#77 不新增 pin 相关 MCP 工具（总计 48 个），且没有任何 MCP 工具名含 pin', () => {
+  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 48)
   assert.equal(NATIVE_MCP_TOOL_NAMES.filter(n => /pin/i.test(n)).length, 0)
 })
 
@@ -162,24 +162,26 @@ test('#77 前端 scopeTopics：全部模式置顶优先；本项目模式置顶�
   assert.equal(rows[0].unassigned, true, '置顶的未归属话题仍带未归属标记')
 })
 
-test('#77 侧栏：图钉是始终渲染的真按钮（触屏无需悬停），置顶态有可见标识并接到 set-topic-pinned', () => {
+test('#77 / #244 侧栏：置顶徽章仅 pinned=true 时常驻可见；未置顶图钉默认隐藏（含激活态与移动端），仅桌面悬停/聚焦显现，右键菜单始终保留置顶项并接到 set-topic-pinned', () => {
   const sidebar = readFileSync(new URL('../frontend/src/components/Sidebar.jsx', import.meta.url), 'utf8')
   const app = readFileSync(new URL('../frontend/src/App.jsx', import.meta.url), 'utf8')
   const css = readFileSync(new URL('../frontend/src/styles/app.css', import.meta.url), 'utf8')
   assert.match(sidebar, /data-testid=\{`topic-pin-\$\{tp\.id\}`\}/)
+  assert.match(sidebar, /data-testid="topic-ctx-pin"/)
   assert.match(sidebar, /aria-pressed=\{Boolean\(tp\.pinned\)\}/)
   assert.match(sidebar, /onPinTopic\?\.\(tp, !tp\.pinned\)/)
   assert.match(sidebar, /data-topic-pinned=/)
   assert.match(app, /rpc\('set-topic-pinned', \{ topicId: topic\.id, pinned: Boolean\(pinned\) \}\)/)
   assert.match(app, /onPinTopic=\{handlePinTopic\}/)
-  const block = css.slice(css.indexOf('/* #77 Pinned topics'))
+  const blockStart = css.indexOf('/* #77 / k244 Pinned topics')
+  assert.ok(blockStart > 0 && blockStart < css.indexOf('#81 Mobile touch targets'), '#77/#244 置顶规则在 #81 块之前')
+  const block = css.slice(blockStart, css.indexOf('/* ====', blockStart))
   assert.match(block, /\.ic-topic-pin\.is-pinned[\s\S]*?color: var\(--text-heading\);[\s\S]*?opacity: 1;/)
-  assert.ok(css.indexOf('/* #77 Pinned topics') < css.indexOf('#81 Mobile touch targets'), '#77 规则在 #81 块之前')
-  // 只在「真指针 + 桌面宽」才把未置顶图钉收起到悬停时显示；触屏（hover:none / coarse）与 <=860 抽屉始终渲染
+  const beforeMedia = block.slice(0, block.indexOf('@media (hover: hover)'))
+  assert.match(beforeMedia, /\.ic-nav-item \.ic-topic-pin:not\(\.is-pinned\) \{\s*display: none;/, '未置顶图钉默认全端隐藏')
   const hoverRule = block.match(/@media \(hover: hover\) and \(pointer: fine\) and \(min-width: 861px\) \{([\s\S]*?)\n\}/)
-  assert.ok(hoverRule, '未置顶图钉的隐藏规则必须包在 hover:hover + pointer:fine + 桌面宽 媒体查询里')
-  assert.match(hoverRule[1], /\.ic-topic-pin:not\(\.is-pinned\) \{\s*display: none;/)
-  assert.match(hoverRule[1], /\.ic-nav-item:hover \.ic-topic-pin,\s*\.ic-nav-item:focus-within \.ic-topic-pin,\s*\.ic-nav-item\.active \.ic-topic-pin \{\s*display: inline-flex;/)
-  const outside = block.slice(0, block.indexOf('@media (hover: hover)'))
-  assert.doesNotMatch(outside, /ic-topic-pin[^{]*\{[^}]*display: none/, '媒体查询外不得隐藏图钉')
+  assert.ok(hoverRule, '桌面悬停/聚焦显现规则必须限定在 hover:hover + pointer:fine + 桌面宽 媒体查询里')
+  assert.match(hoverRule[1], /\.ic-topic-row:not\(\.is-confirm\):hover \.ic-topic-pin:not\(\.is-pinned\)/)
+  assert.match(hoverRule[1], /\.ic-topic-row:not\(\.is-confirm\):focus-visible \.ic-topic-pin:not\(\.is-pinned\)/)
+  assert.doesNotMatch(hoverRule[1], /\.active\s+\.ic-topic-pin/, '激活态未置顶行不得常驻显示图钉')
 })

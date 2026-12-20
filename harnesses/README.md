@@ -73,7 +73,7 @@ Hermes 优先使用 `-p` 或 `--profile` 指定的 profile，其次使用直接�
 3. 旧进程上正在进行的回合在旧进程上跑完，它的迟到回包也只在旧进程上确认。同一会话的下一个调用等这个回合结束后在新进程上执行。
 4. 用户点了停止但引擎尚未确认的回合（Hermes 网关，#130）继续占着旧进程，直到原回合应答或人工确认停止。这期间该会话的新调用被拒绝（「上一回合尚未确认停止」），其他会话不受影响。
 5. 旧进程手上既没有回合也没有待确认的停止时退出。旧安装的模型目录和能力声明不再对外提供，模型目录立即重探，不受 300 秒间隔限制。
-6. 旧安装在用时，新安装会立刻被拉起并做一次 `initialize`。启动失败、要求登录、协议版本不符都会原样显示在引擎行上（「新版本启动失败 · 未回退旧版本」），之后的调用以同一原因失败。不会悄悄退回旧版本。修好安装后自动恢复。
+6. 旧安装在用时，新安装会立刻被拉起并做一次 `initialize`。启动失败、要求登录、协议版本不符都会原样显示在引擎行上（「新版本启动失败 · 未回退旧版本」），之后的调用以同一原因失败。不会悄悄退回旧版本。修好安装或原安装恢复登录/启动成功后，失败提示自动清除并恢复正常。
 
 更新过程中命令短暂消失（安装器先删后写）时，内核等 60 秒：这段时间里还没有新版本可用，运行中的进程继续服务。60 秒后仍然没有，才按卸载处理（有固定包的引擎回到固定包，其余显示未安装）。
 
@@ -86,6 +86,37 @@ Hermes 优先使用 `-p` 或 `--profile` 指定的 profile，其次使用直接�
 ### 关闭
 
 设置 `INFINITE_CODE_FOLLOW_LOCAL=0`（也接受 `false`、`off`、`no`）并重启内核：npx 清单引擎一律按固定版本启动，不再给适配器传本机 CLI，运行中的引擎进程不随本机更新切换（包括 Hermes），更新要等内核重启才生效。这是出问题时的回退开关，不建议长期使用。
+
+## 引擎 Logo 与手动一键更新（#242）
+
+### 引擎 Logo 本地静态资产
+
+设置 → 智能体与引擎，以及高级与诊断 → 引擎能力矩阵，为全部 15 个内置引擎与未知引擎提供本地矢量图标（`frontend/src/lib/engine-logos.js` + `frontend/src/components/EngineLogo.jsx` + `frontend/src/styles/tokens.css`）：
+
+- **零外网依赖**：全部为仓内原创 24×24 几何抽象 SVG 徽章，不请求外链图标或 CDN；
+- **许可与商标声明**：图标源码随本仓协议（Apache-2.0）分发，均为原创几何抽象标识，非各厂商官方注册商标原图；各引擎名称与商标权利归属各自权利方；
+- **主题与无障碍**：配色仅使用 `tokens.css` 的明暗双主题 `--engine-*` 令牌（适配全部配色与明暗模式），SVG 统一标注 `role="img"`、`aria-label` 与 `<title>`；未安装或未知引擎自动回退到通用终端图标（`data-fallback="true"`）。
+
+### 一键更新源、命令与安全边界
+
+工作台**不做后台自动更新**，仅在用户手动点击「检查更新」或「更新」时触发。更新检查与执行由 `src/harness/update-specs.mjs` 与 `src/harness/update-service.mjs` 负责：
+
+| 引擎 | 最新版检查源 | 可安全内核更新的安装方式 | 内核命令 | 不适合内核执行时的提示与命令 |
+| --- | --- | --- | --- | --- |
+| `claude-acp` | npm `@anthropic-ai/claude-code` | 可写 npm 全局包 或 用户可写原生安装 | `npm install -g --prefix <prefix> @anthropic-ai/claude-code@latest` / `claude update` | `.app` / Homebrew / `CLAUDE_CODE_EXECUTABLE` / 只读目录 → 提示手动更新（`claude update` / `brew upgrade --cask claude-code`） |
+| `codex-acp` | npm `@openai/codex` | 可写 npm 全局包 | `npm install -g --prefix <prefix> @openai/codex@latest` | 独立二进制 / `Codex.app` / Homebrew / `CODEX_PATH` → 提示手动更新（`codex update` / `brew upgrade --cask codex`） |
+| `kimi-acp` | GitHub `MoonshotAI/kimi-code` | 用户可写原生安装 | `kimi upgrade --yes` | 只读目录 / `INFINITE_CODE_FOLLOW_LOCAL=0` → `kimi upgrade --yes` |
+| `dsh-acp`、`opencode-acp`、`qwen-acp`、`cline-acp`、`auggie-acp`、`amp-cli`、`qoder-cli` | 各自官方 npm 包 | 可写官方 npm 全局包 | `npm install -g --prefix <prefix> <pkg>@latest`（`cline` 附 `--registry https://registry.npmjs.org`） | `.app`（如 `DeepSeek Harness.app`）/ Homebrew / 非官方 npm 来源 / 只读目录 / 仅 pin 运行 → 提示手动更新并给出可复制命令 |
+| `hermes-acp` | GitHub `NousResearch/hermes-agent` | 仅手动 | — | Git + Python 虚拟环境 + 网关服务，提示 `hermes update` |
+| `zcode-cli` | GitHub `zai-org/ZCode` | 仅手动 | — | 源码构建，提示 `git pull && pnpm bootstrap && pnpm build:zcode` |
+| `antigravity-cli`、`devin-acp`、`cursor-cli` | 无公开稳定 API（优雅降级为「未知」） | 仅手动 | — | 原生安装器 / 后台守护进程，提示 `agy update` / `devin update` / `cursor-agent update` |
+
+核心护栏：
+
+1. **绝不提权**：更新前检查安装目录写权限，无写权限直接判为 `manual`（`readonly`），从不调用 `sudo` 或修改系统权限；离线、超时（5 秒）或限流（429/403）优雅降级为「未知」，不阻塞页面。
+2. **更新锁与在飞保护**：同引擎并发更新互斥（`409 HARNESS_UPDATE_IN_PROGRESS`）；目标引擎存在活跃话题回合、构建/审查任务、检测、旧版本收尾调用或 #130 未确认停止时直接拒绝（`409 HARNESS_UPDATE_BUSY`），绝不打断在飞回合（空闲会话不阻塞）。更新持锁期间暂停派发该引擎排队任务卡并拒绝该引擎新回合/探活，锁释放后自动恢复队列派发。
+3. **状态机与预检裁决**：状态经 `get-state`（`harnesses[].status.update`）与 `core.harnesses.updated` SSE 实时同步（`checking` / `up-to-date` / `available` / `updating` / `succeeded` / `failed` / `manual` / `unknown`）。更新命令退出码为 0 后自动执行 #229 跟随切换与 `verifyCurrentInstall()` 预检，**以预检结果作为成功唯一判据**；预检失败不回退旧版本，原样展示失败原因与脱敏后的命令输出尾部。
+4. **重启卫生**：终端结果原子写入 `harness-update-state.json`（`0600`），从不落盘 `updating` / `checking`；内核启动读取时亦会清洗任何残留的进行中状态，防止重启后卡死在假「更新中」。
 
 ## 一、已知 ACP 协议事实（K6-0 / 实测）
 

@@ -12,14 +12,15 @@ description: 在隔离内核复核同一话题切换真实执行者时的消息�
 使用已配置模型且不含生产 MCP 的临时 Hermes 环境。下面的 `PROBE_HERMES_HOME` 指向该目录。其他 CLI 沿用本机登录。两次启动都用同一组目录，端口每次从启动日志读取。
 
 ```sh
-root=$(mktemp -d)
-start_topic_probe() {
+./.agents/tools/run-with-temp --keep -- sh -c '
+  root="$TMPDIR"
   INFINITE_CODE_HOME="$root" HERMES_HOME="${PROBE_HERMES_HOME:?需要隔离的 Hermes 配置目录}" \
     node main.mjs --host 127.0.0.1 --port 0 --mcp-port 0 \
       --data-dir "$root/data" --workspace "$root/workspace"
-}
-start_topic_probe
+'
 ```
+
+上述命令会创建带前缀的隔离目录并在退出时打印路径（`--keep` 便于第二次启动复用同一目录）；两次验证结束且核对完日志后手工删除该目录。不要裸用 `root=$(mktemp -d)` 遗留无归属临时目录。
 
 写入前核对 `/api/system/info` 的 `dbPath`。在临时团队里设置总管和两个不同引擎的执行者。使用明确的话题标题，避免自动标题带入首条标记。固定同一个话题，按以下步骤验证。
 

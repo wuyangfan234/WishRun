@@ -1,7 +1,9 @@
 import { t as translate } from '../lib/i18n/index.js'
 import React, { useCallback, useEffect, useState } from 'react'
-import { ChevronDown, ChevronRight, Copy, Eye, FileCode2, Folder, GitBranch, GitCommitHorizontal, RefreshCw } from 'lucide-react'
+import { ChevronDown, ChevronRight, Copy, Eye, FileCode2, Folder, GitBranch, GitCommitHorizontal, RefreshCw, WrapText } from 'lucide-react'
 import { copyText, formatShanghaiTime, rpc } from '../lib/api.js'
+import { readDiffWrap, writeDiffWrap } from '../lib/diff-view.js'
+import DiffLines from './DiffLines.jsx'
 import { NoDiffIllustration, NoDocumentsIllustration, NoProjectsIllustration } from './BrandIllustrations.jsx'
 import RichContent, { MediaImage } from './RichContent.jsx'
 import { fileDirname } from '../../../src/shared/local-file-kinds.mjs'
@@ -61,6 +63,7 @@ export default function RepoBrowser({ project, notify }) {
   const [renderMarkdown, setRenderMarkdown] = useState(true)
   const [commits, setCommits] = useState([])
   const [commitDiff, setCommitDiff] = useState(null)
+  const [diffWrap, setDiffWrap] = useState(() => readDiffWrap())
   const [loading, setLoading] = useState(false)
 
   const loadRepo = useCallback(async () => {
@@ -275,6 +278,19 @@ export default function RepoBrowser({ project, notify }) {
             ) : (
               <>
                 <pre className="ic-code-pre" style={{ maxHeight: '160px' }}>{commitDiff.summary}</pre>
+                {commitDiff.diffs?.some(f => f.hunk) && (
+                  <button
+                    type="button"
+                    className={`ic-btn sm ghost ic-diff-wrap-toggle${diffWrap ? ' is-on' : ''}`}
+                    aria-pressed={diffWrap}
+                    title={translate('repo.diffWrapHint')}
+                    onClick={() => setDiffWrap(prev => writeDiffWrap(!prev))}
+                    data-testid="repo-diff-wrap"
+                  >
+                    <WrapText size={13} />
+                    {translate('repo.diffWrapLines')}
+                  </button>
+                )}
                 {(commitDiff.diffs || []).map((f, idx) => (
                   <div key={`${f.path}-${idx}`} className="ic-diff-file">
                     <div className="ic-diff-file-head">
@@ -298,15 +314,7 @@ export default function RepoBrowser({ project, notify }) {
                         )}
                       </span>
                     </div>
-                    <pre className="ic-diff-pre">
-                      {String(f.hunk || '').split('\n').map((line, i) => {
-                        let cls = 'ic-diff-line'
-                        if (line.startsWith('@@')) cls += ' hunk'
-                        else if (line.startsWith('+') && !line.startsWith('+++')) cls += ' add'
-                        else if (line.startsWith('-') && !line.startsWith('---')) cls += ' del'
-                        return <span key={i} className={cls}>{line || ' '}</span>
-                      })}
-                    </pre>
+                    <DiffLines hunk={f.hunk} wrap={diffWrap} />
                   </div>
                 ))}
               </>

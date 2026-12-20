@@ -50,6 +50,31 @@
       ],
       "permission": "allow",
       "mode": null,
+      "readOnlyMode": "default",
+      "readOnlyWorkerTools": true,
+      "readOnlySessionMeta": {
+        "claudeCode": {
+          "options": {
+            "settings": {
+              "permissions": {
+                "allow": ["Edit(//tmp/**)", "Edit(//private/tmp/**)", "Edit(/{tmpdir}/**)"],
+                "deny": ["Edit(/{cwd}/**)"]
+              }
+            },
+            "sandbox": {
+              "enabled": true,
+              "failIfUnavailable": true,
+              "allowUnsandboxedCommands": false,
+              "autoAllowBashIfSandboxed": true,
+              "filesystem": {
+                "denyWrite": ["{cwd}"],
+                "allowWrite": ["/tmp", "/private/tmp", "{tmpdir}"]
+              }
+            }
+          }
+        },
+        "systemPrompt": { "append": "【只读会话】当前工作目录及其工作树只读。引擎会拒绝 Write、Edit 和 Bash 对这些目录的写入，沙箱内命令默认禁止出网。不要尝试绕过限制。请在 $TMPDIR 或 /tmp 的临时目录保存草稿和探针，需要跑测试时先将仓库克隆到临时目录。如任务要求改动工作目录，说明只读限制并在回复中给出修改建议。" }
+      },
       "timeouts": {
         "initializeMs": 60000,
         "sessionNewMs": 60000,

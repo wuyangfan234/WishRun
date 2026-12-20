@@ -11,6 +11,7 @@ import {
   DEFAULT_LOOP_THRESHOLD, RUN_LOG_EVENT, aggregateRunLog, formatElapsed, mergeRunLog, splitToolTitle, summarizeToolInput, summarizeToolOutput, toolSignature,
 } from '../src/shared/run-log.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
+import { waitUntil } from './helpers/deterministic.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 const sleep = ms => new Promise(r => setTimeout(r, ms))
@@ -104,7 +105,10 @@ test('#55 run tap: real session frames → buildChat rows + incremental SSE, ter
       ctx.runtime.frame(sid, { event: 'tool.completed', run_id: runId, call_id: `c${i}`, result: { text: 'not ok 3 - x\n# fail 1' } })
     }
     ctx.runtime.frame(sid, { event: 'tool.started', run_id: runId, call_id: 'c9', name: 'read_file', input: { path: 'src/a.mjs' } })
-    await sleep(1700) // RUN_LOG_FLUSH_MS = 1500
+    // RUN_LOG_FLUSH_MS = 1500; poll up to 5s instead of fixed 1700ms sleep so busy machines never race the timer.
+    await waitUntil(() => runRows(ctx.engine.db.getTodo(t.id)).length >= 10 && ctx.runEvents().length >= 1, {
+      timeoutMs: 5000, intervalMs: 25, label: 'run log periodic flush',
+    })
 
     const rows1 = runRows(ctx.engine.db.getTodo(t.id))
     assert.equal(rows1.length, 10, '1 text + 9 tool rows (started+completed in one window merge into one row)')

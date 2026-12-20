@@ -13,6 +13,7 @@ import {
   Folders,
   Link2,
   MessageSquarePlus,
+  MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
   Trash2,
@@ -22,8 +23,8 @@ import {
 import { OrbitAgentsIcon, OrbitBoardIcon, OrbitPinIcon, OrbitPlusIcon, OrbitScheduleIcon, OrbitTopicIcon } from './Icons.jsx'
 import { usePresence } from '../lib/motion.js'
 import { copyText } from '../lib/api.js'
-import { railFlyoutPosition } from '../lib/sidebar.js'
-import { getTopicErrorState, showsTopicErrorMark, topicCode, topicErrorDetail, topicShareText } from '../lib/topic-locator.js'
+import { railFlyoutPosition, readSidebarProjectsCollapsed, writeSidebarProjectsCollapsed } from '../lib/sidebar.js'
+import { foldTopicErrorsIntoAttention, getTopicErrorState, showsTopicErrorMark, topicCode, topicErrorDetail, topicShareText } from '../lib/topic-locator.js'
 import { listedTopics, topicTotals } from '../lib/state-view.js'
 import ProjectAvatar from './ProjectAvatar.jsx'
 import ProjectGithubBadge from './ProjectGithubBadge.jsx'
@@ -89,6 +90,7 @@ export default function Sidebar({
   const updateLabel = update?.updateAvailable === true && translate('updates.badge', { version: update.latestVersion })
   const asideRef = useRef(null)
   const [projectsOpen, setProjectsOpen] = useState(false)
+  const [projectsCollapsed, setProjectsCollapsed] = useState(() => readSidebarProjectsCollapsed())
   const [tip, setTip] = useState(null)
   const [railMenu, setRailMenu] = useState(null) // { kind: 'projects' | 'topics', left, top }
   const lastRailMenuRef = useRef(null)
@@ -99,8 +101,8 @@ export default function Sidebar({
   // #80 「归属到项目」 popover: { topicId, left, top } anchored to the ownership badge.
   const [assignMenu, setAssignMenu] = useState(null)
   const assignRef = useRef(null)
-  // #87 Right-click menu on a topic row: { topicId, left, top }. Desktop rows only show pin + delete on hover;
-  // 「归属…」 and the Autopilot state live here (touch keeps all controls visible in the row).
+  // #87 Right-click / 「⋯」 actions menu on a topic row: { topicId, left, top }. Desktop rows reveal quiet T-xx +
+  // delete + unpinned pin on hover; touch collapses row actions into the single 「⋯」 button (「归属…」 and Autopilot live here).
   const [ctxMenu, setCtxMenu] = useState(null)
   const ctxRef = useRef(null)
   // Unified `+ 新建` menu anchored to the single top create trigger (topic / todo / project / agent / schedule).
@@ -111,7 +113,7 @@ export default function Sidebar({
   const shownNewMenu = newMenu || lastNewMenuRef.current
   const newBtnRef = useRef(null)
   const newMenuRef = useRef(null)
-  // "Needs a look" filter: only topics with an unread reply or a pending decision. A view filter, it clears nothing.
+  // "Needs a look" includes unread replies, pending decisions and visible faults. Filtering clears nothing.
   const [attentionOnly, setAttentionOnly] = useState(false)
 
   // #80 The topic list no longer follows the selected project: default scope 'all' shows every live topic,
@@ -158,7 +160,6 @@ export default function Sidebar({
     if (!assignMenu) return () => {}
     const onDown = e => {
       if (assignRef.current?.contains(e.target)) return
-      if (e.target.closest?.('[data-assign-anchor]')) return
       setAssignMenu(null)
     }
     const onKey = e => {
@@ -180,20 +181,12 @@ export default function Sidebar({
     setAssignMenu({ topicId: tp.id, left, top, width })
   }
 
-  const openAssignMenu = (tp, e) => {
-    e.stopPropagation()
-    if (assignMenu?.topicId === tp.id) {
-      setAssignMenu(null)
-      return
-    }
-    openAssignAt(tp, e.currentTarget.getBoundingClientRect())
-  }
-
   useEffect(() => {
     if (!ctxMenu) return () => {}
     const close = () => setCtxMenu(null)
     const onDown = e => {
       if (ctxRef.current?.contains(e.target)) return
+      if (e.target.closest?.('[data-ctx-anchor]')) return
       close()
     }
     const onKey = e => {
@@ -226,15 +219,21 @@ export default function Sidebar({
     e.preventDefault()
     e.stopPropagation()
     setAssignMenu(null)
-    // Keyboard (ContextMenu key / Shift+F10) fires with clientX/Y = 0: anchor to the row instead.
+    const fromAnchor = e.type === 'click'
+    if (fromAnchor && ctxMenu?.topicId === tp.id) {
+      setCtxMenu(null)
+      return
+    }
+    // Keyboard (ContextMenu key / Shift+F10) fires with clientX/Y = 0; touch/mobile `⋯` anchor opens by the button.
     const r = e.currentTarget.getBoundingClientRect()
-    const fromKeyboard = e.clientX === 0 && e.clientY === 0
-    const x = fromKeyboard ? r.left + 24 : e.clientX
-    const y = fromKeyboard ? r.bottom : e.clientY
+    const fromKeyboard = !fromAnchor && e.clientX === 0 && e.clientY === 0
     const width = 200
     const height = 248 // 6 items (#59 added 归档 / 恢复, then the copy-locator item)
+    const menuH = isMobile ? 272 : height
+    const x = fromAnchor ? r.right - width : (fromKeyboard ? r.left + 24 : e.clientX)
+    const y = fromAnchor ? r.bottom + 4 : (fromKeyboard ? r.bottom : e.clientY)
     const left = Math.max(8, Math.min(x, window.innerWidth - width - 8))
-    const top = y + height + 8 > window.innerHeight ? Math.max(8, y - height) : y
+    const top = y + menuH + 8 > window.innerHeight ? Math.max(8, (fromAnchor ? r.top - menuH - 4 : y - menuH)) : y
     setCtxMenu({ topicId: tp.id, left, top, width })
   }
 
@@ -359,14 +358,19 @@ export default function Sidebar({
     return ids
   }, [liveTopics, readCursors, topicReplies, statsByTopic])
   const unreadOf = tp => unreadIds.has(tp.id)
-  const attention = topicAttentionCounts(liveTopics, unreadOf)
+  const attended = tp => unreadOf(tp) || isTopicWaiting(tp)
+  // Match the row's red mark, including the running state of its cards.
+  const faultedOf = tp => showsTopicErrorMark(tp, { running: isTopicRunning(tp, statsByTopic.get(tp.id)) })
+  const attention = foldTopicErrorsIntoAttention(topicAttentionCounts(liveTopics, unreadOf), liveTopics, { faulted: faultedOf, attended })
   // The topic open on the workbench stays listed while the filter is on: it has just become read by being looked at.
   const listRows = attentionOnly
-    ? topicRows.filter(r => (r.topic.id === activeTopicId && view === 'workbench') || unreadOf(r.topic) || isTopicWaiting(r.topic))
+    ? topicRows.filter(r => (r.topic.id === activeTopicId && view === 'workbench') || attended(r.topic) || faultedOf(r.topic))
     : topicRows
   const attentionTitle = attentionOnly
-    ? translate('topicUnread.filterTitleOn', attention)
-    : attention.attention > 0 ? translate('topicUnread.filterTitleOff', attention) : translate('topicUnread.filterTitleNone')
+    ? translate(attention.error > 0 ? 'topicUnread.filterTitleOnWithErrors' : 'topicUnread.filterTitleOn', attention)
+    : attention.attention > 0
+      ? translate(attention.error > 0 ? 'topicUnread.filterTitleOffWithErrors' : 'topicUnread.filterTitleOff', attention)
+      : translate('topicUnread.filterTitleNone')
 
   const renderProjectRow = p => {
     const activeCount = todos.filter(t => t.projectId === p.id && !['done', 'closed'].includes(t.phase)).length
@@ -414,16 +418,10 @@ export default function Sidebar({
     )
   }
 
-  const treePosition = (idx, len) => {
-    if (len <= 1) return 'only'
-    if (idx === 0) return 'first'
-    if (idx === len - 1) return 'last'
-    return 'mid'
-  }
-
-  // #59 Archived row: muted title, static 「已归档」 tail, one restore button (always visible: it is the only action).
-  const renderArchivedRow = (tp, tree = { pos: 'only', depth: 1 }) => {
+  // #59 / #244 Archived row: clean single-line row, muted title, static restore button, quiet hover-only code.
+  const renderArchivedRow = tp => {
     const isActive = activeTopicId === tp.id && view === 'workbench'
+    const code = topicCode(tp)
     const by = tp.archivedBy === 'auto' ? translate('sidebar.autoArchived') : translate('sidebar.manuallyArchived')
     const at = tp.archivedAt ? new Date(tp.archivedAt).toLocaleDateString(localeTag(), { timeZone: 'Asia/Shanghai' }) : ''
     return (
@@ -432,11 +430,11 @@ export default function Sidebar({
         role="button"
         tabIndex={0}
         className={`ic-nav-item ic-topic-row is-archived ${isActive ? 'active' : ''}`}
-        title={translate('sidebar.archivedHint', { title: tp.title, by, third: at ? ` · ${at}` : '' })}
+        aria-current={isActive ? 'page' : undefined}
+        title={translate('sidebar.archivedHint', { title: code ? `${code} ${tp.title}` : tp.title, by, third: at ? ` · ${at}` : '' })}
         data-testid={`topic-row-${tp.id}`}
+        data-topic-number={code ? Number(tp.number) : undefined}
         data-topic-archived="true"
-        data-tree-pos={tree.pos}
-        data-tree-tier="archived"
         aria-haspopup="menu"
         onClick={() => onSelectTopic(tp)}
         onContextMenu={e => openTopicContextMenu(tp, e)}
@@ -448,24 +446,13 @@ export default function Sidebar({
           }
         }}
       >
-        <span
-          className={`ic-topic-tree-rail is-pos-${tree.pos} is-tier-archived is-depth-${tree.depth}${isActive ? ' is-active' : ''}`}
-          aria-hidden="true"
-          data-testid={`topic-tree-${tp.id}`}
-          data-tree-pos={tree.pos}
-          data-tree-tier="archived"
-        >
-          <span className="ic-topic-tree-trunk" />
-          <span className="ic-topic-tree-branch" />
-          <span className="ic-topic-tree-node" />
-        </span>
         <span className="ic-topic-row-line">
           <span className="ic-nav-item-left">
             <span className="ic-sb-icon"><Archive size={12} strokeWidth={1.6} aria-hidden="true" /></span>
-            {topicCode(tp) && <span className="ic-topic-code" data-testid={`topic-code-${tp.id}`}>{topicCode(tp)}</span>}
             <span className="ic-nav-item-label">{tp.title}</span>
           </span>
           <span className="ic-topic-tail">
+            {code && <span className="ic-topic-code" data-testid={`topic-code-${tp.id}`}>{code}</span>}
             <button
               type="button"
               className="ic-btn sm ghost ic-topic-restore"
@@ -486,9 +473,9 @@ export default function Sidebar({
     )
   }
 
-  // #88 Topic row = one line: [tree index track + pulse dot when running] title … [static tail] with a hover-only action group.
-  const renderTopicRow = ({ topic: tp, unassignedTail }, tree = { pos: 'only', depth: 0 }) => {
-    if (tp.archived) return renderArchivedRow(tp, tree)
+  // #88 / #244 Minimal single-line topic row: [status slot when running/error/unread] title … [pending / filled pin] + hover action group.
+  const renderTopicRow = ({ topic: tp, unassignedTail }) => {
+    if (tp.archived) return renderArchivedRow(tp)
     const isConfirm = confirmDeleteTopicId === tp.id
     const isActive = activeTopicId === tp.id && view === 'workbench'
     const stats = statsByTopic.get(tp.id) || EMPTY_TOPIC_STATS
@@ -500,14 +487,14 @@ export default function Sidebar({
     const runTitle = running ? (stats.active > 0 ? translate('sidebar.activeCards', { active: stats.active }) : translate('sidebar.leadSessionRunning')) : ''
     const unread = unreadOf(tp)
     const unreadTitle = unread ? translate('topicUnread.unreadReply') : ''
-    const treeTier = running ? 'running' : waiting ? 'waiting' : tp.pinned ? 'pinned' : unassignedTail ? 'unassigned' : 'normal'
     const code = topicCode(tp)
     // A running row keeps its pulse dot; an idle row with a fault on record shows the red mark in the same slot.
     const errMark = showsTopicErrorMark(tp, { running })
     const errTitle = errMark ? errorMarkTitle(tp) : ''
+    const autopilotText = translate('sidebar.autopilot', { value: tp.autopilot ? translate('sidebar.on') : translate('sidebar.off') })
     const pinButton = (
-      // #77 Pin toggle: a real button. Pinned = filled pin in heading ink, always visible (it explains why the
-      // topic sits at the top); unpinned = outline pin inside the hover-only action group.
+      // #77 / #244 Pin toggle: filled pin badge is shown only when pinned; unpinned pin action stays hidden at rest
+      // (revealed in the desktop hover overlay and always reachable in the topic actions menu).
       <button
         type="button"
         className={`ic-btn icon sm ghost ic-topic-pin ${tp.pinned ? 'is-pinned' : ''}`}
@@ -529,7 +516,8 @@ export default function Sidebar({
         role="button"
         tabIndex={0}
         className={`ic-nav-item ic-topic-row ${isActive ? 'active' : ''} ${running ? 'is-running' : ''} ${waiting ? 'is-waiting' : ''} ${unread ? 'is-unread' : ''} ${tp.pinned ? 'is-pinned' : ''} ${isConfirm ? 'is-confirm' : ''}`}
-        title={`${tp.pinned ? translate('sidebar.pinned') : ''}${code ? `${code} ` : ''}${tp.title}\n${own.kind === 'project' ? translate('sidebar.project', { label: own.label }) : translate('board.noProject')} · ${statsTitle}${unread ? `\n${unreadTitle}` : ''}`}
+        aria-current={isActive ? 'page' : undefined}
+        title={`${tp.pinned ? translate('sidebar.pinned') : ''}${code ? `${code} ` : ''}${tp.title}\n${own.kind === 'project' ? translate('sidebar.project', { label: own.label }) : translate('board.noProject')} · ${statsTitle} · ${autopilotText}${unread ? `\n${unreadTitle}` : ''}`}
         data-testid={`topic-row-${tp.id}`}
         data-topic-number={code ? Number(tp.number) : undefined}
         data-topic-error={errMark ? 'true' : undefined}
@@ -537,8 +525,7 @@ export default function Sidebar({
         data-topic-running={running ? 'true' : 'false'}
         data-topic-unread={unread ? 'true' : 'false'}
         data-topic-pinned={tp.pinned ? 'true' : 'false'}
-        data-tree-pos={tree.pos}
-        data-tree-tier={treeTier}
+        data-topic-autopilot={tp.autopilot ? 'true' : 'false'}
         data-unassigned-tail={unassignedTail ? 'true' : undefined}
         aria-haspopup="menu"
         onClick={() => onSelectTopic(tp)}
@@ -551,17 +538,6 @@ export default function Sidebar({
           }
         }}
       >
-        <span
-          className={`ic-topic-tree-rail is-pos-${tree.pos} is-tier-${treeTier} is-depth-${tree.depth}${isActive ? ' is-active' : ''}`}
-          aria-hidden="true"
-          data-testid={`topic-tree-${tp.id}`}
-          data-tree-pos={tree.pos}
-          data-tree-tier={treeTier}
-        >
-          <span className="ic-topic-tree-trunk" />
-          <span className="ic-topic-tree-branch" />
-          <span className="ic-topic-tree-node" />
-        </span>
         <span className="ic-topic-row-line">
           <span className="ic-nav-item-left">
             <span className="ic-sb-icon" title={runTitle || errTitle || unreadTitle || undefined}>
@@ -569,31 +545,11 @@ export default function Sidebar({
               {errMark && <span className="ic-topic-err-mark" role="img" aria-label={errTitle} title={errTitle} data-testid={`topic-error-${tp.id}`} />}
               {!errMark && unread && <span className="ic-unread-dot" aria-hidden="true" data-testid={`topic-unread-${tp.id}`} />}
             </span>
-            {code && <span className="ic-topic-code" data-testid={`topic-code-${tp.id}`}>{code}</span>}
             <span className="ic-nav-item-label">{tp.title}</span>
           </span>
           <span className="ic-topic-tail">
             <span className="ic-topic-acts" data-testid={`topic-acts-${tp.id}`}>
-              {assigned && (
-                <button
-                  type="button"
-                  className="ic-topic-assign-btn"
-                  title={translate('sidebar.clickToReassign', { title: own.title })}
-                  aria-label={translate('sidebar.belongsToClickToReassign', { title: tp.title, label: own.label })}
-                  aria-haspopup="menu"
-                  aria-expanded={assignMenu?.topicId === tp.id}
-                  data-assign-anchor="true"
-                  data-testid={`topic-assign-btn-${tp.id}`}
-                  onClick={e => openAssignMenu(tp, e)}
-                >
-                  {translate('sidebar.assign')}
-                </button>
-              )}
-              {tp.autopilot && (
-                <span className="ic-topic-auto" role="img" aria-label={translate('sidebar.autopilotOn')} title={translate('sidebar.autopilotOn')} data-testid={`topic-auto-${tp.id}`}>
-                  <Zap size={12} />
-                </span>
-              )}
+              {code && <span className="ic-topic-code" data-testid={`topic-code-${tp.id}`}>{code}</span>}
               <button
                 type="button"
                 className={`ic-btn sm ic-topic-del ${isConfirm ? 'danger' : 'icon ghost'}`}
@@ -606,28 +562,27 @@ export default function Sidebar({
               </button>
               {!tp.pinned && pinButton}
             </span>
-            {!assigned && (
-              <button
-                type="button"
-                className="ic-topic-unassigned is-unassigned"
-                title={own.title}
-                aria-label={translate('sidebar.hasNoProjectClickToAssign', { title: tp.title })}
-                aria-haspopup="menu"
-                aria-expanded={assignMenu?.topicId === tp.id}
-                data-assign-anchor="true"
-                data-testid={`topic-unassigned-${tp.id}`}
-                onClick={e => openAssignMenu(tp, e)}
-              >
-                {translate('sidebar.unassigned')}
-              </button>
-            )}
             {tp.waiting && <span className="ic-badge warn">{translate('sidebar.pending')}</span>}
             {tp.pinned && pinButton}
+            <button
+              type="button"
+              className="ic-btn icon sm ghost ic-topic-more-btn"
+              title={translate('sidebar.actionsFor', { title: tp.title })}
+              aria-label={translate('sidebar.actionsFor', { title: tp.title })}
+              aria-haspopup="menu"
+              aria-expanded={ctxMenu?.topicId === tp.id}
+              data-ctx-anchor="true"
+              data-testid={`topic-more-${tp.id}`}
+              onClick={e => openTopicContextMenu(tp, e)}
+            >
+              <MoreHorizontal size={14} aria-hidden="true" />
+            </button>
           </span>
         </span>
-        {/* Screen readers still get ownership, run state and card stats (no longer drawn). */}
+        {/* Screen readers still get ownership, run state, card stats, autopilot and unread status. */}
         <span className="ic-sr-only">
           {translate('sidebar.topicDetails', { first: assigned ? translate('sidebar.assignTo', { label: own.label }) : translate('board.noProject'), second: running ? translate('punctuation.suffix', { text: runTitle }) : '', statsTitle })}
+          {tp.autopilot && translate('punctuation.suffix', { text: translate('sidebar.autopilotOn') })}
           {unread && translate('topicUnread.srSuffix')}
         </span>
       </div>
@@ -650,13 +605,13 @@ export default function Sidebar({
     if (tp && String(tp.projectId || '') !== projectId) onAssignTopic?.(tp, projectId)
   }
 
-  // Tree positions follow the rows actually listed, so a filtered list still draws a closed index track.
+  // Unassigned topics trail behind project-assigned rows under a single separator when both exist.
   const firstTailIndex = listRows.findIndex(r => r.unassignedTail)
   const tailCount = firstTailIndex >= 0 ? listRows.length - firstTailIndex : 0
 
   const lists = (
     <div className="ic-sb-scroll" aria-hidden={isRail || undefined} inert={isRail || undefined}>
-      <div className="ic-nav-section ic-sb-section ic-sb-section--projects">
+      <div className={`ic-nav-section ic-sb-section ic-sb-section--projects${!isMobile && projectsCollapsed ? ' is-collapsed' : ''}`}>
         {isMobile ? (
           <button
             type="button"
@@ -673,11 +628,28 @@ export default function Sidebar({
             <ChevronDown size={13} aria-hidden="true" />
           </button>
         ) : (
-          <div className="ic-section-head">
-            <span>{translate('sidebar.project2', { count: projects.length })}</span>
+          <div className="ic-section-head ic-projects-section-head">
+            <button
+              type="button"
+              className="ic-section-head-toggle"
+              aria-expanded={!projectsCollapsed}
+              aria-controls="sidebar-projects"
+              data-testid="sidebar-projects-toggle"
+              onClick={() => setProjectsCollapsed(collapsed => {
+                const next = !collapsed
+                writeSidebarProjectsCollapsed(next)
+                return next
+              })}
+            >
+              <ChevronDown size={12} strokeWidth={1.8} aria-hidden="true" className="ic-section-head-caret" />
+              <span>{translate('sidebar.project2', { count: projects.length })}</span>
+              {projectsCollapsed && activeProjectLabel && (
+                <span className="ic-section-head-current">{activeProjectLabel}</span>
+              )}
+            </button>
           </div>
         )}
-        <div className="ic-sb-section-list" id="sidebar-projects" hidden={isMobile && !projectsOpen}>
+        <div className="ic-sb-section-list" id="sidebar-projects" hidden={isMobile ? !projectsOpen : projectsCollapsed}>
           {projects.length === 0 ? (
             <button type="button" className="ic-nav-item ic-sb-empty-row" onClick={onAddProject}>
               <span className="ic-nav-item-left">
@@ -748,12 +720,12 @@ export default function Sidebar({
             </button>
           </span>
         </div>
-        <div className="ic-sb-section-list ic-topic-tree" data-testid="topic-list" data-topic-scope={effectiveScope}>
+        <div className="ic-sb-section-list" data-testid="topic-list" data-topic-scope={effectiveScope}>
           {/* #59 archived group first when shown, so turning the switch on never means scrolling past 100 rows. */}
           {archivedRows.length > 0 && (
             <>
               <div className="ic-topic-group-sep is-archived" data-testid="topic-archived-sep">{translate('common.archived')} {totals.archived}</div>
-              {archivedRows.map((tp, idx) => renderArchivedRow(tp, { pos: treePosition(idx, archivedRows.length), depth: 1 }))}
+              {archivedRows.map(tp => renderArchivedRow(tp))}
               <div className="ic-topic-group-sep" data-testid="topic-live-sep">{translate('sidebar.active')} {liveTotal}</div>
             </>
           )}
@@ -767,23 +739,14 @@ export default function Sidebar({
               {attentionOnly && listRows.length === 0 && (
                 <div className="ic-sb-empty-hint" data-testid="topic-attention-empty">{translate('topicUnread.empty')}</div>
               )}
-              {(() => {
-                const mainLen = firstTailIndex >= 0 ? firstTailIndex : listRows.length
-                return listRows.map((row, i) => {
-                  const inTail = firstTailIndex >= 0 && i >= firstTailIndex
-                  const groupIdx = inTail ? i - firstTailIndex : i
-                  const groupLen = inTail ? tailCount : mainLen
-                  const depth = inTail ? 1 : (effectiveScope === 'all' && !row.topic.pinned && row.topic.projectId ? 1 : 0)
-                  return (
-                    <React.Fragment key={row.topic.id}>
-                      {i === firstTailIndex && (
-                        <div className="ic-topic-group-sep" data-testid="topic-unassigned-sep">{translate('sidebar.unassigned')} {tailCount}</div>
-                      )}
-                      {renderTopicRow(row, { pos: treePosition(groupIdx, groupLen), depth })}
-                    </React.Fragment>
-                  )
-                })
-              })()}
+              {listRows.map((row, i) => (
+                <React.Fragment key={row.topic.id}>
+                  {i === firstTailIndex && (
+                    <div className="ic-topic-group-sep" data-testid="topic-unassigned-sep">{translate('sidebar.unassigned')} {tailCount}</div>
+                  )}
+                  {renderTopicRow(row)}
+                </React.Fragment>
+              ))}
             </>
           )}
           {totals.hasMore && (
@@ -1030,9 +993,10 @@ export default function Sidebar({
                   <button
                     key={tp.id}
                     type="button"
-                    className={`ic-nav-item ${activeTopicId === tp.id && view === 'workbench' ? 'active' : ''} ${unread ? 'is-unread' : ''}`}
+                    className={`ic-nav-item ic-rail-topic-item ${activeTopicId === tp.id && view === 'workbench' ? 'active' : ''} ${unread ? 'is-unread' : ''}`}
                     title={`${code ? `${code} ` : ''}${tp.title} · ${own.kind === 'project' ? own.label : translate('sidebar.unassigned')}${unread ? ` · ${translate('topicUnread.unreadReply')}` : ''}`}
                     data-testid={`rail-topic-${tp.id}`}
+                    data-topic-number={code ? Number(tp.number) : undefined}
                     data-topic-unread={unread ? 'true' : 'false'}
                     onClick={closeAfter(() => onSelectTopic(tp))}
                   >
@@ -1042,14 +1006,15 @@ export default function Sidebar({
                         : unread
                           ? <span className="ic-unread-dot is-pop" aria-hidden="true" data-testid={`rail-topic-unread-${tp.id}`} />
                           : <OrbitTopicIcon size={14} strokeWidth={1.65} />}
-                      {code && <span className="ic-topic-code">{code}</span>}
                       <span className="ic-nav-item-label">{tp.title}</span>
                       {unread && <span className="ic-sr-only">{translate('topicUnread.srSuffix')}</span>}
                     </span>
-                    {tp.pinned && <OrbitPinIcon size={11} strokeWidth={1.9} filled className="ic-topic-pin-mark" label={translate('sidebar.pinned2')} />}
-                    {tp.waiting && <span className="ic-badge warn">{translate('sidebar.pending')}</span>}
-                    {!tp.waiting && running && <span className="ic-topic-run">{translate('common.running')}</span>}
-                    {!tp.waiting && !running && own.kind !== 'project' && <span className="ic-topic-owner is-unassigned is-static">{translate('sidebar.unassigned')}</span>}
+                    <span className="ic-rail-topic-tail">
+                      {code && <span className="ic-topic-code">{code}</span>}
+                      {tp.pinned && <OrbitPinIcon size={11} strokeWidth={1.9} filled className="ic-topic-pin-mark" label={translate('sidebar.pinned2')} />}
+                      {tp.waiting && <span className="ic-badge warn">{translate('sidebar.pending')}</span>}
+                      {!tp.waiting && running && <span className="ic-topic-run">{translate('common.running')}</span>}
+                    </span>
                   </button>
                 )
               })

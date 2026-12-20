@@ -69,7 +69,7 @@ interface HarnessAdapter {
   `agent_thought_chunk`、`tool_call`、`tool_call_update`（仅 `completed`/`failed`）、`plan`、`plan_update`、
   `current_mode_update`、`notice`、`compaction_update`、`usage_update`；忽略 9 种，原因写在 `IGNORED_SESSION_UPDATES`，
   清单由 `test/harness-acp.test.mjs` 锁定。v1 以外的 kind（如 `agent_message_delta`）不映射，首次出现记一条警告。
-- **跟随本机安装（#229）**：`createAcpAdapter` 返回的是跟随层。每次要开始工作的调用之前（以及后台 20 秒轮询、手动刷新时）重新解析启动命令并比较安装身份，变了就新建一个实例作为当前实例，新调用只进当前实例。旧实例把空闲会话以 detached 记录交给当前实例（之后按 ACP 会话号 `session/resume` → `session/load` 恢复），自己只留在飞回合和尚未确认的停止（#130 的释放条件不变：原回合应答或 `acknowledgeStop`），两者都清空后进程退出。旧实例在用时，新实例立刻 `initialize` 一次作预检，失败原因记在 `followStatus().preflight`，后续调用以同一原因失败，不回退旧实例。命令短暂缺失时等 60 秒（`INSTALL_MISSING_GRACE_MS`）。`INFINITE_CODE_FOLLOW_LOCAL=0` 时不比较、不换实例。口径与逐引擎来源见 `harnesses/README.md`「本机版本跟随」。
+- **跟随本机安装（#229）**：`createAcpAdapter` 返回的是跟随层。每次要开始工作的调用之前（以及后台 20 秒轮询、手动刷新时）重新解析启动命令并比较安装身份，变了就新建一个实例作为当前实例，新调用只进当前实例。旧实例把空闲会话以 detached 记录交给当前实例（之后按 ACP 会话号 `session/resume` → `session/load` 恢复），自己只留在飞回合和尚未确认的停止（#130 的释放条件不变：原回合应答或 `acknowledgeStop`），两者都清空后进程退出。旧实例在用时，新实例立刻 `initialize` 一次作预检，失败原因记在 `followStatus().preflight`，后续调用以同一原因失败，不回退旧实例；当前安装后续成功启动或完成调用时自动清除失败状态（转为 `ok`）并实时推送刷新，旧安装的迟到失败不会覆盖新安装状态。命令短暂缺失时等 60 秒（`INSTALL_MISSING_GRACE_MS`）。`INFINITE_CODE_FOLLOW_LOCAL=0` 时不比较、不换实例。口径与逐引擎来源见 `harnesses/README.md`「本机版本跟随」。
 - **进程退出（G13）**：`client.mjs` 回调 `onExit` → 适配器清空会话表、`client = null`，正在跑的 `session/prompt` 以
   `ACP_EXIT` 失败（该 run 恰好一次 `run.failed`）。下一次调用重新 spawn；之前的会话按 `session/resume` → `session/load`
   的顺序恢复，并重带 `mcpServers`；恢复期间的历史回放（`load` 按规范回放，Hermes 的 `resume` 实测也回放）不进当前 run。

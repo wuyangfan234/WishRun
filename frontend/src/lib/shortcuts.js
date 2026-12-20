@@ -11,6 +11,12 @@ export const SHORTCUTS = [
   { id: 'shortcuts', keys: ['⌘', '/'], get label() { return translate('shortcuts.showKeyboardShortcuts') } },
 ]
 
+export const DECK_SHORTCUTS = [
+  { id: 'deck-toggle', keys: ['⌘', '⇧', 'D'], get label() { return translate('shortcuts.deckToggle') } },
+  { id: 'deck-decide', keys: ['⌘', '1–4'], get label() { return translate('shortcuts.deckQuickDecide') } },
+  { id: 'deck-switch', keys: ['⇧', '⌘', '[ / ]'], get label() { return translate('shortcuts.deckSwitchCard') } },
+]
+
 /** ⌘/ or Ctrl+/ (no Alt) opens the shortcut cheat sheet. */
 export function matchesShortcutsKey(e) {
   if (!e || !(e.metaKey || e.ctrlKey) || e.altKey) return false

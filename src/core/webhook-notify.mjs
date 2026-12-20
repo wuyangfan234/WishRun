@@ -20,6 +20,24 @@ const EVENTS = new Map([
   ['core.todo.created', 'deploy_pending'],
   ['core.todo.deploy.pending', 'deploy_pending'],
 ])
+const CARD_EVENTS = new Set(['core.card.created', 'core.card.revised'])
+const CARD_NOTIFY_KINDS = new Set(['decision', 'plan', 'delivery'])
+const CARD_IGNORED_TRIGGERS = new Set(['auto_merged_summary', 'delivery_facts_drifted'])
+const HUMAN_DELIVERY_ACTIONS = new Set([
+  'confirm_ui',
+  'approve_merge',
+  'approve_deploy',
+  'confirm_plan',
+  'complete',
+  'request_changes',
+])
+const NON_DEPLOY_HUMAN_DELIVERY_ACTIONS = new Set([
+  'confirm_ui',
+  'approve_merge',
+  'confirm_plan',
+  'complete',
+  'request_changes',
+])
 const LABELS = {
   ask_user: '需你拍板', merged: '任务已合入', gate_failed: '测试门禁失败',
   build_failed: '构建失败', merge_failed: '合入失败', deploy_pending: '部署待放行', test: '测试通知',
@@ -131,7 +149,85 @@ function silent({ enabled, start, end }, at) {
   return start < end ? now >= start && now < end : now >= start || now < end
 }
 
-function payloadFor(event, { todo, topic, relatedTopic, question, testGate, errorCode }, project, origin, at) {
+function classifyCardNotification(payload, db) {
+  const card = payload?.card
+  if (!card || typeof card !== 'object' || !card.id) return null
+  if (card.status !== 'open') return null
+  if (!CARD_NOTIFY_KINDS.has(card.kind)) return null
+  const trigger = String(payload?.trigger || '')
+  if (CARD_IGNORED_TRIGGERS.has(trigger)) return null
+
+  // Safely resolve linked todo / topic / project; missing DB records must never throw.
+  let todo = null
+  if (card.todoId) {
+    try { todo = db.getTodo(card.todoId) || null } catch {}
+  }
+  let topic = null
+  if (card.topicId) {
+    try { topic = db.getTopic(card.topicId) || null } catch {}
+  }
+  let relatedTopic = null
+  if (!topic && todo?.topicId) {
+    try { relatedTopic = db.getTopic(todo.topicId) || null } catch {}
+  }
+  const projectId = card.projectId || todo?.projectId || topic?.projectId || relatedTopic?.projectId || ''
+  let project = null
+  if (projectId) {
+    try { project = db.getProject(projectId) || null } catch {}
+  }
+
+  const actionIds = Array.isArray(card.actions)
+    ? card.actions.map(a => String(a?.id || '').trim()).filter(Boolean)
+    : []
+  const availActions = Array.isArray(card.facts?.availableActions)
+    ? card.facts.availableActions.map(id => String(id || '').trim()).filter(Boolean)
+    : []
+  const ds = card.facts?.deliveryState && typeof card.facts.deliveryState === 'object'
+    ? card.facts.deliveryState
+    : null
+
+  let event = ''
+  if (card.kind === 'decision') {
+    event = 'ask_user'
+  } else if (card.kind === 'plan') {
+    if (actionIds.length > 0 && actionIds.every(id => id === 'acknowledge')) return null
+    event = 'ask_user'
+  } else if (card.kind === 'delivery') {
+    if (card.facts?.todo?.mergeCommitSha && !ds?.deployPending) return null
+    const hasDeployAction = actionIds.includes('approve_deploy') || (!actionIds.length && availActions.includes('approve_deploy'))
+    const hasNonDeployAction = actionIds.some(id => NON_DEPLOY_HUMAN_DELIVERY_ACTIONS.has(id))
+      || (!actionIds.length && availActions.some(id => NON_DEPLOY_HUMAN_DELIVERY_ACTIONS.has(id)))
+    const deployFlagged = Boolean(ds?.deployPending || hasDeployAction)
+    if (deployFlagged) {
+      const todoDeployClosed = Boolean(todo && (todo.deployApprovedAt || ['done', 'closed'].includes(todo.phase)))
+      const projectNeedsHumanDeploy = project ? Boolean(project.requireHumanForDeploy) : true
+      if (!todoDeployClosed && projectNeedsHumanDeploy) {
+        event = 'deploy_pending'
+      } else if (hasNonDeployAction) {
+        event = 'ask_user'
+      } else {
+        return null
+      }
+    } else {
+      const hasPendingDeliveryState = Boolean(
+        ds?.uiConfirmPending
+        || ds?.unreviewedMergePending
+        || ds?.reasons?.includes('manual_merge')
+        || ds?.reasons?.includes('ready_to_complete'),
+      )
+      const hasHumanAction = actionIds.length > 0
+        ? actionIds.some(id => HUMAN_DELIVERY_ACTIONS.has(id))
+        : (availActions.some(id => HUMAN_DELIVERY_ACTIONS.has(id)) || hasPendingDeliveryState)
+      if (!hasHumanAction) return null
+      event = 'ask_user'
+    }
+  }
+  if (!event) return null
+  const subjectId = todo?.id || topic?.id || card.id
+  return { event, todo, topic, relatedTopic, project, card, subjectId }
+}
+
+function payloadFor(event, { todo, topic, relatedTopic, question, card, testGate, errorCode }, project, origin, at) {
   // Keep raw errors, transcripts, specs, repository paths and model state out of external payloads.
   const text = value => redactText(String(value || '')).replace(/[\r\n]+/g, ' ').slice(0, 180)
   // A topic event names its own topic; a card event the topic that manages the card (number and redacted title only).
@@ -139,14 +235,21 @@ function payloadFor(event, { todo, topic, relatedTopic, question, testGate, erro
   const topicNumber = Number(named?.number) > 0 ? Number(named.number) : 0
   const failure = event.endsWith('_failed')
   const code = event === 'gate_failed' ? `exit_${testGate?.exitCode ?? 'unknown'}` : errorCode
+  const cardId = card?.id ? String(card.id) : ''
+  let query = ''
+  if (todo) query = '?todo=' + encodeURIComponent(todo.id) + (cardId ? '&card=' + encodeURIComponent(cardId) : '')
+  else if (topic) query = '?topic=' + encodeURIComponent(topic.id) + (cardId ? '&card=' + encodeURIComponent(cardId) : '')
+  else if (cardId) query = '?card=' + encodeURIComponent(cardId)
+  else if (relatedTopic) query = '?topic=' + encodeURIComponent(relatedTopic.id)
   const result = {
     event, at: new Date(at).toISOString(),
     project: project ? { id: project.id, name: text(project.displayName || project.name) } : null,
     todo: todo ? { id: todo.id, number: todo.number, title: text(todo.title), phase: todo.phase } : null,
     topic: named ? { id: named.id, number: topicNumber, code: formatTopicCode(topicNumber), title: text(named.title) } : null,
+    card: cardId ? { id: cardId, kind: String(card.kind || ''), title: text(card.title) } : null,
     sessions: [todo?.sessionId, todo?.reviewSessionId, topic?.sessionId].filter(Boolean),
     summary: LABELS[event], count: 1,
-    link: origin + '/' + (todo ? '?todo=' + encodeURIComponent(todo.id) : topic ? '?topic=' + encodeURIComponent(topic.id) : ''),
+    link: origin + '/' + query,
   }
   if (event === 'merged') {
     result.mergeCommitSha = todo.mergeCommitSha.slice(0, 8)
@@ -157,7 +260,9 @@ function payloadFor(event, { todo, topic, relatedTopic, question, testGate, erro
     result.errorCode = /^[\w.-]{1,80}$/.test(code || '') ? String(code) : event
     result.summary += ' · ' + result.errorCode
   } else if (event === 'ask_user') {
-    result.summary += ' · ' + text(question?.title || '方案待确认')
+    result.summary += ' · ' + text(question?.title || card?.title || '方案待确认')
+  } else if (event === 'deploy_pending' && !todo && card?.title) {
+    result.summary += ' · ' + text(card.title)
   }
   return result
 }
@@ -202,7 +307,7 @@ function clipBytes(text, max) {
 // built from the same redacted payload as Feishu: no raw errors, transcripts or repository paths.
 function serverchanBody(data, target) {
   const topicText = topicLine(data)
-  const card = data.todo ? `#${data.todo.number} ${data.todo.title}` : topicText || data.project?.name || BRAND_NAME
+  const card = data.todo ? `#${data.todo.number} ${data.todo.title}` : topicText || data.card?.title || data.project?.name || BRAND_NAME
   const title = clip((LABELS[data.event] + ' · ' + card).replace(/[\r\n]+/g, ' '), 32)
   // Escape what could turn card text into markup or a link; intraword `_` and mid-line `#` stay readable.
   const escape = value => String(value).replace(/([\\`*[\]<>])/g, '\\$1')
@@ -210,6 +315,7 @@ function serverchanBody(data, target) {
     data.project && `**项目**：${escape(data.project.name)}`,
     data.todo && `**任务**：${escape(card)}（${escape(data.todo.phase)}）`,
     topicText && `**话题**：${escape(topicText)}`,
+    !data.todo && !topicText && data.card?.title && `**卡片**：${escape(data.card.title)}`,
     `**事件**：${escape(data.summary)}`,
     data.count > 1 && `**累计**：${data.count} 次`,
     `**时间**：${new Date(Date.parse(data.at) + 8 * 3600_000).toISOString().slice(0, 19).replace('T', ' ')}（北京时间）`,
@@ -345,9 +451,20 @@ export function createWebhookNotifier({ db, clock = Date.now, sleep = delay, log
   }
 
   function stillPending(data) {
+    if (data.card?.id) {
+      let liveCard = null
+      try { liveCard = db.getCard(data.card.id) } catch {}
+      if (!liveCard || liveCard.status !== 'open') return false
+    }
     if (data.event !== 'deploy_pending') return true
-    const todo = db.getTodo(data.todo.id)
-    return todo && !todo.deployApprovedAt && !['done', 'closed'].includes(todo.phase) && db.getProject(todo.projectId)?.requireHumanForDeploy
+    if (data.todo?.id) {
+      const todo = db.getTodo(data.todo.id)
+      return Boolean(todo && !todo.deployApprovedAt && !['done', 'closed'].includes(todo.phase) && db.getProject(todo.projectId)?.requireHumanForDeploy)
+    }
+    if (data.project?.id) {
+      return Boolean(db.getProject(data.project.id)?.requireHumanForDeploy)
+    }
+    return Boolean(data.card?.id)
   }
 
   async function deliver(channel, target, data, id, signal) {
@@ -385,37 +502,73 @@ export function createWebhookNotifier({ db, clock = Date.now, sleep = delay, log
   }
 
   function enqueue(type, payload) {
-    const event = EVENTS.get(type)
-    if (disposed || !event || !settings.events[event] || !CHANNELS.some(name => settings[name].enabled)) return
-    if (event === 'deploy_pending' && (!isDeployKind(payload.todo.kind) || payload.todo.deployApprovedAt)) return
+    const isCardEvent = CARD_EVENTS.has(type)
+    const staticEvent = EVENTS.get(type)
+    if (disposed || (!staticEvent && !isCardEvent) || !CHANNELS.some(name => settings[name].enabled)) return
+    if (staticEvent) {
+      if (!settings.events[staticEvent]) return
+      if (staticEvent === 'deploy_pending' && (!payload?.todo || !isDeployKind(payload.todo.kind) || payload.todo.deployApprovedAt)) return
+    } else {
+      const card = payload?.card
+      if (!card || card.status !== 'open' || !CARD_NOTIFY_KINDS.has(card.kind)) return
+      if (CARD_IGNORED_TRIGGERS.has(String(payload?.trigger || ''))) return
+      if (!settings.events.ask_user && !settings.events.deploy_pending) return
+    }
     const at = clock()
     if (silent(settings.quiet, at)) return
     const snapshot = settings
     // No database or network work on the caller's stack. Reserve before draining to count bursts.
     queueMicrotask(() => {
       if (disposed || snapshot !== settings) return
+      let resolvedEvent = staticEvent || 'ask_user'
       try {
-        const subject = payload.todo || payload.topic
-        const project = db.getProject(subject.projectId)
-        if (event === 'deploy_pending' && !project?.requireHumanForDeploy) return
-        // A card event also names the topic that manages the card, when there is one.
+        let todo = payload?.todo || null
+        let topic = payload?.topic || null
         let relatedTopic = null
-        if (!payload.topic && payload.todo?.topicId) {
-          try { relatedTopic = db.getTopic(payload.todo.topicId) } catch {}
+        let project = null
+        let card = payload?.card || null
+        let subjectId = ''
+        if (isCardEvent) {
+          const classified = classifyCardNotification(payload, db)
+          if (!classified) return
+          resolvedEvent = classified.event
+          if (!snapshot.events[resolvedEvent]) return
+          todo = classified.todo
+          topic = classified.topic
+          relatedTopic = classified.relatedTopic
+          project = classified.project
+          card = classified.card
+          subjectId = classified.subjectId
+        } else {
+          const subject = todo || topic
+          if (!subject?.id) return
+          subjectId = subject.id
+          project = subject.projectId ? db.getProject(subject.projectId) : null
+          if (resolvedEvent === 'deploy_pending' && !project?.requireHumanForDeploy) return
+          // A card event also names the topic that manages the card, when there is one.
+          if (!topic && todo?.topicId) {
+            try { relatedTopic = db.getTopic(todo.topicId) } catch {}
+          }
         }
-        const data = payloadFor(event, { ...payload, relatedTopic }, project, snapshot.boardOrigin || boardOrigin, at)
+        const data = payloadFor(
+          resolvedEvent,
+          { ...payload, todo, topic, relatedTopic, card },
+          project,
+          snapshot.boardOrigin || boardOrigin,
+          at,
+        )
         for (const channel of CHANNELS) {
           const target = snapshot[channel]
           if (!target.enabled) continue
-          const id = reserve(channel, subject.id, data, at)
+          const id = reserve(channel, subjectId, data, at)
           if (!id) continue
           const { signal } = controllers.get(channel)
           const task = (tails.get(channel) || Promise.resolve())
             .then(() => deliver(channel, target, { ...data }, id, signal))
-            .catch(() => { if (!disposed) warn('queue failed', { channel, event }) })
+            .catch(() => { if (!disposed) warn('queue failed', { channel, event: resolvedEvent }) })
           tails.set(channel, task)
         }
-      } catch { warn('enqueue failed', { event }) }
+      } catch { warn('enqueue failed', { event: resolvedEvent }) }
     })
   }
 

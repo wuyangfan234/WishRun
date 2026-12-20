@@ -18,6 +18,7 @@ import { createRuntimeEventForwarder } from './helpers/runtime-event-forwarder.m
 import { exited, waitFor } from './helpers/real-render.mjs'
 import { cleanKernelEnv, spawnTestKernel, stopTestKernel } from './helpers/spawn-env.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
+import { createFileGate, waitUntil } from './helpers/deterministic.mjs'
 
 const log = { info() {}, warn() {}, error() {}, debug() {} }
 
@@ -590,17 +591,18 @@ test('真实内核收到 SIGTERM 后先取消并等到原 prompt 应答，再关
   // The Hermes manifest passes "acp --accept-hooks". Run the local ACP fixture as "node acp" instead.
   const fixture = new URL('./fixtures/fake-acp-agent.mjs', import.meta.url)
   writeFileSync(join(workspace, 'acp'), `import(${JSON.stringify(fixture.href)})\n`)
+  const cancelGate = createFileGate(root, 'sigterm-cancel')
   const child = spawnTestKernel([
     fileURLToPath(new URL('../main.mjs', import.meta.url)), '--port', '0', '--no-build-web',
     '--data-dir', dataDir, '--workspace', workspace,
   ], {
     env: {
       HOME: root, PATH: root, INFINITE_CODE_HOME: root, INFINITE_CODE_HERMES_BIN: process.execPath,
-      FAKE_ACP_LIST: '1', FAKE_ACP_CANCEL_DELAY_MS: '100',
+      FAKE_ACP_LIST: '1', FAKE_ACP_CANCEL_RELEASE_FILE: cancelGate.releasePath, FAKE_ACP_CANCEL_USAGE: '1',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
-  defer(async () => { if (child.exitCode === null) child.kill('SIGKILL'); await exited(child) })
+  defer(async () => { cancelGate.release(); if (child.exitCode === null) child.kill('SIGKILL'); await exited(child) })
   let output = ''
   child.stdout.on('data', chunk => { output += chunk })
   child.stderr.on('data', chunk => { output += chunk })
@@ -613,6 +615,9 @@ test('真实内核收到 SIGTERM 后先取消并等到原 prompt 应答，再关
   }).then(res => res.json())
   const prompt = await waitFor(() => frames().find(f => f.method === 'session/prompt'), 5000, '在途回合')
   stopTestKernel(child)
+  await waitFor(() => frames().some(f => f.method === 'session/cancel' && f.params.sessionId === prompt.params.sessionId), 5000, 'SIGTERM 触发 session/cancel')
+  assert.equal(child.exitCode, null, '收到取消应答前内核必须继续等待')
+  cancelGate.release()
   assert.equal((await result).status, 'stopped')
   await exited(child)
   assert.equal(child.exitCode, 0)
@@ -687,35 +692,43 @@ for (const shutdown of [false, true]) {
   test(`真实 stdio 的压缩和内部 /model 在${shutdown ? '关停' : '取消'}后由取消宽限接管原 RPC 超时`, async t => {
     const { root, defer } = tempDir(t, 'ic-acp-deadline-')
     const frameLog = join(root, 'frames.jsonl')
+    const cancelGate = createFileGate(root, 'cancel-deadline')
     const fixture = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url))
     const adapter = createAcpAdapter({
       log, cwd: root, frameLog,
-      env: { FAKE_ACP_CANCEL_DELAY_MS: '370', FAKE_ACP_HANG_COMPACT: '1' },
+      env: { FAKE_ACP_CANCEL_RELEASE_FILE: cancelGate.releasePath, FAKE_ACP_HANG_COMPACT: '1' },
       manifest: {
         id: 'fake-acp', launch: { command: process.execPath, args: [fixture] },
         _meta: { 'infinite-code': {
           engine: 'hermes', permission: 'allow', mcp: { transport: 'http' },
-          timeouts: { compactMs: 220, sessionNewMs: 220, cancelMs: 900 },
+          timeouts: { compactMs: 350, sessionNewMs: 350, cancelMs: 4000 },
         } },
       },
     })
     defer(() => adapter.dispose())
+    const readFrames = () => (existsSync(frameLog) ? readFileSync(frameLog, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line).frame) : [])
     const ids = ['compact', 'slash', 'model', 'idle']
     for (const sessionId of ids) await adapter.createSession({ sessionId })
     const pid = adapter.pid
+    let settledEarly = false
     const results = Promise.allSettled([
       adapter.compact('compact'), adapter.prompt('slash', '/compact'), adapter.setModel('model', { model: 'hang' }),
-    ])
-    await new Promise(resolve => setTimeout(resolve, 100))
-    if (shutdown) await adapter.cancelActivePrompts()
-    else await Promise.all(ids.slice(0, 3).map(id => adapter.cancel(id)))
+    ]).then(r => { settledEarly = true; return r })
+    await waitUntil(() => readFrames().filter(f => f.method === 'session/prompt').length === 3, { timeoutMs: 8000, label: '3 prompts admitted on stdio' })
+    const cancelTask = shutdown ? adapter.cancelActivePrompts() : Promise.all(ids.slice(0, 3).map(id => adapter.cancel(id)))
+    await waitUntil(() => readFrames().filter(f => f.method === 'session/cancel').length === 3, { timeoutMs: 8000, label: '3 cancels sent on stdio' })
+    // Hold past the original compactMs (350ms) so an un-rearmed RPC timeout would reject before release.
+    await new Promise(resolve => setTimeout(resolve, 460))
+    assert.equal(settledEarly, false, 'cancel grace must supersede original compactMs timeout')
+    cancelGate.release()
+    await cancelTask
     const [compact, slash, model] = await results
     assert.equal(compact.value?.stopReason, 'cancelled', compact.reason?.message)
     assert.equal(slash.value?.stopReason, 'cancelled', slash.reason?.message)
     assert.match(model.value?.reason, /cancelled/)
     assert.equal(adapter.pid, pid)
     assert.equal(adapter.hasSession('idle'), true)
-    const frames = readFileSync(frameLog, 'utf8').trim().split('\n').map(line => JSON.parse(line).frame)
+    const frames = readFrames()
     const prompts = frames.filter(f => f.method === 'session/prompt')
     assert.equal(prompts.length, 3)
     for (const prompt of prompts) assert.ok(frames.some(f => f.id === prompt.id && f.result?.stopReason === 'cancelled'))
@@ -1991,8 +2004,10 @@ test('#130 第六轮 记忆整理的 prompt 在飞时整内核崩溃：新内核
 // and the original prompt answered late. That reply is the turn's own terminal evidence: the held record is finished on
 // record in this kernel, so the next kernel neither reports it again nor asks for a confirmation.
 test('#130 第七轮 连接检测取消超过宽限后原回合迟到应答：台账在重启前落库清除，重建内核不再提示未确认，无需人工确认即可检测', { timeout: 30000 }, async t => {
+  const { root: gateDir } = tempDir(t, 'ic-probe-late-gate-')
+  const cancelGate = createFileGate(gateDir, 'cancel')
   const { root, manifest, kind, hangFile, busyFile, boot, read, counts } = probeGateway(t, 'ic-probe-late-', {
-    env: { FAKE_ACP_IGNORE_CANCEL: '', FAKE_ACP_CANCEL_DELAY_MS: '1200' },
+    env: { FAKE_ACP_IGNORE_CANCEL: '', FAKE_ACP_CANCEL_RELEASE_FILE: cancelGate.releasePath },
   })
   const first = await boot()
   const probing = first.core.orchestrator.probeHarness({ id: manifest.id })
@@ -2009,6 +2024,7 @@ test('#130 第七轮 连接检测取消超过宽限后原回合迟到应答：�
   assert.ok(maintenance(first.core.db, kind).heldAt, 'the probe ended with its stop held')
   assert.deepEqual((await first.core.dispatchRpc('get-state', {})).maintenanceStopUnconfirmed.map(v => [v.kind, v.held.map(h => h.reason)]),
     [[kind, ['cancel-unanswered']]])
+  cancelGate.release()
   await waitFor(() => first.adapter.pendingCancellation(sid) === null, 4000, 'late reply of the original turn')
   assert.equal(maintenance(first.core.db, kind), null, 'finished on record before any restart')
   assert.deepEqual((await first.core.dispatchRpc('get-state', {})).maintenanceStopUnconfirmed, [])
@@ -3053,7 +3069,7 @@ test('延迟取消期间同卡立即重新构建不能通过新会话绕开旧�
   assert.equal(calls.length, 1)
   const first = calls[0].sessionId
   const stopping = o.cancelBuild({ todoId })
-  await new Promise(resolve => setTimeout(resolve, 550))
+  await waitUntil(() => wire.length >= 1, { timeoutMs: 8000, label: 'session/cancel emitted' })
   assert.deepEqual(wire, [['session/cancel', first]])
   assert.equal((await o.startBuild({ todoId, fresh: true })).alreadyRunning, true)
   await forwarder.drain()

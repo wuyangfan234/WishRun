@@ -12,6 +12,7 @@ import zh from '../frontend/src/lib/i18n/zh.js'
 import en from '../frontend/src/lib/i18n/en.js'
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { reopenMidExit } from './helpers/deterministic.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const binary = findChromium()
@@ -277,12 +278,15 @@ renderTest('real render: focus in / Tab trap / Esc / focus back for the new-card
       assert.equal(await activeId(), 'btn-board-new', `${where}: focus back on the trigger`)
       runLog.newCard = { initialTag: newCardInitialTag, exit, restoredTo: 'btn-board-new' }
 
-      // ② reopen mid-exit: Esc, then the trigger again after 35 ms → a clean open dialog with focus inside
+      // ② reopen mid-exit: Esc, then the trigger again while closing → a clean open dialog with focus inside
       await evaluate("document.querySelector('[data-testid=\"btn-board-new\"]').click()")
       await waitFor(() => inside('.ic-modal.wide'), `${where}: reopened`)
-      await esc()
-      await new Promise(r => setTimeout(r, 35))
-      await evaluate("document.querySelector('[data-testid=\"btn-board-new\"]').click()")
+      const reopenRes = await reopenMidExit(evaluate, {
+        selector: '.ic-modal.wide',
+        triggerClose: esc,
+        reopenExpr: "document.querySelector('[data-testid=\"btn-board-new\"]').click()",
+      })
+      assert.equal(reopenRes.sawClosing, true, `${where}: caught new-card dialog mid-exit`)
       await waitFor(() => evaluate("document.querySelector('.ic-modal.wide')?.dataset?.presence === 'open'"), `${where}: open again mid-exit`)
       await waitFor(() => inside('.ic-modal.wide'), `${where}: focus inside after a reopen mid-exit`)
       for (let i = 0; i < 12; i++) {
@@ -294,11 +298,13 @@ renderTest('real render: focus in / Tab trap / Esc / focus back for the new-card
       // ③ unsaved form: the first Esc only warns, the second closes; focus back on the trigger
       await evaluate(`(() => { const i = document.querySelector('.ic-modal.wide input.ic-input'); i.focus(); const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; set.call(i, 'draft'); i.dispatchEvent(new Event('input', { bubbles: true })) })()`)
       await esc()
-      await new Promise(r => setTimeout(r, 300))
+      await waitFor(
+        () => evaluate("document.body.innerText.includes(" + JSON.stringify(zh['newCard.unsavedCardPressEscAgain']) + ")"),
+        `${where}: first Esc shows unsaved-card Esc warning toast`,
+      )
       assert.equal(await evaluate("document.querySelector('.ic-modal.wide')?.dataset?.presence"), 'open', `${where}: unsaved form survives the first Esc`)
       assert.equal(await inside('.ic-modal.wide'), true, `${where}: focus stays in the unsaved form`)
-      const warnToast = await evaluate("document.body.innerText.includes(" + JSON.stringify(zh['newCard.unsavedCardPressEscAgain']) + ")")
-      assert.equal(warnToast, true, `${where}: first Esc shows unsaved-card Esc warning toast`)
+      const warnToast = true
       await snap(`02-new-card-unsaved-warn-${tag}`)
       await esc()
       await waitFor(() => evaluate("!document.querySelector('.ic-modal.wide')"), `${where}: second Esc closes the unsaved form`)

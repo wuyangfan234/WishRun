@@ -52,6 +52,57 @@ export function nameAllowedForKind(kind, name) {
   return OWNED_TEMP_NAME.test(n) && !EXCLUDED_TEMP_NAME.test(n)
 }
 
+const OWNED_BRANDS = new Set(['ic', 'wishrun', 'infinite-code'])
+const WORKTREE_CARD_RE = /^proj-[a-z0-9]+-(\d+)-[a-z0-9]{4,}$/i
+const BRANCH_CARD_RE = /^infinite-code\/[a-z0-9_-]+-(\d+)$/i
+
+function sanitizeSegment(raw, maxLen = 24) {
+  return String(raw || '')
+    .trim()
+    .replace(/[^A-Za-z0-9_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, maxLen)
+    .replace(/[-_]+$/g, '')
+}
+
+/** Parse a positive card number from an integer, numeric string, '#N', or 'kN' (null when none). */
+export function parseCardNumber(value) {
+  if (typeof value === 'number') return Number.isInteger(value) && value > 0 ? value : null
+  const m = String(value ?? '').trim().match(/^(?:#|k)?([1-9]\d*)$/i)
+  return m ? Number(m[1]) : null
+}
+
+/** Infer card number from a WishRun worktree path (`proj-<id>-<N>-<shortId>`) or branch name, else null. */
+export function inferCardNumberFromPath(cwd = '', branch = '') {
+  const base = cwd ? basename(String(cwd)) : ''
+  const fromDir = base.match(WORKTREE_CARD_RE)
+  if (fromDir) return parseCardNumber(fromDir[1])
+  const fromBranch = String(branch || '').trim().match(BRANCH_CARD_RE)
+  if (fromBranch) return parseCardNumber(fromBranch[1])
+  return null
+}
+
+/**
+ * #233: Build a safe, owned mkdtemp prefix carrying the card tag (`k<N>` or sanitized `todoId`) when known,
+ * guaranteed to produce a name matching OWNED_TEMP_NAME and never matching EXCLUDED_TEMP_NAME.
+ * Examples: `ic-k233-gate-`, `ic-td-00000000-gate-`, `ic-k233-test-`, `ic-gate-`.
+ */
+export function buildCardTempPrefix({ todoNumber = null, todoId = '', role = 'gate', brand = 'ic' } = {}) {
+  const b = OWNED_BRANDS.has(brand) ? brand : 'ic'
+  const r = sanitizeSegment(role, 16) || 'gate'
+  const num = parseCardNumber(todoNumber)
+  const tag = num ? `k${num}` : sanitizeSegment(todoId, 24)
+  let prefix = tag ? `${b}-${tag}-${r}-` : `${b}-${r}-`
+  if (EXCLUDED_TEMP_NAME.test(prefix) || prefix === 'ic-gate-node-') {
+    prefix = tag ? `${b}-card-${tag}-${r}-` : `${b}-run-${r}-`
+  }
+  if (!OWNED_TEMP_NAME.test(`${prefix}AbC123`) || EXCLUDED_TEMP_NAME.test(prefix)) {
+    prefix = `${b}-gate-`
+  }
+  return prefix
+}
+
 /** realpath of the nearest existing ancestor + the missing tail (/var vs /private/var compare equal after deletion). */
 export function canonicalPath(p) {
   const raw = String(p || '')
@@ -231,9 +282,13 @@ export function registerTemp({ path, kind, pid = process.pid, group = false, hol
  * purpose (--keep) must be released with unregisterTemp(path): it is then only reported, instead of being reclaimed
  * shortly after the script is gone. Returns the mkdtemp path.
  */
-export function makeRegisteredTemp(prefix, { base = tmpdir(), worktree = '' } = {}) {
-  const path = mkdtempSync(join(base, prefix))
-  registerTemp({ path, kind: 'script-temp', worktree })
+export function makeRegisteredTemp(prefix, { base = tmpdir(), worktree = '', todoId = '', kind = 'script-temp' } = {}) {
+  const p = String(prefix)
+  if (!OWNED_TEMP_NAME.test(`${p}AbC123`) || EXCLUDED_TEMP_NAME.test(p)) {
+    throw new TypeError(`makeRegisteredTemp: prefix ${JSON.stringify(p)} does not give an owned temp name`)
+  }
+  const path = mkdtempSync(join(base, p))
+  registerTemp({ path, kind, worktree, todoId })
   return path
 }
 

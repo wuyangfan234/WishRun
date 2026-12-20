@@ -11,10 +11,11 @@ description: 新增会产生临时目录、浏览器 profile、日志或备份�
 
 1. 放在系统临时目录的直属子项，用 Node `mkdtemp` 加 `ic-` / `infinite-code-` / `wishrun-` 前缀（后缀正好 6 位），并且必须登记（见下面 2–4）。只有登记记录能证明所有权：未登记的目录不论名字多像本仓的、放了多久，都只进报告（`unconfirmed-name`），永远不会被自动删除。名字只用于报告分类，登记项的名称校验也只是附加条件。
 2. 测试里（含 `test/helpers/*`、`test/contracts/*`、fixture）一律用 `test/helpers/temp-dir.mjs`：`tempDir(t, prefix)`（随 `t.after` 删除）或 `makeTempRoot(prefix)` / `removeTempRoot(root)`，不要直接 `mkdtempSync(join(tmpdir(), …))`。wiring 用例扫描 `test/**`，系统临时目录上的直接 `mkdtemp` 只允许 `TEST_TEMP_EXCLUDED` 里写明理由的文件；`makeTempRoot` 对非本仓形状的前缀直接抛错，需要路径里带空格之类的特殊名字时，放在登记根下面一层。两者都已登记（持有者为本进程，另记本工作树），进程正常结束时注销已删除的根。渲染用例把根交给 `startKernel` / `launchChromium` 就会自动登记为 `render-root`，并把启动的内核和浏览器（整个进程组）追加为持有者。
-3. 脚本和 CLI 工具用 `makeRegisteredTemp(prefix, { worktree })`（`src/shared/temp-registry.mjs`，kind `script-temp`，持有者为脚本进程）代替 `mkdtempSync`；`--keep` 之类有意保留的目录要 `unregisterTemp(path)`，否则脚本退出 10 分钟后就会被回收；注销后它只进报告，需人工删除。交给 `startKernel` / `launchChromium` 的根已由它们登记。`test/k150-hygiene.test.mjs` 的 wiring 用例会扫 `scripts/*.mjs` 与 `.agents/tools/*`，新增未登记的系统临时目录会让它变红。Shell `mktemp`、Python `tempfile` 无法登记，要写进 `docs/hygiene.md` 盘点表并给出手工建议。
-4. 其他生产者创建后立刻 `registerTemp({ path, kind, holders: [{ pid, group }], worktree, todoId })`（只有一个持有者时也可写 `pid` / `group`），用完删除后 `unregisterTemp(path)`。`kind` 只能是 `test-temp`、`render-root`、`chrome-singleton`、`gate-shim`、`script-temp`。凡是会用到该目录的进程都要登记为持有者：用 `detached` 启动的子进程记 `group: true`（整个进程组）。启动子进程后立刻再调一次 `registerTemp` 追加它，同一路径再次登记只追加、不覆盖。`worktree` 填所在仓库或工作树，卡片终态和活跃卡保护都靠它归属。
-5. 长期复用的缓存（如 `ic-npx-cache-*`）不要用 mkdtemp 形状，并加进 `EXCLUDED_TEMP_NAME`。
-6. 渲染锁命名空间归 `sweepRenderLocks`（#143），卫生清扫不碰，别为它改 `EXCLUDED_TEMP_NAME`。
+3. 脚本和 CLI 工具用 `makeRegisteredTemp(prefix, { worktree, todoId })`（`src/shared/temp-registry.mjs`，kind `script-temp`，持有者为脚本进程，会校验 owned 前缀）代替 `mkdtempSync`；`--keep` 之类有意保留的目录要 `unregisterTemp(path)`，否则脚本退出 10 分钟后就会被回收；注销后它只进报告，需人工删除。交给 `startKernel` / `launchChromium` 的根已由它们登记。`test/k150-hygiene.test.mjs` 的 wiring 用例会扫 `scripts/*.mjs` 与 `.agents/tools/*`，新增未登记的系统临时目录会让它变红。Shell `mktemp`、Python `tempfile` 无法登记，要写进 `docs/hygiene.md` 盘点表并给出手工建议。
+4. 门禁与手工隔离测试（#233）：`src/core/gate-runner.mjs` 为每次门禁自动在系统临时目录创建带卡号前缀的受管临时根（`buildCardTempPrefix` → `ic-k<N>-gate-*` / `ic-<todoId>-gate-*` / `ic-gate-*`），设为子进程 `TMPDIR`（Windows 同步设 `TEMP`/`TMP`），以 `kind: test-temp` 登记门禁子进程组、工作树与 `todoId`，在正常/失败/超时/中止退出时经 `releaseGateTemp` 删除并仅在确认 `ENOENT` 后注销（删除失败保留登记并记 `tempCleanup`）。**严禁**主程或脚本裸跑 `TMPDIR=$(mktemp -d) npm test`（会在系统临时区留下无归属 `tmp.*`）；需要独立 `TMPDIR` 跑测试/变异/命令时统一用 `./.agents/tools/run-with-temp -- <cmd>`（或 `node scripts/run-with-temp.mjs -- <cmd>`），自动推导卡号、使用 `ic-k<N>-test-*` + `script-temp` 登记（含子进程组持有者）并退出自删。
+5. 其他生产者创建后立刻 `registerTemp({ path, kind, holders: [{ pid, group }], worktree, todoId })`（只有一个持有者时也可写 `pid` / `group`），用完删除后 `unregisterTemp(path)`。`kind` 只能是 `test-temp`、`render-root`、`chrome-singleton`、`gate-shim`、`script-temp`。凡是会用到该目录的进程都要登记为持有者：用 `detached` 启动的子进程记 `group: true`（整个进程组）。启动子进程后立刻再调一次 `registerTemp` 追加它，同一路径再次登记只追加、不覆盖。`worktree` 填所在仓库或工作树，卡片终态和活跃卡保护都靠它归属。
+6. 长期复用的缓存（如 `ic-npx-cache-*`）不要用 mkdtemp 形状，并加进 `EXCLUDED_TEMP_NAME`。
+7. 渲染锁命名空间归 `sweepRenderLocks`（#143），卫生清扫不碰，别为它改 `EXCLUDED_TEMP_NAME`。
 
 ## 改清扫或终态清理时
 
@@ -32,7 +33,7 @@ description: 新增会产生临时目录、浏览器 profile、日志或备份�
 - 新增卡片终态路径时在状态写库后调用 `hygieneService.scheduleCard(<写库前的 todo>, '<原因>')`，并在 `docs/hygiene.md` 第 2 节表格补一行。新增清扫入口要把 `getActivity()` 的活跃卡 ID 和工作树传给 `sweepTemp`。
 - 当前日志 `.jsonl` 不按年龄删；要收敛体积，就靠轮转（改名为 `.1`）再删副本。日志一轮的计划一律调用 `logHygiene`（先轮转，再按轮转后的状态算上限），内核清扫和 `scripts/hygiene-report.mjs` 共用这一个入口，不要分开调用 `rotateLogFiles` 和 `capLogFiles`，否则 dry-run 报告会和实际执行不一致。
 - 删除原语的边界：临时目录、登记文件、备份、空工作树目录走 `safeRemove`；日志只对日志目录里的普通 `*.jsonl` / `*.jsonl.1` 做 rename/unlink；孤儿工作树走 `removeWorktree`（带 `allowedRoot`）。文档里别写「所有删除都经 safeRemove」或「唯一的删除原语」。
-- 改 `src/core/orchestrator.mjs` 会挪动错误码 firstSeen 行号，跑 `node --test test/errors-registry.test.mjs` 后同步 `src/shared/errors.mjs` 与 `docs/errors.md`。
+- `firstSeen` 已改为稳定符号锚点（`文件#符号`），在 `src/core/orchestrator.mjs` 内增删行不再需要重算；仅改动错误码字面量或其所在符号名时运行 `node scripts/errors-registry.mjs --sync` 与 `node --test test/errors-registry.test.mjs`。
 
 ## 验证
 

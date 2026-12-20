@@ -1,0 +1,5 @@
+#!/usr/bin/env node
+// 通用隔离变异验证工具：按清单在隔离副本中并行执行单点/多点变异、首尾基线校验、进程组超时定位卡住用例并输出结构化摘要。
+import { runMutateCli } from '../../scripts/mutate-runner.mjs'
+
+process.exitCode = await runMutateCli(process.argv.slice(2))

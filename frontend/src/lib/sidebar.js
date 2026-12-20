@@ -10,6 +10,7 @@ export const SIDEBAR_ICON_X = SIDEBAR_PAD_LEFT + SIDEBAR_ROW_PAD
 export const SIDEBAR_ROW_HEIGHT = 32
 
 export const SIDEBAR_RAIL_STORAGE_KEY = 'infinite-code:sidebar-rail'
+export const SIDEBAR_PROJECTS_COLLAPSED_KEY = 'infinite-code:sidebar-projects-collapsed'
 
 function storage(store) {
   if (store) return store
@@ -32,6 +33,23 @@ export function readSidebarRail(store) {
 export function writeSidebarRail(rail, store) {
   try {
     storage(store)?.setItem(SIDEBAR_RAIL_STORAGE_KEY, rail ? '1' : '0')
+  } catch {
+    // Private mode / quota: the toggle still works for this page view.
+  }
+}
+
+/** Desktop projects section collapse state survives reloads. Anything other than literal '1' means expanded. */
+export function readSidebarProjectsCollapsed(store) {
+  try {
+    return storage(store)?.getItem(SIDEBAR_PROJECTS_COLLAPSED_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+export function writeSidebarProjectsCollapsed(collapsed, store) {
+  try {
+    storage(store)?.setItem(SIDEBAR_PROJECTS_COLLAPSED_KEY, collapsed ? '1' : '0')
   } catch {
     // Private mode / quota: the toggle still works for this page view.
   }

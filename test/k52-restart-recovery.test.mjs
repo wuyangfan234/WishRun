@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { cleanKernelEnv, spawnTestKernel, stopTestKernel } from './helpers/spawn-env.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
+import { createFileGate } from './helpers/deterministic.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const MAIN_PATH = join(HERE, '..', 'main.mjs')
@@ -361,12 +362,12 @@ for (const healMs of [180_000, 1000]) {
     const dataDir = join(root, 'data')
     const clockRef = { now: Date.now() }
     let e = null
+    const gateHold = createFileGate(root, 'k52-gate')
     try {
       const repoDir = await initRepo(root)
       const runtime = makeRuntime(clockRef)
       e = createCoreEngine({ dataDir, workspaceDir: repoDir, runtime, log: quiet })
-      const marker = join(root, 'gate-started')
-      const testCommand = "node -e \"require('node:fs').writeFileSync(process.argv[1], 'running'); setTimeout(() => {}, 2000)\" " + '"' + marker + '"'
+      const testCommand = gateHold.nodeWaitCommand({ exitCode: 0 })
       const { builder, project } = await boardWithGate(e, repoDir, { testCommand, healMs })
       const { todo } = await e.orchestrator.createTodo({ projectId: project.id, title: '门禁慢', kind: 'code', agentId: builder.id })
       const run = await e.orchestrator.startBuild({ todoId: todo.id })
@@ -374,14 +375,12 @@ for (const healMs of [180_000, 1000]) {
 
       const settle = e.handleRuntimeEvent({ type: 'run.completed', data: { session_id: run.sessionId, run_id: run.runId } })
       // Wait until the gate is really running (card still `building`, no in-memory run left).
-      const deadline = Date.now() + 10000
-      while (Date.now() < deadline && !existsSync(marker)) await sleep(50)
-      assert.ok(existsSync(marker), 'the gate process started')
-      await sleep(300)
+      await gateHold.waitReady({ timeoutMs: 10_000, label: 'the gate process started' })
       assert.equal(e.db.getTodo(todo.id).phase, 'building', 'gate window: card is still building')
       const during = await e.tickWatchdog(Date.now() + DAY)
       console.log('k52.a.tickDuringGate', JSON.stringify({ healMs, orphaned: during.orphaned, phase: e.db.getTodo(todo.id).phase }))
       assert.deepEqual(during.orphaned, [], 'a settling build must not be taken for an orphan')
+      gateHold.release()
       await settle // must not throw (old bug: "Transition START_REVIEW is not allowed from phase \"failed\"")
 
       const final = e.db.getTodo(todo.id)
@@ -393,6 +392,7 @@ for (const healMs of [180_000, 1000]) {
       const after = await e.tickWatchdog(Date.now() + DAY)
       assert.deepEqual(after.orphaned, [])
     } finally {
+      gateHold.release()
       try { e?.dispose() } catch {}
       rmSync(root, { recursive: true, force: true })
     }

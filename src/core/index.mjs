@@ -15,6 +15,7 @@ export * from './prompts.mjs'
 export * from './document-index.mjs'
 export * from './skill-ledger.mjs'
 export * from './text-deliverable.mjs'
+export * from './cards.mjs'
 export * from './mcp-tools.mjs'
 
 export function createCoreEngine({
@@ -53,6 +54,9 @@ export function createCoreEngine({
   discoveryEnv = undefined,
   discoveryHome = undefined,
   harnessWatchIntervalMs = undefined,
+  harnessUpdateFetch = undefined,
+  harnessUpdateExec = undefined,
+  harnessUpdateTimeoutMs = undefined,
   // Opt-in automatic compaction of Chief topics (createOrchestrator autoCompact); off unless the caller turns it on.
   autoCompact = false,
   autoCompactCooldownMs = undefined,
@@ -89,6 +93,9 @@ export function createCoreEngine({
     discoveryEnv,
     discoveryHome,
     ...(harnessWatchIntervalMs === undefined ? {} : { harnessWatchIntervalMs }),
+    ...(harnessUpdateFetch === undefined ? {} : { harnessUpdateFetch }),
+    ...(harnessUpdateExec === undefined ? {} : { harnessUpdateExec }),
+    ...(harnessUpdateTimeoutMs === undefined ? {} : { harnessUpdateTimeoutMs }),
     autoCompact,
     ...(autoCompactCooldownMs === undefined ? {} : { autoCompactCooldownMs }),
   })

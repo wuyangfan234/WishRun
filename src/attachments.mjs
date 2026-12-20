@@ -2,7 +2,7 @@
 // and read-only project image asset serving for infinite-code.
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { dirname, extname, resolve, sep } from 'node:path'
+import { dirname, extname, relative, resolve, sep } from 'node:path'
 import { safeJoin } from './http.mjs'
 import {
   BLOCKED_ATTACHMENT_EXTENSIONS,
@@ -41,6 +41,36 @@ export const IMAGE_EXT_TO_MIME = Object.freeze({
   '.gif': 'image/gif',
   '.svg': 'image/svg+xml',
 })
+
+export const RASTER_IMAGE_EXT_TO_MIME = Object.freeze({
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+})
+
+export const WORKTREE_ASSET_ALLOWED_ROOTS = Object.freeze([
+  'evidence',
+  'docs',
+  'assets',
+  'shots',
+  'screenshots',
+])
+
+const SAFE_TODO_ID_RE = /^[A-Za-z0-9_-]{3,80}$/
+
+export function isAllowedWorktreeAssetPath(rawRel) {
+  const norm = String(rawRel || '').trim().replace(/^\.\//, '')
+  if (!norm || norm.length > 400 || norm.includes('\0') || norm.includes('\\') || norm.includes(':')) return false
+  if (norm.startsWith('/')) return false
+  const parts = norm.split('/')
+  if (parts.length < 2 || parts.some(seg => !seg || seg === '.' || seg === '..')) return false
+  if (!WORKTREE_ASSET_ALLOWED_ROOTS.includes(parts[0])) return false
+  if (parts[0] === 'evidence' && parts[1] === 'tmp') return false
+  const ext = extname(norm).toLowerCase()
+  return Boolean(RASTER_IMAGE_EXT_TO_MIME[ext])
+}
 
 export const VALID_ATTACHMENT_SCOPES = new Set(['message', 'document', 'todo', 'general'])
 
@@ -664,23 +694,42 @@ export function removeAttachment({ db, dataDir, id }) {
   return { removed: Boolean(deleted), fileDeleted }
 }
 
-export function loadRepoImageAsset({ db, projectId, relPath }) {
+export function loadRepoImageAsset({ db, projectId, relPath, todoId = '' }) {
   const pid = String(projectId || '').trim()
   const rawRel = String(relPath || '').trim()
+  const tid = String(todoId || '').trim()
   if (!pid || !rawRel || rawRel.includes('\0') || rawRel.includes('\\')) {
     throw makeAttachmentError('缺少项目或图片路径参数', { code: 'ATTACHMENT_INVALID', status: 400 })
   }
   if (rawRel.startsWith('/') || rawRel.split('/').some(seg => seg === '..')) {
     throw makeAttachmentError('仓库图片路径不允许越界或使用绝对路径', { code: 'ATTACHMENT_INVALID', status: 403 })
   }
+  const normRel = rawRel.replace(/^\.\//, '')
+  const ext = extname(normRel).toLowerCase()
 
-  const ext = extname(rawRel).toLowerCase()
-  const mime = IMAGE_EXT_TO_MIME[ext]
-  if (!mime) {
-    throw makeAttachmentError(
-      `不支持的仓库图片格式 (${ext || 'unknown'})`,
-      { code: 'ATTACHMENT_UNSUPPORTED_TYPE', status: 415 },
-    )
+  let mime = ''
+  if (tid) {
+    if (!SAFE_TODO_ID_RE.test(tid)) {
+      throw makeAttachmentError('任务卡 ID 非法', { code: 'ATTACHMENT_INVALID', status: 400 })
+    }
+    mime = RASTER_IMAGE_EXT_TO_MIME[ext] || ''
+    if (!mime) {
+      throw makeAttachmentError(
+        `不支持的工作树证据图片格式 (${ext || 'unknown'})`,
+        { code: 'ATTACHMENT_UNSUPPORTED_TYPE', status: 415 },
+      )
+    }
+    if (!isAllowedWorktreeAssetPath(normRel)) {
+      throw makeAttachmentError('工作树图片路径不在允许的白名单目录内', { code: 'ATTACHMENT_INVALID', status: 403 })
+    }
+  } else {
+    mime = IMAGE_EXT_TO_MIME[ext] || ''
+    if (!mime) {
+      throw makeAttachmentError(
+        `不支持的仓库图片格式 (${ext || 'unknown'})`,
+        { code: 'ATTACHMENT_UNSUPPORTED_TYPE', status: 415 },
+      )
+    }
   }
 
   const project = db.getProject(pid)
@@ -688,27 +737,81 @@ export function loadRepoImageAsset({ db, projectId, relPath }) {
     throw makeAttachmentError('项目不存在或未绑定仓库路径', { code: 'ATTACHMENT_NOT_FOUND', status: 404 })
   }
 
-  let repoRoot
-  try {
-    repoRoot = realpathSync(resolve(project.repoPath))
-  } catch {
-    throw makeAttachmentError('项目仓库目录不可访问', { code: 'ATTACHMENT_NOT_FOUND', status: 404 })
-  }
+  let resolvedReal = ''
+  if (tid) {
+    const todo = db.getTodo(tid)
+    if (!todo) {
+      throw makeAttachmentError(`任务卡不存在: ${tid}`, { code: 'ATTACHMENT_NOT_FOUND', status: 404 })
+    }
+    if (todo.projectId !== pid) {
+      throw makeAttachmentError('任务卡不属于指定项目，已拒绝读取工作树图片', { code: 'ATTACHMENT_INVALID', status: 403 })
+    }
+    const resolveUnderRoot = rootPath => {
+      if (!rootPath) return ''
+      let realRoot
+      try {
+        realRoot = realpathSync(resolve(rootPath))
+      } catch {
+        return ''
+      }
+      const candidate = safeJoin(realRoot, normRel)
+      if (!candidate) {
+        throw makeAttachmentError('仓库图片路径越界', { code: 'ATTACHMENT_INVALID', status: 403 })
+      }
+      let lst
+      try {
+        lst = lstatSync(candidate)
+      } catch {
+        return ''
+      }
+      let realTarget
+      try {
+        realTarget = realpathSync(candidate)
+      } catch {
+        if (lst.isSymbolicLink()) {
+          throw makeAttachmentError('仓库图片软链越界，已拒绝读取', { code: 'ATTACHMENT_INVALID', status: 403 })
+        }
+        return ''
+      }
+      if (realTarget !== realRoot && !realTarget.startsWith(realRoot + sep)) {
+        throw makeAttachmentError('仓库图片软链越界，已拒绝读取', { code: 'ATTACHMENT_INVALID', status: 403 })
+      }
+      const realRel = relative(realRoot, realTarget).split(sep).join('/')
+      if (!isAllowedWorktreeAssetPath(realRel)) {
+        throw makeAttachmentError('工作树图片软链超出白名单目录，已拒绝读取', { code: 'ATTACHMENT_INVALID', status: 403 })
+      }
+      return realTarget
+    }
 
-  const candidate = safeJoin(repoRoot, rawRel)
-  if (!candidate) {
-    throw makeAttachmentError('仓库图片路径越界', { code: 'ATTACHMENT_INVALID', status: 403 })
-  }
+    resolvedReal = todo.worktreePath ? resolveUnderRoot(todo.worktreePath) : ''
+    if (!resolvedReal) {
+      resolvedReal = resolveUnderRoot(project.repoPath)
+    }
+    if (!resolvedReal) {
+      throw makeAttachmentError(`仓库图片不存在: ${normRel}`, { code: 'ATTACHMENT_NOT_FOUND', status: 404 })
+    }
+  } else {
+    let repoRoot
+    try {
+      repoRoot = realpathSync(resolve(project.repoPath))
+    } catch {
+      throw makeAttachmentError('项目仓库目录不可访问', { code: 'ATTACHMENT_NOT_FOUND', status: 404 })
+    }
 
-  let resolvedReal
-  try {
-    resolvedReal = realpathSync(candidate)
-  } catch {
-    throw makeAttachmentError(`仓库图片不存在: ${rawRel}`, { code: 'ATTACHMENT_NOT_FOUND', status: 404 })
-  }
+    const candidate = safeJoin(repoRoot, normRel)
+    if (!candidate) {
+      throw makeAttachmentError('仓库图片路径越界', { code: 'ATTACHMENT_INVALID', status: 403 })
+    }
 
-  if (resolvedReal !== repoRoot && !resolvedReal.startsWith(repoRoot + sep)) {
-    throw makeAttachmentError('仓库图片软链越界，已拒绝读取', { code: 'ATTACHMENT_INVALID', status: 403 })
+    try {
+      resolvedReal = realpathSync(candidate)
+    } catch {
+      throw makeAttachmentError(`仓库图片不存在: ${rawRel}`, { code: 'ATTACHMENT_NOT_FOUND', status: 404 })
+    }
+
+    if (resolvedReal !== repoRoot && !resolvedReal.startsWith(repoRoot + sep)) {
+      throw makeAttachmentError('仓库图片软链越界，已拒绝读取', { code: 'ATTACHMENT_INVALID', status: 403 })
+    }
   }
 
   const st = statSync(resolvedReal)
@@ -724,7 +827,7 @@ export function loadRepoImageAsset({ db, projectId, relPath }) {
 
   const buffer = readFileSync(resolvedReal)
   const headers = buildAttachmentResponseHeaders(mime, {
-    filename: sanitizeOriginalName(rawRel.split('/').pop() || `asset${ext}`, ext),
+    filename: sanitizeOriginalName(normRel.split('/').pop() || `asset${ext}`, ext),
     immutable: false,
   })
   return { mime, buffer, headers }

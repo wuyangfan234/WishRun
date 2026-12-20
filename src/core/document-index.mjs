@@ -132,6 +132,36 @@ export function documentInInjectionScope(doc, { projectId = '', topicId = '', to
   return false
 }
 
+/**
+ * Shared fail-closed document read-scope check (#154 / #248).
+ * Reused by MCP `get_document` / `list_documents` AND declarative card evidence write/read validation.
+ */
+export function documentInReadScope(doc, scope, { adhocProjectId = '' } = {}) {
+  if (!doc || !doc.id) return false
+  if (!scope) return true
+  if (scope.role === 'none') return false
+  const adhoc = String(adhocProjectId || '').trim()
+  if (scope.role === 'executor') {
+    return Boolean(scope.topicId) && doc.kind === 'artifact' && !doc.projectId && !doc.todoId && doc.topicId === scope.topicId
+  }
+  if (scope.role === 'card') {
+    if (scope.todoId && doc.todoId === scope.todoId && (!doc.projectId || doc.projectId === scope.projectId)) return true
+    if (adhoc && scope.projectId === adhoc) {
+      return Boolean(scope.topicId) && !doc.todoId && doc.topicId === scope.topicId && (!doc.projectId || doc.projectId === adhoc)
+    }
+    return Boolean(scope.projectId) && doc.projectId === scope.projectId
+  }
+  if (scope.role === 'topic') {
+    if (scope.projectId && (!adhoc || scope.projectId !== adhoc) && doc.projectId === scope.projectId) return true
+    return Boolean(scope.topicId) && !doc.projectId && !doc.todoId && doc.topicId === scope.topicId
+  }
+  if (scope.role === 'project') {
+    if (adhoc && scope.projectId === adhoc) return false
+    return Boolean(scope.projectId) && doc.projectId === scope.projectId
+  }
+  return false
+}
+
 function relevanceTier(doc, { projectId = '', topicId = '', todoId = '' } = {}) {
   const pid = String(projectId || '').trim()
   const tid = String(topicId || '').trim()

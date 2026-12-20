@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { createAcpAdapter } from '../src/harness/acp/adapter.mjs'
-import { INSTALL_MISSING_GRACE_MS } from '../src/harness/acp/follow.mjs'
+import { createFollowingAcpAdapter, INSTALL_MISSING_GRACE_MS } from '../src/harness/acp/follow.mjs'
 import { clearCliVersionCache } from '../src/harness/cli-version.mjs'
 import { forwardingTarget, installIdentity } from '../src/harness/install-identity.mjs'
 import { followLocalEnabled, resolveHarnessLaunch } from '../src/harness/launch-resolver.mjs'
@@ -23,23 +23,15 @@ import { createStreamJsonAdapter } from '../src/harness/stream-json/adapter.mjs'
 import { harnessAdapterLabel, harnessFollowDisabled, harnessFollowNotes, harnessRunningTitle, harnessVersionLabel } from '../frontend/src/lib/harness-matrix.js'
 import { writeLocale } from '../frontend/src/lib/i18n/index.js'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
+import { createFileGate, waitUntil } from './helpers/deterministic.mjs'
 
 const AGENT = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url))
 const posix = process.platform !== 'win32'
 const registry = createHarnessRegistry({ log: {} })
 const ACP = registry.list().filter(m => (m._meta['infinite-code'].protocol || 'acp') === 'acp')
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const alive = pid => { try { process.kill(pid, 0); return true } catch { return false } }
-async function until(check, what, ms = 10_000) {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await check()
-    if (value) return value
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`)
-    await sleep(20)
-  }
-}
+const until = (check, what, ms = 10_000) => waitUntil(check, { timeoutMs: ms, intervalMs: 20, label: what })
 
 // One temp root per test: bin/ (what PATH resolves), a wire log shared by every fake process, and the logger lines.
 function sandbox(t) {
@@ -183,9 +175,9 @@ test('#229 a turn in flight during the upgrade ends on the replaced process; con
   await adapter.createSession({ sessionId: 'idle', cwd: box.dir, mcpServers: [] })
   const oldPid = adapter.pid
   // The long turn ends when this test lets it: nothing below depends on how fast the machine is.
-  const release = join(box.dir, 'release')
-  const slow = say(adapter, 'long', `until=${release} report`)
-  await until(() => box.asked(oldPid).includes('session/prompt'), 'the long turn to reach the old process')
+  const turnGate = createFileGate(box.dir, 'turn')
+  const slow = say(adapter, 'long', `${turnGate.promptTokens} report`)
+  await turnGate.waitReady({ label: 'the long turn to reach the old process' })
 
   installCli(cli, '2.0.0')
   assert.equal(adapter.checkInstall(), true)
@@ -205,7 +197,7 @@ test('#229 a turn in flight during the upgrade ends on the replaced process; con
   assert.deepEqual(answers.map(a => [a.version, a.pid]), Array(4).fill(['2.0.0', newPid]))
   assert.equal(alive(oldPid), true, 'the replaced process still runs its turn')
   assert.deepEqual(adapter.followStatus().draining.map(d => [d.version, d.pid, d.calls, d.sessions]), [['1.0.0', oldPid, 1, 1]])
-  fs.writeFileSync(release, '')
+  turnGate.release()
 
   // The late answer of the old turn reaches its caller, under its kernel session id.
   const late = await slow
@@ -236,9 +228,9 @@ test('#229 a call on a session whose turn still runs on the replaced process wai
   const adapter = box.adapter(kimi, { INFINITE_CODE_KIMI_BIN: cli })
   await adapter.createSession({ sessionId: 'long', cwd: box.dir, mcpServers: [] })
   const oldPid = adapter.pid
-  const release = join(box.dir, 'release')
-  const slow = say(adapter, 'long', `until=${release} report`)
-  await until(() => box.asked(oldPid).includes('session/prompt'), 'the long turn to reach the old process')
+  const turnGate = createFileGate(box.dir, 'turn-wait')
+  const slow = say(adapter, 'long', `${turnGate.promptTokens} report`)
+  await turnGate.waitReady({ label: 'the long turn to reach the old process' })
 
   installCli(cli, '2.0.0')
   // The session is opened again while its turn is still on the old process.
@@ -252,7 +244,7 @@ test('#229 a call on a session whose turn still runs on the replaced process wai
   assert.equal(reopened, false, 'the call waits for the turn in flight')
   assert.deepEqual(box.asked(newPid), ['initialize', 'session/new', 'session/prompt'], 'nothing about the session the old process still works on')
 
-  fs.writeFileSync(release, '')
+  turnGate.release()
   const late = await slow
   assert.deepEqual([late.stopReason, late.version, late.pid], ['end_turn', '1.0.0', oldPid])
   await again
@@ -569,9 +561,9 @@ test('#229 the catalog and capabilities of a replaced install are not advertised
   const seq1 = adapter.catalogSeq
   // A turn still runs on the old install when it is replaced; at its end that process announces its models again.
   const oldPid = adapter.pid
-  const release = join(box.dir, 'release')
-  const slow = say(adapter, 's', `until=${release} report`)
-  await until(() => box.asked(oldPid).includes('session/prompt'), 'the turn to reach the old process')
+  const turnGate = createFileGate(box.dir, 'turn-catalog')
+  const slow = say(adapter, 's', `${turnGate.promptTokens} report`)
+  await turnGate.waitReady({ label: 'the turn to reach the old process' })
   installCli(cli, '2.0.0', models(['new-a']))
   assert.equal(adapter.checkInstall(), true)
   // Right after the switch nothing of the old install is offered, before the new one has reported anything.
@@ -582,7 +574,7 @@ test('#229 the catalog and capabilities of a replaced install are not advertised
   assert.deepEqual(reports.map(r => r[1]), [['old-a', 'old-b'], ['new-a']])
   assert.ok(reports[1][0] > reports[0][0], 'catalog reports keep increasing across installs')
   // What the replaced process announces while it finishes its turn is not passed on as this harness's catalog.
-  fs.writeFileSync(release, '')
+  turnGate.release()
   assert.deepEqual([(await slow).version, box.frames().filter(f => f.pid === oldPid).length > 0], ['1.0.0', true])
   assert.deepEqual(reports.map(r => r[1]), [['old-a', 'old-b'], ['new-a']])
   assert.deepEqual(adapter.models.map(m => m.id), ['new-a'])
@@ -826,9 +818,9 @@ test('#229 get-state reports the installation in effect, the switch and what is 
   assert.deepEqual(idle.follow, { enabled: true, source: 'local', runningVersion: '', pid: null, preflight: null, switches: 0, lastSwitch: null, missingSince: 0, draining: [] })
 
   await adapter.createSession({ sessionId: 's', cwd: box.dir, mcpServers: [] })
-  const release = join(box.dir, 'release')
-  const slow = say(adapter, 's', `until=${release} report`)
-  await until(() => box.asked(adapter.pid).includes('session/prompt'), 'the turn to start')
+  const turnGate = createFileGate(box.dir, 'turn-status')
+  const slow = say(adapter, 's', `${turnGate.promptTokens} report`)
+  await turnGate.waitReady({ label: 'the turn to start' })
   const pid1 = adapter.pid
   assert.deepEqual([(await status()).follow.runningVersion, (await status()).follow.pid], ['1.0.0', pid1])
 
@@ -844,7 +836,7 @@ test('#229 get-state reports the installation in effect, the switch and what is 
   assert.ok(sent.some(e => e.payload.harnessId === 'kimi-acp' && e.payload.harnesses[0].status.follow.switches === 1), 'the switch was pushed')
   // Preflight result and the end of draining are pushed too: the page needs no polling to follow them.
   await until(() => events.some(e => e.type === 'core.harnesses.updated' && e.payload.harnesses[0].status.follow.preflight?.state === 'ok'), 'the preflight to be pushed')
-  fs.writeFileSync(release, '')
+  turnGate.release()
   assert.equal((await slow).version, '1.0.0')
   await until(() => events.some(e => e.type === 'core.harnesses.updated' && e.payload.harnesses[0].status.follow.switches === 1
     && e.payload.harnesses[0].status.follow.draining.length === 0), 'the end of draining to be pushed')
@@ -1026,13 +1018,13 @@ test('#229 status rows name what each harness follows on this host', { skip: !po
   assert.deepEqual([off.via, off.command, 'installedVersion' in off, off.follow], ['npx', 'npx -y @qwen-code/qwen-code@0.29.8 --acp', false, { enabled: false, source: 'pin', pinnedVersion: '0.29.8' }])
 })
 
-test('#229 the engine list says what runs: adapter version, switch, old version finishing, failed start, missing command', () => {
+test('#229 #257 follow notes & diagnostic adapter helper: adapter version label, switch, draining, failed start, missing command', () => {
   const at = Date.UTC(2026, 11, 18, 8, 0, 5) // 16:00:05 Beijing time, whatever the host timezone is
   const row = (follow, status = {}) => ({ id: 'claude-acp', version: '0.59.0', status: { state: 'available', ...status, follow } })
   // Nothing to say about an engine that simply follows its installation.
   assert.deepEqual(harnessFollowNotes(row({ enabled: true, source: 'local', switches: 0, lastSwitch: null, missingSince: 0, draining: [], preflight: null })), [])
   assert.deepEqual(harnessFollowNotes({ id: 'x', status: {} }), [], 'a row without follow data (not installed, older kernel)')
-  // A companion harness: the CLI's version stays the version, the wrapper's is named next to it.
+  // A companion harness: the CLI's version stays the main version; the wrapper's label is formatted for Advanced & Diagnostics (#257).
   const companion = row({ enabled: true, source: 'pin', pinnedVersion: '0.59.0', companion: { env: 'CLAUDE_CODE_EXECUTABLE', path: '/opt/claude', explicit: false, version: '2.1.0' }, runningVersion: '0.59.0', pid: 4242 }, { installedVersion: '2.1.0', adapterVersion: '0.59.0' })
   assert.equal(harnessVersionLabel(companion), 'v2.1.0')
   assert.equal(harnessAdapterLabel(companion), '适配器 v0.59.0')
@@ -1076,4 +1068,517 @@ test('#229 the engine list says what runs: adapter version, switch, old version 
     assert.deepEqual([en[0].badge, en[0].text], ['Switched', 'install 0a0b0c0d → 2.0.0 (12/18, 16:00:05 Beijing time)'])
     assert.equal(harnessAdapterLabel(companion), 'adapter v0.59.0')
   } finally { writeLocale('zh', memory) }
+})
+
+// ── #236 Preflight failure recovery, stale-failure isolation, and UI/get-state sync ──────────────────────────────
+
+test('#229 #236 preflight failure clears when the same installation later succeeds via start, detect, createSession, prompt, setModel or compact; real failures stay failed', { skip: !posix }, async t => {
+  const setupFailed = async (extraEnv = {}, manifest = kimi) => {
+    const box = sandbox(t)
+    const cli = installCli(join(box.dir, 'opt', 'cli'), '1.0.0', extraEnv)
+    const authGate = join(box.dir, 'need-auth')
+    const adapter = box.adapter(manifest, { INFINITE_CODE_KIMI_BIN: cli })
+    await adapter.createSession({ sessionId: 's', cwd: box.dir, mcpServers: [] })
+    const first = await say(adapter, 's', 'one')
+    assert.equal(first.version, '1.0.0')
+    fs.writeFileSync(authGate, 'Authentication required: run `kimi login` first')
+    installCli(cli, '2.0.0', { ...extraEnv, FAKE_ACP_INIT_ERROR_FILE: authGate })
+    assert.equal(adapter.checkInstall(), true)
+    const failed = await until(() => adapter.followStatus().preflight?.state === 'failed' && adapter.followStatus(), 'preflight to fail')
+    assert.match(failed.preflight.error, /Authentication required/)
+    await until(() => !alive(first.pid), 'old process to exit')
+    return { box, cli, authGate, adapter }
+  }
+
+  // 1. Real failure stays failed across start / detect / createSession / prompt; changed startup error refreshes;
+  //    then same-install start() recovery clears failed -> ok and pushes onFollow once (no duplicate spam).
+  {
+    const { box, authGate, adapter } = await setupFailed()
+    const follows = []
+    adapter.onFollow(s => follows.push(s))
+
+    await assert.rejects(adapter.start(), /Authentication required/)
+    assert.equal(adapter.followStatus().preflight.state, 'failed')
+    assert.deepEqual(await adapter.detect(), { installed: false, version: '' })
+    assert.equal(adapter.followStatus().preflight.state, 'failed')
+    await assert.rejects(adapter.createSession({ sessionId: 's', cwd: box.dir, mcpServers: [] }), /Authentication required/)
+    assert.equal(adapter.followStatus().preflight.state, 'failed')
+    await assert.rejects(adapter.prompt('s', 'blocked'), /Authentication required/)
+    assert.equal(adapter.followStatus().preflight.state, 'failed')
+
+    // Startup error changes while still broken: preflight stays failed and updates to the new reason.
+    fs.writeFileSync(authGate, 'Temporary daemon error: retry later')
+    await assert.rejects(adapter.start(), /Temporary daemon error/)
+    assert.equal(adapter.followStatus().preflight.state, 'failed')
+    assert.match(adapter.followStatus().preflight.error, /Temporary daemon error/)
+    assert.ok(follows.some(s => s.preflight?.state === 'failed' && /Temporary daemon error/.test(s.preflight.error)))
+
+    // Fix auth without replacing the CLI file (same installation identity, switches stays 1).
+    fs.rmSync(authGate)
+    const beforeClear = follows.length
+    const info = await adapter.start()
+    assert.equal(info.version, '2.0.0')
+    const st = adapter.followStatus()
+    assert.deepEqual([st.switches, st.preflight.state, st.preflight.error, st.runningVersion, st.lastSwitch.to],
+      [1, 'ok', '', '2.0.0', '2.0.0'])
+    assert.equal(follows.slice(beforeClear).filter(s => s.preflight?.state === 'ok').length, 1, 'recovery pushes onFollow once')
+    assert.ok(box.lines.some(l => l.level === 'info' && /recovered \(start\)/.test(l.message)))
+
+    // Repeat start() while already ok: no redundant follow notification.
+    const afterClear = follows.length
+    await adapter.start()
+    assert.equal(follows.length, afterClear)
+  }
+
+  // 2. Same-install recovery via detect() ({ installed: true }).
+  {
+    const { authGate, adapter } = await setupFailed()
+    const follows = []
+    adapter.onFollow(s => follows.push(s))
+    fs.rmSync(authGate)
+    assert.deepEqual(await adapter.detect(), { installed: true, version: '2.0.0' })
+    assert.deepEqual([adapter.followStatus().switches, adapter.followStatus().preflight.state, adapter.followStatus().preflight.error], [1, 'ok', ''])
+    assert.equal(follows.filter(s => s.preflight?.state === 'ok').length, 1)
+  }
+
+  // 3. Same-install recovery via concurrent createSession() + prompt(): pushes recovery once, all sessions work.
+  {
+    const { box, authGate, adapter } = await setupFailed()
+    const follows = []
+    adapter.onFollow(s => follows.push(s))
+    fs.rmSync(authGate)
+    await Promise.all([
+      adapter.createSession({ sessionId: 'a', cwd: box.dir, mcpServers: [] }),
+      adapter.createSession({ sessionId: 'b', cwd: box.dir, mcpServers: [] }),
+    ])
+    assert.deepEqual([adapter.followStatus().switches, adapter.followStatus().preflight.state, adapter.followStatus().preflight.error], [1, 'ok', ''])
+    assert.equal(follows.filter(s => s.preflight?.state === 'ok').length, 1, 'concurrent recovery notifies once')
+    assert.equal((await say(adapter, 'a', 'hello')).version, '2.0.0')
+  }
+
+  // 4. Same-install recovery directly via prompt() on a detached session handed over from v1.
+  {
+    const { authGate, adapter } = await setupFailed()
+    fs.rmSync(authGate)
+    const reply = await say(adapter, 's', 'resumed directly')
+    assert.equal(reply.version, '2.0.0')
+    assert.deepEqual([adapter.followStatus().switches, adapter.followStatus().preflight.state, adapter.followStatus().preflight.error], [1, 'ok', ''])
+  }
+
+  // 5. Same-install start() succeeds inside createSession(), then session/new fails on MCP capability:
+  //    stale startup failure clears while health() preserves the real MCP error.
+  {
+    const { box, authGate, adapter } = await setupFailed()
+    fs.rmSync(authGate)
+    await assert.rejects(
+      adapter.createSession({ sessionId: 'mcp-fail', cwd: box.dir, mcpServers: [{ type: 'http', name: 'infinite-code', url: 'http://127.0.0.1:9/mcp/t' }] }),
+      /mcpCapabilities\.http/,
+    )
+    assert.equal(adapter.agentInfo?.version, '2.0.0')
+    assert.equal(adapter.health().state, 'error')
+    assert.match(adapter.health().reason, /mcpCapabilities\.http/)
+    assert.equal(adapter.followStatus().preflight.state, 'ok')
+  }
+
+  // 6. Same-install recovery via setModel() and compact() on a detached session.
+  {
+    const modelEnv = {
+      FAKE_ACP_MODELS: JSON.stringify({ currentModelId: 'm1', availableModels: [{ modelId: 'm1' }, { modelId: 'm2' }] }),
+      FAKE_ACP_PICKER: '1',
+      FAKE_ACP_RESUME_FAIL: '1',
+      FAKE_ACP_COMMANDS: JSON.stringify(['compact']),
+    }
+    const r1 = await setupFailed(modelEnv)
+    fs.rmSync(r1.authGate)
+    const switched = await r1.adapter.setModel('s', { model: 'm2' })
+    assert.equal(switched.ok, true)
+    assert.equal(r1.adapter.followStatus().preflight.state, 'ok')
+
+    const r2 = await setupFailed(modelEnv)
+    fs.rmSync(r2.authGate)
+    const compacted = await r2.adapter.compact('s')
+    assert.equal(compacted.stopReason, 'end_turn')
+    assert.equal(r2.adapter.followStatus().preflight.state, 'ok')
+  }
+})
+
+test('#229 #236 late failure of a replaced install never overwrites the new install success; old turn finishing never clears new install failure', { skip: !posix }, async t => {
+  // 1. v1 -> v2 (slow gated preflight fail) -> v3 (fast ok) -> release v2 late failure.
+  {
+    const box = sandbox(t)
+    const cli = installCli(join(box.dir, 'opt', 'kimi'), '1.0.0')
+    const adapter = box.adapter(kimi, { INFINITE_CODE_KIMI_BIN: cli })
+    await adapter.createSession({ sessionId: 's', cwd: box.dir, mcpServers: [] })
+    const v1 = await say(adapter, 's', 'one')
+    assert.equal(v1.version, '1.0.0')
+
+    const releaseV2 = join(box.dir, 'release-v2')
+    installCli(cli, '2.0.0', { FAKE_ACP_INIT_UNTIL_FILE: releaseV2, FAKE_ACP_INIT_ERROR: 'Authentication required (old v2)' })
+    assert.equal(adapter.checkInstall(), true)
+    assert.equal(adapter.followStatus().preflight.state, 'pending')
+    const v2Init = await until(() => box.frames().find(f => f.method === 'initialize' && f.pid !== v1.pid), 'v2 initialize frame')
+
+    // Before v2's preflight finishes, v3 is installed and starts cleanly.
+    installCli(cli, '3.0.0')
+    assert.equal(adapter.checkInstall(), true)
+    await until(() => adapter.followStatus().preflight?.state === 'ok' && adapter.followStatus().runningVersion === '3.0.0', 'v3 preflight ok')
+
+    const followsAfterV3 = []
+    adapter.onFollow(s => followsAfterV3.push(s))
+    const warnsBefore = box.lines.filter(l => l.level === 'warn').length
+
+    // Release v2's slow failing preflight: it must not overwrite v3's ok state or emit a failed status.
+    fs.writeFileSync(releaseV2, '')
+    await until(() => !alive(v2Init.pid), 'v2 process to exit')
+    await until(() => adapter.followStatus().draining.length === 0, 'v2 to drain')
+    assert.deepEqual([adapter.followStatus().preflight.state, adapter.followStatus().preflight.error, adapter.followStatus().runningVersion],
+      ['ok', '', '3.0.0'])
+    assert.equal(followsAfterV3.some(s => s.preflight?.state === 'failed'), false, 'superseded v2 failure must not push failed')
+    assert.equal(box.lines.slice(warnsBefore).some(l => l.level === 'warn' && /old v2/.test(String(l.data?.error || l.message))), false)
+  }
+
+  // 2. Old install finishing an in-flight turn must NOT clear the new install's real preflight failure.
+  {
+    const box = sandbox(t)
+    const cli = installCli(join(box.dir, 'opt', 'kimi'), '1.0.0')
+    const adapter = box.adapter(kimi, { INFINITE_CODE_KIMI_BIN: cli })
+    await adapter.createSession({ sessionId: 'long', cwd: box.dir, mcpServers: [] })
+    const oldPid = adapter.pid
+    const turnGate = createFileGate(box.dir, 'turn-k236')
+    const inFlight = say(adapter, 'long', `${turnGate.promptTokens} work`)
+    await turnGate.waitReady({ label: 'old turn to start' })
+
+    installCli(cli, '2.0.0', { FAKE_ACP_INIT_ERROR: 'Authentication required (v2 broken)' })
+    assert.equal(adapter.checkInstall(), true)
+    await until(() => adapter.followStatus().preflight?.state === 'failed', 'v2 preflight failed')
+
+    turnGate.release()
+    const done = await inFlight
+    assert.deepEqual([done.stopReason, done.version, done.pid], ['end_turn', '1.0.0', oldPid])
+    await until(() => !alive(oldPid), 'old process to exit')
+    await until(() => adapter.followStatus().draining.length === 0, 'old instance to drop')
+    assert.equal(adapter.followStatus().preflight.state, 'failed')
+    assert.match(adapter.followStatus().preflight.error, /v2 broken/)
+  }
+
+  // 3. Same-install stale preflight rejection arriving AFTER a concurrent start() succeeded must not overwrite ok.
+  {
+    const box = sandbox(t)
+    const cli = installCli(join(box.dir, 'opt', 'kimi'), '1.0.0')
+    let created = 0
+    const slowPreflight = Promise.withResolvers()
+    const fakeManifest = plainManifest(cli)
+    const adapter = createFollowingAcpAdapter({
+      manifest: fakeManifest,
+      cwd: box.dir,
+      log: box.log,
+      home: box.dir,
+      env: { PATH: `${box.bin}:/usr/bin:/bin`, HOME: box.dir },
+      resolveManifest: m => ({ id: m.id, engine: 'plain', env: {}, envAllowlist: null }),
+      createInstance: () => {
+        const idx = ++created
+        let starts = 0
+        let info = null
+        let retired = false
+        return {
+          id: fakeManifest.id,
+          manifest: fakeManifest,
+          get agentInfo() { return retired ? null : info },
+          get models() { return [] },
+          get catalogSeq() { return 0 },
+          get pid() { return retired ? null : 1000 + idx },
+          health: () => ({ state: info ? 'available' : 'unknown', reason: '', stage: '', at: 0 }),
+          onUpdate: () => () => {},
+          onStopChange: () => () => {},
+          onCatalog: () => () => {},
+          supersede() { retired = true },
+          releaseIdleSessions: () => [],
+          adoptSession: () => false,
+          quiescent: () => true,
+          holdsNothing: () => true,
+          sessionCount: () => 0,
+          stopCount: () => 0,
+          retireProcess: async () => true,
+          dispose: async () => {},
+          start() {
+            starts += 1
+            if (idx === 2 && starts === 1) return slowPreflight.promise
+            info = { name: 'fake', version: `${idx}.0.0` }
+            return Promise.resolve(info)
+          },
+        }
+      },
+    })
+    t.after(() => adapter.dispose())
+    await adapter.start()
+    installCli(cli, '2.0.0')
+    assert.equal(adapter.checkInstall(), true)
+    assert.equal(adapter.followStatus().preflight.state, 'pending')
+
+    // Concurrent start() succeeds before the stale preflight call settles.
+    const ok = await adapter.start()
+    assert.equal(ok.version, '2.0.0')
+    assert.equal(adapter.followStatus().preflight.state, 'ok')
+
+    slowPreflight.reject(new Error('stale preflight failure'))
+    await new Promise(resolve => setImmediate(resolve))
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual([adapter.followStatus().preflight.state, adapter.followStatus().preflight.error], ['ok', ''])
+
+    // Once preflight is ok, a later start() failure on the same install does NOT regress preflight back to failed.
+    installCli(cli, '3.0.0')
+    assert.equal(adapter.checkInstall(), true)
+    await until(() => adapter.followStatus().preflight?.state === 'ok', 'v3 preflight ok')
+  }
+
+  // 4. Independent guards:
+  //    a) once preflight is ok, a later start() failure does not turn preflight back to failed;
+  //    b) stale preflight rejection (E1) cannot overwrite a newer start() failure reason (E2);
+  //    c) superseded install's late start() success cannot log recovery or emit follow while current failed.
+  {
+    const box = sandbox(t)
+    const cli = installCli(join(box.dir, 'opt', 'kimi'), '1.0.0')
+    let created = 0
+    const v2SlowPreflight = Promise.withResolvers()
+    const v2LateRecover = Promise.withResolvers()
+    let failV4Later = false
+    const fakeManifest = plainManifest(cli)
+    const adapter = createFollowingAcpAdapter({
+      manifest: fakeManifest,
+      cwd: box.dir,
+      log: box.log,
+      home: box.dir,
+      env: { PATH: `${box.bin}:/usr/bin:/bin`, HOME: box.dir },
+      resolveManifest: m => ({ id: m.id, engine: 'plain', env: {}, envAllowlist: null }),
+      createInstance: () => {
+        const idx = ++created
+        let starts = 0
+        let info = null
+        let retired = false
+        return {
+          id: fakeManifest.id,
+          manifest: fakeManifest,
+          get agentInfo() { return retired ? null : info },
+          get models() { return [] },
+          get catalogSeq() { return 0 },
+          get pid() { return retired ? null : 2000 + idx },
+          health: () => ({ state: info ? 'available' : 'error', reason: '', stage: 'initialize', at: 0 }),
+          onUpdate: () => () => {},
+          onStopChange: () => () => {},
+          onCatalog: () => () => {},
+          supersede() { retired = true },
+          releaseIdleSessions: () => [],
+          adoptSession: () => false,
+          quiescent: () => true,
+          holdsNothing: () => true,
+          sessionCount: () => 0,
+          stopCount: () => 0,
+          retireProcess: async () => true,
+          dispose: async () => {},
+          start() {
+            starts += 1
+            if (idx === 2 && starts === 1) return v2SlowPreflight.promise
+            if (idx === 2 && starts === 2) return Promise.reject(new Error('newer start failure E2'))
+            if (idx === 2 && starts === 3) return v2LateRecover.promise
+            if (idx === 3) return Promise.reject(new Error('v3 broken'))
+            if (idx === 4 && failV4Later) return Promise.reject(new Error('later runtime crash'))
+            info = { name: 'fake', version: `${idx}.0.0` }
+            return Promise.resolve(info)
+          },
+        }
+      },
+    })
+    t.after(() => adapter.dispose())
+    await adapter.start()
+
+    // v2: slow preflight (E1) is superseded in error sequence by concurrent start() failing with E2.
+    installCli(cli, '2.0.0')
+    assert.equal(adapter.checkInstall(), true)
+    await assert.rejects(adapter.start(), /newer start failure E2/)
+    assert.deepEqual([adapter.followStatus().preflight.state, adapter.followStatus().preflight.error], ['failed', 'newer start failure E2'])
+    v2SlowPreflight.reject(new Error('stale preflight E1'))
+    await new Promise(resolve => setImmediate(resolve))
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(adapter.followStatus().preflight.error, 'newer start failure E2', 'stale preflight error must not overwrite newer error')
+
+    // v2 starts a slow recovery call, then v3 replaces v2 and fails preflight; v2's late recovery must be ignored.
+    const lateRecoverCall = adapter.start()
+    installCli(cli, '3.0.0')
+    assert.equal(adapter.checkInstall(), true)
+    await until(() => adapter.followStatus().preflight?.state === 'failed' && /v3 broken/.test(adapter.followStatus().preflight.error), 'v3 preflight failed')
+    const followsBeforeLate = []
+    adapter.onFollow(s => followsBeforeLate.push(s))
+    const logsBeforeLate = box.lines.length
+    v2LateRecover.resolve({ name: 'fake', version: '2.0.0' })
+    await lateRecoverCall
+    await until(() => adapter.followStatus().draining.length === 0, 'v2 to drain after late recovery')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(adapter.followStatus().preflight.state, 'failed')
+    assert.equal(followsBeforeLate.length, 1, 'only draining->empty emits follow; superseded late recovery emits none')
+    assert.deepEqual(followsBeforeLate[0].draining, [])
+    assert.equal(box.lines.slice(logsBeforeLate).some(l => /recovered \(start\)/.test(l.message)), false)
+
+    // v4 succeeds preflight, then a later start() failure does not regress preflight from ok to failed.
+    installCli(cli, '4.0.0')
+    assert.equal(adapter.checkInstall(), true)
+    await until(() => adapter.followStatus().preflight?.state === 'ok', 'v4 preflight ok')
+    failV4Later = true
+    await assert.rejects(adapter.start(), /later runtime crash/)
+    assert.deepEqual([adapter.followStatus().preflight.state, adapter.followStatus().preflight.error], ['ok', ''])
+  }
+})
+
+test('#229 #236 kernel get-state, core.harnesses.updated, probe-harness and discovery stay in sync across preflight failure and same-install recovery', { skip: !posix }, async t => {
+  clearCliVersionCache()
+  const box = sandbox(t)
+  const httpCaps = { FAKE_ACP_CAPS: JSON.stringify({ loadSession: false, sessionCapabilities: { resume: {} }, mcpCapabilities: { http: true } }) }
+  const cli = installCli(join(box.dir, 'opt', 'kimi'), '1.0.0', httpCaps)
+  const authGate = join(box.dir, 'need-auth')
+  withProcessEnv(t, { INFINITE_CODE_KIMI_BIN: cli })
+  const env = { PATH: `${box.bin}:/usr/bin:/bin`, HOME: box.dir, INFINITE_CODE_KIMI_BIN: cli }
+  const adapter = box.adapter(kimi, env)
+  const events = []
+  let clockSkew = -2000
+  let discoveryResult = { ok: true, state: 'available', stage: 'discovery', models: [{ id: 'm1' }] }
+  const core = createCoreEngine({
+    dataDir: join(box.dir, 'data'), workspaceDir: box.dir, harnessAutoProbe: false, adapters: { kimi: adapter }, log: box.log,
+    registry: { list: () => [kimi], get: id => (id === kimi.id ? kimi : null), byEngine: e => (e === 'kimi' ? kimi : null) },
+    emitEvent: (type, payload) => events.push({ type, payload }),
+    clock: () => Date.now() + clockSkew,
+    discoveryEnv: env, discoveryHome: box.dir,
+    discoverHarnessFn: async () => discoveryResult,
+  })
+  t.after(() => core.dispose())
+
+  const harnessRow = async () => (await core.dispatchRpc('get-state')).harnesses[0]
+  await adapter.createSession({ sessionId: 's', cwd: box.dir, mcpServers: [] })
+  assert.equal((await say(adapter, 's', 'one')).version, '1.0.0')
+
+  // Upgrade to v2 with auth error: preflight fails and UI notes show preflight-failed.
+  fs.writeFileSync(authGate, 'Authentication required: run `kimi login` first')
+  installCli(cli, '2.0.0', { ...httpCaps, FAKE_ACP_INIT_ERROR_FILE: authGate })
+  await core.dispatchRpc('refresh-harnesses', { id: 'kimi-acp', force: false })
+  await until(async () => (await harnessRow()).status.follow.preflight?.state === 'failed', 'v2 preflight failed in get-state')
+  assert.ok(harnessFollowNotes(await harnessRow()).some(n => n.key === 'preflight-failed'))
+
+  // While still broken, probe-harness keeps preflight failed.
+  const stillBroken = await core.dispatchRpc('probe-harness', { id: 'kimi-acp' })
+  assert.equal(stillBroken.status.follow.preflight.state, 'failed')
+  assert.ok(harnessFollowNotes(await harnessRow()).some(n => n.key === 'preflight-failed'))
+
+  // Fix auth without changing binary, then probe-harness: clears failed -> ok and pushes core.harnesses.updated.
+  fs.rmSync(authGate)
+  const beforeProbe = events.length
+  const probed = await core.dispatchRpc('probe-harness', { id: 'kimi-acp' })
+  assert.equal(probed.status.state, 'available')
+  assert.deepEqual([probed.status.follow.switches, probed.status.follow.preflight.state, probed.status.follow.preflight.error], [1, 'ok', ''])
+  assert.ok(events.slice(beforeProbe).some(e => e.type === 'core.harnesses.updated' && e.payload.harnesses[0].status.follow.preflight?.state === 'ok'))
+  const recoveredRow = await harnessRow()
+  assert.equal(harnessFollowNotes(recoveredRow).some(n => n.key === 'preflight-failed'), false)
+  assert.ok(harnessFollowNotes(recoveredRow).some(n => n.key === 'switched'))
+
+  // Upgrade to v3 with auth error, then test discovery probe sync:
+  //   a) discovery falsely optimistic while CLI still fails -> retry start() fails, preflight stays failed, status stays needs-auth;
+  //   b) auth actually fixed + discovery probe succeeds -> retry start() succeeds, preflight clears and pushes event.
+  fs.writeFileSync(authGate, 'Authentication required: run `kimi login` first')
+  clockSkew = -1500
+  discoveryResult = { ok: false, state: 'needs-auth', reason: 'Authentication required', stage: 'discovery', models: [] }
+  installCli(cli, '3.0.0', { ...httpCaps, FAKE_ACP_INIT_ERROR_FILE: authGate })
+  await core.dispatchRpc('refresh-harnesses', { id: 'kimi-acp', force: true })
+  await until(async () => (await harnessRow()).status.follow.preflight?.state === 'failed', 'v3 preflight failed')
+
+  const v3FailedAt = (await harnessRow()).status.checkedAt
+  clockSkew = 0
+  await until(() => Date.now() > v3FailedAt, 'clock past v3 preflight timestamp')
+  discoveryResult = { ok: true, state: 'available', stage: 'discovery', models: [{ id: 'm3-optimistic' }] }
+  const beforeFalseGreen = events.length
+  await core.dispatchRpc('refresh-harnesses', { id: 'kimi-acp', force: true })
+  await until(async () => (await harnessRow()).status.state === 'needs-auth', 'false-green discovery overridden by failed start')
+  assert.equal((await harnessRow()).status.follow.preflight.state, 'failed')
+  await until(() => events.slice(beforeFalseGreen).some(e => e.type === 'core.harnesses.updated' && e.payload.harnesses[0].status.state === 'needs-auth'), 'false-green override pushed via SSE')
+
+  fs.rmSync(authGate)
+  clockSkew = 2000
+  discoveryResult = { ok: true, state: 'available', stage: 'discovery', models: [{ id: 'm3-ready' }] }
+  const beforeDisc = events.length
+  await core.dispatchRpc('refresh-harnesses', { id: 'kimi-acp', force: true })
+  await until(async () => (await harnessRow()).status.follow.preflight?.state === 'ok', 'discovery-triggered start recovery')
+  assert.equal((await harnessRow()).status.follow.switches, 2)
+  assert.ok(events.slice(beforeDisc).some(e => e.type === 'core.harnesses.updated' && e.payload.harnesses[0].status.follow.preflight?.state === 'ok'))
+})
+
+test('#229 #236 multi-engine recovery: claude-acp companion and hermes-acp multi-profile isolation', { skip: !posix }, async t => {
+  // 1. claude-acp companion wrapper recovers without changing the companion CLI file.
+  {
+    const box = sandbox(t)
+    installNpx(box.bin)
+    const cli = installCli(join(box.dir, 'opt', 'claude'), '2.1.100')
+    const authGate = join(box.dir, 'claude-auth')
+    const adapter = box.adapter(claude, {
+      INFINITE_CODE_CLAUDE_BIN: cli,
+      FAKE_ACP_VERSION_ENV: 'CLAUDE_CODE_EXECUTABLE',
+      FAKE_ACP_INIT_ERROR_FILE: authGate,
+    })
+    await adapter.createSession({ sessionId: 's', cwd: box.dir, mcpServers: [] })
+    assert.equal((await say(adapter, 's', 'one')).version, '2.1.100')
+
+    fs.writeFileSync(authGate, 'Authentication required: claude login')
+    installCli(cli, '2.1.101')
+    assert.equal(adapter.checkInstall(), true)
+    await until(() => adapter.followStatus().preflight?.state === 'failed', 'claude preflight failed')
+
+    fs.rmSync(authGate)
+    const info = await adapter.start()
+    assert.equal(info.version, '2.1.101')
+    assert.deepEqual([adapter.followStatus().switches, adapter.followStatus().preflight.state, adapter.followStatus().preflight.error], [1, 'ok', ''])
+  }
+
+  // 2. hermes-acp multi-profile: named profile alpha succeeding must NOT clear default profile's failed preflight;
+  //    default profile recovering clears followStatus().preflight and notifies onFollow.
+  {
+    const box = sandbox(t)
+    const defaultHome = join(box.dir, 'hermes-home')
+    const alphaHome = join(defaultHome, 'profiles', 'alpha')
+    fs.mkdirSync(alphaHome, { recursive: true })
+    fs.writeFileSync(join(defaultHome, 'config.yaml'), 'model:\n  default: root-m1\n')
+    fs.writeFileSync(join(alphaHome, 'config.yaml'), 'model:\n  default: alpha-m1\n')
+    const cli = join(box.dir, 'opt', 'hermes')
+    const installHermes = version => {
+      fs.mkdirSync(join(cli, '..'), { recursive: true })
+      fs.writeFileSync(`${cli}.next`, `#!/bin/sh
+# version: ${version}
+export FAKE_ACP_VERSION='${version}'
+export FAKE_ACP_INIT_ERROR_FILE="$HERMES_HOME/.need-auth"
+exec "${process.execPath}" "${AGENT}" "$@"
+`, { mode: 0o755 })
+      fs.renameSync(`${cli}.next`, cli)
+    }
+    installHermes('1.0.0')
+    withProcessEnv(t, { HERMES_HOME: defaultHome, INFINITE_CODE_HERMES_BIN: cli })
+    const adapter = box.adapter(hermes, { HERMES_HOME: defaultHome, INFINITE_CODE_HERMES_BIN: cli })
+    await adapter.createSession({ sessionId: 'def-s', cwd: box.dir, mcpServers: [], modelConfig: { harness: 'hermes-acp', profile: '' } })
+    await adapter.createSession({ sessionId: 'alpha-s', cwd: box.dir, mcpServers: [], modelConfig: { harness: 'hermes-acp', profile: 'alpha' } })
+    assert.equal((await say(adapter, 'def-s', 'one')).version, '1.0.0')
+    assert.equal((await say(adapter, 'alpha-s', 'one')).version, '1.0.0')
+
+    const defaultGate = join(defaultHome, '.need-auth')
+    fs.writeFileSync(defaultGate, 'Authentication required: default profile')
+    installHermes('2.0.0')
+    assert.equal(adapter.checkHermesInstall(), true)
+    await until(() => adapter.followStatus().preflight?.state === 'failed', 'hermes default preflight failed')
+
+    // Named profile alpha works on 2.0.0, but default profile is still broken.
+    await adapter.createSession({ sessionId: 'alpha-s', cwd: box.dir, mcpServers: [], modelConfig: { harness: 'hermes-acp', profile: 'alpha' } })
+    assert.equal((await say(adapter, 'alpha-s', 'two')).version, '2.0.0')
+    assert.equal(adapter.followStatus().preflight.state, 'failed', 'alpha succeeding must not clear default failure')
+
+    // Default profile recovers without replacing binary.
+    const follows = []
+    adapter.onFollow(s => follows.push(s))
+    fs.rmSync(defaultGate)
+    const info = await adapter.start()
+    assert.equal(info.version, '2.0.0')
+    assert.deepEqual([adapter.followStatus().switches, adapter.followStatus().preflight.state, adapter.followStatus().preflight.error], [1, 'ok', ''])
+    assert.ok(follows.some(s => s.preflight?.state === 'ok'))
+  }
 })

@@ -9,6 +9,7 @@ import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, sleep, stop, waitFor } from './helpers/real-render.mjs'
+import { waitUntil } from './helpers/deterministic.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const binary = findChromium()
@@ -110,10 +111,21 @@ renderTest('#188 真渲染：密集事件只发增量；通知 / 活动 / 删除
     const DESKTOP = { width: 1440, height: 900, mobile: false, deviceScaleFactor: 1 }
     const MOBILE = { width: 390, height: 844, mobile: true, deviceScaleFactor: 2 }
     const open = async (pg, what) => {
+      const baseFull = calls.full
       await pg.send('Page.navigate', { url: `${base}/?theme=light&welcome=0&topic=${encodeURIComponent(topic.id)}` })
-      await waitFor(() => pg.evaluate(`!!card(${JSON.stringify(building)}) && streamOpen()`), 30000, `${what}: board rendered, stream open`)
-      // The view settles (active topic → one more full snapshot) before anything is counted.
-      await sleep(900)
+      await waitFor(() => pg.evaluate(`!!card(${JSON.stringify(building)}) && streamOpen() && Boolean(document.querySelector('[data-ic-ready="true"]'))`), 30000, `${what}: board rendered, stream open`)
+      // The view settles (active topic → one more full snapshot) before anything is counted:
+      // wait for a quiet window on calls.full instead of a blind 900ms sleep that can race under CPU load.
+      let lastFull = calls.full
+      let stableSince = performance.now()
+      await waitUntil(() => {
+        if (calls.full !== lastFull) {
+          lastFull = calls.full
+          stableSince = performance.now()
+          return false
+        }
+        return calls.full > baseFull && (performance.now() - stableSince) >= 400
+      }, { timeoutMs: 8000, intervalMs: 50, label: `${what}: initial full snapshots settled` })
     }
     const capture = async (name, pg = page) => {
       if (!evidence) return
@@ -236,7 +248,7 @@ renderTest('#188 真渲染：密集事件只发增量；通知 / 活动 / 删除
     // ── 8. The stream drops: what happened meanwhile arrives with the full snapshot of the reconnect.
     const beforeDrop = { full: calls.full, streams: await page.evaluate('streams.length') }
     await page.evaluate("streams.at(-1).dispatchEvent(new Event('error'))")
-    await sleep(200)
+    await waitFor(() => page.evaluate('streams.at(-1).readyState === EventSource.CLOSED'), 5000, 'stream closed after error')
     db.updateTodo(building, { title: '导入观测点（断线期间）' })
     frame('core.todo.updated', { todoId: building })
     await sleep(600)

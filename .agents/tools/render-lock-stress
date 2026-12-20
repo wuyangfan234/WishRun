@@ -61,9 +61,9 @@ logs=$(i=0; for _ in $repos; do i=$((i + 1)); printf '%s ' "$OUT/run$i.log"; don
 .agents/tools/render-lock-trace $logs > "$OUT/summary.json"
 node -e '
   const s = require(process.argv[1])
-  for (const r of s.runs) console.log(`${r.log}: pass=${r.pass} fail=${r.fail} skipped=${r.skipped} lockTimeouts=${r.lockTimeouts} acquisitions=${r.acquisitions} waitMax=${r.waitedS.max}s heldSum=${r.heldS.sum}s overlaps=${r.sameNamespaceOverlaps} browserSpawns=${r.browserSpawns} cleanupSigkills=${r.cleanupSigkills} ns=${r.namespaces.join(",")}`)
+  for (const r of s.runs) console.log(`${r.log}: pass=${r.pass} fail=${r.fail} skipped=${r.skipped} lockTimeouts=${r.lockTimeouts} acquisitions=${r.acquisitions} slots=${r.slotsObserved}(used:${r.slotsUsed.join(",")}) peakConc=${r.maxSameNamespaceConcurrency} slotOverlaps=${r.sameSlotOverlaps} nsParallel=${r.sameNamespaceParallelHoldS}s waitMax=${r.waitedS.max}s heldSum=${r.heldS.sum}s browserSpawns=${r.browserSpawns} sharedSpawns=${r.sharedBrowserSpawns} sharedReuses=${r.sharedBrowserReuses} cleanupSigkills=${r.cleanupSigkills} ns=${r.namespaces.join(",")}`)
   console.log("parallel hold seconds:", JSON.stringify(s.crossOverlapS))
 ' "$OUT/summary.json"
 echo "new temp entries: $(wc -l < "$OUT/tmp-new.txt" | tr -d ' ') total, $(grep -cE '/(com\.google\.chrome\.for\.testing|org\.chromium\.Chromium)\.' "$OUT/tmp-new.txt" || true) chromium, $(grep -c '/infinite-code-render-' "$OUT/tmp-new.txt" || true) render-lock (list: $OUT/tmp-new.txt)"
 echo "logs and summary: $OUT"
-! grep -qv ' rc=0 ' "$OUT"/run*.rc && node -e 'process.exit(require(process.argv[1]).runs.every(r => r.lockTimeouts === 0) ? 0 : 1)' "$OUT/summary.json"
+! grep -qv ' rc=0 ' "$OUT"/run*.rc && node -e 'process.exit(require(process.argv[1]).runs.every(r => r.lockTimeouts === 0 && r.sameSlotOverlaps === 0 && r.maxSameNamespaceConcurrency <= r.slotsObserved) ? 0 : 1)' "$OUT/summary.json"

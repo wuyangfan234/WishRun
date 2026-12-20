@@ -27,6 +27,7 @@ import {
   MAX_SPEC_CHARS,
   MAX_SYSTEM_PROMPT_CHARS,
   MAX_TITLE_CHARS,
+  MAX_TODO_PROGRESS_CHARS,
   MAX_TOPIC_MESSAGE_CHARS,
   MAX_TOPIC_TITLE_CHARS,
   PROJECT_TEXT_LIMITS,
@@ -40,6 +41,20 @@ import {
   clampTimeline,
 } from './diff-budget.mjs'
 import { RUN_LOG_SCHEMA_SQL, RUN_LOG_TABLE, createRunLogStore, isRunRow, mergeBuildChat, migrateRunLogRows } from './run-log-store.mjs'
+import {
+  CARD_SCHEMA_VERSION,
+  CARD_TERMINAL_STATUSES,
+  cardAlreadyClosedError,
+  cardNotFoundError,
+  cardSchemaError,
+  cardStaleOfferError,
+  generateCardId,
+  generateCardObservationId,
+  generateLifecycleId,
+  generateOfferId,
+  normalizeCardKind,
+  normalizeCardStatus,
+} from './cards.mjs'
 import { duplicateGroups, memoryConflicts, similarMemories, staleCandidates, summarizeMemoryGovernance } from './memory-governance.mjs'
 import { buildDocumentIndex } from './document-index.mjs'
 import { buildMemoryHome, projectConvention } from './memory-home.mjs'
@@ -820,6 +835,84 @@ function initSchema(db) {
   ensureColumn(db, 'topics', 'number', 'INTEGER NOT NULL DEFAULT 0')
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_topics_number ON topics(number) WHERE number > 0')
   ensureColumn(db, 'topics', 'last_error_json', 'TEXT')
+  // #235: worker-reported concise execution progress on a card (persisted & timestamped).
+  ensureColumn(db, 'todos', 'progress', "TEXT NOT NULL DEFAULT ''")
+  ensureColumn(db, 'todos', 'progress_updated_at', 'INTEGER NOT NULL DEFAULT 0')
+  // #248 (OPT-1 Slice 1): declarative decision/delivery/plan/note cards & append-only observations.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS cards (
+      id TEXT PRIMARY KEY,
+      lifecycle_id TEXT NOT NULL,
+      offer_id TEXT NOT NULL,
+      revision INTEGER NOT NULL DEFAULT 1,
+      schema_version INTEGER NOT NULL DEFAULT 1,
+      kind TEXT NOT NULL DEFAULT 'decision',
+      status TEXT NOT NULL DEFAULT 'open',
+      project_id TEXT NOT NULL DEFAULT '',
+      topic_id TEXT NOT NULL DEFAULT '',
+      todo_id TEXT NOT NULL DEFAULT '',
+      author_role TEXT NOT NULL DEFAULT 'system',
+      author_agent_id TEXT NOT NULL DEFAULT '',
+      author_session_id TEXT NOT NULL DEFAULT '',
+      title TEXT NOT NULL,
+      summary TEXT NOT NULL DEFAULT '',
+      body TEXT NOT NULL DEFAULT '',
+      recommendation TEXT NOT NULL DEFAULT '',
+      questions_json TEXT NOT NULL DEFAULT '[]',
+      evidence_json TEXT NOT NULL DEFAULT '[]',
+      risk_json TEXT,
+      facts_json TEXT,
+      actions_json TEXT NOT NULL DEFAULT '[]',
+      after_steps_json TEXT NOT NULL DEFAULT '[]',
+      resolution_json TEXT,
+      put_aside_at INTEGER NOT NULL DEFAULT 0,
+      put_aside_note TEXT NOT NULL DEFAULT '',
+      resolved_at INTEGER NOT NULL DEFAULT 0,
+      declined_at INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_cards_lifecycle ON cards(lifecycle_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_cards_offer ON cards(offer_id);
+    CREATE INDEX IF NOT EXISTS idx_cards_status_updated ON cards(status, updated_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_cards_scope ON cards(project_id, topic_id, todo_id, status, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_cards_todo ON cards(todo_id, status, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_cards_topic ON cards(topic_id, status, updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS card_observations (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      id TEXT NOT NULL UNIQUE,
+      card_id TEXT NOT NULL,
+      lifecycle_id TEXT NOT NULL,
+      offer_id TEXT NOT NULL,
+      event_kind TEXT NOT NULL,
+      actor TEXT NOT NULL DEFAULT 'system',
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_card_observations_card ON card_observations(card_id, seq DESC);
+    CREATE INDEX IF NOT EXISTS idx_card_observations_lifecycle ON card_observations(lifecycle_id, seq DESC);
+
+    -- #254 (OPT-5 Slice 1): idempotent settlement inbox ledger keyed by run_id.
+    CREATE TABLE IF NOT EXISTS applied_settlements (
+      run_id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL DEFAULT '',
+      topic_id TEXT NOT NULL DEFAULT '',
+      todo_id TEXT NOT NULL DEFAULT '',
+      terminal_kind TEXT NOT NULL DEFAULT '',
+      result_json TEXT NOT NULL DEFAULT '{}',
+      applied_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_applied_settlements_topic
+      ON applied_settlements(topic_id, applied_at DESC) WHERE topic_id <> '';
+    CREATE INDEX IF NOT EXISTS idx_applied_settlements_todo
+      ON applied_settlements(todo_id, applied_at DESC) WHERE todo_id <> '';
+  `)
+  // #255 (OPT-1 Slice 3 + D3A): UI confirmation binding on task cards (appended at end of initSchema).
+  ensureColumn(db, 'todos', 'ui_confirmed_at', 'INTEGER NOT NULL DEFAULT 0')
+  ensureColumn(db, 'todos', 'ui_confirmed_sha', "TEXT NOT NULL DEFAULT ''")
+  // #262: Optional project-level opt-in UI confirmation policy (off by default; UI edits never block auto-merge unless enabled).
+  ensureColumn(db, 'projects', 'require_ui_confirm', 'INTEGER NOT NULL DEFAULT 0')
   ensureTopicNumbers(db)
 }
 
@@ -989,6 +1082,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     requireHumanForDeploy: row.require_human_for_deploy === undefined || row.require_human_for_deploy === null
       ? true
       : Boolean(row.require_human_for_deploy),
+    requireUiConfirm: Boolean(row.require_ui_confirm),
     createdAt: Number(row.created_at || 0),
     updatedAt: Number(row.updated_at || 0),
   })
@@ -1159,6 +1253,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     reviewModelState: safeParseJson(row.review_model_state_json, null),
     deliverable: readDeliverable(row.deliverable_json),
     deployApprovedAt: Number(row.deploy_approved_at || 0),
+    uiConfirmedAt: Number(row.ui_confirmed_at || 0),
+    uiConfirmedSha: row.ui_confirmed_sha || '',
     unreviewedMergeAskSha: row.unreviewed_merge_ask_sha || '',
     timeline: safeParseJson(row.timeline_json, []),
     buildChat: safeParseJson(row.build_chat_json, []),
@@ -1168,6 +1264,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       return Array.isArray(parsed) ? parsed.filter(x => typeof x === 'string' && x.trim()) : []
     })(),
     lastError: row.last_error || '',
+    progress: row.progress || '',
+    progressUpdatedAt: Number(row.progress_updated_at || 0),
     reworkCount: Number(row.rework_count || 0),
     failedCount: Number(row.failed_count || 0),
     quotaFailCount: Number(row.quota_fail_count || 0),
@@ -1457,8 +1555,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       INSERT INTO projects (
         id, name, display_name, accent, description, repo_path, github_repo, remote_url,
         default_branch, test_command, test_timeout_sec, owner_agent_id, reviewer_agent_id,
-        auto_dispatch, auto_answer_routine, auto_merge_after_review, require_human_for_deploy, created_at, updated_at, mode
-      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        auto_dispatch, auto_answer_routine, auto_merge_after_review, require_human_for_deploy, require_ui_confirm, created_at, updated_at, mode
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(
       id, name, displayName, String(input.accent || '#3b82f6'), description, repoPath, githubRepo, remoteUrl,
       defaultBranch, testCommand, testTimeoutSec, String(input.ownerAgentId || ''), String(input.reviewerAgentId || ''),
@@ -1466,6 +1564,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       input.autoAnswerRoutine ? 1 : 0,
       input.autoMergeAfterReview ? 1 : 0,
       input.requireHumanForDeploy === false ? 0 : 1,
+      input.requireUiConfirm ? 1 : 0,
       t, t, mode,
     )
     return getProject(id)
@@ -1497,18 +1596,19 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       autoAnswerRoutine: patch.autoAnswerRoutine !== undefined ? Boolean(patch.autoAnswerRoutine) : cur.autoAnswerRoutine,
       autoMergeAfterReview: patch.autoMergeAfterReview !== undefined ? Boolean(patch.autoMergeAfterReview) : cur.autoMergeAfterReview,
       requireHumanForDeploy: patch.requireHumanForDeploy !== undefined ? Boolean(patch.requireHumanForDeploy) : cur.requireHumanForDeploy,
+      requireUiConfirm: patch.requireUiConfirm !== undefined ? Boolean(patch.requireUiConfirm) : Boolean(cur.requireUiConfirm),
       updatedAt: nowMs(),
     }
     db.prepare(`
       UPDATE projects SET name = ?, display_name = ?, accent = ?, description = ?, repo_path = ?, github_repo = ?,
         remote_url = ?, default_branch = ?, test_command = ?, test_timeout_sec = ?, owner_agent_id = ?, reviewer_agent_id = ?,
-        auto_dispatch = ?, auto_answer_routine = ?, auto_merge_after_review = ?, require_human_for_deploy = ?, updated_at = ?
+        auto_dispatch = ?, auto_answer_routine = ?, auto_merge_after_review = ?, require_human_for_deploy = ?, require_ui_confirm = ?, updated_at = ?
       WHERE id = ?
     `).run(
       next.name, next.displayName, next.accent, next.description, next.repoPath, next.githubRepo,
       next.remoteUrl, next.defaultBranch, next.testCommand, next.testTimeoutSec, next.ownerAgentId, next.reviewerAgentId,
       next.autoDispatch ? 1 : 0, next.autoAnswerRoutine ? 1 : 0, next.autoMergeAfterReview ? 1 : 0,
-      next.requireHumanForDeploy ? 1 : 0,
+      next.requireHumanForDeploy ? 1 : 0, next.requireUiConfirm ? 1 : 0,
       next.updatedAt, cur.id,
     )
     // Follow settings only while this is still the untouched generated draft.
@@ -1550,10 +1650,14 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     schedule_runs: 'schedule_id IN (SELECT id FROM schedules WHERE project_id = ?)',
     wake_log: 'todo_id IN (SELECT id FROM todos WHERE project_id = ?) OR topic_id IN (SELECT id FROM topics WHERE project_id = ?)',
     topic_archive_log: 'topic_id IN (SELECT id FROM topics WHERE project_id = ?)',
+    card_observations: 'card_id IN (SELECT id FROM cards WHERE project_id = ? OR todo_id IN (SELECT id FROM todos WHERE project_id = ?) OR topic_id IN (SELECT id FROM topics WHERE project_id = ?))',
+    cards: 'project_id = ? OR todo_id IN (SELECT id FROM todos WHERE project_id = ?) OR topic_id IN (SELECT id FROM topics WHERE project_id = ?)',
+    applied_settlements: 'topic_id IN (SELECT id FROM topics WHERE project_id = ?) OR todo_id IN (SELECT id FROM todos WHERE project_id = ?)',
   })
 
   function childParams(table, pid) {
-    return table === 'todo_watches' || table === 'wake_log' ? [pid, pid] : [pid]
+    if (table === 'cards' || table === 'card_observations') return [pid, pid, pid]
+    return table === 'todo_watches' || table === 'wake_log' || table === 'applied_settlements' ? [pid, pid] : [pid]
   }
 
   /** Read-only: how many rows deleteProjectCascade(projectId) would remove, per table. */
@@ -2652,8 +2756,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
   // Commit the terminal state and its replayable receipt together. The actual journal
   // insert runs afterwards, so even a trigger rolling back that insert cannot undo done.
   function finishTodoWithPendingJournal(id, patch, { eventKind, summary, actor }) {
-    db.exec('BEGIN IMMEDIATE')
-    try {
+    return withSavepoint(db, 'finish_todo_journal', () => {
       const todo = updateTodo(id, patch)
       const key = `${todo.id}:${eventKind}:${eventKind === 'merged' ? todo.mergeCommitSha : todo.updatedAt}`
       const entry = {
@@ -2663,12 +2766,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       }
       db.prepare(`INSERT INTO work_journal_pending (idempotency_key, todo_id, entry_json)
         VALUES (?, ?, ?) ON CONFLICT(idempotency_key) DO NOTHING`).run(key, todo.id, JSON.stringify(entry))
-      db.exec('COMMIT')
       return todo
-    } catch (err) {
-      try { db.exec('ROLLBACK') } catch {}
-      throw err
-    }
+    })
   }
 
   function listPendingWorkJournal(todoId = '') {
@@ -3029,6 +3128,9 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       db.prepare('DELETE FROM todo_watches WHERE topic_id = ?').run(tid)
       db.prepare('DELETE FROM wake_log WHERE topic_id = ?').run(tid)
       db.prepare('DELETE FROM topic_archive_log WHERE topic_id = ?').run(tid)
+      db.prepare("DELETE FROM card_observations WHERE card_id IN (SELECT id FROM cards WHERE topic_id = ? AND todo_id = '')").run(tid)
+      db.prepare("DELETE FROM cards WHERE topic_id = ? AND todo_id = ''").run(tid)
+      db.prepare('DELETE FROM applied_settlements WHERE topic_id = ?').run(tid)
       deleted = Number(db.prepare('DELETE FROM topics WHERE id = ?').run(tid).changes || 0) > 0
       db.exec('COMMIT')
     } catch (err) {
@@ -3218,7 +3320,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
   // never load archived cards, completed histories, diffs, specs, or conversation JSON.
   const openPhases = TODO_PHASES.filter(p => p !== 'done' && p !== 'closed')
   function listChiefTodos(projectId = '') {
-    const rows = db.prepare(`SELECT id, number, project_id, agent_id, title, phase, depends_on_json, rework_count
+    const rows = db.prepare(`SELECT id, number, project_id, agent_id, title, phase, depends_on_json, rework_count, progress, progress_updated_at
       FROM todos WHERE archived = 0 AND phase IN (${openPhases.map(() => '?').join(',')})
       ${projectId ? 'AND project_id = ?' : ''} ORDER BY updated_at DESC, created_at DESC, id`)
       .all(...openPhases, ...(projectId ? [String(projectId)] : []))
@@ -3227,6 +3329,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       return {
         id: row.id, projectId: row.project_id, number: Number(row.number), title: row.title,
         phase: row.phase, agentId: row.agent_id || '', reworkCount: Number(row.rework_count || 0),
+        progress: row.progress || '', progressUpdatedAt: Number(row.progress_updated_at || 0),
         dependsOn: Array.isArray(deps) ? deps.filter(x => typeof x === 'string' && x.trim()) : [],
       }
     })
@@ -3238,7 +3341,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     const tid = String(topicId || '').trim()
     if (!tid) return []
     return db.prepare(`
-      SELECT id, number, title, phase, agent_id
+      SELECT id, number, title, phase, agent_id, progress, progress_updated_at
       FROM todos
       WHERE archived = 0 AND topic_id = ?
       ORDER BY CASE WHEN phase IN ('done', 'closed') THEN 1 ELSE 0 END ASC, updated_at DESC, created_at DESC, id DESC
@@ -3248,6 +3351,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       title: row.title,
       phase: row.phase,
       agentId: row.agent_id || '',
+      progress: row.progress || '',
+      progressUpdatedAt: Number(row.progress_updated_at || 0),
     }))
   }
 
@@ -3283,7 +3388,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
   const CARD_COLUMNS = `id, project_id, number, title, kind, phase, topic_id, agent_id, reviewer_agent_id, active_config_id, review_active_config_id,
     session_id, review_session_id, worktree_path, branch_name, base_branch, base_sha, review_sha, merge_commit_sha,
     question_json, test_gate_json, review_json, model_state_json, review_model_state_json, deliverable_json, deploy_approved_at,
-    unreviewed_merge_ask_sha, tags_json, last_error, rework_count, failed_count, quota_fail_count, quota_blocked_at,
+    ui_confirmed_at, ui_confirmed_sha, unreviewed_merge_ask_sha, tags_json, depends_on_json, last_error, progress, progress_updated_at, rework_count, failed_count, quota_fail_count, quota_blocked_at,
     archived, lane_entered_at, created_at, updated_at, diff_stat_json,
     CASE WHEN phase = 'failed' THEN timeline_json ELSE '[]' END AS timeline_json,
     (plan_json IS NOT NULL AND plan_json NOT IN ('', 'null')) AS has_plan,
@@ -3302,14 +3407,16 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
   }
   // list_todos needs routing and dependency state, never the accumulated contents of every card.
   const SUMMARY_COLUMNS = `id, project_id, number, title, kind, phase, topic_id, agent_id, reviewer_agent_id,
-    tags_json, depends_on_json, last_error, rework_count, failed_count, quota_blocked_at, created_at, updated_at`
+    tags_json, depends_on_json, last_error, progress, progress_updated_at, rework_count, failed_count, quota_blocked_at, created_at, updated_at`
   const mapTodoSummary = row => {
     const t = mapTodo(row)
     return {
       id: t.id, projectId: t.projectId, number: t.number, title: t.title, kind: t.kind, phase: t.phase,
       ...(t.projectName ? { projectName: t.projectName, projectSystemKey: t.projectSystemKey } : {}),
       topicId: t.topicId, agentId: t.agentId, reviewerAgentId: t.reviewerAgentId, tags: t.tags,
-      dependsOn: t.dependsOn, lastError: clampText(t.lastError, 300), reworkCount: t.reworkCount,
+      dependsOn: t.dependsOn, lastError: clampText(t.lastError, 300),
+      ...(t.progress ? { progress: t.progress, progressUpdatedAt: t.progressUpdatedAt } : {}),
+      reworkCount: t.reworkCount,
       failedCount: t.failedCount, quotaBlockedAt: t.quotaBlockedAt, createdAt: t.createdAt, updatedAt: t.updatedAt,
     }
   }
@@ -3406,6 +3513,13 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
   function getTodoBySessionId(sessionId) {
     if (!sessionId) return null
     return withRunLog(mapTodo(db.prepare('SELECT * FROM todos WHERE session_id = ? OR review_session_id = ? LIMIT 1').get(String(sessionId), String(sessionId))))
+  }
+
+  function listTodosBySessionId(sessionId) {
+    if (!sessionId) return []
+    const sid = String(sessionId)
+    return db.prepare('SELECT * FROM todos WHERE session_id = ? OR review_session_id = ?').all(sid, sid)
+      .map(row => withRunLog(mapTodo(row)))
   }
 
   function normalizeDependsOn(raw, selfId = '') {
@@ -3544,6 +3658,29 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return writeTodo(cur, patch)
   }
 
+  // #235 Lightweight targeted write for worker-reported progress: touches only progress/progress_updated_at/updated_at
+  // without reading or rewriting large JSON columns (diffs / build_chat / spec / timeline).
+  function setTodoProgress(id, { progress = '', progressUpdatedAt = nowMs() } = {}) {
+    const todoId = String(id || '').trim()
+    if (!todoId) return null
+    const text = clampText(String(progress || '').trim(), MAX_TODO_PROGRESS_CHARS)
+    const at = text ? Math.max(0, Number(progressUpdatedAt || nowMs())) : 0
+    const updatedAt = Math.max(nowMs(), at)
+    const res = db.prepare('UPDATE todos SET progress = ?, progress_updated_at = ?, updated_at = ? WHERE id = ?')
+      .run(text, at, updatedAt, todoId)
+    if (!res?.changes) return null
+    const row = db.prepare('SELECT id, number, phase, progress, progress_updated_at, updated_at FROM todos WHERE id = ?').get(todoId)
+    if (!row) return null
+    return {
+      id: row.id,
+      number: Number(row.number || 0),
+      phase: row.phase || 'todo',
+      progress: row.progress || '',
+      progressUpdatedAt: Number(row.progress_updated_at || 0),
+      updatedAt: Number(row.updated_at || 0),
+    }
+  }
+
   // `cur` must be the row as getTodo just returned it (same synchronous turn): the append helpers below read the
   // card once and hand it over instead of making updateTodo read and parse the whole row a second time (#185).
   // #187 buildChat is stored in two places (run-log-store.mjs): the conversation rows in the card row, the run rows
@@ -3570,11 +3707,22 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       conv = chatRows.filter(entry => !isRunRow(entry))
       if (!replaceChat) conv = clampBuildChat([...inRow, ...conv])
     }
+    const nextPhase = patch.phase !== undefined ? (TODO_PHASES.includes(patch.phase) ? patch.phase : cur.phase) : cur.phase
+    const clearProgressOnPhase = patch.progress === undefined
+      && (nextPhase === 'done' || nextPhase === 'closed' || (nextPhase === 'todo' && cur.phase !== 'todo'))
+    const nextProgress = patch.progress !== undefined
+      ? clampText(String(patch.progress || '').trim(), MAX_TODO_PROGRESS_CHARS)
+      : (clearProgressOnPhase ? '' : String(cur.progress || ''))
+    const nextProgressUpdatedAt = patch.progress !== undefined
+      ? (nextProgress ? Math.max(0, Number(patch.progressUpdatedAt || nowMs())) : 0)
+      : (clearProgressOnPhase
+          ? 0
+          : (patch.progressUpdatedAt !== undefined ? Math.max(0, Number(patch.progressUpdatedAt || 0)) : Number(cur.progressUpdatedAt || 0)))
     const next = {
       title: patch.title !== undefined ? clampText(String(patch.title || '').trim() || cur.title, MAX_TITLE_CHARS) : cur.title,
       spec: nextSpec,
       kind: patch.kind !== undefined ? normalizeTodoKind(patch.kind, cur.kind) : cur.kind,
-      phase: patch.phase !== undefined ? (TODO_PHASES.includes(patch.phase) ? patch.phase : cur.phase) : cur.phase,
+      phase: nextPhase,
       topicId: patch.topicId !== undefined ? String(patch.topicId || '') : cur.topicId,
       agentId: patch.agentId !== undefined ? String(patch.agentId || '') : cur.agentId,
       reviewerAgentId: patch.reviewerAgentId !== undefined ? String(patch.reviewerAgentId || '') : cur.reviewerAgentId,
@@ -3599,11 +3747,15 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       reviewModelState: patch.reviewModelState !== undefined ? (patch.reviewModelState || null) : cur.reviewModelState,
       deliverable: patch.deliverable !== undefined ? (patch.deliverable || null) : cur.deliverable,
       deployApprovedAt: patch.deployApprovedAt !== undefined ? Number(patch.deployApprovedAt || 0) : cur.deployApprovedAt,
+      uiConfirmedAt: patch.uiConfirmedAt !== undefined ? Number(patch.uiConfirmedAt || 0) : cur.uiConfirmedAt,
+      uiConfirmedSha: patch.uiConfirmedSha !== undefined ? String(patch.uiConfirmedSha || '') : cur.uiConfirmedSha,
       unreviewedMergeAskSha: patch.unreviewedMergeAskSha !== undefined ? String(patch.unreviewedMergeAskSha || '') : cur.unreviewedMergeAskSha,
       timeline: patch.timeline !== undefined ? clampTimeline(patch.timeline || []) : cur.timeline,
       tags: patch.tags !== undefined ? clampTags(patch.tags || []) : cur.tags,
       dependsOn: patch.dependsOn !== undefined ? normalizeDependsOn(patch.dependsOn, cur.id) : (cur.dependsOn || []),
       lastError: patch.lastError !== undefined ? clampText(String(patch.lastError || ''), MAX_LAST_ERROR_CHARS) : cur.lastError,
+      progress: nextProgress,
+      progressUpdatedAt: nextProgressUpdatedAt,
       reworkCount: patch.reworkCount !== undefined ? Number(patch.reworkCount || 0) : cur.reworkCount,
       failedCount: patch.failedCount !== undefined ? Number(patch.failedCount || 0) : cur.failedCount,
       quotaFailCount: patch.quotaFailCount !== undefined ? Math.max(0, Number(patch.quotaFailCount || 0)) : cur.quotaFailCount,
@@ -3627,8 +3779,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
         active_config_id = ?, review_active_config_id = ?, session_id = ?, review_session_id = ?, worktree_path = ?, branch_name = ?,
         base_branch = ?, base_sha = ?, review_sha = ?, merge_commit_sha = ?, plan_json = ?, acceptance_json = ?,
         question_json = ?, diffs_json = ?, diff_stat_json = ?, test_gate_json = ?, review_json = ?,
-        model_state_json = ?, review_model_state_json = ?, deliverable_json = ?, deploy_approved_at = ?, unreviewed_merge_ask_sha = ?,
-        timeline_json = ?, build_chat_json = COALESCE(?, build_chat_json), tags_json = ?, depends_on_json = ?, last_error = ?, rework_count = ?, failed_count = ?,
+        model_state_json = ?, review_model_state_json = ?, deliverable_json = ?, deploy_approved_at = ?, ui_confirmed_at = ?, ui_confirmed_sha = ?, unreviewed_merge_ask_sha = ?,
+        timeline_json = ?, build_chat_json = COALESCE(?, build_chat_json), tags_json = ?, depends_on_json = ?, last_error = ?, progress = ?, progress_updated_at = ?, rework_count = ?, failed_count = ?,
         quota_fail_count = ?, quota_blocked_at = ?, archived = ?, lane_entered_at = ?, updated_at = ?
       WHERE id = ?
     `).run(
@@ -3646,12 +3798,14 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       next.reviewModelState ? JSON.stringify(next.reviewModelState) : null,
       next.deliverable ? JSON.stringify(next.deliverable) : null,
       next.deployApprovedAt,
+      next.uiConfirmedAt,
+      next.uiConfirmedSha,
       next.unreviewedMergeAskSha,
       JSON.stringify(next.timeline),
       conv ? JSON.stringify(conv) : null,
       JSON.stringify(next.tags),
       JSON.stringify(next.dependsOn),
-      next.lastError, next.reworkCount, next.failedCount, next.quotaFailCount, next.quotaBlockedAt,
+      next.lastError, next.progress, next.progressUpdatedAt, next.reworkCount, next.failedCount, next.quotaFailCount, next.quotaBlockedAt,
       next.archived ? 1 : 0, next.laneEnteredAt, next.updatedAt, cur.id,
     )
     if (!chatRows) {
@@ -3775,9 +3929,13 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       }
       // #187 The card's run rows leave with the card row (ON DELETE CASCADE); they count as its text as before.
       owned.push(...db.prepare(`SELECT entry_json FROM ${RUN_LOG_TABLE} WHERE todo_id = ? AND entry_json IS NOT NULL`).all(tid))
+      owned.push(...db.prepare('SELECT * FROM cards WHERE todo_id = ?').all(tid))
       const candidates = attachmentIdsIn(JSON.stringify(owned.filter(Boolean)))
 
       cascade.schedule_runs = Number(db.prepare('DELETE FROM schedule_runs WHERE schedule_id IN (SELECT id FROM schedules WHERE todo_id = ?)').run(tid).changes || 0)
+      cascade.card_observations = Number(db.prepare('DELETE FROM card_observations WHERE card_id IN (SELECT id FROM cards WHERE todo_id = ?)').run(tid).changes || 0)
+      cascade.cards = Number(db.prepare('DELETE FROM cards WHERE todo_id = ?').run(tid).changes || 0)
+      db.prepare("UPDATE applied_settlements SET todo_id = '' WHERE todo_id = ?").run(tid)
       for (const [t, spec] of Object.entries(TODO_CASCADE_SQL)) {
         cascade[t] = spec.deleteWhere
           ? Number(db.prepare(`DELETE FROM ${t} WHERE ${spec.col} = ? AND (${spec.deleteWhere})`).run(tid).changes || 0)
@@ -4761,6 +4919,12 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
           ['entry_json'],
           prefix, [], res,
         )
+        // #248 Open / put-aside declarative cards referencing documents as evidence
+        scanSources(
+          "SELECT summary, body, evidence_json, questions_json FROM cards WHERE status IN ('open', 'put_aside')",
+          ['summary', 'body', 'evidence_json', 'questions_json'],
+          prefix, [], res,
+        )
         // 2. Active / approved memories
         scanSources(
           "SELECT title, content FROM memories WHERE archived_at = 0 AND status = 'approved'",
@@ -5348,12 +5512,557 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return summarizeMemoryGovernance(listMemories({ archived: 'include' }), { now })
   }
 
+  // #248 (OPT-1 Slice 1): declarative cards persistence & append-only observations.
+  const mapCard = row => row && ({
+    id: row.id,
+    lifecycleId: row.lifecycle_id,
+    offerId: row.offer_id,
+    revision: Number(row.revision || 1),
+    schemaVersion: Number(row.schema_version || CARD_SCHEMA_VERSION),
+    kind: row.kind || 'decision',
+    status: row.status || 'open',
+    projectId: row.project_id || '',
+    topicId: row.topic_id || '',
+    todoId: row.todo_id || '',
+    authorRole: row.author_role || 'system',
+    authorAgentId: row.author_agent_id || '',
+    authorSessionId: row.author_session_id || '',
+    title: row.title || '',
+    summary: row.summary || '',
+    body: row.body || '',
+    recommendation: row.recommendation || '',
+    questions: safeParseJson(row.questions_json, []),
+    evidence: safeParseJson(row.evidence_json, []),
+    risk: safeParseJson(row.risk_json, null),
+    facts: safeParseJson(row.facts_json, null),
+    actions: safeParseJson(row.actions_json, []),
+    afterSteps: safeParseJson(row.after_steps_json, []),
+    resolution: safeParseJson(row.resolution_json, null),
+    putAsideAt: Number(row.put_aside_at || 0),
+    putAsideNote: row.put_aside_note || '',
+    resolvedAt: Number(row.resolved_at || 0),
+    declinedAt: Number(row.declined_at || 0),
+    createdAt: Number(row.created_at || 0),
+    updatedAt: Number(row.updated_at || 0),
+  })
+
+  const mapCardObservation = row => row && ({
+    seq: Number(row.seq),
+    id: row.id,
+    cardId: row.card_id,
+    lifecycleId: row.lifecycle_id,
+    offerId: row.offer_id,
+    eventKind: row.event_kind,
+    actor: row.actor || 'system',
+    payload: safeParseJson(row.payload_json, {}),
+    createdAt: Number(row.created_at || 0),
+  })
+
+  function insertCardObservationStmt({ cardId, lifecycleId, offerId, eventKind, actor = 'system', payload = {}, at = nowMs() }) {
+    const id = generateCardObservationId()
+    db.prepare(`
+      INSERT INTO card_observations (id, card_id, lifecycle_id, offer_id, event_kind, actor, payload_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, String(cardId), String(lifecycleId), String(offerId), String(eventKind), String(actor || 'system'), JSON.stringify(payload || {}), Number(at))
+    return id
+  }
+
+  function getCard(id) {
+    const cid = String(id || '').trim()
+    if (!cid) return null
+    return mapCard(db.prepare('SELECT * FROM cards WHERE id = ?').get(cid)) || null
+  }
+
+  function getCardByLifecycleId(lifecycleId) {
+    const lid = String(lifecycleId || '').trim()
+    if (!lid) return null
+    return mapCard(db.prepare('SELECT * FROM cards WHERE lifecycle_id = ?').get(lid)) || null
+  }
+
+  function findActiveCard({ todoId = '', topicId = '', kind = 'decision' } = {}) {
+    const k = normalizeCardKind(kind, 'decision')
+    const td = String(todoId || '').trim()
+    const tp = String(topicId || '').trim()
+    if (td) {
+      return mapCard(db.prepare(
+        "SELECT * FROM cards WHERE todo_id = ? AND kind = ? AND status IN ('open', 'put_aside') ORDER BY updated_at DESC, id DESC LIMIT 1",
+      ).get(td, k)) || null
+    }
+    if (tp) {
+      return mapCard(db.prepare(
+        "SELECT * FROM cards WHERE topic_id = ? AND todo_id = '' AND kind = ? AND status IN ('open', 'put_aside') ORDER BY updated_at DESC, id DESC LIMIT 1",
+      ).get(tp, k)) || null
+    }
+    return null
+  }
+
+  function createCard(input = {}) {
+    const id = String(input.id || generateCardId()).trim()
+    const lifecycleId = String(input.lifecycleId || generateLifecycleId()).trim()
+    const offerId = String(input.offerId || generateOfferId()).trim()
+    const kind = normalizeCardKind(input.kind, 'decision')
+    const status = normalizeCardStatus(input.status, 'open')
+    const t = Number(input.createdAt || nowMs())
+    withSavepoint(db, 'create_card', () => {
+      db.prepare(`
+        INSERT INTO cards (
+          id, lifecycle_id, offer_id, revision, schema_version, kind, status,
+          project_id, topic_id, todo_id,
+          author_role, author_agent_id, author_session_id,
+          title, summary, body, recommendation,
+          questions_json, evidence_json, risk_json, facts_json, actions_json, after_steps_json,
+          resolution_json, put_aside_at, put_aside_note, resolved_at, declined_at,
+          created_at, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      `).run(
+        id, lifecycleId, offerId, 1, Number(input.schemaVersion || CARD_SCHEMA_VERSION), kind, status,
+        String(input.projectId || ''), String(input.topicId || ''), String(input.todoId || ''),
+        String(input.authorRole || 'system'), String(input.authorAgentId || ''), String(input.authorSessionId || ''),
+        String(input.title || ''), String(input.summary || ''), String(input.body || ''), String(input.recommendation || ''),
+        JSON.stringify(Array.isArray(input.questions) ? input.questions : []),
+        JSON.stringify(Array.isArray(input.evidence) ? input.evidence : []),
+        input.risk ? JSON.stringify(input.risk) : null,
+        input.facts ? JSON.stringify(input.facts) : null,
+        JSON.stringify(Array.isArray(input.actions) ? input.actions : []),
+        JSON.stringify(Array.isArray(input.afterSteps) ? input.afterSteps : []),
+        null, 0, '', 0, 0,
+        t, t,
+      )
+      insertCardObservationStmt({
+        cardId: id,
+        lifecycleId,
+        offerId,
+        eventKind: 'offered',
+        actor: String(input.authorRole || 'system'),
+        payload: { revision: 1, kind, title: String(input.title || '') },
+        at: t,
+      })
+    })
+    return getCard(id)
+  }
+
+  function reviseCard(cardId, patch = {}, { actor = 'system', reason = '', reopenIfPutAside = true, now = null } = {}) {
+    const cid = String(cardId || '').trim()
+    const t = Number(now || nowMs())
+    withSavepoint(db, 'revise_card', () => {
+      const curRow = db.prepare('SELECT * FROM cards WHERE id = ?').get(cid)
+      if (!curRow) throw cardNotFoundError(cid)
+      const cur = mapCard(curRow)
+      if (CARD_TERMINAL_STATUSES.includes(cur.status)) throw cardAlreadyClosedError(cur)
+      // Immutable fields (`id`, `lifecycleId`, `kind`, `projectId`, `topicId`, `todoId`) never mutate on revision.
+      if (patch.kind !== undefined && normalizeCardKind(patch.kind, cur.kind) !== cur.kind) {
+        throw cardSchemaError(`卡片类型不可修改（当前 ${cur.kind}）`)
+      }
+      const nextOfferId = generateOfferId()
+      const nextRevision = Number(cur.revision || 1) + 1
+      const nextStatus = (reopenIfPutAside && cur.status === 'put_aside') ? 'open' : cur.status
+      const nextTitle = patch.title !== undefined ? String(patch.title || '') : cur.title
+      const nextSummary = patch.summary !== undefined ? String(patch.summary || '') : cur.summary
+      const nextBody = patch.body !== undefined ? String(patch.body || '') : cur.body
+      const nextRecommendation = patch.recommendation !== undefined ? String(patch.recommendation || '') : cur.recommendation
+      const nextQuestions = patch.questions !== undefined ? (Array.isArray(patch.questions) ? patch.questions : []) : cur.questions
+      const nextEvidence = patch.evidence !== undefined ? (Array.isArray(patch.evidence) ? patch.evidence : []) : cur.evidence
+      const nextRisk = patch.risk !== undefined ? (patch.risk || null) : cur.risk
+      const nextFacts = patch.facts !== undefined ? (patch.facts || null) : cur.facts
+      const nextActions = patch.actions !== undefined ? (Array.isArray(patch.actions) ? patch.actions : []) : cur.actions
+      const nextAfterSteps = patch.afterSteps !== undefined ? (Array.isArray(patch.afterSteps) ? patch.afterSteps : []) : cur.afterSteps
+      db.prepare(`
+        UPDATE cards SET
+          offer_id = ?, revision = ?, status = ?,
+          title = ?, summary = ?, body = ?, recommendation = ?,
+          questions_json = ?, evidence_json = ?, risk_json = ?, facts_json = ?,
+          actions_json = ?, after_steps_json = ?,
+          put_aside_at = ?, updated_at = ?
+        WHERE id = ? AND offer_id = ?
+      `).run(
+        nextOfferId, nextRevision, nextStatus,
+        nextTitle, nextSummary, nextBody, nextRecommendation,
+        JSON.stringify(nextQuestions), JSON.stringify(nextEvidence),
+        nextRisk ? JSON.stringify(nextRisk) : null,
+        nextFacts ? JSON.stringify(nextFacts) : null,
+        JSON.stringify(nextActions), JSON.stringify(nextAfterSteps),
+        nextStatus === 'open' ? 0 : cur.putAsideAt, t,
+        cur.id, cur.offerId,
+      )
+      insertCardObservationStmt({
+        cardId: cur.id,
+        lifecycleId: cur.lifecycleId,
+        offerId: nextOfferId,
+        eventKind: 'revised',
+        actor,
+        payload: { previousOfferId: cur.offerId, revision: nextRevision, ...(reason ? { reason } : {}) },
+        at: t,
+      })
+    })
+    return getCard(cid)
+  }
+
+  function transitionCardStatus({
+    cardId,
+    expectedOfferId,
+    fromStatuses = ['open', 'put_aside'],
+    toStatus,
+    actor = 'user',
+    resolution = undefined,
+    putAsideAt = undefined,
+    putAsideNote = undefined,
+    resolvedAt = undefined,
+    declinedAt = undefined,
+    eventKind = '',
+    eventPayload = {},
+    allowMissingOffer = false,
+    now = null,
+  }) {
+    const cid = String(cardId || '').trim()
+    const offered = String(expectedOfferId || '').trim()
+    const target = normalizeCardStatus(toStatus)
+    if (!allowMissingOffer && !offered) {
+      throw cardSchemaError('高危卡片状态变更必须提供当前 offerId（防陈旧误点）')
+    }
+    const t = Number(now || nowMs())
+    let staleErr = null
+    let result = null
+    withSavepoint(db, 'transition_card', () => {
+      const curRow = db.prepare('SELECT * FROM cards WHERE id = ?').get(cid)
+      if (!curRow) throw cardNotFoundError(cid)
+      const cur = mapCard(curRow)
+      if (CARD_TERMINAL_STATUSES.includes(cur.status)) {
+        throw cardAlreadyClosedError(cur)
+      }
+      if (!allowMissingOffer && cur.offerId !== offered) {
+        insertCardObservationStmt({
+          cardId: cur.id,
+          lifecycleId: cur.lifecycleId,
+          offerId: cur.offerId,
+          eventKind: 'stale_rejected',
+          actor,
+          payload: { attemptedOfferId: offered, currentOfferId: cur.offerId, targetStatus: target, revision: cur.revision },
+          at: t,
+        })
+        staleErr = cardStaleOfferError({
+          cardId: cur.id,
+          expectedOfferId: cur.offerId,
+          providedOfferId: offered,
+          revision: cur.revision,
+        })
+      } else if (!fromStatuses.includes(cur.status)) {
+        if (cur.status === target) {
+          result = { card: cur, unchanged: true }
+        } else {
+          throw cardAlreadyClosedError(cur)
+        }
+      } else {
+        const nextResolution = resolution !== undefined ? resolution : cur.resolution
+        const nextPutAsideAt = putAsideAt !== undefined ? Number(putAsideAt || 0) : cur.putAsideAt
+        const nextPutAsideNote = putAsideNote !== undefined ? String(putAsideNote || '') : cur.putAsideNote
+        const nextResolvedAt = resolvedAt !== undefined ? Number(resolvedAt || 0) : cur.resolvedAt
+        const nextDeclinedAt = declinedAt !== undefined ? Number(declinedAt || 0) : cur.declinedAt
+        const placeholders = fromStatuses.map(() => '?').join(', ')
+        const effectiveOffer = allowMissingOffer ? cur.offerId : offered
+        const upd = db.prepare(`
+          UPDATE cards SET
+            status = ?,
+            resolution_json = ?,
+            put_aside_at = ?,
+            put_aside_note = ?,
+            resolved_at = ?,
+            declined_at = ?,
+            updated_at = ?
+          WHERE id = ? AND offer_id = ? AND status IN (${placeholders})
+        `).run(
+          target,
+          nextResolution ? JSON.stringify(nextResolution) : null,
+          nextPutAsideAt,
+          nextPutAsideNote,
+          nextResolvedAt,
+          nextDeclinedAt,
+          t,
+          cur.id,
+          effectiveOffer,
+          ...fromStatuses,
+        )
+        if (Number(upd.changes || 0) !== 1) {
+          throw cardStaleOfferError({
+            cardId: cur.id,
+            expectedOfferId: cur.offerId,
+            providedOfferId: offered,
+            revision: cur.revision,
+          })
+        }
+        insertCardObservationStmt({
+          cardId: cur.id,
+          lifecycleId: cur.lifecycleId,
+          offerId: cur.offerId,
+          eventKind: eventKind || target,
+          actor,
+          payload: eventPayload,
+          at: t,
+        })
+        result = { card: getCard(cur.id), unchanged: false }
+      }
+    })
+    if (staleErr) throw staleErr
+    return result
+  }
+
+  function listCards({
+    projectId = '',
+    topicId = '',
+    todoId = '',
+    kind = '',
+    status = '',
+    statuses = null,
+    includeClosed = false,
+    limit = 50,
+    cursor = '',
+  } = {}) {
+    const where = []
+    const params = []
+    if (projectId) { where.push('project_id = ?'); params.push(String(projectId)) }
+    if (topicId) { where.push('topic_id = ?'); params.push(String(topicId)) }
+    if (todoId) { where.push('todo_id = ?'); params.push(String(todoId)) }
+    if (kind) { where.push('kind = ?'); params.push(normalizeCardKind(kind)) }
+    if (Array.isArray(statuses) && statuses.length > 0) {
+      const clean = [...new Set(statuses.map(s => normalizeCardStatus(s)))]
+      where.push(`status IN (${clean.map(() => '?').join(', ')})`)
+      params.push(...clean)
+    } else if (status) {
+      where.push('status = ?')
+      params.push(normalizeCardStatus(status))
+    } else if (!includeClosed) {
+      where.push("status IN ('open', 'put_aside')")
+    }
+    if (cursor) {
+      const sepIdx = String(cursor).indexOf(':')
+      const cTs = sepIdx > 0 ? Number(String(cursor).slice(0, sepIdx)) : 0
+      const cId = sepIdx > 0 ? String(cursor).slice(sepIdx + 1) : ''
+      if (Number.isFinite(cTs) && cTs > 0 && cId) {
+        where.push('(updated_at < ? OR (updated_at = ? AND id < ?))')
+        params.push(cTs, cTs, cId)
+      }
+    }
+    const lim = Math.max(1, Math.min(200, Math.floor(Number(limit) || 50)))
+    const clause = where.length ? `WHERE ${where.join(' AND ')}` : ''
+    const rows = db.prepare(`
+      SELECT * FROM cards ${clause}
+      ORDER BY updated_at DESC, id DESC
+      LIMIT ?
+    `).all(...params, lim + 1)
+    const hasMore = rows.length > lim
+    const sliced = hasMore ? rows.slice(0, lim) : rows
+    const cards = sliced.map(mapCard)
+    const last = cards.at(-1)
+    return {
+      cards,
+      hasMore,
+      nextCursor: hasMore && last ? `${last.updatedAt}:${last.id}` : '',
+    }
+  }
+
+  function cardCounts({ projectId = '', topicId = '', todoId = '' } = {}) {
+    const where = []
+    const params = []
+    if (projectId) { where.push('project_id = ?'); params.push(String(projectId)) }
+    if (topicId) { where.push('topic_id = ?'); params.push(String(topicId)) }
+    if (todoId) { where.push('todo_id = ?'); params.push(String(todoId)) }
+    const clause = where.length ? `WHERE ${where.join(' AND ')}` : ''
+    const rows = db.prepare(`SELECT status, COUNT(*) AS n FROM cards ${clause} GROUP BY status`).all(...params)
+    const out = { open: 0, putAside: 0, resolved: 0, declined: 0, total: 0 }
+    for (const r of rows) {
+      const n = Number(r.n || 0)
+      out.total += n
+      if (r.status === 'open') out.open = n
+      else if (r.status === 'put_aside') out.putAside = n
+      else if (r.status === 'resolved') out.resolved = n
+      else if (r.status === 'declined') out.declined = n
+    }
+    return out
+  }
+
+  function listCardObservations(cardId, { limit = 50 } = {}) {
+    const cid = String(cardId || '').trim()
+    if (!cid) return []
+    const lim = Math.max(1, Math.min(200, Math.floor(Number(limit) || 50)))
+    return db.prepare('SELECT * FROM card_observations WHERE card_id = ? ORDER BY seq ASC LIMIT ?').all(cid, lim).map(mapCardObservation)
+  }
+
+  function recordCardObservation({ cardId, eventKind, actor = 'system', payload = {}, at = null } = {}) {
+    const cid = String(cardId || '').trim()
+    if (!cid) throw cardSchemaError('缺少 cardId')
+    const cur = getCard(cid)
+    if (!cur) throw cardNotFoundError(cid)
+    const obsId = insertCardObservationStmt({
+      cardId: cur.id,
+      lifecycleId: cur.lifecycleId,
+      offerId: cur.offerId,
+      eventKind: String(eventKind || 'note'),
+      actor: String(actor || 'system'),
+      payload: payload && typeof payload === 'object' ? payload : {},
+      at: Number(at || nowMs()),
+    })
+    return { id: obsId, cardId: cur.id, offerId: cur.offerId }
+  }
+
+  function getAttachmentsByIds(ids = []) {
+    const unique = [...new Set((ids || []).map(x => String(x || '').trim()).filter(Boolean))]
+    const out = new Map()
+    for (let i = 0; i < unique.length; i += 200) {
+      const chunk = unique.slice(i, i + 200)
+      const rows = db.prepare(`SELECT * FROM attachments WHERE id IN (${chunk.map(() => '?').join(', ')})`).all(...chunk)
+      for (const row of rows) {
+        const mapped = mapAttachment(row)
+        if (mapped) out.set(mapped.id, mapped)
+      }
+    }
+    return out
+  }
+
+  // #248: Discover project/topic/todo owner scopes that reference each attachment ID across all
+  // scoped DB tables (schema-driven text column discovery, no hardcoded field allowlist).
+  function getAttachmentOwnerScopes(ids = [], { excludeCardId = '' } = {}) {
+    const unique = [...new Set((ids || []).map(x => String(x || '').trim()).filter(Boolean))]
+    const out = new Map(unique.map(id => [id, []]))
+    if (!unique.length) return out
+    const skipCard = String(excludeCardId || '').trim()
+    const scopedTables = ['documents', 'todos', 'topics', 'topic_messages', 'cards', 'memories']
+    const targets = listAttachmentReferenceColumns({ tables: scopedTables })
+    const patterns = unique.map(id => [
+      id,
+      new RegExp(`(?<![A-Za-z0-9_-])${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_-])`),
+    ])
+
+    const recordMatches = (row, cols, ref) => {
+      for (const [id, re] of patterns) {
+        for (const col of cols) {
+          const val = row[col]
+          if (typeof val === 'string' && val.includes(id) && re.test(val)) {
+            out.get(id).push(ref)
+            break
+          }
+        }
+      }
+    }
+
+    for (const [id] of patterns) {
+      for (const { table, columns } of targets) {
+        if (!columns.length) continue
+        if (table === 'topic_messages') {
+          const sel = columns.map(c => `tm."${c}"`).join(', ')
+          const where = columns.map(c => `instr(tm."${c}", ?) > 0`).join(' OR ')
+          const sql = `SELECT tm.topic_id AS _tid, COALESCE(t.project_id, '') AS _pid, ${sel} FROM "topic_messages" tm LEFT JOIN "topics" t ON t.id = tm.topic_id WHERE ${where}`
+          for (const row of db.prepare(sql).iterate(...columns.map(() => id))) {
+            recordMatches(row, columns, { projectId: String(row._pid || ''), topicId: String(row._tid || ''), todoId: '' })
+          }
+          continue
+        }
+        const sel = columns.map(c => `"${c}"`).join(', ')
+        const where = columns.map(c => `instr("${c}", ?) > 0`).join(' OR ')
+        const params = columns.map(() => id)
+        if (table === 'documents') {
+          for (const row of db.prepare(`SELECT project_id AS _pid, topic_id AS _tid, todo_id AS _cid, ${sel} FROM "documents" WHERE ${where}`).iterate(...params)) {
+            recordMatches(row, columns, { projectId: String(row._pid || ''), topicId: String(row._tid || ''), todoId: String(row._cid || '') })
+          }
+        } else if (table === 'todos') {
+          for (const row of db.prepare(`SELECT id AS _cid, project_id AS _pid, topic_id AS _tid, ${sel} FROM "todos" WHERE ${where}`).iterate(...params)) {
+            recordMatches(row, columns, { projectId: String(row._pid || ''), topicId: String(row._tid || ''), todoId: String(row._cid || '') })
+          }
+        } else if (table === 'topics') {
+          for (const row of db.prepare(`SELECT id AS _tid, project_id AS _pid, ${sel} FROM "topics" WHERE ${where}`).iterate(...params)) {
+            recordMatches(row, columns, { projectId: String(row._pid || ''), topicId: String(row._tid || ''), todoId: '' })
+          }
+        } else if (table === 'cards') {
+          const sql = skipCard
+            ? `SELECT project_id AS _pid, topic_id AS _tid, todo_id AS _cid, ${sel} FROM "cards" WHERE id != ? AND (${where})`
+            : `SELECT project_id AS _pid, topic_id AS _tid, todo_id AS _cid, ${sel} FROM "cards" WHERE ${where}`
+          const cardParams = skipCard ? [skipCard, ...params] : params
+          for (const row of db.prepare(sql).iterate(...cardParams)) {
+            recordMatches(row, columns, { projectId: String(row._pid || ''), topicId: String(row._tid || ''), todoId: String(row._cid || '') })
+          }
+        } else if (table === 'memories') {
+          for (const row of db.prepare(`SELECT scope AS _mscope, scope_id AS _mscope_id, source_topic_id AS _tid, source_todo_id AS _cid, ${sel} FROM "memories" WHERE ${where}`).iterate(...params)) {
+            if (String(row._mscope || '') === 'project' && String(row._mscope_id || '')) {
+              recordMatches(row, columns, { projectId: String(row._mscope_id), topicId: String(row._tid || ''), todoId: String(row._cid || '') })
+            }
+          }
+        }
+      }
+    }
+    return out
+  }
+
+  // #254 (OPT-5 Slice 1): atomic transaction wrapper + applied_settlements idempotency ledger.
+  function withTransaction(name, fn) {
+    const safeName = String(name || 'tx').replace(/[^A-Za-z0-9_]/g, '_') || 'tx'
+    return withSavepoint(db, safeName, fn)
+  }
+
+  function mapAppliedSettlement(row) {
+    if (!row) return null
+    return {
+      runId: row.run_id,
+      sessionId: row.session_id || '',
+      topicId: row.topic_id || '',
+      todoId: row.todo_id || '',
+      terminalKind: row.terminal_kind || '',
+      result: safeParseJson(row.result_json, {}) || {},
+      appliedAt: Number(row.applied_at || 0),
+    }
+  }
+
+  function getAppliedSettlement(runId) {
+    const rid = String(runId || '').trim()
+    if (!rid) return null
+    return mapAppliedSettlement(db.prepare('SELECT * FROM applied_settlements WHERE run_id = ?').get(rid))
+  }
+
+  function hasAppliedSettlement(runId) {
+    const rid = String(runId || '').trim()
+    if (!rid) return false
+    return Boolean(db.prepare('SELECT 1 FROM applied_settlements WHERE run_id = ?').get(rid))
+  }
+
+  function recordAppliedSettlement({ runId, sessionId = '', topicId = '', todoId = '', terminalKind = '', result = {}, appliedAt = nowMs() } = {}) {
+    const rid = String(runId || '').trim()
+    if (!rid) return { inserted: false, record: null }
+    const res = db.prepare(`
+      INSERT OR IGNORE INTO applied_settlements (run_id, session_id, topic_id, todo_id, terminal_kind, result_json, applied_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(rid, String(sessionId || ''), String(topicId || ''), String(todoId || ''), String(terminalKind || ''), JSON.stringify(result || {}), Number(appliedAt || nowMs()))
+    return { inserted: Number(res.changes || 0) > 0, record: getAppliedSettlement(rid) }
+  }
+
+  function updateAppliedSettlementResult(runId, patch = {}) {
+    const rid = String(runId || '').trim()
+    if (!rid) return null
+    const cur = getAppliedSettlement(rid)
+    if (!cur) return null
+    const merged = { ...(cur.result || {}), ...(patch && typeof patch === 'object' ? patch : {}) }
+    db.prepare('UPDATE applied_settlements SET result_json = ? WHERE run_id = ?').run(JSON.stringify(merged), rid)
+    return getAppliedSettlement(rid)
+  }
+
+  function listAppliedSettlements({ todoId = '', topicId = '', limit = 50 } = {}) {
+    const clauses = []
+    const params = []
+    if (todoId) { clauses.push('todo_id = ?'); params.push(String(todoId)) }
+    if (topicId) { clauses.push('topic_id = ?'); params.push(String(topicId)) }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
+    const lim = Math.max(1, Math.min(500, Math.floor(Number(limit)) || 50))
+    return db.prepare(`SELECT * FROM applied_settlements ${where} ORDER BY applied_at DESC, rowid DESC LIMIT ?`).all(...params, lim).map(mapAppliedSettlement)
+  }
+
   return {
     db,
     dbPath,
     legacyChiefMemoryRepair,
     dataDir: resolve(dataDir),
     listTables,
+    withTransaction,
+    getAppliedSettlement,
+    hasAppliedSettlement,
+    listAppliedSettlements,
+    recordAppliedSettlement,
+    updateAppliedSettlementResult,
     getSettings,
     updateSettings,
     getAuthConfig,
@@ -5433,8 +6142,10 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     listTopicCarryTodos,
     getTodo,
     getTodoBySessionId,
+    listTodosBySessionId,
     createTodo,
     updateTodo,
+    setTodoProgress,
     appendTodoTimeline,
     appendTodoChat,
     appendTodoChatEntries,
@@ -5496,6 +6207,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     recordModelWindows,
     createAttachment,
     getAttachment,
+    getAttachmentsByIds,
+    getAttachmentOwnerScopes,
     getAttachmentBySha256,
     incrementAttachmentReuse,
     countAttachments,
@@ -5529,6 +6242,16 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     getTopicByNumber,
     setTopicLastError,
     clearTopicLastError,
+    getCard,
+    getCardByLifecycleId,
+    findActiveCard,
+    createCard,
+    reviseCard,
+    transitionCardStatus,
+    listCards,
+    cardCounts,
+    listCardObservations,
+    recordCardObservation,
     close() { try { db.close() } catch {} },
   }
 }

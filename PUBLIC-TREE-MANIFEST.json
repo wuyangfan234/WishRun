@@ -2,21 +2,21 @@
   "schema": "infinite-code/public-tree-manifest@1",
   "generatedBy": "scripts/export-public-tree.mjs",
   "source": {
-    "commit": "c8c757b0cf1efbaeb2588b2b33d9c33397987352",
-    "tree": "5034f7be573ecf0babc2e46971231ffe0d96b9a8"
+    "commit": "c204e89e5e453584f46625d06bdca2a1022b2394",
+    "tree": "0f452a403ccea1715e0722b293a3f2935e752674"
   },
   "counts": {
-    "sourceBlobs": 4752,
-    "exportedBlobs": 612,
-    "excludedBlobs": 4140,
+    "sourceBlobs": 5168,
+    "exportedBlobs": 670,
+    "excludedBlobs": 4498,
     "transformedFiles": 6
   },
-  "filesSha256": "8e754088a347d93e50ec7619c21bf9a2a686e80a75bae10290b54264ebb3c425",
+  "filesSha256": "2838d0e258855d582c09575201e29d7c6910253d1b50193e3ae172b35238671b",
   "excluded": {
     "evidence": {
       "reason": "真实进程取证件，不随公开树发布",
-      "count": 4092,
-      "pathsSha256": "017ba3842aa0e8aff88768ef93fd8e652fa16261a6e8a2f3489ce2958bcb4e6d"
+      "count": 4448,
+      "pathsSha256": "05e2af5e22b48216e08750fbad72c349cbd005e809ca6f33ed5a4abf78042fd0"
     },
     "local-runtime": {
       "reason": "本机运行时产物目录",
@@ -42,8 +42,8 @@
     },
     "site": {
       "reason": "官网源码只保留本机，不随公开树发布",
-      "count": 39,
-      "pathsSha256": "d70cce44a657b575ac86c8ddc5a6d66facb4593ff2d0e80921b5a380d256094f"
+      "count": 41,
+      "pathsSha256": "28d68c3077ccb0b185775bd89cddabcc4d110982afb47138018910b8697d2955"
     },
     "site-tooling": {
       "reason": "官网专用测试、素材脚本、技能与性能探针：读取 site/，随官网源码只保留本机",
@@ -78,45 +78,45 @@
   "transforms": [
     {
       "path": "CHANGELOG.md",
-      "sourceBlob": "8cac9d4b207bb225cc5f6436dc3d1ca6db1c7576",
+      "sourceBlob": "a5f70d3325dbbd102ad6329a42f2f5a57718a1ce",
       "rules": [
         "unlink-excluded-targets"
       ],
       "unlinked": 5,
-      "exportedBlob": "07e56143aad0200c25b46d41e9c5ee889422e85e"
+      "exportedBlob": "f8f3486ed010dffab6be73ee422ecccf379552c4"
     },
     {
       "path": "README.en.md",
-      "sourceBlob": "00688de807923d8391882d81083b114cd67c4512",
+      "sourceBlob": "09e56f08744dbf3c0c15ba3abb0e9eaf6bef67d7",
       "rules": [
         "drop-table-rows-linking-excluded"
       ],
       "droppedLines": [
-        310,
-        311
+        327,
+        328
       ],
-      "exportedBlob": "6d378667cfc5c1c7d08da5193f175d5bb92d15be"
+      "exportedBlob": "41c266a3bc3b6eeb5ae09aa101e36545d674268a"
     },
     {
       "path": "README.md",
-      "sourceBlob": "53275b5d420dbbbcc236014291de569a10dddf9b",
+      "sourceBlob": "de607be5f8e05103327cf0bcaaf9dc526f1d8ba7",
       "rules": [
         "drop-table-rows-linking-excluded"
       ],
       "droppedLines": [
-        308,
-        309
+        325,
+        326
       ],
-      "exportedBlob": "28e44a8d1d39df64d83055f84df19020f5c4b625"
+      "exportedBlob": "f7336b489ddbe5f56d0639d80635718060ed562a"
     },
     {
       "path": "docs/ARCHITECTURE.md",
-      "sourceBlob": "f45e2868eeb27c68aadb3846d63d685d18792236",
+      "sourceBlob": "7b31a7ea06c13132f1d90500619f11d914b13ecb",
       "rules": [
         "unlink-excluded-targets"
       ],
       "unlinked": 4,
-      "exportedBlob": "4ed3aab03660bf42afa286b8dde33965ea5e1d99"
+      "exportedBlob": "038d727c46d7afc58dddcba0a7ca4a08eda3905f"
     },
     {
       "path": "docs/archive/02-kernel-minimal.md",
@@ -191,9 +191,14 @@
   },
   "files": [
     {
+      "path": ".agents/skills/deterministic-testing/SKILL.md",
+      "mode": "100644",
+      "blob": "d63e0fa4c6b711be37115dc5a6470500beb5c25c"
+    },
+    {
       "path": ".agents/skills/engineless-onboarding/SKILL.md",
       "mode": "100644",
-      "blob": "83c72a253f3c202aeded6ecace72999cd7a4f733"
+      "blob": "c48d4200feb3c115b4404902cb15cc7f1e976a45"
     },
     {
       "path": ".agents/skills/hermes-catalog-sync/SKILL.md",
@@ -203,12 +208,17 @@
     {
       "path": ".agents/skills/hygiene-sweep/SKILL.md",
       "mode": "100644",
-      "blob": "f7d8593529188e8b9cfbe926f68e69cfbab64ad0"
+      "blob": "3d18efb90aada66a23c2a7817ab52deb94789bc6"
     },
     {
       "path": ".agents/skills/memory-governance/SKILL.md",
       "mode": "100644",
       "blob": "b69460d12b9e46c4c12837f30999259bfffbbdc3"
+    },
+    {
+      "path": ".agents/skills/mutation-verify/SKILL.md",
+      "mode": "100644",
+      "blob": "147803b82cd7167b36d4665d3e5f6aedad53347f"
     },
     {
       "path": ".agents/skills/privacy-scan/SKILL.md",
@@ -223,12 +233,12 @@
     {
       "path": ".agents/skills/render-lock-stress/SKILL.md",
       "mode": "100644",
-      "blob": "236129414fb8c0c17968c494a4fe050399e20c97"
+      "blob": "b9dd3f41ad76bafc8fd43168aa357efd65d59284"
     },
     {
       "path": ".agents/skills/stream-json-harness/SKILL.md",
       "mode": "100644",
-      "blob": "3e5f69d50cabf0d1569910326d87c936b6b8eb3e"
+      "blob": "556b52cf85b114417c730dde336d192af82f7fe1"
     },
     {
       "path": ".agents/skills/tone-ui/LICENSE",
@@ -313,7 +323,7 @@
     {
       "path": ".agents/skills/verify-engine-follow/SKILL.md",
       "mode": "100644",
-      "blob": "73f0f9ca63063bbeda4668b16dac0a1a4ec0db47"
+      "blob": "cc7fae6a368a84e713c199e3c0067201dfc7df45"
     },
     {
       "path": ".agents/skills/verify-mcp-response/SKILL.md",
@@ -323,7 +333,7 @@
     {
       "path": ".agents/skills/verify-topic-executor/SKILL.md",
       "mode": "100644",
-      "blob": "1b8bdb50eb9147821e7a2b3aeb75904f2ef843d6"
+      "blob": "d398625f8fbd445e263cbd375832b4fea1f090f9"
     },
     {
       "path": ".agents/skills/verify-windows-ci/SKILL.md",
@@ -333,7 +343,12 @@
     {
       "path": ".agents/skills/webhook-verification/SKILL.md",
       "mode": "100644",
-      "blob": "8d7ea9bb38ac1158085726db03fbff393744dbcb"
+      "blob": "95e14723547573517f0394f852dcc2d95b69848d"
+    },
+    {
+      "path": ".agents/tools/README.md",
+      "mode": "100644",
+      "blob": "fabb71021dc722fc5c27dc936347ad984858c8d0"
     },
     {
       "path": ".agents/tools/acp-permission-replay",
@@ -351,14 +366,24 @@
       "blob": "12d7f347382ee64a58ea284658d239dd2807046e"
     },
     {
+      "path": ".agents/tools/mutate",
+      "mode": "100755",
+      "blob": "63659210c538ef9a1e0dbd500b7288c16daf126a"
+    },
+    {
       "path": ".agents/tools/render-lock-stress",
       "mode": "100755",
-      "blob": "bbf5a5393e314ae64b12d78e5b7cd418dd684fa2"
+      "blob": "05b15108aeeb5bcc21b7a6afbb667994479ff7b8"
     },
     {
       "path": ".agents/tools/render-lock-trace",
       "mode": "100755",
-      "blob": "166f71814442d8aa27831f50754adcef0476c082"
+      "blob": "e818a0df984fca441c456829bb354eaf7d977988"
+    },
+    {
+      "path": ".agents/tools/run-with-temp",
+      "mode": "100755",
+      "blob": "bc752b0f1e76212e4780eada7500c12e91f04058"
     },
     {
       "path": ".agents/tools/verify-webhook",
@@ -388,7 +413,7 @@
     {
       "path": ".github/workflows/ci.yml",
       "mode": "100644",
-      "blob": "6f696e73ec1b94b2649c156f7ece1947660151e1"
+      "blob": "a6e6b290a4bedf890c3507d993944a4cceb1ad8d"
     },
     {
       "path": ".gitignore",
@@ -408,12 +433,12 @@
     {
       "path": "CHANGELOG.md",
       "mode": "100644",
-      "blob": "07e56143aad0200c25b46d41e9c5ee889422e85e"
+      "blob": "f8f3486ed010dffab6be73ee422ecccf379552c4"
     },
     {
       "path": "CONTRIBUTING.md",
       "mode": "100644",
-      "blob": "670b68a404878fc2d5e111505b80befe11bc2621"
+      "blob": "3b5bbf375839d194057b9a6ec277df4c78381335"
     },
     {
       "path": "CONTRIBUTORS.md",
@@ -428,12 +453,12 @@
     {
       "path": "README.en.md",
       "mode": "100644",
-      "blob": "6d378667cfc5c1c7d08da5193f175d5bb92d15be"
+      "blob": "41c266a3bc3b6eeb5ae09aa101e36545d674268a"
     },
     {
       "path": "README.md",
       "mode": "100644",
-      "blob": "28e44a8d1d39df64d83055f84df19020f5c4b625"
+      "blob": "f7336b489ddbe5f56d0639d80635718060ed562a"
     },
     {
       "path": "SECURITY.md",
@@ -453,7 +478,7 @@
     {
       "path": "docs/ARCHITECTURE.md",
       "mode": "100644",
-      "blob": "4ed3aab03660bf42afa286b8dde33965ea5e1d99"
+      "blob": "038d727c46d7afc58dddcba0a7ca4a08eda3905f"
     },
     {
       "path": "docs/ONBOARDING.md",
@@ -498,27 +523,27 @@
     {
       "path": "docs/assets/readme/board-dark.png",
       "mode": "100644",
-      "blob": "a8f1b9fdcbcda2a2f60a9e61923c1adcfb77d774"
+      "blob": "8513f1bb49e697a7dd9045e816e691aa6ff11520"
     },
     {
       "path": "docs/assets/readme/board-light.png",
       "mode": "100644",
-      "blob": "26ea42a0c8e5d1c240ca30f2b3ba8d600dd8831d"
+      "blob": "dee569d15566e61bcee1e7c8c8c966afc7e19f9c"
     },
     {
       "path": "docs/assets/readme/card-detail.png",
       "mode": "100644",
-      "blob": "aafb538438211d50dbb6b2aaa1d6fe0454f34df1"
+      "blob": "2e3ca5d298fee32593ba92b6fa833ccbb00ca93f"
     },
     {
       "path": "docs/assets/readme/card-diff.png",
       "mode": "100644",
-      "blob": "382b10320d043e9ac27214d052fb89ab1a837a40"
+      "blob": "862ca696d956b395608c538fd534a239d5d4e2fb"
     },
     {
       "path": "docs/assets/readme/composer-model.png",
       "mode": "100644",
-      "blob": "3262578eda00984e96e18201024845ade5888548"
+      "blob": "d6ab9ca0a1338c990eda846856923c402feadfd5"
     },
     {
       "path": "docs/engine-audit.md",
@@ -528,17 +553,17 @@
     {
       "path": "docs/errors.md",
       "mode": "100644",
-      "blob": "88774deb50aebdab4a00e53b8a0701a1f28443c1"
+      "blob": "b570a8110c3089e22181064a1742aaab35374038"
     },
     {
       "path": "docs/hygiene.md",
       "mode": "100644",
-      "blob": "863963871dc8617d58f9ca72af797e8ae4b72dbe"
+      "blob": "2069add609e24db87d172cb0a9d487a0e0ebca4a"
     },
     {
       "path": "docs/known-limitations.md",
       "mode": "100644",
-      "blob": "b914708b81b954c2d001d5dcc30ac71060930d68"
+      "blob": "08d088520b8a328bb69fa64314cc0bc2c407dabc"
     },
     {
       "path": "docs/local-launchd-ops.md",
@@ -558,7 +583,7 @@
     {
       "path": "docs/readme-fact-check.md",
       "mode": "100644",
-      "blob": "435421f78d730f7a2f1737846d8d13fe901e594d"
+      "blob": "c3e1d8633d1421e1572ff366c648c3a02bb8e2dc"
     },
     {
       "path": "frontend/build.mjs",
@@ -568,17 +593,17 @@
     {
       "path": "frontend/package-lock.json",
       "mode": "100644",
-      "blob": "a57366950a5915d0e5a79aca1a178eef101160ab"
+      "blob": "578a35359f4d1d3a8359a92c7798dfd5c9d1e9b4"
     },
     {
       "path": "frontend/package.json",
       "mode": "100644",
-      "blob": "b1e52f7de122da4e811a5b78dd502f41a68f725d"
+      "blob": "2422a220f29c8f8455953e8d5597095dfe18f213"
     },
     {
       "path": "frontend/src/App.jsx",
       "mode": "100644",
-      "blob": "01dfd4363fbbf6a3516eac81d02f15fbba467d78"
+      "blob": "290e9646e3c26f5ccfb4cf9cf55e94ee920ad719"
     },
     {
       "path": "frontend/src/components/AchievementCelebration.jsx",
@@ -598,7 +623,7 @@
     {
       "path": "frontend/src/components/ApprovalInbox.jsx",
       "mode": "100644",
-      "blob": "0690aee03b6a10953ac127fac3c79234346eb4b9"
+      "blob": "3d6adf14ed08ec7604cb0bfdd388732f096fd8ef"
     },
     {
       "path": "frontend/src/components/BoardSummary/index.jsx",
@@ -616,6 +641,16 @@
       "blob": "d143cb56b07973b3d205ab5f9ea3eb25634dd34d"
     },
     {
+      "path": "frontend/src/components/CardDeckMedia.jsx",
+      "mode": "100644",
+      "blob": "d1d6ad2831bf11364ff651c1d8d7a2f781cad228"
+    },
+    {
+      "path": "frontend/src/components/CardDeckStage.jsx",
+      "mode": "100644",
+      "blob": "99f6bc1600ac10c77d3b531a60ab7253edbd9bc5"
+    },
+    {
       "path": "frontend/src/components/ChatStream.jsx",
       "mode": "100644",
       "blob": "a513210c4ef01f7db7a7e325ef64387ce85a1731"
@@ -623,7 +658,7 @@
     {
       "path": "frontend/src/components/CommandPalette.jsx",
       "mode": "100644",
-      "blob": "d2a5b18595bb2013ff78472ed289e2fd8b57339f"
+      "blob": "b36cbf7f9e055717a391fcaa26757a8c00ac5f72"
     },
     {
       "path": "frontend/src/components/ConfirmDialog.jsx",
@@ -638,7 +673,7 @@
     {
       "path": "frontend/src/components/DiagnosticsView.jsx",
       "mode": "100644",
-      "blob": "678f7d9a56b5b583d5d293609b50ecf618ace0fe"
+      "blob": "39c0f5c1019775bd3a5dce81ed28be60ffaacb08"
     },
     {
       "path": "frontend/src/components/DiffLines.jsx",
@@ -661,6 +696,11 @@
       "blob": "7770fa1c0685476dc2ca6f299bc6c6a45ce71151"
     },
     {
+      "path": "frontend/src/components/EngineLogo.jsx",
+      "mode": "100644",
+      "blob": "a813dc7dc5db0e31d8f540406cf604ce0f4515e9"
+    },
+    {
       "path": "frontend/src/components/FilePreviewDrawer.jsx",
       "mode": "100644",
       "blob": "cf4c3c0ad35f1d97fdd0a03dcd24a14e05333c50"
@@ -668,7 +708,7 @@
     {
       "path": "frontend/src/components/HarnessMatrix.jsx",
       "mode": "100644",
-      "blob": "430d72464ce7c4d773bd77018638a06d900abaaf"
+      "blob": "457d18a1a132fc3e243267ac50378bae4550c651"
     },
     {
       "path": "frontend/src/components/Icons.jsx",
@@ -678,7 +718,7 @@
     {
       "path": "frontend/src/components/KanbanBoard.jsx",
       "mode": "100644",
-      "blob": "61c007fb3cebf5febade058b47c47673ecefb4de"
+      "blob": "1ac4ce416433ed6e63dc905326a03eea8f179ee4"
     },
     {
       "path": "frontend/src/components/KbPager.jsx",
@@ -758,7 +798,7 @@
     {
       "path": "frontend/src/components/ProjectModal.jsx",
       "mode": "100644",
-      "blob": "8f9d9a34a08027fdcb70d555e7c0c5807e4582ea"
+      "blob": "b62b1b801f5b3f5fc6e40aa8303818a4e7ef76cf"
     },
     {
       "path": "frontend/src/components/QuotaPauseBanner.jsx",
@@ -778,7 +818,7 @@
     {
       "path": "frontend/src/components/RepoBrowser.jsx",
       "mode": "100644",
-      "blob": "23d158ed2a7e1730b2ce8a7a63fac2db63a2c886"
+      "blob": "109be8a44498ccdea27049d09a6d6b000c0bcde9"
     },
     {
       "path": "frontend/src/components/RichContent.jsx",
@@ -793,37 +833,32 @@
     {
       "path": "frontend/src/components/SchedulesView.jsx",
       "mode": "100644",
-      "blob": "7508c496d090e2f757e7950bfd78244122670066"
+      "blob": "60856710227e8067f9e540d89a97807fdb9e5d7e"
     },
     {
       "path": "frontend/src/components/SettingsView.jsx",
       "mode": "100644",
-      "blob": "c60f6a76fc8074408f0789c4d8f27c118fff5e05"
+      "blob": "6658856ebd8fc62c84554dc980c5168c6689167f"
     },
     {
       "path": "frontend/src/components/ShortcutsDialog.jsx",
       "mode": "100644",
-      "blob": "47cfe78aa60580a3d0eae94790e8275a4c596c62"
+      "blob": "f2fe3dcf37ba972bc50419abe7172cd67d935288"
     },
     {
       "path": "frontend/src/components/Sidebar.jsx",
       "mode": "100644",
-      "blob": "4fda1a9d7312002032ca5860a94d0ef7f7e6c127"
+      "blob": "b2bcf00e90e14c206d9b38ce98c306fa1be9ac0c"
     },
     {
       "path": "frontend/src/components/TodoDetailDrawer.jsx",
       "mode": "100644",
-      "blob": "18ef3059fc19dcdb17d5246f36873bda588370e3"
+      "blob": "ad306639d2c27384a65af1c540055e74231fcfe4"
     },
     {
       "path": "frontend/src/components/TokenUsageDashboard.jsx",
       "mode": "100644",
       "blob": "3c148d91e68d655d102577d0f5827d09adf48bc0"
-    },
-    {
-      "path": "frontend/src/components/TopicOwnershipPill.jsx",
-      "mode": "100644",
-      "blob": "01dbee118e96378ceda1874ac2741d8ac8f21df4"
     },
     {
       "path": "frontend/src/components/WelcomeTransition.jsx",
@@ -833,7 +868,7 @@
     {
       "path": "frontend/src/components/WorkbenchView.jsx",
       "mode": "100644",
-      "blob": "5128529ab468a159c57d1763760b6d24e58f68c0"
+      "blob": "8fdd49f81a4f4fd020d006181ea6122d34f1643d"
     },
     {
       "path": "frontend/src/components/useDialogFocus.js",
@@ -858,7 +893,7 @@
     {
       "path": "frontend/src/lib/api.js",
       "mode": "100644",
-      "blob": "0ed6a6ef38e07d3fda7af2f37723c2019d1dc015"
+      "blob": "bd24a83908347416cb1d087137087ec83f6a1571"
     },
     {
       "path": "frontend/src/lib/approvals.js",
@@ -878,17 +913,27 @@
     {
       "path": "frontend/src/lib/board-scheduled.js",
       "mode": "100644",
-      "blob": "9c908b668ed4c9df499ec5aaeb3bc333f61efc21"
+      "blob": "f140e6953d5121b8cff39903f8b485df73e5ec7e"
+    },
+    {
+      "path": "frontend/src/lib/board-single-lane.js",
+      "mode": "100644",
+      "blob": "2debf00b62fb514311117e4721c477af4483bee7"
     },
     {
       "path": "frontend/src/lib/board-view.js",
       "mode": "100644",
-      "blob": "5e7564a53ca75cc5adc290786e3569aa0d4a3de7"
+      "blob": "1a7b38fa41948dc193a4ae69c0e4a2185009171a"
     },
     {
       "path": "frontend/src/lib/brand.js",
       "mode": "100644",
       "blob": "98a627671e14d978f4b532c00ab72054c0184c6b"
+    },
+    {
+      "path": "frontend/src/lib/card-deck.js",
+      "mode": "100644",
+      "blob": "e9930002314e650c843a664133e86a1d76dca1d9"
     },
     {
       "path": "frontend/src/lib/card-motion.js",
@@ -908,7 +953,7 @@
     {
       "path": "frontend/src/lib/command-palette.js",
       "mode": "100644",
-      "blob": "46d8ba14c016d5a2a52fdb57be893961b570705a"
+      "blob": "5b3b9291e472289bccf650735f0120bc03d22dfc"
     },
     {
       "path": "frontend/src/lib/composer-draft.js",
@@ -946,6 +991,16 @@
       "blob": "691e095e0cc395ade17771bba65912e522c47557"
     },
     {
+      "path": "frontend/src/lib/drawer-dependencies.js",
+      "mode": "100644",
+      "blob": "07ba08d85e7a8b0d6fbaaf6c4032204f2fa092a9"
+    },
+    {
+      "path": "frontend/src/lib/engine-logos.js",
+      "mode": "100644",
+      "blob": "5d40415b50fda075b781e3782b2855c7a53dde73"
+    },
+    {
       "path": "frontend/src/lib/expand-motion.js",
       "mode": "100644",
       "blob": "f6804a5a1d095806e4c30692fa9118dd1e410750"
@@ -958,12 +1013,12 @@
     {
       "path": "frontend/src/lib/harness-matrix.js",
       "mode": "100644",
-      "blob": "58ffa6affb7f6dc494d71fde876e39bc472cf87d"
+      "blob": "c4701d67283117e2c36723f860f2acb1c7591796"
     },
     {
       "path": "frontend/src/lib/i18n/en.js",
       "mode": "100644",
-      "blob": "9ffb17d34d2d591ca3b94f5f8c07f568018ab231"
+      "blob": "0a8adffd9ba3549229280cd7d7e8ed93874ee21f"
     },
     {
       "path": "frontend/src/lib/i18n/index.js",
@@ -978,7 +1033,7 @@
     {
       "path": "frontend/src/lib/i18n/zh.js",
       "mode": "100644",
-      "blob": "dd107562013d13a6ba2dabf89728bcd4da6fb352"
+      "blob": "6f7d42e02572abaa7879cbe329961ffb19b707c2"
     },
     {
       "path": "frontend/src/lib/ime.js",
@@ -1073,7 +1128,7 @@
     {
       "path": "frontend/src/lib/schedule-view.js",
       "mode": "100644",
-      "blob": "5b5fb5871fa25c4d8e4c21e92e5e26859ff2cad8"
+      "blob": "b12e1630e577543a6563d464c745bab4fb2ca25d"
     },
     {
       "path": "frontend/src/lib/settings-view.js",
@@ -1083,17 +1138,17 @@
     {
       "path": "frontend/src/lib/shortcuts.js",
       "mode": "100644",
-      "blob": "7985a47fc030202bc16fca1834b534084967df90"
+      "blob": "18d4924870faac0330066e4e3f73c53f6341b62d"
     },
     {
       "path": "frontend/src/lib/sidebar.js",
       "mode": "100644",
-      "blob": "c84775495b36b28a40d686658890486f790fdf36"
+      "blob": "af39509b9703daeb9437b398f89fcfc0040b16c2"
     },
     {
       "path": "frontend/src/lib/state-sync.js",
       "mode": "100644",
-      "blob": "6bfdf293a3c385925d55638d379db50a79bcdf61"
+      "blob": "5150504c7a719a7d0ff7992300b8e2f9c48241c7"
     },
     {
       "path": "frontend/src/lib/state-view.js",
@@ -1133,7 +1188,7 @@
     {
       "path": "frontend/src/lib/topic-locator.js",
       "mode": "100644",
-      "blob": "aa4ea753b97b5f66da8187f14e9782929ff5d98f"
+      "blob": "150f99c0e6ca40ca69dfdbf0f65c9a194d1cfba1"
     },
     {
       "path": "frontend/src/lib/topic-ownership.js",
@@ -1178,17 +1233,17 @@
     {
       "path": "frontend/src/styles/app.css",
       "mode": "100644",
-      "blob": "9f9fc1bfd1e1076b36bc00be571bfc4b33f82cff"
+      "blob": "3b8c0f2a42f213c3537b5075b8b960375fe19dea"
     },
     {
       "path": "frontend/src/styles/tokens.css",
       "mode": "100644",
-      "blob": "2bc1748f6db488f1f476a87f062faa963c6ab21a"
+      "blob": "3dac71e2bc0d60d8ca3dcaf0d9ebd93134b883ee"
     },
     {
       "path": "harnesses/README.md",
       "mode": "100644",
-      "blob": "388f9a4bd74020fc02359556ce1579d2d57e3d55"
+      "blob": "493652dd9b06d267a5beed83d26efe3600be828c"
     },
     {
       "path": "harnesses/amp-cli/harness.json",
@@ -1208,7 +1263,7 @@
     {
       "path": "harnesses/claude-acp/harness.json",
       "mode": "100644",
-      "blob": "389b3ed8fe2d8dfefe9659ef104fdd4fd2219ccf"
+      "blob": "63e914adf19f584b3c328509e97c860f1cc2a1bc"
     },
     {
       "path": "harnesses/cline-acp/harness.json",
@@ -1273,7 +1328,7 @@
     {
       "path": "package.json",
       "mode": "100644",
-      "blob": "603185c40281661b0a46056567df54d48e2156ab"
+      "blob": "be2301a307187a3ce987971dbc0431b6b380ceb6"
     },
     {
       "path": "scripts/a3-screenshot.py",
@@ -1304,6 +1359,11 @@
       "path": "scripts/ensure-web-dist.mjs",
       "mode": "100644",
       "blob": "af497f9ea694cd15ca53561d14dc4fcd5242a086"
+    },
+    {
+      "path": "scripts/errors-registry.mjs",
+      "mode": "100755",
+      "blob": "b9e494f79e52c99d67b0f3f67890d348cd00c73a"
     },
     {
       "path": "scripts/evidence.sh",
@@ -1351,6 +1411,11 @@
       "blob": "4762797172c428c291ce31150b249ca99d4266fa"
     },
     {
+      "path": "scripts/mutate-runner.mjs",
+      "mode": "100755",
+      "blob": "c9def62c26c31769e8f30a904786f0d18444333e"
+    },
+    {
       "path": "scripts/privacy-scan.mjs",
       "mode": "100644",
       "blob": "5a49c886aef3df879a06f2d5de02333fce7dad80"
@@ -1391,6 +1456,16 @@
       "blob": "57102b129f80be73fb731f54959f579c35e99c57"
     },
     {
+      "path": "scripts/run-tests.mjs",
+      "mode": "100644",
+      "blob": "95590af3b1bf8be7a6e9946e5bf210a220b3b670"
+    },
+    {
+      "path": "scripts/run-with-temp.mjs",
+      "mode": "100755",
+      "blob": "4a43196b1f6e0b31848e1d18a9fb1e0cfa123d30"
+    },
+    {
       "path": "scripts/smoke-card.mjs",
       "mode": "100644",
       "blob": "679f5eb6eb4d3cdd98f8f590c3a63e32708b5690"
@@ -1423,7 +1498,7 @@
     {
       "path": "src/adapters/README.md",
       "mode": "100644",
-      "blob": "5db1a3dae1893725c1122155236df082c09e66e1"
+      "blob": "58573a12117a6e02007d9e04c80bad77ec7a4338"
     },
     {
       "path": "src/adapters/hermes-acp.mjs",
@@ -1433,7 +1508,7 @@
     {
       "path": "src/attachments.mjs",
       "mode": "100644",
-      "blob": "1198a4c8a3324883ae483715d7e93a1675be6ce1"
+      "blob": "965dcdc8ef4f6433233d9a3d3e0af3d2bf684460"
     },
     {
       "path": "src/auth-cli.mjs",
@@ -1456,6 +1531,11 @@
       "blob": "87e31f2b84bf86c41ba9cfef1751a89cbef93cef"
     },
     {
+      "path": "src/core/cards.mjs",
+      "mode": "100644",
+      "blob": "d9311db39808bfe0461183c7be8b0bae52217285"
+    },
+    {
       "path": "src/core/credential-paths.mjs",
       "mode": "100644",
       "blob": "ee1a60160d009ab2f520318beb48d71553c0c4f7"
@@ -1463,32 +1543,32 @@
     {
       "path": "src/core/db.mjs",
       "mode": "100644",
-      "blob": "b05512dcf72941e985561147575c0bfad266fb53"
+      "blob": "de18d52dd282116296693685ac79b6d5165e602d"
     },
     {
       "path": "src/core/diff-budget.mjs",
       "mode": "100644",
-      "blob": "c1f71bb09cac7a20e06fe346d02b5ff176826f1b"
+      "blob": "7d16828cc4a49db960a81d31cd2deca8601453ed"
     },
     {
       "path": "src/core/document-index.mjs",
       "mode": "100644",
-      "blob": "7b60e80c0b5034520f827b9ee422a1382f646a47"
+      "blob": "a72d25b9e43285789b72fcf45cf51ae31bb29620"
     },
     {
       "path": "src/core/failover.mjs",
       "mode": "100644",
-      "blob": "0eebb6f935f4689c729fb7b2f5b139e3eeabb28d"
+      "blob": "db9dc2fded1be6641fdf420588b3b67b4f8ddf77"
     },
     {
       "path": "src/core/gate-runner.mjs",
       "mode": "100644",
-      "blob": "6287ee7c41e59f99bcab60ca0fc85aaae93a2cd5"
+      "blob": "2b79cb306cb96dbf21c798603766ddb2b6933bd6"
     },
     {
       "path": "src/core/git-engine.mjs",
       "mode": "100644",
-      "blob": "d6208cfea1afe53b7bad6e29fb82c8fee43086b1"
+      "blob": "f3f1ab788411b7af0f5011b8db545687bf0652b0"
     },
     {
       "path": "src/core/github-cli.mjs",
@@ -1503,7 +1583,7 @@
     {
       "path": "src/core/index.mjs",
       "mode": "100644",
-      "blob": "d09dbf1f3217ec50e1ddd0396d174553d967ad6e"
+      "blob": "cb7f6198c526ab1dd23f35a99ab16354d0a30a31"
     },
     {
       "path": "src/core/log-retention.mjs",
@@ -1513,7 +1593,7 @@
     {
       "path": "src/core/mcp-tools.mjs",
       "mode": "100644",
-      "blob": "ac46ac120a7df145771b2923cfae6237c47852c2"
+      "blob": "90543154a638012063d0799ca0c6ed520e748529"
     },
     {
       "path": "src/core/memory-governance.mjs",
@@ -1528,12 +1608,12 @@
     {
       "path": "src/core/memory-ops.mjs",
       "mode": "100644",
-      "blob": "6eb653b8d8124006de51a448946592dd4ec59011"
+      "blob": "90be179ae27849ba3aec467cd6c56b03ba3ab182"
     },
     {
       "path": "src/core/orchestrator.mjs",
       "mode": "100644",
-      "blob": "07d00d5371ebe640d9e0224b5117bdf527de971c"
+      "blob": "4dd0b2bffe99b587c5140179af226936d5f0e28e"
     },
     {
       "path": "src/core/project-setup.mjs",
@@ -1543,7 +1623,7 @@
     {
       "path": "src/core/prompts.mjs",
       "mode": "100644",
-      "blob": "5267ca62185c9d9c8a34535d1cb13f3ee88f9745"
+      "blob": "d8b777346445f996d1fc419e75a5d6da73118e77"
     },
     {
       "path": "src/core/quota-engine.mjs",
@@ -1598,7 +1678,7 @@
     {
       "path": "src/core/webhook-notify.mjs",
       "mode": "100644",
-      "blob": "ed946a4f04803e20c85ee2fab19ae0b5b7a6a6d3"
+      "blob": "52de155f4b35a04d137bf148291c425b85ece404"
     },
     {
       "path": "src/doctor.mjs",
@@ -1613,12 +1693,17 @@
     {
       "path": "src/harness/acp/adapter.mjs",
       "mode": "100644",
-      "blob": "b4ae497719e8418c8123a4416ab1c8ca53e6fc4a"
+      "blob": "6c2902a79c1d58b8e72ac86e68283266f71c1f12"
+    },
+    {
+      "path": "src/harness/acp/auto-mode-classifier.mjs",
+      "mode": "100644",
+      "blob": "3a456501da7b9642124d6f3151a5b1a1cd5a59ce"
     },
     {
       "path": "src/harness/acp/follow.mjs",
       "mode": "100644",
-      "blob": "19ed2605c2ee1838a98cd2cba49fdbc135c4e519"
+      "blob": "80a7e99eacb7928c48cf00a08dd07f6902a835f1"
     },
     {
       "path": "src/harness/acp/hermes-reasoning-tail.mjs",
@@ -1703,7 +1788,7 @@
     {
       "path": "src/harness/manifest.mjs",
       "mode": "100644",
-      "blob": "b0b89d46d49cfcf33a4a529b4dca79d6952c5715"
+      "blob": "1c3b098a3b38942ead6e254d0610178a3f9750d3"
     },
     {
       "path": "src/harness/model-discovery.mjs",
@@ -1718,12 +1803,12 @@
     {
       "path": "src/harness/status.mjs",
       "mode": "100644",
-      "blob": "ae29d92eaa4781126163c1a01568875dd1f9d7d8"
+      "blob": "e9b4c5d3eba8c56ea593f9face8bf9f637457b5a"
     },
     {
       "path": "src/harness/stream-json/adapter.mjs",
       "mode": "100644",
-      "blob": "e0690f94cf0e235a9ae015b4c690f388f95aca30"
+      "blob": "6f0ef55ec310798a8d402f9fd7bea98095cd3642"
     },
     {
       "path": "src/harness/stream-json/dialects.mjs",
@@ -1739,6 +1824,16 @@
       "path": "src/harness/types.d.ts",
       "mode": "100644",
       "blob": "b1a33752f1301e7a59f3969bbbb003f344896c6d"
+    },
+    {
+      "path": "src/harness/update-service.mjs",
+      "mode": "100644",
+      "blob": "e1c8422574df360ad92dc29c14a598889ab95da9"
+    },
+    {
+      "path": "src/harness/update-specs.mjs",
+      "mode": "100644",
+      "blob": "8e7659df34c6bac4303f70d6237f6fa7b2e9b3ea"
     },
     {
       "path": "src/http.mjs",
@@ -1773,12 +1868,12 @@
     {
       "path": "src/server.mjs",
       "mode": "100644",
-      "blob": "d26b7535c52ef122fd3d4be69959b9c080252d20"
+      "blob": "98bd17446613b3dfd83b5df02fde1c0c2ad0e4aa"
     },
     {
       "path": "src/session-runtime.mjs",
       "mode": "100644",
-      "blob": "cfc2caa455065c763a0669b0f4f2c35b2ae989fc"
+      "blob": "1574b7d6ab5a056068243ddd1676b52e316737a6"
     },
     {
       "path": "src/shared/attachment-types.mjs",
@@ -1803,12 +1898,12 @@
     {
       "path": "src/shared/errors.mjs",
       "mode": "100644",
-      "blob": "2bdd08447b9ee421cb07921efad8e949739d20d4"
+      "blob": "a09808d52750409c72687c70b28ee2371ec2ca5e"
     },
     {
       "path": "src/shared/failure-classifier.mjs",
       "mode": "100644",
-      "blob": "700bb69d14da7a472c6a382f404f2b0236356f14"
+      "blob": "d4e8bc5edf78724ed4fb69f4b10a831e296d935d"
     },
     {
       "path": "src/shared/limits.mjs",
@@ -1843,7 +1938,7 @@
     {
       "path": "src/shared/reply-length.mjs",
       "mode": "100644",
-      "blob": "10e53fb52a64435a30b2b77547130e5bc35e26c9"
+      "blob": "882e0a4249ebe6a389cb994eda87ac1339e54813"
     },
     {
       "path": "src/shared/run-log.mjs",
@@ -1868,7 +1963,7 @@
     {
       "path": "src/shared/temp-registry.mjs",
       "mode": "100644",
-      "blob": "cff3d9f1634dbb2a4e208134930012716fdac2e8"
+      "blob": "07328e1e3a41b47f5cb52656f1e4b2fd216690de"
     },
     {
       "path": "src/shared/topic-code.mjs",
@@ -1888,7 +1983,7 @@
     {
       "path": "test/acp-lifecycle.test.mjs",
       "mode": "100644",
-      "blob": "ea5ea5e7ad4d1dbf982dc444f232815ac2d1e0cd"
+      "blob": "9d919052dda63572b1f2e511d3fd412fc44b9072"
     },
     {
       "path": "test/acp-permissions.test.mjs",
@@ -1956,6 +2051,11 @@
       "blob": "860e96326933f73085c3db00bcc0296e9c0777fb"
     },
     {
+      "path": "test/board-scheduled-topic-code-search.test.mjs",
+      "mode": "100644",
+      "blob": "212c26cc52b0073fc2126c6c2fd48135c4a3078c"
+    },
+    {
       "path": "test/board-summary-popover.test.mjs",
       "mode": "100644",
       "blob": "df6c8fb967cb687ebe23c9ef47edc9cfe492cdeb"
@@ -1978,7 +2078,7 @@
     {
       "path": "test/chief-session-ui.test.mjs",
       "mode": "100644",
-      "blob": "ba584dda19bfe8075c8e02323c4726a33b788212"
+      "blob": "2d3683ee4ac69b371a8a54f1a38461e3482556f1"
     },
     {
       "path": "test/chief-workbench.test.mjs",
@@ -1989,6 +2089,11 @@
       "path": "test/chief-workflow.test.mjs",
       "mode": "100644",
       "blob": "1dda7b54c41e2a56de8b47c331aef3bcdbfb3b81"
+    },
+    {
+      "path": "test/claude-acp-readonly-lock.test.mjs",
+      "mode": "100644",
+      "blob": "277aa90bbdced9b30ec1ad96608500ab52217c83"
     },
     {
       "path": "test/context-window.test.mjs",
@@ -2038,7 +2143,7 @@
     {
       "path": "test/core-capabilities-27.test.mjs",
       "mode": "100644",
-      "blob": "9c3f19840767fb95af118d44d3d295d7bdb5b90f"
+      "blob": "59b3cb6c9887a4b03a3e466ee00c331a3b404d7a"
     },
     {
       "path": "test/core-failover-schedule-quota.test.mjs",
@@ -2053,7 +2158,7 @@
     {
       "path": "test/core-orchestrator-mcp.test.mjs",
       "mode": "100644",
-      "blob": "5ff18db3fd18744116db210e61e64f9af6f4251d"
+      "blob": "2a24e86a40647541ebd196003b76a434c84640a7"
     },
     {
       "path": "test/core-state-db-budget.test.mjs",
@@ -2076,9 +2181,14 @@
       "blob": "4cda9bbf8a3bce0ec975ddd50f3c7894a062e4f2"
     },
     {
+      "path": "test/deterministic-helpers.test.mjs",
+      "mode": "100644",
+      "blob": "b6180afa15ef5cf21696c48bf9faa7deef9b973a"
+    },
+    {
       "path": "test/dialog-focus.test.mjs",
       "mode": "100644",
-      "blob": "79d048c5358a90223178991154880570189c7b47"
+      "blob": "8c1d7a35362204f040326cb3d9a126034b81b266"
     },
     {
       "path": "test/diff-view-line-numbers.test.mjs",
@@ -2093,7 +2203,7 @@
     {
       "path": "test/errors-registry.test.mjs",
       "mode": "100644",
-      "blob": "8e660df478ee948159cda5f9616d454af42d4594"
+      "blob": "0545281129c11b89c471d397202eaf6a5f5847b5"
     },
     {
       "path": "test/evidence-redaction.test.mjs",
@@ -2123,7 +2233,7 @@
     {
       "path": "test/fix-stale-midrun-steer.test.mjs",
       "mode": "100644",
-      "blob": "016cfec8203d0e1fce4c0bfe424f43ce9c3883c6"
+      "blob": "a8eca463712acb1b2bd224a83e6c316892d9ad3d"
     },
     {
       "path": "test/fixtures/acp-schema-v1.36.1.json",
@@ -2133,7 +2243,7 @@
     {
       "path": "test/fixtures/fake-acp-agent.mjs",
       "mode": "100644",
-      "blob": "bc76ea823decb594b1e509c628cfc88dea5fc90a"
+      "blob": "76390b2748d9e88e0c57edf847834d87a1ceecc0"
     },
     {
       "path": "test/fixtures/fake-hermes-profile-acp.mjs",
@@ -2223,7 +2333,7 @@
     {
       "path": "test/fixtures/recorded/k36-i18n-shared-keys.json",
       "mode": "100644",
-      "blob": "f5cad600fc4c6b9c0b7ec32ab444fc67a101c719"
+      "blob": "300967ab7d3dd51eaf58e409eef7c8bf7a4c39ef"
     },
     {
       "path": "test/fixtures/recorded/k58-probe-matrix.json",
@@ -2268,7 +2378,7 @@
     {
       "path": "test/harness-acp.test.mjs",
       "mode": "100644",
-      "blob": "914c9eb44a085857a1d38d593056102294ba5244"
+      "blob": "6433fa6eb95347e598c7986cb30dc5caf50265ac"
     },
     {
       "path": "test/harness-contract.test.mjs",
@@ -2291,6 +2401,11 @@
       "blob": "5725840191f245dd1c10c21649ba02a317151424"
     },
     {
+      "path": "test/helpers/deterministic.mjs",
+      "mode": "100644",
+      "blob": "fc8743f1f3aea44b4d3d966da15d96eb4c828825"
+    },
+    {
       "path": "test/helpers/evidence-out.mjs",
       "mode": "100644",
       "blob": "2af485c89dfbba5690e1abc63716ba9f827c2dea"
@@ -2303,7 +2418,7 @@
     {
       "path": "test/helpers/fake-hermes-runtime.mjs",
       "mode": "100644",
-      "blob": "058813e105b61f18a87b84eb3797eb31fa492c91"
+      "blob": "f62c6f72aafa475476ebef472133a33451b558cb"
     },
     {
       "path": "test/helpers/git-worktree.mjs",
@@ -2324,6 +2439,16 @@
       "path": "test/helpers/k150-producer.mjs",
       "mode": "100644",
       "blob": "8729c28b21e9f15e7353fbc1bd717678289a5a18"
+    },
+    {
+      "path": "test/helpers/k249-shared-probe.mjs",
+      "mode": "100644",
+      "blob": "14c8684f41b87033ef3083ac2b74885663f5ba13"
+    },
+    {
+      "path": "test/helpers/k253-slots-probe.mjs",
+      "mode": "100644",
+      "blob": "f5e08611a11e82cd468ea59b85b2d232457086a5"
     },
     {
       "path": "test/helpers/k49-palette-contrast.mjs",
@@ -2358,7 +2483,7 @@
     {
       "path": "test/helpers/real-render.mjs",
       "mode": "100644",
-      "blob": "4fd53a523730d46b8d894529b4e9d8b929945349"
+      "blob": "65920842c077964a3f9e375a70510f278462114b"
     },
     {
       "path": "test/helpers/runtime-event-forwarder.mjs",
@@ -2393,7 +2518,7 @@
     {
       "path": "test/hermes-default.test.mjs",
       "mode": "100644",
-      "blob": "272d3b0b5f9c0e77107929487cda8ff1ccdd4873"
+      "blob": "e12b1824f1b8540e51bdd318b53bfe0725cf003d"
     },
     {
       "path": "test/hermes-version.test.mjs",
@@ -2448,7 +2573,7 @@
     {
       "path": "test/k139-worker-chief-tools.test.mjs",
       "mode": "100644",
-      "blob": "d197af6ce462b6dbc706fa33e74db51c890e0856"
+      "blob": "a8c04f535b4f170d63ce033049b03aa52fee3697"
     },
     {
       "path": "test/k140-memory-read-scope.test.mjs",
@@ -2483,22 +2608,22 @@
     {
       "path": "test/k149-ui-polish.test.mjs",
       "mode": "100644",
-      "blob": "cca788937478b41f7486cad5c545791cbb6c59aa"
+      "blob": "7350e3346a3357465ac457739d5c1bb0b26d5fab"
     },
     {
       "path": "test/k150-hygiene.test.mjs",
       "mode": "100644",
-      "blob": "8f3d0ae0b4e277afe4d9691356acbd94577fe1f8"
+      "blob": "29d100c9bdca38ca8b7c956b443e660e81e7e73b"
     },
     {
       "path": "test/k154-doc-index-retention.test.mjs",
       "mode": "100644",
-      "blob": "3ce8e9abdabc1116be97c2677c9a8cf44bcb683c"
+      "blob": "400e67cf5c4cebc13d5130592bb857e7ed3f3f72"
     },
     {
       "path": "test/k158-cli-version.test.mjs",
       "mode": "100644",
-      "blob": "b2f17572ab23c274f333a1001d3c9b47c3a9c25b"
+      "blob": "f4027110d9485db82a832cabb23b51894dcb7595"
     },
     {
       "path": "test/k159-question-options.test.mjs",
@@ -2528,7 +2653,7 @@
     {
       "path": "test/k167-empty-state-brand.test.mjs",
       "mode": "100644",
-      "blob": "731923285cd7754c1c8e09c81ffc76eb597479ae"
+      "blob": "53bfe6cdd2e0991e52e113f2f95b8b52e2a3efc7"
     },
     {
       "path": "test/k168-chief-crown.test.mjs",
@@ -2553,7 +2678,7 @@
     {
       "path": "test/k172-mobile-quota-strip.test.mjs",
       "mode": "100644",
-      "blob": "5d60b06e26aed79028d6d98930302769712d9f50"
+      "blob": "86307cec803ff443df5031b5aac9ada179095a29"
     },
     {
       "path": "test/k173-adv-nav-clip.test.mjs",
@@ -2563,7 +2688,7 @@
     {
       "path": "test/k181-theme-transition.test.mjs",
       "mode": "100644",
-      "blob": "4fabbc4dffccf0d1c2f4b51ef5a92a9a39552eee"
+      "blob": "08f5a7a154467d79e9f0a286e57ef9ab2592c32e"
     },
     {
       "path": "test/k185-core-perf.test.mjs",
@@ -2588,7 +2713,7 @@
     {
       "path": "test/k188-state-sync-render.test.mjs",
       "mode": "100644",
-      "blob": "efea1407f448a536b7e598e00e48db448402d6ed"
+      "blob": "2bda3289ca4a06f3a55c6fb8d28aa5cd8d74c163"
     },
     {
       "path": "test/k188-state-sync.test.mjs",
@@ -2598,17 +2723,17 @@
     {
       "path": "test/k191-followup-fixes.test.mjs",
       "mode": "100644",
-      "blob": "9e0717b142826dfa317c748dc17aaa6732889327"
+      "blob": "be3859a93d802ba99f29e1b0c0f52600c7a0fa04"
     },
     {
       "path": "test/k192-mcp-delete-todo.test.mjs",
       "mode": "100644",
-      "blob": "5fee93ed28386d95775f7e2936551746ea15045e"
+      "blob": "87fa932b9048506e43b6bf7a5218a815f726d698"
     },
     {
       "path": "test/k195-settings-agent-role-render.test.mjs",
       "mode": "100644",
-      "blob": "4319fe8c01c94b6c351583226c9d355c36534e8b"
+      "blob": "6fdcac54f1394ccf9ae316c1c1b41c9f0a259e33"
     },
     {
       "path": "test/k196-diff-quota-render.test.mjs",
@@ -2618,7 +2743,7 @@
     {
       "path": "test/k198-project-github-badge-render.test.mjs",
       "mode": "100644",
-      "blob": "ee0d07e89b7752cc66d1ec47d648eef14fb81a40"
+      "blob": "03a07a40605aa0e76145a48bb01f4f751a7b6344"
     },
     {
       "path": "test/k199-dsh-connection-sync.test.mjs",
@@ -2633,12 +2758,167 @@
     {
       "path": "test/k229-follow-local.test.mjs",
       "mode": "100644",
-      "blob": "242ff74716ed06be210d65d08b53eae312521336"
+      "blob": "ab553f6f05174a823eae9238c9a79b21a18869b1"
     },
     {
       "path": "test/k232-user-msg-bubble-fit.test.mjs",
       "mode": "100644",
-      "blob": "8ba90f7f607f5d3d9672766f682e2e9ac0f46ce8"
+      "blob": "5c9266915ffd32f649efe5f41c609a55c1e7d6b6"
+    },
+    {
+      "path": "test/k235-worker-progress-render.test.mjs",
+      "mode": "100644",
+      "blob": "f32db60f4c2cfadc2389060246b324c75c15325b"
+    },
+    {
+      "path": "test/k235-worker-progress.test.mjs",
+      "mode": "100644",
+      "blob": "16a6507d444f777194ccb486be8c8af4c6382a52"
+    },
+    {
+      "path": "test/k238-auto-mode-classifier-retry.test.mjs",
+      "mode": "100644",
+      "blob": "15c9663e6b4504ca7e91b3be59e9d3f6c6bf3644"
+    },
+    {
+      "path": "test/k239-base-branch-drift.test.mjs",
+      "mode": "100644",
+      "blob": "192b937a7022828758d806b4a69d8c0b113564be"
+    },
+    {
+      "path": "test/k241-mutate-runner.test.mjs",
+      "mode": "100644",
+      "blob": "dcd44b529a9837e27b529205119a0d5e222157ea"
+    },
+    {
+      "path": "test/k242-engine-display-update.test.mjs",
+      "mode": "100644",
+      "blob": "7e29d22dd5ee7d03bb3ce97f024717ce9546085f"
+    },
+    {
+      "path": "test/k248-declarative-cards.test.mjs",
+      "mode": "100644",
+      "blob": "470a21ccce5ae6e05f1e9c395fb9e8f4dbd682da"
+    },
+    {
+      "path": "test/k249-shared-chromium.test.mjs",
+      "mode": "100644",
+      "blob": "568bb87a78eed6690354d75968323c5320b4d40d"
+    },
+    {
+      "path": "test/k251-model-routing-review-handoff.test.mjs",
+      "mode": "100644",
+      "blob": "2230b5b556568083f035f275349ee46e58f76a16"
+    },
+    {
+      "path": "test/k252-card-deck-render.test.mjs",
+      "mode": "100644",
+      "blob": "9fb95416bebe8ce78a1905241504aac790d8769f"
+    },
+    {
+      "path": "test/k252-card-deck.test.mjs",
+      "mode": "100644",
+      "blob": "2ff83ce272ab804839d5fd007456b3d3d6856c92"
+    },
+    {
+      "path": "test/k253-render-slots.test.mjs",
+      "mode": "100644",
+      "blob": "3222cbeb4d94cf3e8ef143663b9a4a84cc9788f6"
+    },
+    {
+      "path": "test/k254-settlement-outbox.test.mjs",
+      "mode": "100644",
+      "blob": "997d1495682e80a59b46212e3e3e07e07a381c96"
+    },
+    {
+      "path": "test/k255-delivery-cards-plan-critique.test.mjs",
+      "mode": "100644",
+      "blob": "345fc152ebfd6ead68ca605597d44243e3646a3a"
+    },
+    {
+      "path": "test/k255-delivery-cards-render.test.mjs",
+      "mode": "100644",
+      "blob": "d749867add9c4da850a212c558a179c321b99690"
+    },
+    {
+      "path": "test/k256-todo-settlement-outbox.test.mjs",
+      "mode": "100644",
+      "blob": "d8229a297e8a11ad0260c8cad906f085cbbc1a42"
+    },
+    {
+      "path": "test/k257-hide-adapter-ui.test.mjs",
+      "mode": "100644",
+      "blob": "f5b82085860451ef808608ecc012b39fa9beb04f"
+    },
+    {
+      "path": "test/k259-ui-header-sidebar.test.mjs",
+      "mode": "100644",
+      "blob": "154a7ab4443d31e2f820491d30fc42acf4096a24"
+    },
+    {
+      "path": "test/k260-wish-desk-rename.test.mjs",
+      "mode": "100644",
+      "blob": "ddaf71f84968ec18e89e3226a086afc6168c047d"
+    },
+    {
+      "path": "test/k261-delivery-visual-evidence.test.mjs",
+      "mode": "100644",
+      "blob": "49592756e6b8fab0a37b7df51f579af2bc0dd847"
+    },
+    {
+      "path": "test/k261-delivery-visual-render.test.mjs",
+      "mode": "100644",
+      "blob": "c721faf0250d0dcbf46591bb7fab7eebdc79b7f8"
+    },
+    {
+      "path": "test/k262-card-webhook-notify.test.mjs",
+      "mode": "100644",
+      "blob": "7b0c882d63636217b67781da88015eb89167aea9"
+    },
+    {
+      "path": "test/k262-universal-visual-cards.test.mjs",
+      "mode": "100644",
+      "blob": "a8d0bf267880c1c4385f5aa8ef222e52f2b798ed"
+    },
+    {
+      "path": "test/k264-compare-toolbar-render.test.mjs",
+      "mode": "100644",
+      "blob": "72f4e5472c0a3d23297364ada8c5f449d591ef8d"
+    },
+    {
+      "path": "test/k267-universal-ui-render.test.mjs",
+      "mode": "100644",
+      "blob": "466a9d2db074a0286378aef22476c67547e21c5c"
+    },
+    {
+      "path": "test/k267-universal-ui.test.mjs",
+      "mode": "100644",
+      "blob": "1ad1b817c41eb0f696d4458fccf6814b9e60a6cb"
+    },
+    {
+      "path": "test/k273-ui-render.test.mjs",
+      "mode": "100644",
+      "blob": "406f166d10c328bafade1c9a55660c69c3dc2324"
+    },
+    {
+      "path": "test/k273-ui.test.mjs",
+      "mode": "100644",
+      "blob": "45204c1dedd1fd83db0bcdf3771d7e8658ad6e52"
+    },
+    {
+      "path": "test/k275-board-render.test.mjs",
+      "mode": "100644",
+      "blob": "78170d249f91eede913bc21017ad1bccf5aeccbc"
+    },
+    {
+      "path": "test/k280-drawer-dependencies-render.test.mjs",
+      "mode": "100644",
+      "blob": "0708308495e714142885e28b27c7aad612878fa2"
+    },
+    {
+      "path": "test/k280-drawer-dependencies.test.mjs",
+      "mode": "100644",
+      "blob": "aa49ee8fbc316903617f924b909b367764b0d946"
     },
     {
       "path": "test/k33-board-scope.test.mjs",
@@ -2663,7 +2943,7 @@
     {
       "path": "test/k38-sidebar.test.mjs",
       "mode": "100644",
-      "blob": "df329c30e8ef69fa957e86e23ffdda2eb95ab21a"
+      "blob": "fa0ab0217421f24bada8892cd68c9a8c35dd7188"
     },
     {
       "path": "test/k38-webhook-notify.test.mjs",
@@ -2738,7 +3018,7 @@
     {
       "path": "test/k52-restart-recovery.test.mjs",
       "mode": "100644",
-      "blob": "93f9bca07c6510e6f949153b26f751e8f9071013"
+      "blob": "31de30109bdf3c470c6c464d5c73131c44ac2c36"
     },
     {
       "path": "test/k53-concurrency-admission.test.mjs",
@@ -2753,7 +3033,7 @@
     {
       "path": "test/k55-run-log.test.mjs",
       "mode": "100644",
-      "blob": "aeaaa5924af181dddda602b51a1abd8536bb8762"
+      "blob": "34e09e7c2c97935dd636af202465c892852ac841"
     },
     {
       "path": "test/k56-chat-maturity.test.mjs",
@@ -2783,7 +3063,7 @@
     {
       "path": "test/k60-workspace-github.test.mjs",
       "mode": "100644",
-      "blob": "12bee7d9d4eed6defd8441881c4a161d61114040"
+      "blob": "e78416d4734300a8e70803b9ef91a61ca4a24757"
     },
     {
       "path": "test/k61-schedule-target.test.mjs",
@@ -2798,7 +3078,7 @@
     {
       "path": "test/k62-memory-governance.test.mjs",
       "mode": "100644",
-      "blob": "f7cd4566d2fcc133e33fd34d2075b6326195fc81"
+      "blob": "4fb570e34d934a741b74d454189892fa245f213b"
     },
     {
       "path": "test/k63-topic-restart-recovery.test.mjs",
@@ -2808,7 +3088,7 @@
     {
       "path": "test/k64-autonomy.test.mjs",
       "mode": "100644",
-      "blob": "60411253506fbf55ef39b53a18505640bb4b2b13"
+      "blob": "720f0ebab3fb97530a017c17be8685e5ecd90b20"
     },
     {
       "path": "test/k64-merge-consistency.test.mjs",
@@ -2823,12 +3103,12 @@
     {
       "path": "test/k66-self-serve.test.mjs",
       "mode": "100644",
-      "blob": "355667a0f43506e30ecdd84133c600b0e9fefc25"
+      "blob": "0d4213f9987768795cacdaefb15dbdc455f3d7fe"
     },
     {
       "path": "test/k67-notifications.test.mjs",
       "mode": "100644",
-      "blob": "182c6cd9902cd7d9fe24b2e88dde047da4f0eb9d"
+      "blob": "0ed4f1a878496c7c9ddb0899d762fb095a5e19c1"
     },
     {
       "path": "test/k68-chat-motion-model-picker.test.mjs",
@@ -2843,7 +3123,7 @@
     {
       "path": "test/k69-topic-brief.test.mjs",
       "mode": "100644",
-      "blob": "b07ec946f38a856bec0d199630ca9729ea516ce9"
+      "blob": "8b9d195685c3a8ab368bfc698379c56143033685"
     },
     {
       "path": "test/k70-live-snapshot.test.mjs",
@@ -2863,7 +3143,7 @@
     {
       "path": "test/k73-reply-length.test.mjs",
       "mode": "100644",
-      "blob": "d1aef3aaa1c10c57cf9b9989688d8b187690efce"
+      "blob": "f7baab634cac5ae44bc34ec1537e199e436f0911"
     },
     {
       "path": "test/k74-view-root-fill.test.mjs",
@@ -2878,7 +3158,7 @@
     {
       "path": "test/k77-topic-pinned.test.mjs",
       "mode": "100644",
-      "blob": "20a1823a0500416968d44fe87184380125d34b15"
+      "blob": "d2db1806eaf147b6a1d2a8dea05fc12817dc545c"
     },
     {
       "path": "test/k78-quota-page.test.mjs",
@@ -2888,12 +3168,12 @@
     {
       "path": "test/k79-new-topic-autopilot.test.mjs",
       "mode": "100644",
-      "blob": "7c1a1d3233f227ca99a9200b458c64ff58ede576"
+      "blob": "98692318e6c8c3d6e2df799dbf5406a8f884f305"
     },
     {
       "path": "test/k80-topic-scope.test.mjs",
       "mode": "100644",
-      "blob": "258abceb342ccee80649febcd06452587b7dc920"
+      "blob": "bf456988539cfa3a337cc69cf7cfd96c5023dc1a"
     },
     {
       "path": "test/k81-mobile-touch.test.mjs",
@@ -2918,7 +3198,7 @@
     {
       "path": "test/k86-brief-soft-budget.test.mjs",
       "mode": "100644",
-      "blob": "c8cf09246d0bb8363a87daabc0d42bbcd8bccdb5"
+      "blob": "b0c2f01442eee364ea361081e5524ee32782c6f7"
     },
     {
       "path": "test/k88-brief-scrollbar.test.mjs",
@@ -2956,6 +3236,11 @@
       "blob": "af00f9f0b489526cba4cd08995e2abecf0ab4c57"
     },
     {
+      "path": "test/kanban-narrow-single-lane.test.mjs",
+      "mode": "100644",
+      "blob": "6516033befa001bf2c262d272b5730ed30d3e472"
+    },
+    {
       "path": "test/kernel-restart-delayed.test.mjs",
       "mode": "100644",
       "blob": "20442e83ff6c146866f614c9e8a11cbc8c559730"
@@ -2978,12 +3263,12 @@
     {
       "path": "test/mcp-list-todos.test.mjs",
       "mode": "100644",
-      "blob": "fd11fa87b8bb42c451fc89f3221636c7546b7b19"
+      "blob": "5d2f22593a46fdf3c5dfcd2dff166f849fd78e99"
     },
     {
       "path": "test/mcp-schedule-topic-target.test.mjs",
       "mode": "100644",
-      "blob": "b5b298415329d6521e969ba699e87eaa80b2889e"
+      "blob": "ea536ca3b63e8df455e0c45b9827399c1a3ca6c6"
     },
     {
       "path": "test/migrate-legacy.test.mjs",
@@ -2993,7 +3278,7 @@
     {
       "path": "test/mobile-sidebar.test.mjs",
       "mode": "100644",
-      "blob": "2adcd0bc4c809f559d9aa407a9fed61eb54051a6"
+      "blob": "019b03d54329f7dfbcb718525c1bf58a91c109c5"
     },
     {
       "path": "test/mobile-topbar.test.mjs",
@@ -3003,7 +3288,7 @@
     {
       "path": "test/mobile-topic-composer.test.mjs",
       "mode": "100644",
-      "blob": "8ebb72f515336863eedf895ade31c5296c7e6af4"
+      "blob": "c7cfc95d2b27dd5e9f63c933913a17fd0a923f88"
     },
     {
       "path": "test/multi-engine-runtime.test.mjs",
@@ -3033,7 +3318,7 @@
     {
       "path": "test/orca-upgrade.test.mjs",
       "mode": "100644",
-      "blob": "91238ae3b70f167d85ab7022d7fc26826b03d75c"
+      "blob": "8225184ad5ec20b7e6b14b699e41e4b1e5877f35"
     },
     {
       "path": "test/overhaul-phase1.test.mjs",
@@ -3058,7 +3343,7 @@
     {
       "path": "test/overhaul-phase5-fixes.test.mjs",
       "mode": "100644",
-      "blob": "0b07c0e30ec6faeb212720ecea552bfb509cb5f1"
+      "blob": "f49fe09b191fb38b14e2a33b5d7028152a5a9d90"
     },
     {
       "path": "test/platform-ux-helpers.test.mjs",
@@ -3113,12 +3398,12 @@
     {
       "path": "test/render-lock.test.mjs",
       "mode": "100644",
-      "blob": "5831a213eaf1fdf19f8213e9f4e27864cc283e4c"
+      "blob": "679cc27fe8046f816d68ba46e86a7d67a083a192"
     },
     {
       "path": "test/reply-length-settings-constants.test.mjs",
       "mode": "100644",
-      "blob": "185bf445b6c0157e33442dce957e1f23086e7dbb"
+      "blob": "4930d2eff1b78972cede44995c862f0db1afa99b"
     },
     {
       "path": "test/repo-tree-tracked-files.test.mjs",
@@ -3128,7 +3413,7 @@
     {
       "path": "test/resizable-panes.test.mjs",
       "mode": "100644",
-      "blob": "0faf13bc31ac9729c4a494038259e2a09cec1bb0"
+      "blob": "426da46769919648025239f8510013ed73af5b4d"
     },
     {
       "path": "test/runtime.test.mjs",
@@ -3153,7 +3438,7 @@
     {
       "path": "test/set-topic-project-validation.test.mjs",
       "mode": "100644",
-      "blob": "4c2337ec97583e1461f155e136062c10e8d23835"
+      "blob": "72eff2bed12ded54698e33efca7f52a15fa11254"
     },
     {
       "path": "test/smoke-card.test.mjs",
@@ -3168,7 +3453,7 @@
     {
       "path": "test/topic-auto-compact.test.mjs",
       "mode": "100644",
-      "blob": "79d988290892d57143b08fd1f130b70d8d52dbae"
+      "blob": "4d1e4c6586832bac1240cb4b7340b6b9a2900667"
     },
     {
       "path": "test/topic-auto-title.test.mjs",
@@ -3186,6 +3471,11 @@
       "blob": "c7628f208fb81898b23e9cc5fa411c05b18a8ce3"
     },
     {
+      "path": "test/topic-fault-attention-and-prompt-code.test.mjs",
+      "mode": "100644",
+      "blob": "d006f449ab20103e244276ba2df97af04957d5d6"
+    },
+    {
       "path": "test/topic-number-and-error-snapshot.test.mjs",
       "mode": "100644",
       "blob": "95cc1f09019455a6c7dc6486885616e98b84fd84"
@@ -3193,17 +3483,17 @@
     {
       "path": "test/topic-number-locator-ui.test.mjs",
       "mode": "100644",
-      "blob": "12e486b69edafea90cc6fafd39ad97822672fb14"
+      "blob": "655360ead81b60512bd4f43cda2da2b2908a9594"
     },
     {
       "path": "test/topic-ownership-triage.test.mjs",
       "mode": "100644",
-      "blob": "83f398b932c4182711a5b0a13b4917e8b63e5629"
+      "blob": "77945c06c89684d4469c8e66d0149dae6b5792a5"
     },
     {
       "path": "test/topic-unread.test.mjs",
       "mode": "100644",
-      "blob": "f1922eeb697fac6595c287aec3716f01d2459c30"
+      "blob": "f703251396377d367aeb0a590089f7fd4edf8795"
     },
     {
       "path": "test/update-check-render.test.mjs",
@@ -3228,12 +3518,12 @@
     {
       "path": "test/worker-prompts.test.mjs",
       "mode": "100644",
-      "blob": "8c39800f5eba030c52afe400303420d0bf25faab"
+      "blob": "b057ff7dfc01803e7f1f9fb495b2d8d2346f4b10"
     },
     {
       "path": "test/workflow-audit-fixes.test.mjs",
       "mode": "100644",
-      "blob": "f042f5c001968c7ee639c3058498087b33f2c408"
+      "blob": "ed1f1cae2499726a6c01d154102cc8c55066acc2"
     },
     {
       "path": "test/zero-output-from-prompt.test.mjs",

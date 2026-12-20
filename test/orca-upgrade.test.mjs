@@ -20,6 +20,7 @@ import {
   validateTidyUpOps,
 } from '../src/core/memory-ops.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
+import { waitUntil } from './helpers/deterministic.mjs'
 
 function makeTempDir(prefix = 'ic-orca-') {
   return makeTempRoot(prefix)
@@ -309,11 +310,11 @@ test('orchestrator: SOUL/memory hot sync, carry pack, worker memory scope guard,
     // 5. Cold-start carry pack injected when topic session is cleared (simulating restart/switch)
     orch.db.updateTopic(topic.id, { sessionId: '', brief: { goal: '验证携带包恢复' } })
     await orch.sendTopicMessage({ topicId: topic.id, content: '恢复后首轮' })
-    while (runQueue.length < 1) await new Promise(r => setTimeout(r, 10))
+    await waitUntil(() => runQueue.length >= 1, { label: 'cold-start carry pack turn' })
     assert.ok(runQueue[0].text.includes(CHIEF_CARRY_PACK_HEADER))
     assert.match(runQueue[0].text, /验证携带包恢复/)
     runQueue.shift().finish('已恢复上下文')
-    await new Promise(r => setTimeout(r, 80))
+    await waitUntil(() => !orch.db.getTopic(topic.id).running, { label: 'cold-start turn settled' })
 
     // 6. Worker manage_memory scope containment
     const foreignProj = orch.db.createProject({ name: 'other', repoPath: ws, mode: 'workspace' })
@@ -338,22 +339,22 @@ test('orchestrator: SOUL/memory hot sync, carry pack, worker memory scope guard,
     await assert.rejects(() => orch.closeTodo({ todoId: todoA.id }), err => err.code === 'ITEM_HAS_OPEN_WORK')
     await orch.cancelBuild({ todoId: todoA.id, drain: false })
     while (runQueue.length) runQueue.shift().finish('cancelled')
-    await new Promise(r => setTimeout(r, 60))
+    await waitUntil(() => orch.db.getTodo(todoA.id).phase === 'todo', { label: 'todoA cancelled' })
     orch.db.updateTodo(todoA.id, { phase: 'review' })
     await orch.completeTodo({ todoId: todoA.id, caller: 'chief' })
-    await new Promise(r => setTimeout(r, 80))
+    await waitUntil(() => orch.db.getTodo(todoB.id).phase === 'building', { label: 'todoB auto-unlocked to building' })
     assert.equal(orch.db.getTodo(todoB.id).phase, 'building')
     await orch.cancelBuild({ todoId: todoB.id, drain: false })
     while (runQueue.length) runQueue.shift().finish('cancelled')
-    await new Promise(r => setTimeout(r, 60))
+    await waitUntil(() => orch.db.getTodo(todoB.id).phase === 'todo', { label: 'todoB cancelled' })
 
     // 8. Rework limit escalates to confirm instead of infinite loop
     const { todo: todoRev } = await orch.createTodo({ projectId: proj.id, topicId: topic.id, title: '返工上限测试', kind: 'research' })
     orch.db.updateTodo(todoRev.id, { phase: 'review', reworkCount: 1 })
     await orch.runIndependentReview({ todoId: todoRev.id })
-    while (runQueue.length < 1) await new Promise(r => setTimeout(r, 10))
+    await waitUntil(() => runQueue.length >= 1, { label: 'review turn queued' })
     runQueue.shift().finish('VERDICT: CHANGES_REQUESTED\n第二次退回原因')
-    await new Promise(r => setTimeout(r, 100))
+    await waitUntil(() => orch.db.getTodo(todoRev.id).phase === 'confirm', { label: 'rework limit escalated to confirm' })
     assert.equal(orch.db.getTodo(todoRev.id).phase, 'confirm')
     assert.ok(events.some(e => e.type === 'core.todo.review.changes_requested' && e.payload.reworkLimitReached))
 
@@ -399,7 +400,7 @@ test('orchestrator: SOUL/memory hot sync, carry pack, worker memory scope guard,
     const origHasLive = rt.hasLiveSession
     rt.hasLiveSession = () => false
     await orch.sendTopicMessage({ topicId: topic.id, content: '重启后首轮续聊' })
-    while (runQueue.length < 1) await new Promise(r => setTimeout(r, 10))
+    await waitUntil(() => runQueue.length >= 1, { label: 'cold resume turn' })
     const coldJob = runQueue.shift()
     rt.hasLiveSession = origHasLive
     assert.equal(coldJob.sid, warmSid, 'cold resume keeps the same topic session row')
@@ -423,7 +424,7 @@ test('orchestrator: SOUL/memory hot sync, carry pack, worker memory scope guard,
     // Transition todoStale away from 'review' before coldJob completes so drainTopicQueue drops its stale wake.
     orch.db.updateTodo(todoStale.id, { phase: 'done' })
     coldJob.finish('冷恢复完成')
-    while (runQueue.length < 1) await new Promise(r => setTimeout(r, 10))
+    await waitUntil(() => runQueue.length >= 1, { label: 'digest turn after cold resume' })
     const digestJob = runQueue.shift()
     assert.ok(!digestJob.text.includes('stale-wake-body'), 'obsolete wake dropped at dequeue')
     assert.ok(digestJob.text.includes('live-wake-1-body') && digestJob.text.includes('live-wake-2-body'), 'live ledgered wakes coalesced into one turn')
@@ -445,7 +446,7 @@ test('orchestrator: SOUL/memory hot sync, carry pack, worker memory scope guard,
     const keepRef = snaps.find(s => s.id === hotMem.id).ref
     const dupRef = snaps.find(s => s.id === dupMem.id).ref
     const tidyPromise = orch.tidyMemories({ projectId: proj.id, dryRun: false, timeoutMs: 5000 })
-    while (runQueue.length < 1) await new Promise(r => setTimeout(r, 10))
+    await waitUntil(() => runQueue.length >= 1, { label: 'tidy turn' })
     const tidyJob = runQueue.shift()
     assert.deepEqual(adapter.sessions.get(tidyJob.sid).mcpServers, [])
     tidyJob.finish(JSON.stringify([{ op: 'merge', refs: [keepRef, dupRef], keep: keepRef, reason: 'duplicate' }]))
@@ -457,7 +458,7 @@ test('orchestrator: SOUL/memory hot sync, carry pack, worker memory scope guard,
     // 11b. tidyMemories honors timeoutMs and releases single-flight lock
     orch.db.saveMemory({ scope: 'project', scopeId: proj.id, category: 'pitfall', title: '超时测试记忆', content: '用于验证 tidy 超时释放锁' })
     const timedOutPromise = orch.tidyMemories({ projectId: proj.id, dryRun: true, timeoutMs: 500 })
-    while (runQueue.length < 1) await new Promise(r => setTimeout(r, 10))
+    await waitUntil(() => runQueue.length >= 1, { label: 'tidy timeout turn' })
     const hungJob = runQueue.shift()
     const timedOutRes = await timedOutPromise
     assert.equal(timedOutRes.ok, false)
@@ -558,7 +559,7 @@ test('review follow-ups: multi-step undo/redo conflict, readd window + merge_arc
       orch.db.updateTodo(tLive.id, { phase: 'review' })
 
       await orch.sendTopicMessage({ topicId: topic.id, content: '占用首轮' })
-      while (runQueue.length < 1) await new Promise(r => setTimeout(r, 10))
+      await waitUntil(() => runQueue.length >= 1, { label: 'first FIFO turn' })
       const first = runQueue.shift()
       await orch.sendTopicMessage({ topicId: topic.id, content: 'wake-stale', meta: { automatedWake: true, todoId: tStale.id, expectedPhase: 'review' } })
       await orch.sendTopicMessage({ topicId: topic.id, content: 'wake-live', meta: { automatedWake: true, todoId: tLive.id, expectedPhase: 'review' } })
@@ -568,29 +569,28 @@ test('review follow-ups: multi-step undo/redo conflict, readd window + merge_arc
       orch.db.updateTodo(tStale.id, { phase: 'done' })
       first.finish('done-1')
 
-      while (runQueue.length < 1) await new Promise(r => setTimeout(r, 10))
+      await waitUntil(() => runQueue.length >= 1, { label: 'wake turn' })
       const wTurn = runQueue.shift()
       assert.ok(!wTurn.text.includes('wake-stale'), 'stale sub-entry stripped')
       assert.ok(wTurn.text.includes('wake-live'), 'live sub-entry preserved')
       assert.ok(!wTurn.text.includes('wake-after-human'), 'post-human wake kept behind human turn')
       wTurn.finish('done-2')
 
-      while (runQueue.length < 1) await new Promise(r => setTimeout(r, 10))
+      await waitUntil(() => runQueue.length >= 1, { label: 'human turn' })
       const hTurn = runQueue.shift()
       assert.ok(hTurn.text.includes('human-mid-turn'))
       hTurn.finish('done-3')
 
-      while (runQueue.length < 1) await new Promise(r => setTimeout(r, 10))
+      await waitUntil(() => runQueue.length >= 1, { label: 'tail wake turn' })
       const tailTurn = runQueue.shift()
       assert.ok(tailTurn.text.includes('wake-after-human'))
       tailTurn.finish('done-4')
-      const idleEnd = Date.now() + 2000
-      while (Date.now() < idleEnd && orch.db.getTopic(topic.id).running) await new Promise(r => setTimeout(r, 15))
+      await waitUntil(() => !orch.db.getTopic(topic.id).running, { label: 'topic idle after FIFO turns' })
 
       // User-aborted chat.run.failed outside cancelBuild rolls card back out of building
       const { todo: tAbort } = await orch.createTodo({ projectId: proj.id, topicId: topic.id, title: '中止构建卡', kind: 'research' })
       const started = await orch.startBuild({ todoId: tAbort.id })
-      while (runQueue.length < 1) await new Promise(r => setTimeout(r, 10))
+      await waitUntil(() => runQueue.length >= 1, { label: 'abort build turn' })
       const bJob = runQueue.shift()
       await orch.handleRuntimeEvent({ type: 'run.failed', data: { session_id: started.sessionId, run_id: started.runId, error_code: 'user_stopped', error: 'aborted by user' } })
       assert.equal(orch.db.getTodo(tAbort.id).phase, 'todo')
@@ -612,7 +612,7 @@ test('review follow-ups: multi-step undo/redo conflict, readd window + merge_arc
       const dRef = snaps.find(s => s.id === md.id).ref
       const promptsBefore = adapter.prompts.length
       const previewP = orch.tidyMemories({ projectId: proj.id, dryRun: true, timeoutMs: 5000 })
-      while (runQueue.length < 1) await new Promise(r => setTimeout(r, 10))
+      await waitUntil(() => runQueue.length >= 1, { label: 'tidy preview turn' })
       runQueue.shift().finish(JSON.stringify([{ op: 'merge', refs: [kRef, dRef], keep: kRef, reason: 'duplicate' }]))
       const preview = await previewP
       assert.equal(preview.ok, true)

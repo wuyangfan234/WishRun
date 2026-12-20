@@ -642,6 +642,7 @@ export function createStandaloneServer({
             db: core.db,
             projectId: url.searchParams.get('projectId'),
             relPath: url.searchParams.get('path'),
+            todoId: url.searchParams.get('todoId') || '',
           })
           res.writeHead(200, {
             ...loaded.headers,

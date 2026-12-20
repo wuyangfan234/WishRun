@@ -529,6 +529,30 @@ export function createStreamJsonAdapter({
     start,
     /** #229 True when the installed CLI was replaced since its version was read (the next start() reads it again). */
     checkInstall,
+    /** #242 Check local install and run `--version` handshake to verify the updated CLI launches cleanly. */
+    async verifyCurrentInstall() {
+      if (disposed) {
+        const error = `${m.id}: adapter disposed`
+        return { rotated: false, ok: false, version: '', error, preflight: { state: 'failed', at: Date.now(), error } }
+      }
+      const rotated = checkInstall()
+      // Always re-run version probe after an explicit update so a broken binary is caught immediately.
+      agentInfo = null
+      try {
+        const info = await start()
+        return { rotated, ok: true, version: String(info?.version || ''), error: '', preflight: { state: 'ok', at: Date.now(), error: '' } }
+      } catch (err) {
+        const error = String(err?.message || err).slice(0, 300)
+        return { rotated, ok: false, version: '', error, preflight: { state: 'failed', at: Date.now(), error } }
+      }
+    },
+    /** #242 Active stream-json turns or version probes currently running. */
+    busySummary() {
+      let calls = starting ? 1 : 0
+      for (const e of sessions.values()) if (e.running) calls += 1
+      if (calls === 0 && children.size > 0) calls = children.size
+      return { busy: calls > 0, calls, stops: 0, drainingCalls: 0, drainingStops: 0, totalCalls: calls, totalStops: 0 }
+    },
     async detect() {
       try { const info = await start(); return { installed: true, version: String(info.version || '') } } catch (err) {
         log.warn?.('[stream-json] detect failed', { harness: m.id, error: String(err?.message || err) })

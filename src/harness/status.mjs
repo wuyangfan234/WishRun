@@ -149,10 +149,10 @@ function followSummary(followed, companionVersion, adapter) {
  * Status of one registered harness, as get-state.harnesses reports it.
  * @param {{ manifest: object, adapter?: object|null, noEngine?: boolean, PATH?: string, now?: () => number }} o
  */
-export function harnessStatus({ manifest, adapter = null, noEngine = false, PATH, env = process.env, home, discovery = null, probing = false, adapterCatalogSuperseded = false }) {
+export function harnessStatus({ manifest, adapter = null, noEngine = false, PATH, env = process.env, home, discovery = null, probing = false, adapterCatalogSuperseded = false, update = null }) {
   const setup = setupOf(manifest)
   const l = launchOf(manifest)
-  const base = { ...setup, command: [l.command, ...l.args].filter(Boolean).join(' '), via: l.via }
+  const base = { ...setup, command: [l.command, ...l.args].filter(Boolean).join(' '), via: l.via, ...(update ? { update } : {}) }
   if (l.via === 'binary' && !manifest?.launch) {
     return { ...base, installed: false, binaryPath: '', modelCount: 0, probing: false, state: 'not-installed', reason: 'distribution.binary 需要先下载解压，内核不会自动安装；请改用 launch.command 指向本机已装命令', stage: 'static', checkedAt: 0 }
   }
@@ -219,7 +219,7 @@ export function harnessStatus({ manifest, adapter = null, noEngine = false, PATH
     return { ...base, ...extra, state: discovery.state, reason: String(discovery.reason || ''), stage: String(discovery.stage || 'discovery'), checkedAt: dAt }
   }
   if (noEngine || !adapter) {
-    return { ...base, ...extra, state: 'unknown', reason: noEngine ? '内核以 --no-engine 启动，未挂载引擎' : '本进程未为该 harness 建立适配器', stage: 'static', checkedAt: 0 }
+    return { ...base, ...extra, state: 'unknown', reason: noEngine ? '内核以 --no-engine 启动，未挂载引擎' : '当前内核进程未启用该引擎', stage: 'static', checkedAt: 0 }
   }
   return { ...base, ...extra, state: 'unknown', reason: String(h?.reason || '尚未检测：正在等待后台探测或手动刷新'), stage: String(h?.stage || ''), checkedAt: Number(h?.at) || 0 }
 }

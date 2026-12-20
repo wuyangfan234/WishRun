@@ -31,7 +31,7 @@ export const stateSyncMerged = Symbol('stateSyncMerged')
 
 // Event families that are about cards and topics. Everything else (projects, schedules, quota, harness catalog,
 // anything added later) is not interpreted here and takes the full snapshot.
-const ROW_EVENT = /^core\.(?:todo|topic)\./
+const ROW_EVENT = /^core\.(?:todo|topic|card)\./
 const ROW_EVENT_EXACT = new Set(['core.wake', 'core.memory.injection', 'core.document.injection', 'core.context.threshold.warn', 'core.failure.quota_probe'])
 
 /** What a workbench SSE frame asks of the state sync: { kind: 'delta' }, or { kind: 'full', reason } for a frame it does not recognise. */

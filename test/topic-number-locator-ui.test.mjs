@@ -4,10 +4,11 @@
 // stripping topic.number / topic.lastError (without them, verifying graceful degradation on older kernels).
 //   A. pure helpers (frontend/src/lib/topic-locator.js)
 //   B. notifications, ⌘K, approvals inbox, schedule targets
-//   C. wiring guards: the number chip sits in the chat header (never the global top bar), ?topic= sync never touches
-//      the view, CSS placement and tokens, paired i18n
+//   C. wiring guards: chat header leads with topic title (no number badge in chat header or global top bar),
+//      sidebar/archived/flyout topic numbers stay quiet at rest, ?topic= sync never touches the view, CSS
+//      placement and tokens, paired i18n
 //   D. real Chromium against an in-process kernel, both paths, desktop (1440) and phones (360 / 390)
-// IC_K210_EVIDENCE=1 node --test test/topic-number-locator-ui.test.mjs captures screenshots & DOM report to evidence/k210-pr27/.
+// IC_K244_EVIDENCE=1 (or IC_K210_EVIDENCE=1) node --test test/topic-number-locator-ui.test.mjs captures screenshots & DOM report.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -25,12 +26,15 @@ import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const repo = fileURLToPath(new URL('../', import.meta.url))
 const read = rel => readFileSync(join(repo, rel), 'utf8')
 const binary = findChromium()
-const evidenceDir = process.env.IC_K210_EVIDENCE === '1' ? evidenceOut('k210-pr27') : ''
+const evidenceDir = process.env.IC_K244_EVIDENCE === '1'
+  ? evidenceOut('k244-topic-code-quiet')
+  : (process.env.IC_K210_EVIDENCE === '1' ? evidenceOut('k210-pr27') : '')
 // Built at runtime so the privacy scan never sees a real-looking entity id in this file.
 const tid = hex => ['topic', hex].join('-')
 const msg = (id, role, createdAt, meta = {}, content = 'x') => ({ id, role, createdAt, content, meta })
@@ -246,7 +250,7 @@ function sliceBetween(source, start, end) {
   return source.slice(a, b)
 }
 
-test('C1 接线：编号徽标在聊天头 .ic-chat-header、全局顶栏零编号；?topic= 同步只 replaceState 不改 view；命令面板沿用三参 actionIcon', () => {
+test('C1 接线：聊天头显示话题名称、无编号徽标（全局顶栏亦零编号）；侧栏/归档/flyout 编号放在尾部静默容器；?topic= 同步只 replaceState 不改 view；命令面板沿用三参 actionIcon', () => {
   const app = read('frontend/src/App.jsx')
   const topbar = sliceBetween(app, '<header className="ic-topbar">', '</header>')
   assert.doesNotMatch(topbar, /topicCode|ic-topic-code|chat-topic-code|topic-locator/, 'no topic number in the global top bar')
@@ -258,7 +262,8 @@ test('C1 接线：编号徽标在聊天头 .ic-chat-header、全局顶栏零编�
 
   const wb = read('frontend/src/components/WorkbenchView.jsx')
   const header = sliceBetween(wb, '<div className="ic-chat-header" data-testid="chat-header">', '<div className="ic-chat-header-actions">')
-  assert.match(header, /data-testid="chat-topic-code"/, 'number chip inside the chat header title area')
+  assert.doesNotMatch(header, /chat-topic-code|ic-topic-code-badge|topicCode\(/, 'no topic number badge in the chat header')
+  assert.match(header, /className="ic-chat-title-text"/, 'chat header leads with the topic title')
   assert.match(wb, /data-testid="topic-error-copy-diagnostic"/)
 
   const cp = read('frontend/src/components/CommandPalette.jsx')
@@ -269,14 +274,26 @@ test('C1 接线：编号徽标在聊天头 .ic-chat-header、全局顶栏零编�
 
   const sb = read('frontend/src/components/Sidebar.jsx')
   assert.match(sb, /data-testid="topic-ctx-copy-locator"/)
+  assert.match(sb, /data-testid="topic-ctx-assign"/)
+  assert.match(sb, /data-testid="topic-ctx-autopilot"/)
+  assert.match(sb, /data-testid="sidebar-projects-toggle"/)
+  assert.match(sb, /aria-controls="sidebar-projects"/)
   assert.match(sb, /const height = 248 \/\/ 6 items/)
   assert.match(sb, /data-topic-error=\{errMark \? 'true' : undefined\}/)
+  assert.doesNotMatch(sb, /ic-topic-auto|ic-topic-assign-btn|ic-topic-unassigned|ic-topic-owner|ic-topic-tree-rail|ic-topic-tree-node/, 'minimal sidebar rows omit lightning icon, duplicate assign/unassigned controls and decorative tree-rail')
+  const archivedLeft = sliceBetween(sb, 'const renderArchivedRow =', '<span className="ic-topic-tail">')
+  assert.doesNotMatch(archivedLeft, /ic-topic-code/, 'archived row title left stays free of inline topic code')
+  assert.match(archivedLeft, /data-topic-number=\{code \? Number\(tp\.number\) : undefined\}/, 'archived row keeps data-topic-number')
+  const normalLeft = sliceBetween(sb, 'const renderTopicRow =', '<span className="ic-topic-tail">')
+  assert.doesNotMatch(normalLeft, /ic-topic-code/, 'normal row title left stays free of inline topic code')
+  const railLeft = sliceBetween(sb, 'ic-rail-topic-item', '<span className="ic-rail-topic-tail">')
+  assert.doesNotMatch(railLeft, /ic-topic-code/, 'rail flyout title left stays free of inline topic code')
   assert.match(read('frontend/src/components/SchedulesView.jsx'), /className="[^"]*\bic-empty-state\b[^"]*" data-testid="schedules-empty"/, 'schedules empty state untouched')
   assert.match(read('frontend/src/components/SchedulesView.jsx'), /t\.optionLabel \|\| topicDisplayTitle\(t\)/, 'schedules topic select preserves optionLabel and formats number')
   assert.match(read('frontend/src/lib/notifications.js'), /kind: 'topic-error'/)
 })
 
-test('C2 样式：整块位于 k170 之后、移动端触控目标块之前的顶层（不嵌进任何 @media）；只用语义变量，字号 >= 12px', () => {
+test('C2 样式：整块位于 k170 之后、移动端触控目标块之前的顶层（不嵌进任何 @media）；只用语义变量，字号 >= 12px；不含聊天头编号徽标', () => {
   const css = read('frontend/src/styles/app.css')
   const start = css.indexOf(' * Topic numbers (T-xx) and the failed-topic locator')
   const k170 = css.indexOf(' * k170 Project custom avatar')
@@ -290,11 +307,23 @@ test('C2 样式：整块位于 k170 之后、移动端触控目标块之前的�
   assert.doesNotMatch(block, /#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(/, 'tokens only, comments included')
   assert.doesNotMatch(block, /transition\s*:\s*all\b|@keyframes|!important/)
   for (const m of block.matchAll(/font-size:\s*([^;]+);/g)) assert.match(m[1], /^var\(--fs-(xs|sm|base)\)$/, m[0])
-  for (const sel of ['.ic-topic-code', '.ic-topic-err-mark', '.ic-chat-header .ic-topic-code-badge', '.ic-msg-meta .ic-copy-diagnostic', '.ic-toast > .ic-toast-open']) {
+  for (const sel of [
+    '.ic-topic-code',
+    '.ic-sidebar .ic-topic-row .ic-topic-code',
+    '.ic-rail-pop .ic-rail-topic-item .ic-topic-code',
+    '.ic-topic-ctx-pop .ic-topic-ctx-hint.ic-topic-code',
+    '.ic-topic-err-mark',
+    '.ic-msg-meta .ic-copy-diagnostic',
+    '.ic-toast > .ic-toast-open',
+  ]) {
     assert.ok(block.includes(sel), sel)
   }
+  assert.doesNotMatch(block, /\.ic-topic-code-badge/, 'chat header badge styles removed')
   assert.doesNotMatch(block, /\.ic-topbar/, 'nothing styled into the global top bar')
-  assert.match(read('web/dist/app.css'), /\.ic-topic-code-badge/, 'shipped in web/dist')
+  assert.doesNotMatch(css, /\.ic-topic-tree-rail\b|\.ic-topic-tree-node\b/, 'decorative topic tree rail styles removed')
+  const builtCss = read('web/dist/app.css')
+  assert.doesNotMatch(builtCss, /\.ic-topic-code-badge|\.ic-topic-tree-rail\b/, 'chat header badge and tree rail absent from web/dist')
+  assert.match(builtCss, /\.ic-sidebar \.ic-topic-row \.ic-topic-code/, 'quiet sidebar topic-code shipped in web/dist')
 })
 
 test('C3 i18n：topicLocator.* 中英成对、参数一致、英文无中文', () => {
@@ -337,20 +366,43 @@ async function sidebarProbe() {
   await document.fonts.ready
   await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
   const aside = document.querySelector('.ic-sidebar')?.getBoundingClientRect()
+  const effOpacity = el => {
+    let op = 1
+    for (let n = el; n && n.nodeType === 1; n = n.parentElement) op *= parseFloat(getComputedStyle(n).opacity) || 0
+    return Math.round(op * 1000) / 1000
+  }
   return [...document.querySelectorAll('.ic-sidebar .ic-topic-row')].map(row => {
     const code = row.querySelector('.ic-topic-code')
-    const label = row.querySelector('.ic-nav-item-label')?.getBoundingClientRect()
+    const labelEl = row.querySelector('.ic-nav-item-label')
+    const label = labelEl?.getBoundingClientRect()
     const mark = row.querySelector('.ic-topic-err-mark')
     const slot = row.querySelector('.ic-sb-icon')?.getBoundingClientRect()
     const m = mark?.getBoundingClientRect()
     const c = code?.getBoundingClientRect()
     const rr = row.getBoundingClientRect()
     const line = row.querySelector('.ic-topic-row-line')
+    const cs = code ? getComputedStyle(code) : null
+    const pin = row.querySelector('.ic-topic-pin')
+    const more = row.querySelector('.ic-topic-more-btn')
     return {
       id: row.getAttribute('data-testid')?.replace('topic-row-', ''),
+      archived: row.dataset.topicArchived === 'true',
+      pinned: row.dataset.topicPinned === 'true',
+      autopilot: row.dataset.topicAutopilot === 'true',
+      topicNumber: row.dataset.topicNumber || '',
+      rowTitle: row.getAttribute('title') || '',
       code: code?.textContent || '',
-      codeFont: code ? parseFloat(getComputedStyle(code).fontSize) : 0,
-      codeBeforeLabel: !c || !label || c.right <= label.left + 0.5,
+      codeFont: cs ? parseFloat(cs.fontSize) : 0,
+      codeOpacity: cs ? parseFloat(cs.opacity) : 0,
+      codeEffOpacity: code ? effOpacity(code) : 0,
+      codeColor: cs ? cs.color : '',
+      codeRect: c ? { left: Math.round(c.left * 10) / 10, right: Math.round(c.right * 10) / 10, w: Math.round(c.width * 10) / 10, h: Math.round(c.height * 10) / 10 } : null,
+      pinVisible: Boolean(pin && pin.offsetHeight > 0),
+      moreVisible: Boolean(more && more.offsetHeight > 0),
+      hasClutter: row.querySelectorAll('.ic-topic-auto, .ic-topic-assign-btn, .ic-topic-unassigned').length,
+      labelRect: label ? { left: Math.round(label.left * 10) / 10, right: Math.round(label.right * 10) / 10, w: Math.round(label.width * 10) / 10 } : null,
+      rowHeight: Math.round(rr.height * 10) / 10,
+      accessibleText: row.textContent || '',
       error: row.getAttribute('data-topic-error') === 'true',
       markTitle: mark?.getAttribute('title') || '',
       markShown: !!(m && m.width >= 6 && m.height >= 6),
@@ -369,7 +421,7 @@ const META_ROW = `(() => { const row = document.querySelector('[data-testid="top
     lh: parseFloat(getComputedStyle(k).lineHeight) || 18, clip: k.scrollWidth > k.clientWidth + 0.5 })) })()`
 const metaOk = list => ({ oneLine: list.every(k => k.rects === 1 && (k.tag.startsWith('BUTTON') || k.h <= k.lh * 1.5)), clipped: list.filter(k => k.clip).length })
 
-renderTest('D 真渲染：与 #201 真实内核联调（编号 / 红点 / 轨道浮层 / 聊天头徽标 / 排障复制 / 右键分享 / ⌘K 按号直跳归档话题 / 故障弹窗查看 / ?topic= 同步）；缺字段降级（零编号零报错、红点与排障照常）；360/390 移动端 40px 热区与零溢出', {
+renderTest('D 真渲染：侧栏/归档/flyout 编号默认无感、悬停与键盘聚焦零跳动显现、tooltip/右键/无障碍仍可查找；总管聊天头以话题名称为主无编号徽标；排障/⌘K/故障弹窗/降级/移动端零溢出', {
   skip: !binary && '未找到 Chromium 或 Chrome', timeout: 110000,
 }, async (signal, t) => {
   const [debugPort] = await freePorts(1)
@@ -387,6 +439,8 @@ renderTest('D 真渲染：与 #201 真实内核联调（编号 / 红点 / 轨道
       const created = (await core.dispatchRpc('create-topic', { title })).topic
       ids.push(created.id)
     }
+    // Pin topic 3 so screenshots and assertions cover both pinned (filled pin badge) and unpinned (zero pin chrome) rows.
+    await core.dispatchRpc('set-topic-pinned', { topicId: ids[2], pinned: true })
     // Verify real #201 kernel assigned permanent sequential numbers 1, 2, 3.
     assert.deepEqual(ids.map(id => core.db.getTopic(id)?.number), [1, 2, 3], 'real #201 kernel topic numbers')
     // Record a failed turn + real #201 lastError snapshot on topic 2.
@@ -457,18 +511,87 @@ renderTest('D 真渲染：与 #201 真实内核联调（编号 / 红点 / 轨道
     await desktop()
     await open(`theme=light&keep=1&topic=${ids[0]}`)
     await wait(`!!document.querySelector('[data-testid="topic-error-${ids[1]}"]')`, 'red mark')
+    const hoverEl = async selector => {
+      const pt = await evaluate(`(() => { const r = document.querySelector(${sel(selector)}).getBoundingClientRect(); return { x: Math.round(r.left + Math.min(40, r.width / 2)), y: Math.round(r.top + r.height / 2) } })()`)
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y })
+    }
+    const parkMouse = () => send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 1350, y: 860 })
+    await parkMouse()
     let rows = await evaluate(`(${sidebarProbe})()`)
-    const row = id => rows.find(r => r.id === id)
-    assert.deepEqual(ids.map(id => row(id)?.code), ['T-01', 'T-02', 'T-03'], JSON.stringify(rows))
-    assert.ok(rows.every(r => r.codeFont >= 12 && r.codeBeforeLabel && r.rightInside), JSON.stringify(rows))
-    assert.equal(row(ids[1]).error, true)
-    assert.ok(row(ids[1]).markShown && row(ids[1]).markInSlot, JSON.stringify(row(ids[1])))
-    assert.match(row(ids[1]).markTitle, /provider_http_500 · HTTP 500 upstream/)
-    assert.notEqual(row(ids[1]).markColor, 'rgba(0, 0, 0, 0)')
-    assert.equal(row(ids[0]).error, false)
+    const row = (list, id) => list.find(r => r.id === id)
+    assert.deepEqual(ids.map(id => row(rows, id)?.code), ['T-01', 'T-02', 'T-03'], JSON.stringify(rows))
+    assert.deepEqual(ids.map(id => row(rows, id)?.topicNumber), ['1', '2', '3'])
+    assert.ok(rows.every(r => r.codeEffOpacity === 0 && r.codeOpacity === 0 && r.codeFont >= 12 && r.rightInside), 'quiet at rest ' + JSON.stringify(rows))
+    assert.ok(rows.every(r => r.rowTitle.includes(r.code) && r.rowTitle.includes('Autopilot') && r.accessibleText.includes(r.code)), 'tooltip & accessible text preserve code and autopilot state')
+    assert.ok(rows.every(r => r.hasClutter === 0 && !r.moreVisible), 'no lightning/assign/unassigned clutter or mobile more btn on desktop ' + JSON.stringify(rows))
+    assert.equal(await evaluate(`document.querySelectorAll('.ic-topic-tree-rail, .ic-topic-tree-node, [data-testid^="topic-tree-"]').length`), 0, 'no decorative topic tree rail or duplicate active blue dot')
+    assert.equal(await evaluate(`document.querySelectorAll('.ic-sidebar .ic-topic-row[aria-current="page"]').length`), 1, 'exactly one active topic row marked aria-current=page')
+    assert.equal(row(rows, ids[2]).pinVisible, true, 'pinned row shows persistent filled pin badge')
+    assert.equal(row(rows, ids[0]).pinVisible, false, 'active unpinned row hides pin at rest')
+    assert.equal(row(rows, ids[1]).pinVisible, false, 'idle unpinned row hides pin at rest')
+    assert.equal(row(rows, ids[1]).error, true)
+
+    // Desktop collapsible Projects section: defaults expanded, collapses to 0px and frees topic-list height, persists across reload, keyboard-toggles back open.
+    const projExpanded = await evaluate(`(() => {
+      const btn = document.querySelector('[data-testid="sidebar-projects-toggle"]')
+      const list = document.querySelector('#sidebar-projects')
+      const topics = document.querySelector('[data-testid="topic-list"]')
+      return { expanded: btn?.getAttribute('aria-expanded'), controls: btn?.getAttribute('aria-controls'), hidden: list?.hidden, h: list?.offsetHeight || 0, topicsTop: Math.round(topics.getBoundingClientRect().top) }
+    })()`)
+    assert.equal(projExpanded.expanded, 'true')
+    assert.equal(projExpanded.controls, 'sidebar-projects')
+    assert.equal(projExpanded.hidden, false)
+    assert.ok(projExpanded.h > 0, JSON.stringify(projExpanded))
+    await evaluate(`document.querySelector('[data-testid="sidebar-projects-toggle"]').click(); true`)
+    await wait(`document.querySelector('#sidebar-projects')?.hidden === true && document.querySelector('#sidebar-projects')?.offsetHeight === 0`, 'projects collapsed')
+    const projCollapsed = await evaluate(`(() => {
+      const btn = document.querySelector('[data-testid="sidebar-projects-toggle"]')
+      const list = document.querySelector('#sidebar-projects')
+      const topics = document.querySelector('[data-testid="topic-list"]')
+      return { expanded: btn?.getAttribute('aria-expanded'), hidden: list?.hidden, h: list?.offsetHeight || 0, topicsTop: Math.round(topics.getBoundingClientRect().top), stored: localStorage.getItem('infinite-code:sidebar-projects-collapsed') }
+    })()`)
+    assert.deepEqual(projCollapsed, { expanded: 'false', hidden: true, h: 0, topicsTop: projCollapsed.topicsTop, stored: '1' })
+    assert.ok(projCollapsed.topicsTop < projExpanded.topicsTop, 'collapsing projects moves topic list upward to reclaim space')
+    // Keyboard Enter restores expanded state and clears persisted collapse.
+    await evaluate(`document.querySelector('[data-testid="sidebar-projects-toggle"]').focus(); true`)
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' })
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
+    await wait(`document.querySelector('#sidebar-projects')?.hidden === false && document.querySelector('#sidebar-projects')?.offsetHeight > 0`, 'projects expanded by keyboard')
+    assert.equal(await evaluate(`localStorage.getItem('infinite-code:sidebar-projects-collapsed')`), '0')
+    assert.ok(row(rows, ids[1]).markShown && row(rows, ids[1]).markInSlot, JSON.stringify(row(rows, ids[1])))
+    assert.match(row(rows, ids[1]).markTitle, /provider_http_500 · HTTP 500 upstream/)
+    assert.notEqual(row(rows, ids[1]).markColor, 'rgba(0, 0, 0, 0)')
+    assert.equal(row(rows, ids[0]).error, false)
     assert.ok(rows.every(r => !r.overflow), 'no row overflow at 252px ' + JSON.stringify(rows))
     const topbarCodeCount = await evaluate(`document.querySelectorAll('.ic-topbar .ic-topic-code, .ic-topbar .ic-topic-code-badge, .ic-topbar [data-testid="chat-topic-code"]').length`)
     assert.equal(topbarCodeCount, 0, 'never in the global top bar')
+
+    // Hover on a normal sidebar row reveals T-02 subtly with zero label layout jump.
+    const idleRow1 = row(rows, ids[1])
+    await hoverEl(`[data-testid="topic-row-${ids[1]}"]`)
+    await wait(`parseFloat(getComputedStyle(document.querySelector('[data-testid="topic-code-${ids[1]}"]')).opacity) >= 0.99`, 'hover reveals sidebar code')
+    const hoveredRows = await evaluate(`(${sidebarProbe})()`)
+    const hoveredRow1 = row(hoveredRows, ids[1])
+    assert.ok(hoveredRow1.codeEffOpacity >= 0.99 && hoveredRow1.codeRect.w >= 18 && hoveredRow1.codeFont >= 12, JSON.stringify(hoveredRow1))
+    assert.equal(hoveredRow1.pinVisible, true, 'hover reveals unpinned pin in floating action group')
+    assert.deepEqual(hoveredRow1.labelRect, idleRow1.labelRect, 'zero title shift on hover')
+    assert.equal(hoveredRow1.rowHeight, idleRow1.rowHeight, 'zero row height shift on hover')
+    assert.equal(hoveredRow1.overflow, false, 'no overflow while hovering')
+    await shot('01b-desktop-1440-light-zh-sidebar-hover', { idleRow1, hoveredRow1 })
+    await parkMouse()
+    await wait(`parseFloat(getComputedStyle(document.querySelector('[data-testid="topic-code-${ids[1]}"]')).opacity) === 0`, 'mouse leave hides code again')
+
+    // Keyboard focus (:focus-visible) also reveals the code with zero layout shift.
+    await evaluate(`document.querySelector('[data-testid="topic-row-${ids[0]}"]').focus(); true`)
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 })
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 })
+    await wait(`Boolean(document.activeElement?.closest?.('.ic-topic-row'))`, 'tab focuses row')
+    const focusedRowId = await evaluate(`document.activeElement?.closest?.('.ic-topic-row')?.getAttribute('data-testid')?.replace('topic-row-', '') || ''`)
+    assert.ok(focusedRowId, 'keyboard focus inside a topic row')
+    await wait(`parseFloat(getComputedStyle(document.querySelector('[data-testid="topic-code-${focusedRowId}"]')).opacity) >= 0.99`, 'focus-visible reveals sidebar code')
+    const focusedRows = await evaluate(`(${sidebarProbe})()`)
+    assert.deepEqual(row(focusedRows, focusedRowId).labelRect, row(rows, focusedRowId).labelRect, 'zero title shift on keyboard focus')
+    await evaluate(`document.activeElement?.blur?.(); true`)
 
     // ?topic= follows the active topic through replaceState: other parameters kept, no history entry, same view panel
     await wait(`${urlTopic} === ${sel(ids[0])}`, 'initial url')
@@ -480,12 +603,28 @@ renderTest('D 真渲染：与 #201 真实内核联调（编号 / 红点 / 轨道
     assert.equal(await evaluate('history.length'), histLen, 'replaceState, not pushState')
     assert.equal(await evaluate(`document.querySelector('.ic-view-panel') === window.__panel && window.__panel.dataset.viewPanel === 'workbench'`), true, 'view untouched, panel not remounted')
 
-    // chat header chip (never the top bar): copies 「T-02 (id)」
-    await wait(`document.querySelector('.ic-chat-header [data-testid="chat-topic-code"]')?.textContent === 'T-02'`, 'header chip')
-    assert.ok(await evaluate(`document.querySelector('[data-testid="chat-topic-code"]').title.includes(${sel(ids[1])})`))
-    assert.ok(await evaluate(`parseFloat(getComputedStyle(document.querySelector('[data-testid="chat-topic-code"]')).fontSize) >= 12`))
-    await evaluate(`document.querySelector('[data-testid="chat-topic-code"]').click()`)
-    await wait(`window.__copied.includes(${sel(`T-02 (${ids[1]})`)})`, 'chip copied')
+    // Chat header leads with the topic name (no T-xx badge), rename & status intact.
+    await wait(`document.querySelector('.ic-chat-header .ic-chat-title-text')?.textContent === '出错的话题'`, 'chat header shows topic title')
+    const headerCheck = await evaluate(`(() => {
+      const h = document.querySelector('.ic-chat-header')
+      return {
+        badgeCount: h.querySelectorAll('[data-testid="chat-topic-code"], .ic-topic-code-badge, .ic-topic-code').length,
+        title: h.querySelector('.ic-chat-title-text')?.textContent || '',
+        hasStatus: !!h.querySelector('.ic-chat-topic-status'),
+        headerText: h.innerText,
+        overflow: h.scrollWidth - h.clientWidth,
+      }
+    })()`)
+    assert.equal(headerCheck.badgeCount, 0, 'no topic number badge in chat header')
+    assert.equal(headerCheck.title, '出错的话题')
+    assert.equal(headerCheck.hasStatus, true)
+    assert.doesNotMatch(headerCheck.headerText, /\bT-02\b/, 'no T-02 text in chat header')
+    assert.equal(headerCheck.overflow, 0)
+    // Rename trigger still works and Escape restores display cleanly.
+    await evaluate(`document.querySelector('.ic-chat-header .ic-chat-title-btn').click()`)
+    await wait(`document.querySelector('.ic-chat-header .ic-chat-title-input')?.value === '出错的话题'`, 'rename input opens')
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+    await wait(`!document.querySelector('.ic-chat-header .ic-chat-title-input') && document.querySelector('.ic-chat-header .ic-chat-title-text')?.textContent === '出错的话题'`, 'escape cancels rename')
 
     // error bubble: copy diagnostics (runId / sessionId come from real #201 lastError of the same message)
     await wait(`!!document.querySelector('[data-testid="topic-error-message"] [data-testid="topic-error-copy-diagnostic"]')`, 'diagnostics button')
@@ -494,35 +633,69 @@ renderTest('D 真渲染：与 #201 真实内核联调（编号 / 红点 / 轨道
     await wait(`window.__copied.some(x => x.startsWith(${sel(diagHead)}) && x.endsWith('| HTTP 500 upstream'))`, 'diagnostics copied')
     const deskMeta = await evaluate(META_ROW)
     assert.deepEqual(metaOk(deskMeta), { oneLine: true, clipped: 0 }, JSON.stringify(deskMeta))
-    await shot('01-desktop-1440-light-zh-fault', { rows, topbarCodeCount, deskMeta, copiedCount: await evaluate('window.__copied.length') })
+    await parkMouse()
+    await shot('01-desktop-1440-light-zh-fault', { rows, topbarCodeCount, headerCheck, deskMeta, copiedCount: await evaluate('window.__copied.length') })
 
-    // collapsed rail flyout: topic numbers and red dot replace topic icon
+    // collapsed rail flyout: red dot replaces topic icon, code stays quiet at rest and reveals on hover without label jump
     await evaluate(`document.querySelector('.ic-sb-toggle').click()`)
-    await wait(`!!document.querySelector('.ic-sidebar.is-rail')`, 'rail mode')
+    await wait(`!!document.querySelector('.ic-sidebar.is-rail') && Math.round(document.querySelector('.ic-sidebar').getBoundingClientRect().width) <= 70`, 'rail mode settled')
     await evaluate(`document.querySelector('.ic-sidebar.is-rail [data-rail-menu="topics"]').click()`)
-    await wait(`!!document.querySelector('[data-testid="rail-topic-${ids[1]}"] [data-testid="rail-topic-error-${ids[1]}"]')`, 'rail flyout error dot')
-    const railRow = await evaluate(`(() => {
+    await wait(`(() => {
+      const pop = document.querySelector('.ic-rail-pop')
+      return !!pop && !!pop.querySelector('[data-testid="rail-topic-${ids[1]}"] [data-testid="rail-topic-error-${ids[1]}"]') && pop.getAnimations().every(a => a.playState !== 'running')
+    })()`, 'rail flyout settled')
+    await parkMouse()
+    const railProbe = () => evaluate(`(() => {
       const el = document.querySelector('[data-testid="rail-topic-${ids[1]}"]')
       const dot = el.querySelector('[data-testid="rail-topic-error-${ids[1]}"]')
-      const code = el.querySelector('.ic-topic-code')?.textContent || ''
+      const codeEl = el.querySelector('.ic-topic-code')
+      const lbl = el.querySelector('.ic-nav-item-label').getBoundingClientRect()
       const dr = dot.getBoundingClientRect()
-      return { code, dotW: Math.round(dr.width), dotH: Math.round(dr.height), title: dot.getAttribute('title') || '' }
+      const cr = codeEl?.getBoundingClientRect()
+      return {
+        code: codeEl?.textContent || '',
+        opacity: codeEl ? parseFloat(getComputedStyle(codeEl).opacity) : -1,
+        codeW: cr ? Math.round(cr.width * 10) / 10 : 0,
+        codeFont: codeEl ? parseFloat(getComputedStyle(codeEl).fontSize) : 0,
+        labelRect: { left: Math.round(lbl.left * 10) / 10, right: Math.round(lbl.right * 10) / 10, w: Math.round(lbl.width * 10) / 10 },
+        rowTitle: el.getAttribute('title') || '',
+        dotW: Math.round(dr.width), dotH: Math.round(dr.height), title: dot.getAttribute('title') || '',
+      }
     })()`)
-    assert.equal(railRow.code, 'T-02')
-    assert.ok(railRow.dotW >= 6 && railRow.dotH >= 6)
-    assert.match(railRow.title, /provider_http_500/)
-    await shot('02-desktop-1440-rail-flyout', railRow)
+    const railIdle = await railProbe()
+    assert.equal(railIdle.code, 'T-02')
+    assert.equal(railIdle.opacity, 0, 'rail flyout code quiet at rest')
+    assert.ok(railIdle.rowTitle.includes('T-02'), 'rail flyout tooltip keeps T-02')
+    assert.ok(railIdle.dotW >= 6 && railIdle.dotH >= 6)
+    assert.match(railIdle.title, /provider_http_500/)
+    await hoverEl(`[data-testid="rail-topic-${ids[1]}"]`)
+    await wait(`parseFloat(getComputedStyle(document.querySelector('[data-testid="rail-topic-${ids[1]}"] .ic-topic-code')).opacity) >= 0.99`, 'rail flyout hover reveals code')
+    const railHover = await railProbe()
+    assert.ok(railHover.opacity >= 0.99 && railHover.codeW >= 18 && railHover.codeFont >= 12, JSON.stringify(railHover))
+    assert.deepEqual(railHover.labelRect, railIdle.labelRect, 'rail flyout zero label shift on hover')
+    await shot('02-desktop-1440-rail-flyout', { railIdle, railHover })
+    await parkMouse()
     await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
     await evaluate(`document.querySelector('.ic-sb-toggle').click()`)
     await wait(`!document.querySelector('.ic-sidebar.is-rail')`, 'expanded again')
 
-    // right-click near the bottom edge: the menu stays inside the viewport and copies number + link
+    // right-click near the bottom edge: the menu stays inside the viewport, keeps restrained hint, copies number + link
     await evaluate(`(() => { const el = document.querySelector('[data-testid="topic-row-${ids[2]}"]'); const r = el.getBoundingClientRect()
       el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 30, clientY: innerHeight - 20 })) })()`)
     await wait(`!!document.querySelector('[data-testid="topic-ctx-copy-locator"]')`, 'context menu')
-    const menu = await evaluate(`(() => { const r = document.querySelector('[data-testid="topic-ctx-menu"]').getBoundingClientRect(); return { top: r.top, bottom: r.bottom, h: innerHeight } })()`)
+    const menu = await evaluate(`(() => {
+      const r = document.querySelector('[data-testid="topic-ctx-menu"]').getBoundingClientRect()
+      const hint = document.querySelector('[data-testid="topic-ctx-copy-locator"] .ic-topic-code')
+      const auto = document.querySelector('[data-testid="topic-ctx-autopilot"]')?.textContent || ''
+      const assign = document.querySelector('[data-testid="topic-ctx-assign"]')?.textContent || ''
+      const cs = hint ? getComputedStyle(hint) : null
+      return { top: r.top, bottom: r.bottom, h: innerHeight, code: hint?.textContent || '', fontWeight: cs?.fontWeight || '', auto, assign }
+    })()`)
     assert.ok(menu.top >= 0 && menu.bottom <= menu.h, JSON.stringify(menu))
-    assert.equal(await evaluate(`document.querySelector('[data-testid="topic-ctx-copy-locator"] .ic-topic-code')?.textContent`), 'T-03')
+    assert.equal(menu.code, 'T-03')
+    assert.equal(menu.fontWeight, '400', 'context menu number hint stays restrained')
+    assert.match(menu.auto, /Autopilot/, 'context menu exposes autopilot state in text')
+    assert.match(menu.assign, /归属/, 'context menu preserves project assignment entry')
     await shot('03-desktop-1440-ctx-menu', menu)
     await evaluate(`document.querySelector('[data-testid="topic-ctx-copy-locator"]').click()`)
     await wait(`window.__copied.includes(${sel(`T-03 第三个话题 (${ids[2]})\n${base}/?topic=${ids[2]}`)})`, 'share copied')
@@ -533,13 +706,39 @@ renderTest('D 真渲染：与 #201 真实内核联调（编号 / 红点 / 轨道
     await closePalette()
     await core.dispatchRpc('archive-topic', { topicId: ids[0], archived: true })
     await wait(`!document.querySelector('[data-testid="topic-row-${ids[0]}"]')`, 'archived row leaves the list')
+
+    // Archived sidebar row: quiet at rest, tooltip includes T-01, hover reveals T-01 left of Restore without label shift
+    await evaluate(`document.querySelector('[data-testid="topic-show-archived"]').click()`)
+    await wait(`!!document.querySelector('[data-testid="topic-row-${ids[0]}"]')`, 'archived row shown in sidebar')
+    await parkMouse()
+    const archIdleRows = await evaluate(`(${sidebarProbe})()`)
+    const archIdle = row(archIdleRows, ids[0])
+    assert.equal(archIdle.archived, true)
+    assert.equal(archIdle.code, 'T-01')
+    assert.equal(archIdle.topicNumber, '1')
+    assert.equal(archIdle.codeEffOpacity, 0, 'archived row code quiet at rest')
+    assert.ok(archIdle.rowTitle.includes('T-01'), 'archived row tooltip includes T-01')
+    await hoverEl(`[data-testid="topic-row-${ids[0]}"]`)
+    await wait(`parseFloat(getComputedStyle(document.querySelector('[data-testid="topic-code-${ids[0]}"]')).opacity) >= 0.99`, 'archived hover reveals code')
+    const archHoverRows = await evaluate(`(${sidebarProbe})()`)
+    const archHover = row(archHoverRows, ids[0])
+    const archRestoreLeft = await evaluate(`Math.round(document.querySelector('[data-testid="topic-restore-${ids[0]}"]').getBoundingClientRect().left * 10) / 10`)
+    assert.ok(archHover.codeEffOpacity >= 0.99 && archHover.codeRect.w >= 18 && archHover.codeRect.right <= archRestoreLeft + 0.5, JSON.stringify({ archHover, archRestoreLeft }))
+    assert.deepEqual(archHover.labelRect, archIdle.labelRect, 'archived row zero label shift on hover')
+    assert.equal(archHover.overflow, false)
+    await shot('03b-desktop-1440-archived-hover', { archIdle, archHover, archRestoreLeft })
+    await parkMouse()
+    await evaluate(`document.querySelector('[data-testid="topic-show-archived"]').click()`)
+    await wait(`!document.querySelector('[data-testid="topic-row-${ids[0]}"]')`, 'archived row hidden again')
+
     await openPalette('T-01')
     await wait(`!!document.querySelector('[data-testid="cmd-topic-hit-${ids[0]}"] .ic-topic-code')`, 'archived hit')
     const hit = await evaluate(`document.querySelector('[data-testid="cmd-topic-hit-${ids[0]}"]').textContent`)
     assert.match(hit, /T-01.*第一个话题.*已归档/)
     await shot('04-desktop-1440-palette-archived', { hit })
     await evaluate(`document.querySelector('[data-testid="cmd-topic-hit-${ids[0]}"]').click()`)
-    await wait(`${urlTopic} === ${sel(ids[0])} && document.querySelector('[data-testid="chat-topic-code"]')?.textContent === 'T-01'`, 'jumped to archived T-01')
+    await wait(`${urlTopic} === ${sel(ids[0])} && document.querySelector('.ic-chat-header .ic-chat-title-text')?.textContent === '第一个话题'`, 'jumped to archived T-01')
+    assert.equal(await evaluate(`document.querySelectorAll('.ic-chat-header [data-testid="chat-topic-code"], .ic-chat-header .ic-topic-code-badge').length`), 0)
 
     // a new fault while the page is open (real #201 lastError + #188 delta sync): error toast 「T-03 title」 + 「查看」
     const fail3 = core.db.appendTopicMessage(ids[2], { role: 'system', content: '执行失败：quota exceeded',
@@ -555,14 +754,14 @@ renderTest('D 真渲染：与 #201 真实内核联调（编号 / 红点 / 轨道
     assert.match(toastText, /话题运行失败：T-03 第三个话题 · provider_quota_exceeded · quota exceeded/)
     await shot('05-desktop-1440-fault-toast', { toastText })
     await evaluate(`${toastSel}.querySelector('[data-testid="toast-open-topic"]').click()`)
-    await wait(`${urlTopic} === ${sel(ids[2])} && document.querySelector('[data-testid="chat-topic-code"]')?.textContent === 'T-03'`, 'toast opened T-03')
+    await wait(`${urlTopic} === ${sel(ids[2])} && document.querySelector('.ic-chat-header .ic-chat-title-text')?.textContent === '第三个话题'`, 'toast opened T-03')
     await wait(`!!document.querySelector('[data-testid="topic-error-${ids[2]}"]') && !!document.querySelector('[data-testid="topic-error-${ids[1]}"]')`, 'both faults marked')
     assert.deepEqual(await errorsSoFar(), [], 'no page errors with the fields')
 
     // opened without ?topic=: the default topic leaves the address untouched until the user switches
     await open('theme=light&plain=1')
-    await wait(`!!document.querySelector('[data-testid="chat-topic-code"]')`, 'plain url chip')
-    await new Promise(r => setTimeout(r, 300))
+    await wait(`!!document.querySelector('.ic-shell[data-ic-ready="true"]') && !!document.querySelector('.ic-chat-header .ic-chat-title-text')`, 'plain url chat title')
+    await settleFrames(evaluate, 3)
     assert.equal(await evaluate('location.search'), '?theme=light&plain=1', 'default topic does not rewrite the URL')
     const other = await evaluate(`[...document.querySelectorAll('.ic-sidebar .ic-topic-row:not(.active)')][0]?.getAttribute('data-testid')?.replace('topic-row-', '')`)
     assert.ok(other)
@@ -575,43 +774,56 @@ renderTest('D 真渲染：与 #201 真实内核联调（编号 / 红点 / 轨道
       await evaluate(`localStorage.setItem('infinite-code:locale', 'en')`)
       await open(`theme=dark&topic=${ids[1]}`)
       await wait(`document.querySelector('[data-testid="topic-error-copy-diagnostic"]')?.textContent?.includes('Copy diagnostics')`, 'en diagnostics button')
-      await shot('06-desktop-1440-dark-en', {
-        diagBtn: await evaluate(`document.querySelector('[data-testid="topic-error-copy-diagnostic"]').textContent`),
-        chipTitle: await evaluate(`document.querySelector('[data-testid="chat-topic-code"]').title`),
-      })
+      await parkMouse()
+      const enDarkHeader = await evaluate(`({
+        title: document.querySelector('.ic-chat-header .ic-chat-title-text')?.textContent || '',
+        badgeCount: document.querySelectorAll('.ic-chat-header [data-testid="chat-topic-code"], .ic-chat-header .ic-topic-code-badge').length,
+        diagBtn: document.querySelector('[data-testid="topic-error-copy-diagnostic"]').textContent,
+      })`)
+      assert.equal(enDarkHeader.badgeCount, 0)
+      assert.equal(enDarkHeader.title, '出错的话题')
+      await shot('06-desktop-1440-dark-en', enDarkHeader)
+      await hoverEl(`[data-testid="topic-row-${ids[1]}"]`)
+      await wait(`parseFloat(getComputedStyle(document.querySelector('[data-testid="topic-code-${ids[1]}"]')).opacity) >= 0.99`, 'en dark hover reveals code')
+      await shot('06b-desktop-1440-dark-en-hover', { hovered: row(await evaluate(`(${sidebarProbe})()`), ids[1]) })
+      await parkMouse()
       await evaluate(`localStorage.setItem('infinite-code:locale', 'zh')`)
     }
 
-    // 360px phone: zero horizontal overflow on page, chat header and drawer rows; 40px ::after hit area on badge; mark keeps its slot
+    // 360px phone: zero horizontal overflow on page, chat header and drawer rows; chat header leads with title (no badge); drawer codes stay visually hidden
     await send('Emulation.setDeviceMetricsOverride', { width: 360, height: 780, deviceScaleFactor: 2, mobile: true })
     await open(`theme=light&topic=${ids[1]}`)
-    await wait(`document.querySelector('[data-testid="chat-topic-code"]')?.textContent === 'T-02' && !!document.querySelector('[data-testid="topic-error-copy-diagnostic"]')`, 'phone chat')
-    await new Promise(r => setTimeout(r, 300))
+    await wait(`innerWidth === 360 && document.querySelector('.ic-chat-header .ic-chat-title-text')?.textContent === '出错的话题' && !!document.querySelector('[data-testid="topic-error-copy-diagnostic"]')`, 'phone chat')
+    await waitCssSettled(evaluate, '.ic-chat-header', { label: 'phone 360 header settled' })
+    await waitCssSettled(evaluate, '.ic-chat-header .ic-chat-title-text', { label: 'phone 360 title settled' })
     const phone = await evaluate(`(() => {
       const h = document.querySelector('.ic-chat-header')
-      const el = document.querySelector('[data-testid="chat-topic-code"]')
-      const b = el.getBoundingClientRect()
-      const hit = getComputedStyle(el, '::after')
+      const title = h.querySelector('.ic-chat-title-text')
+      const b = title.getBoundingClientRect()
       return {
         doc: document.documentElement.scrollWidth - innerWidth,
         header: h.scrollWidth - h.clientWidth,
-        chipInside: b.left >= 0 && b.right <= innerWidth,
-        hitWidth: parseFloat(hit.width) || 0,
-        hitHeight: parseFloat(hit.height) || 0,
+        badgeCount: h.querySelectorAll('[data-testid="chat-topic-code"], .ic-topic-code-badge').length,
+        titleInside: b.left >= 0 && b.right <= innerWidth && b.width > 20,
       }
     })()`)
-    assert.deepEqual(phone, { doc: 0, header: 0, chipInside: true, hitWidth: 40, hitHeight: 40 })
+    assert.deepEqual(phone, { doc: 0, header: 0, badgeCount: 0, titleInside: true })
     const phoneMeta = await evaluate(META_ROW)
     assert.deepEqual(metaOk(phoneMeta), { oneLine: true, clipped: 0 }, JSON.stringify(phoneMeta))
     await shot('07-phone-360-light-zh-chat', { phone, phoneMeta })
     await evaluate(`document.querySelector('.ic-mobile-menu-btn').click()`)
     await wait(`(() => { const r = document.querySelector('[data-testid="topic-row-${ids[1]}"]')?.getBoundingClientRect(); return !!r && r.left >= 0 && r.right <= innerWidth })()`, 'drawer open')
-    await new Promise(r => setTimeout(r, 400))
+    await waitCssSettled(evaluate, '.ic-sidebar.open', { extraExpr: 'el.getBoundingClientRect().left === 0', label: 'phone 360 drawer settled' })
     rows = await evaluate(`(${sidebarProbe})()`)
     assert.ok(rows.every(r => !r.overflow && r.rightInside), 'phone rows ' + JSON.stringify(rows))
-    const phoneRow = rows.find(r => r.id === ids[1])
-    assert.ok(phoneRow?.markShown && phoneRow.markInSlot && phoneRow.code === 'T-02', JSON.stringify(phoneRow))
-    await shot('08-phone-360-light-zh-drawer', { phoneRow })
+    const phoneRow = row(rows, ids[1])
+    const phonePinned = row(rows, ids[2])
+    assert.ok(phoneRow?.markShown && phoneRow.markInSlot && phoneRow.code === 'T-02' && phoneRow.codeOpacity === 0 && phoneRow.codeRect.w <= 1.5, JSON.stringify(phoneRow))
+    assert.equal(phoneRow.hasClutter, 0, 'phone row has zero lightning/assign/unassigned clutter')
+    assert.equal(phoneRow.pinVisible, false, 'unpinned phone row hides outline pin')
+    assert.equal(phoneRow.moreVisible, true, 'phone row exposes single ⋯ actions trigger')
+    assert.equal(phonePinned.pinVisible, true, 'pinned phone row keeps filled pin badge')
+    await shot('08-phone-360-light-zh-drawer', { phoneRow, phonePinned })
     assert.deepEqual(await errorsSoFar(), [], 'no page errors on the phone')
 
     // 390px phone dark English evidence
@@ -619,17 +831,32 @@ renderTest('D 真渲染：与 #201 真实内核联调（编号 / 红点 / 轨道
       await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true })
       await evaluate(`localStorage.setItem('infinite-code:locale', 'en')`)
       await open(`theme=dark&topic=${ids[1]}`)
-      await wait(`document.querySelector('[data-testid="chat-topic-code"]')?.textContent === 'T-02'`, '390 dark en')
+      await wait(`document.querySelector('.ic-chat-header .ic-chat-title-text')?.textContent === '出错的话题'`, '390 dark en')
       const phone390 = await evaluate(`(() => {
         const h = document.querySelector('.ic-chat-header')
-        const el = document.querySelector('[data-testid="chat-topic-code"]')
-        const b = el.getBoundingClientRect()
-        const hit = getComputedStyle(el, '::after')
-        return { doc: document.documentElement.scrollWidth - innerWidth, header: h.scrollWidth - h.clientWidth,
-          chipInside: b.left >= 0 && b.right <= innerWidth, hitWidth: parseFloat(hit.width) || 0, hitHeight: parseFloat(hit.height) || 0 }
+        const title = h.querySelector('.ic-chat-title-text')
+        const b = title.getBoundingClientRect()
+        return {
+          doc: document.documentElement.scrollWidth - innerWidth,
+          header: h.scrollWidth - h.clientWidth,
+          badgeCount: h.querySelectorAll('[data-testid="chat-topic-code"], .ic-topic-code-badge').length,
+          titleInside: b.left >= 0 && b.right <= innerWidth && b.width > 20,
+        }
       })()`)
-      assert.deepEqual(phone390, { doc: 0, header: 0, chipInside: true, hitWidth: 40, hitHeight: 40 })
+      assert.deepEqual(phone390, { doc: 0, header: 0, badgeCount: 0, titleInside: true })
       await shot('09-phone-390-dark-en-chat', phone390)
+      await evaluate(`document.querySelector('.ic-mobile-menu-btn').click()`)
+      await wait(`(() => { const r = document.querySelector('[data-testid="topic-row-${ids[1]}"]')?.getBoundingClientRect(); return !!r && r.left >= 0 && r.right <= innerWidth })()`, '390 dark en drawer')
+      await waitCssSettled(evaluate, '.ic-sidebar.open', { extraExpr: 'el.getBoundingClientRect().left === 0', label: 'phone 390 drawer settled' })
+      const drawer390 = await evaluate(`(${sidebarProbe})()`)
+      assert.ok(drawer390.every(r => !r.overflow && r.rightInside && r.hasClutter === 0 && r.moreVisible), JSON.stringify(drawer390))
+      await shot('09b-phone-390-dark-en-drawer', { drawer390 })
+      await evaluate(`document.querySelector('[data-testid="topic-more-${ids[1]}"]').click()`)
+      await wait(`!!document.querySelector('[data-testid="topic-ctx-menu"]')`, '390 mobile actions menu')
+      const mMenu = await evaluate(`(() => { const r = document.querySelector('[data-testid="topic-ctx-menu"]').getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, vw: innerWidth, vh: innerHeight } })()`)
+      assert.ok(mMenu.left >= 0 && mMenu.right <= mMenu.vw && mMenu.top >= 0 && mMenu.bottom <= mMenu.vh, JSON.stringify(mMenu))
+      await shot('09c-phone-390-dark-en-more-menu', mMenu)
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
       await evaluate(`localStorage.setItem('infinite-code:locale', 'zh')`)
     }
 
@@ -640,8 +867,8 @@ renderTest('D 真渲染：与 #201 真实内核联调（编号 / 红点 / 轨道
     await wait(`!!document.querySelector('[data-testid="topic-error-${ids[1]}"]')`, 'legacy red mark from the tail message')
     rows = await evaluate(`(${sidebarProbe})()`)
     assert.ok(rows.every(r => r.code === '' && !r.overflow), JSON.stringify(rows))
-    assert.match(rows.find(r => r.id === ids[1]).markTitle, /provider_http_500 · HTTP 500 upstream/)
-    assert.ok(rows.find(r => r.id === ids[1]).markShown)
+    assert.match(row(rows, ids[1]).markTitle, /provider_http_500 · HTTP 500 upstream/)
+    assert.ok(row(rows, ids[1]).markShown)
     assert.equal(await evaluate(`document.querySelectorAll('.ic-topic-code, .ic-topic-code-badge').length`), 0, 'no number anywhere')
     assert.doesNotMatch(await evaluate('document.body.innerText'), /T-undefined|T-00|T-NaN/)
     await wait(`!!document.querySelector('[data-testid="topic-error-copy-diagnostic"]')`, 'legacy diagnostics button')
@@ -673,6 +900,48 @@ renderTest('D 真渲染：与 #201 真实内核联调（编号 / 红点 / 轨道
     assert.deepEqual(await errorsSoFar(), [], 'zero page errors without the fields')
 
     if (evidenceDir) {
+      // Showcase full state matrix for user visual confirmation:
+      // projects (expanded + collapsed), pinned, running, waiting, active+fault, normal idle across light/dark × zh/en.
+      withFields = true
+      const demoProjA = core.db.createProject({ name: '北辰台', autoDispatch: false })
+      const demoProjB = core.db.createProject({ name: '星图工坊', autoDispatch: false })
+      const runTopic = (await core.dispatchRpc('create-topic', { title: '实时构建任务', projectId: demoProjA.id })).topic
+      const waitTopic = (await core.dispatchRpc('create-topic', { title: '等待方案拍板', projectId: demoProjA.id })).topic
+      const normalTopic = (await core.dispatchRpc('create-topic', { title: '常规重构对话', projectId: demoProjB.id })).topic
+      core.db.updateTopic(runTopic.id, { running: true })
+      core.db.updateTopic(waitTopic.id, { waiting: { title: '请拍板发布窗口' } })
+      core.db.updateTopic(ids[1], { projectId: demoProjA.id })
+      core.db.updateTopic(ids[2], { projectId: demoProjA.id })
+      await desktop()
+      for (const [name, theme, locale, collapseProjects] of [
+        ['11a-matrix-1440-light-zh-expanded', 'light', 'zh', false],
+        ['11b-matrix-1440-light-zh-collapsed', 'light', 'zh', true],
+        ['11c-matrix-1440-dark-zh-expanded', 'dark', 'zh', false],
+        ['11d-matrix-1440-light-en-expanded', 'light', 'en', false],
+        ['11e-matrix-1440-dark-en-collapsed', 'dark', 'en', true],
+      ]) {
+        await evaluate(`localStorage.setItem('infinite-code:locale', ${sel(locale)}); localStorage.setItem('infinite-code:sidebar-projects-collapsed', ${sel(collapseProjects ? '1' : '0')}); true`)
+        await open(`theme=${theme}&topic=${ids[1]}`)
+        await wait(`!!document.querySelector('[data-testid="topic-running-${runTopic.id}"]') && !!document.querySelector('[data-testid="topic-row-${waitTopic.id}"] .ic-badge.warn')`, `matrix ${name}`)
+        await parkMouse()
+        const mCheck = await evaluate(`({
+          projectsHidden: document.querySelector('#sidebar-projects')?.hidden,
+          projectsExpanded: document.querySelector('[data-testid="sidebar-projects-toggle"]')?.getAttribute('aria-expanded'),
+          treeRails: document.querySelectorAll('.ic-topic-tree-rail, .ic-topic-tree-node').length,
+          chatBadges: document.querySelectorAll('.ic-chat-header [data-testid="chat-topic-code"], .ic-chat-header .ic-topic-code-badge').length,
+          chatTitle: document.querySelector('.ic-chat-header .ic-chat-title-text')?.textContent || '',
+          docOverflow: document.documentElement.scrollWidth - innerWidth,
+        })`)
+        assert.equal(mCheck.projectsHidden, collapseProjects, name)
+        assert.equal(mCheck.treeRails, 0, name)
+        assert.equal(mCheck.chatBadges, 0, name)
+        assert.equal(mCheck.docOverflow, 0, name)
+        await shot(name, mCheck)
+      }
+      // Clean up temporary showcase preference & extra topic id reference
+      await evaluate(`localStorage.setItem('infinite-code:locale', 'zh'); localStorage.setItem('infinite-code:sidebar-projects-collapsed', '0'); true`)
+      assert.ok(normalTopic.id)
+
       report.pageErrors = await errorsSoFar()
       writeFileSync(join(evidenceDir, 'report.json'), JSON.stringify(report, null, 2) + '\n')
     }

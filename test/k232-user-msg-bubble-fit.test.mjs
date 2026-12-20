@@ -21,6 +21,19 @@ const read = rel => readFileSync(join(repo, rel), 'utf8')
 const binary = findChromium()
 const evidenceDir = process.env.IC_K232_EVIDENCE === '1' ? evidenceOut('k232-msg-bubble') : ''
 
+// CSS Box Alignment (CSSWG #14052): Chromium versions serialize computed `align-self: flex-start / flex-end`
+// either as 'flex-start' / 'flex-end' or as the canonical layout-agnostic keywords 'flow-start' / 'flow-end'.
+// Any non-matching value (e.g. 'stretch', 'normal', 'auto', 'center', or the opposite edge) remains rejected.
+const ALIGN_SELF_TOKENS = {
+  end: new Set(['flex-end', 'flow-end']),
+  start: new Set(['flex-start', 'flow-start']),
+}
+function assertAlignSelf(actual, edge, label) {
+  const allowed = ALIGN_SELF_TOKENS[edge]
+  assert.ok(allowed, `unknown align-self edge: ${edge}`)
+  assert.ok(allowed.has(actual), `${label}: expected align-self in [${[...allowed].join(', ')}], got ${JSON.stringify(actual)}`)
+}
+
 function crc32(buf) {
   let c = 0xffffffff
   for (let i = 0; i < buf.length; i++) {
@@ -199,7 +212,8 @@ async function measureChatBubbles() {
     },
     hasActionBar: Boolean(document.querySelector('[data-testid="msg-actionbar"]')),
     hasDiagCopy: Boolean(document.querySelector('[data-testid="topic-error-copy-diagnostic"]')),
-    hasTopicCode: Boolean(document.querySelector('[data-testid="chat-topic-code"]')),
+    hasTopicCodeBadge: Boolean(document.querySelector('[data-testid="chat-topic-code"]')),
+    hasChatTitle: Boolean(document.querySelector('.ic-chat-header .ic-chat-title-text')?.textContent?.trim()),
     hasOwnerPill: Boolean(document.querySelector('[data-testid="chat-topic-owner"]')),
     hasResizeHandles: Boolean(document.querySelector('[data-testid="sidebar-resize-handle"]')) && Boolean(document.querySelector('[data-testid="composer-resize-handle"]')),
     hasAttnFilter: Boolean(document.querySelector('[data-testid="topic-attention-filter"]')),
@@ -235,6 +249,16 @@ test('k232 static contract: .ic-msg.user > .ic-msg-bubble aligns right & shrinks
   // Built stylesheet ships the rule.
   const built = read('web/dist/app.css')
   assert.match(built, /\.ic-msg\.user\s*>\s*\.ic-msg-bubble\s*\{[^}]*align-self:\s*flex-end/, 'web/dist/app.css ships the rule')
+
+  // Computed align-self compatibility helper accepts legacy flex-* and canonical flow-* serializations only.
+  for (const v of ['flex-end', 'flow-end']) assert.doesNotThrow(() => assertAlignSelf(v, 'end', v))
+  for (const v of ['flex-start', 'flow-start']) assert.doesNotThrow(() => assertAlignSelf(v, 'start', v))
+  for (const bad of ['stretch', 'normal', 'auto', 'center', 'flex-start', 'flow-start', '', null, undefined]) {
+    assert.throws(() => assertAlignSelf(bad, 'end', String(bad)))
+  }
+  for (const bad of ['stretch', 'normal', 'auto', 'center', 'flex-end', 'flow-end', '', null, undefined]) {
+    assert.throws(() => assertAlignSelf(bad, 'start', String(bad)))
+  }
 })
 
 renderTest('k232 real render: short user bubbles fit content without right blank across desktop/wide/mobile & zh/en, rich/attachments do not overflow', {
@@ -338,7 +362,7 @@ renderTest('k232 real render: short user bubbles fit content without right blank
         assert.ok(Math.abs(m.rightDiff) <= 1, `${label} ${id}: bubble right edge matches msg right (${m.rightDiff})`)
         assert.ok(Math.abs(m.metaRightDiff) <= 1, `${label} ${id}: meta right edge matches msg right (${m.metaRightDiff})`)
         assert.ok(Math.abs(m.streamRightDiff) <= 1.5, `${label} ${id}: bubble flush with stream right (${m.streamRightDiff})`)
-        assert.equal(m.bubble.alignSelf, 'flex-end', `${label} ${id}: bubble align-self flex-end`)
+        assertAlignSelf(m.bubble.alignSelf, 'end', `${label} ${id}: bubble align-self`)
         assert.equal(m.bubble.overflowX, false, `${label} ${id}: no bubble overflow`)
         if (checkPhoneTouch && m.copyBtn) {
           assert.ok(m.copyBtn.w >= 40 && m.copyBtn.h >= 40, `${label} ${id}: #81 phone copy touch target >= 40px`)
@@ -348,7 +372,7 @@ renderTest('k232 real render: short user bubbles fit content without right blank
       for (const id of ['tmsg-u-img', 'tmsg-u-doc']) {
         const m = byId.get(id)
         assert.ok(m && m.att, `${label}: missing attachment bubble ${id}`)
-        assert.equal(m.bubble.alignSelf, 'flex-end', `${label} ${id}: align-self flex-end`)
+        assertAlignSelf(m.bubble.alignSelf, 'end', `${label} ${id}: align-self`)
         assert.ok(Math.abs(m.rightDiff) <= 1, `${label} ${id}: right aligned (${m.rightDiff})`)
         assert.equal(m.bubble.overflowX, false, `${label} ${id}: no bubble overflow`)
         assert.ok(m.bubble.left >= snap.stream.left - 0.5, `${label} ${id}: stays inside stream left`)
@@ -357,7 +381,7 @@ renderTest('k232 real render: short user bubbles fit content without right blank
       // Assistant short bubble stays left-aligned and tight.
       const assistant = byId.get('tmsg-a-short')
       assert.ok(assistant, `${label}: missing assistant short msg`)
-      assert.equal(assistant.bubble.alignSelf, 'flex-start', `${label}: assistant bubble stays flex-start`)
+      assertAlignSelf(assistant.bubble.alignSelf, 'start', `${label}: assistant bubble`)
       assert.ok(Math.abs(assistant.streamLeftDiff) <= 1.5, `${label}: assistant bubble flush left`)
       assert.ok(assistant.extraRightBlank !== null && Math.abs(assistant.extraRightBlank) <= 2, `${label}: assistant short fits`)
     }
@@ -371,7 +395,7 @@ renderTest('k232 real render: short user bubbles fit content without right blank
       for (const id of ['tmsg-u-long', 'tmsg-u-url', 'tmsg-u-md']) {
         const m = byId.get(id)
         assert.ok(m, `${label}: missing ${id}`)
-        assert.equal(m.bubble.alignSelf, 'flex-end', `${label} ${id}: align-self flex-end`)
+        assertAlignSelf(m.bubble.alignSelf, 'end', `${label} ${id}: align-self`)
         assert.ok(m.bubble.w <= maxAllowed, `${label} ${id}: bubble.w ${m.bubble.w} <= 94% (${maxAllowed.toFixed(1)})`)
         assert.ok(m.bubble.left >= snap.stream.left - 0.5, `${label} ${id}: no left overflow`)
         assert.ok(m.bubble.right <= snap.stream.right + 1.5, `${label} ${id}: no right overflow`)
@@ -382,7 +406,7 @@ renderTest('k232 real render: short user bubbles fit content without right blank
       assert.ok(byId.get('tmsg-u-url').distinctLines >= 2, `${label}: long URL wraps`)
       const err = byId.get('tmsg-s-err')
       assert.ok(err, `${label}: system error message rendered`)
-      assert.equal(err.bubble.alignSelf, 'flex-start', `${label}: system error left-aligned`)
+      assertAlignSelf(err.bubble.alignSelf, 'start', `${label}: system error left-aligned`)
       assert.equal(err.bubble.overflowX, false, `${label}: system error no overflow`)
       assert.equal(snap.hasDiagCopy, true, `${label}: #210 diagnostic copy button intact`)
       assert.equal(snap.hasActionBar, true, `${label}: assistant action bar intact`)
@@ -392,8 +416,9 @@ renderTest('k232 real render: short user bubbles fit content without right blank
     await openTopic({ w: 1440, h: 900, mobile: false, locale: 'zh', theme: 'light', topicId: shortTopic.id, minMsgs: shortSamples.length })
     const desktopZhShort = await measureSnap(evaluate)
     assertShortBubblesFit(desktopZhShort, 'desktop-zh-short')
-    assert.equal(desktopZhShort.hasTopicCode, true, '#210 chat topic code badge intact')
-    assert.equal(desktopZhShort.hasOwnerPill, true, '#211 chat ownership pill intact')
+    assert.equal(desktopZhShort.hasTopicCodeBadge, false, '#244 chat header omits topic number badge')
+    assert.equal(desktopZhShort.hasChatTitle, true, '#244 chat header displays topic title')
+    assert.equal(desktopZhShort.hasOwnerPill, false, '#259 chat ownership pill removed from chat header')
     assert.equal(desktopZhShort.hasResizeHandles, true, '#212 resize handles intact')
     assert.equal(desktopZhShort.hasAttnFilter, true, '#213 attention filter intact')
     await capture('desktop-zh-short', desktopZhShort)

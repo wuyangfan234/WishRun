@@ -186,6 +186,18 @@ export function topicErrorDetail(state) {
   return [state.errorCode, state.summary].filter(Boolean).join(' · ')
 }
 
+/** Count every red mark, but only add a topic to the total if it wasn't already unread or pending. */
+export function foldTopicErrorsIntoAttention(base, topics, { faulted = tp => showsTopicErrorMark(tp), attended = () => false } = {}) {
+  let error = 0
+  let attention = Number(base?.attention) || 0
+  for (const tp of topics || []) {
+    if (!tp || tp.archived || !faulted(tp)) continue
+    error++
+    if (!attended(tp)) attention++
+  }
+  return { ...base, error, attention }
+}
+
 // ---------------------------------------------------------------- diagnostics copy
 
 /**

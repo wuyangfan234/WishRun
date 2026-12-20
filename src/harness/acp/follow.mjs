@@ -24,6 +24,7 @@
 // harness to its npx pin or to "not installed" in between.
 import { cliInstallVersion, companionVersionId } from '../cli-version.mjs'
 import { followLocalEnabled, resolveHarnessLaunch } from '../launch-resolver.mjs'
+import { sumAutoModeClassifierMetrics } from './auto-mode-classifier.mjs'
 
 export const INSTALL_MISSING_GRACE_MS = 60_000
 
@@ -57,6 +58,7 @@ export function createFollowingAcpAdapter({ createInstance, resolveManifest, ins
   let lastCatalog = null
   let catalogReprobe = typeof opts.reprobeCatalog === 'function' ? opts.reprobeCatalog : null
   let nextSeq = 0
+  let retiredAutoModeMetrics = sumAutoModeClassifierMetrics([])
 
   // The environment the child would see, for resolving which CLI it runs (same merge as the adapter's childEnv).
   function resolutionEnv() {
@@ -102,7 +104,7 @@ export function createFollowingAcpAdapter({ createInstance, resolveManifest, ins
     const inst = {
       seq: ++nextSeq, launch, identity: launch.identity, createdAt: now(), supersededAt: 0, calls: 0, started: false,
       running: new Map(), // kernel session id -> Set<Promise> of public calls still running here
-      preflight: null, startedVersion: '', cliVersion: '', companionVersion: '', retired: false, gone: false, adapter: null,
+      preflight: null, preflightPromise: null, preflightSeq: 0, startedVersion: '', cliVersion: '', companionVersion: '', retired: false, gone: false, adapter: null,
     }
     capture(inst)
     inst.adapter = createInstance({ ...opts, manifest: manifestFor(launch), ...(catalogReprobe ? { reprobeCatalog: catalogReprobe } : {}) })
@@ -155,6 +157,9 @@ export function createFollowingAcpAdapter({ createInstance, resolveManifest, ins
     }
     if (inst.gone && inst.adapter.holdsNothing()) {
       retiring.delete(inst)
+      if (typeof inst.adapter.autoModeClassifierMetrics === 'function') {
+        retiredAutoModeMetrics = sumAutoModeClassifierMetrics([retiredAutoModeMetrics, inst.adapter.autoModeClassifierMetrics()])
+      }
       for (const [sid, owner] of owners) if (owner === inst) owners.delete(sid)
       Promise.resolve(inst.adapter.dispose()).catch(() => {})
       notifyFollow()
@@ -183,18 +188,113 @@ export function createFollowingAcpAdapter({ createInstance, resolveManifest, ins
     notifyFollow()
   }
 
+  const instStarted = inst => Boolean(inst.adapter.agentInfo || inst.adapter.health?.()?.state === 'available')
+
+  // #236 Once the current installation genuinely starts or completes a call, clear an earlier failed (or still
+  // pending) preflight and notify listeners so get-state and the UI drop the red badge immediately. Superseded
+  // instances never touch current's preflight, and an installation that never ran preflight stays null.
+  function confirmPreflight(inst, via, info = null) {
+    if (disposed || inst !== current || !inst.preflight || inst.preflight.state === 'ok') return false
+    const prevState = inst.preflight.state
+    inst.preflightSeq += 1
+    inst.preflight = { state: 'ok', at: now(), error: '' }
+    const reported = String(info?.version || inst.adapter.agentInfo?.version || '')
+    if (prevState === 'failed') {
+      log.info?.(`[acp] ${base.id}: new install recovered (${via}); clearing failed preflight`, { version: labelOf(inst), reported, pid: inst.adapter.pid || null })
+    } else {
+      log.info?.(`[acp] ${base.id}: new install started (preflight ok)`, { version: labelOf(inst), reported, pid: inst.adapter.pid || null })
+    }
+    notifyFollow()
+    return true
+  }
+
+  function failPreflight(inst, err, expectedSeq = null) {
+    if (disposed || inst !== current || err?.superseded || !inst.preflight) return false
+    if (expectedSeq !== null && expectedSeq !== inst.preflightSeq) return false
+    if (inst.preflight.state === 'ok') return false
+    const error = String(err?.message || err).slice(0, 300)
+    if (inst.preflight.state === 'failed' && inst.preflight.error === error) return false
+    const wasPending = inst.preflight.state === 'pending'
+    inst.preflightSeq += 1
+    inst.preflight = { state: 'failed', at: now(), error }
+    if (wasPending) {
+      log.warn?.(`[acp] ${base.id}: new install failed to start (preflight); calls fail with this reason, the replaced install is not used`, { error })
+    }
+    notifyFollow()
+    return true
+  }
+
   function preflight(inst) {
+    if (inst.preflightPromise) return inst.preflightPromise
+    const seq = ++inst.preflightSeq
     inst.preflight = { state: 'pending', at: now(), error: '' }
-    counted(inst, '', a => a.start()).then(
+    const task = counted(inst, '', a => a.start()).then(
       info => {
-        inst.preflight = { state: 'ok', at: now(), error: '' }
-        log.info?.(`[acp] ${base.id}: new install started (preflight ok)`, { version: labelOf(inst), reported: String(info?.version || ''), pid: inst.adapter.pid || null })
+        if (seq === inst.preflightSeq) confirmPreflight(inst, 'preflight', info)
+        return inst.preflight
       },
       err => {
-        inst.preflight = { state: 'failed', at: now(), error: String(err?.message || err).slice(0, 300) }
-        log.warn?.(`[acp] ${base.id}: new install failed to start (preflight); calls fail with this reason, the replaced install is not used`, { error: inst.preflight.error })
+        if (failPreflight(inst, err, seq)) return inst.preflight
+        if (inst === current && inst.preflight?.state === 'ok') return inst.preflight
+        return { state: 'failed', at: now(), error: String(err?.message || err).slice(0, 300) }
       },
-    ).finally(notifyFollow)
+    ).finally(() => {
+      if (inst.preflightPromise === task) inst.preflightPromise = null
+    })
+    inst.preflightPromise = task
+    return task
+  }
+
+  /** #242 Check local install (rotating if changed) and explicitly preflight the current install. Never falls back. */
+  async function verifyCurrentInstall() {
+    if (disposed) {
+      const pf = { state: 'failed', at: now(), error: `${base.id}: adapter disposed` }
+      return { rotated: false, ok: false, version: '', error: pf.error, preflight: pf }
+    }
+    const rotated = checkInstall()
+    const inst = current
+    if (!follow) {
+      try {
+        const info = await counted(inst, '', a => a.start())
+        capture(inst)
+        return { rotated: false, ok: true, version: versionOf(inst) || String(info?.version || ''), error: '', preflight: { state: 'ok', at: now(), error: '' } }
+      } catch (err) {
+        const error = String(err?.message || err).slice(0, 300)
+        return { rotated: false, ok: false, version: versionOf(inst), error, preflight: { state: 'failed', at: now(), error } }
+      }
+    }
+    const pf = await (inst.preflightPromise || preflight(inst))
+    capture(inst)
+    return {
+      rotated,
+      ok: pf?.state === 'ok',
+      version: versionOf(inst),
+      error: pf?.state === 'ok' ? '' : String(pf?.error || '新版本启动失败'),
+      preflight: pf ? { ...pf } : null,
+    }
+  }
+
+  /** #242 Live activity across current + draining instances (idle sessions do NOT count as busy). */
+  function busySummary() {
+    const currentCalls = current.calls + (current.calls === 0 && !current.adapter.quiescent() ? 1 : 0)
+    const currentStops = current.adapter.stopCount()
+    let drainingCalls = 0
+    let drainingStops = 0
+    for (const inst of retiring) {
+      drainingCalls += inst.calls + (inst.calls === 0 && !inst.adapter.quiescent() ? 1 : 0)
+      drainingStops += inst.adapter.stopCount()
+    }
+    const totalCalls = currentCalls + drainingCalls
+    const totalStops = currentStops + drainingStops
+    return {
+      busy: totalCalls > 0 || totalStops > 0,
+      calls: currentCalls,
+      stops: currentStops,
+      drainingCalls,
+      drainingStops,
+      totalCalls,
+      totalStops,
+    }
   }
 
   /** Compare the installation the host resolves to now with the current instance's; rotate when it differs. */
@@ -267,7 +367,7 @@ export function createFollowingAcpAdapter({ createInstance, resolveManifest, ins
   // New work on a session: on the current installation, retried there when the instance was superseded between
   // routing and its own process start. With nothing to wait for, the instance is called in the caller's own tick, so
   // a cancel issued right after the call finds the operation (the adapter registers its guard synchronously).
-  function work(sessionId, fn, whenCancelled) {
+  function work(sessionId, fn, whenCancelled, { kind = 'call', succeeded = (_res, inst) => instStarted(inst) } = {}) {
     const sid = String(sessionId)
     const attempt = n => {
       let waiting
@@ -288,10 +388,20 @@ export function createFollowingAcpAdapter({ createInstance, resolveManifest, ins
       }
       const inst = current
       if (!owners.has(sid)) owners.set(sid, inst)
-      return counted(inst, sid, fn).catch(err => {
-        if (!err?.superseded || n >= 2) throw err
-        return attempt(n + 1)
-      })
+      return counted(inst, sid, fn).then(
+        res => {
+          if (succeeded(res, inst)) confirmPreflight(inst, kind)
+          return res
+        },
+        err => {
+          if (!err?.superseded) {
+            if (instStarted(inst)) confirmPreflight(inst, kind)
+            else if (inst.adapter.health?.()?.stage === 'initialize') failPreflight(inst, err)
+          }
+          if (!err?.superseded || n >= 2) throw err
+          return attempt(n + 1)
+        },
+      )
     }
     return attempt(0)
   }
@@ -344,15 +454,30 @@ export function createFollowingAcpAdapter({ createInstance, resolveManifest, ins
     health: () => current.adapter.health(),
     onUpdate(fn) { updateListeners.add(fn); return () => updateListeners.delete(fn) },
     onStopChange(fn) { stopListeners.add(fn); return () => stopListeners.delete(fn) },
-    start() { checkInstall(); return counted(current, '', a => a.start()) },
-    detect() { checkInstall(); return counted(current, '', a => a.detect()) },
+    start() {
+      checkInstall()
+      const inst = current
+      return counted(inst, '', a => a.start()).then(
+        info => { confirmPreflight(inst, 'start', info); return info },
+        err => { failPreflight(inst, err); throw err },
+      )
+    },
+    detect() {
+      checkInstall()
+      const inst = current
+      return counted(inst, '', a => a.detect()).then(res => {
+        if (res?.installed) confirmPreflight(inst, 'detect', { version: res.version })
+        return res
+      })
+    },
     createSession(params = {}) {
       const sid = String(params.sessionId)
-      return work(sid, a => a.createSession(params)).catch(err => { forget(sid, ownerOf(sid)); throw err })
+      return work(sid, a => a.createSession(params), null, { kind: 'createSession', succeeded: () => true })
+        .catch(err => { forget(sid, ownerOf(sid)); throw err })
     },
-    setModel: (sessionId, arg) => work(sessionId, a => a.setModel(sessionId, arg), () => ({ ok: false, rejected: true, reason: 'ACP model selection cancelled' })),
-    compact: (sessionId, arg) => work(sessionId, a => a.compact(sessionId, arg), () => ({ command: '', stopReason: 'cancelled', usage: null })),
-    prompt: (sessionId, text) => work(sessionId, a => a.prompt(sessionId, text), () => ({ stopReason: 'cancelled', usage: null })),
+    setModel: (sessionId, arg) => work(sessionId, a => a.setModel(sessionId, arg), () => ({ ok: false, rejected: true, reason: 'ACP model selection cancelled' }), { kind: 'setModel', succeeded: (res, inst) => res?.ok === true || instStarted(inst) }),
+    compact: (sessionId, arg) => work(sessionId, a => a.compact(sessionId, arg), () => ({ command: '', stopReason: 'cancelled', usage: null }), { kind: 'compact', succeeded: (res, inst) => (Boolean(res?.stopReason) && res.stopReason !== 'cancelled') || instStarted(inst) }),
+    prompt: (sessionId, text) => work(sessionId, a => a.prompt(sessionId, text), () => ({ stopReason: 'cancelled', usage: null }), { kind: 'prompt', succeeded: (res, inst) => (Boolean(res?.stopReason) && res.stopReason !== 'cancelled') || instStarted(inst) }),
     // Asked right before a run decides whether the session still has its live context: a session whose installation
     // was just replaced has none (it is restored on the new one), unless its turn is still running on the old one.
     hasSession(sessionId) { checkInstall(); return ownerOf(sessionId).adapter.hasSession(sessionId) },
@@ -390,8 +515,13 @@ export function createFollowingAcpAdapter({ createInstance, resolveManifest, ins
     unconfirmedGatewayStops: () => instances().flatMap(inst => inst.adapter.unconfirmedGatewayStops()),
     inflightGatewayPrompts: () => instances().flatMap(inst => inst.adapter.inflightGatewayPrompts()),
     async cancelActivePrompts() { await Promise.allSettled(instances().map(inst => inst.adapter.cancelActivePrompts())) },
+    autoModeClassifierMetrics: () => sumAutoModeClassifierMetrics([retiredAutoModeMetrics, ...instances().map(inst => inst.adapter.autoModeClassifierMetrics?.())]),
     /** #229 Compare the local installation now; true when the adapter moved to a new one. */
     checkInstall,
+    /** #242 Check local installation and run explicit preflight verification on the active install. */
+    verifyCurrentInstall,
+    /** #242 In-flight calls, unconfirmed stops, and draining work (idle sessions excluded). */
+    busySummary,
     /** #229 What is followed and what is still draining (get-state.harnesses[].status.follow). */
     followStatus: status,
     onFollow(fn) { followListeners.add(fn); return () => followListeners.delete(fn) },

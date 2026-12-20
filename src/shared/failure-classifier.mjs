@@ -185,6 +185,12 @@ export const HARNESS_FAILURE_RULES = Object.freeze([
     pattern: /<!doctype\s+html|<html[\s>]/i,
     remedy: '接口返回了网页而非 API JSON，请检查 Base URL 路径与中转站是否过期',
   }),
+  Object.freeze({
+    id: 'R26_auto_mode_classifier_unavailable',
+    code: 'auto_mode_classifier_unavailable',
+    pattern: /auto mode could not evaluate this action|\bclassifier unavailable\b|auto mode got no usable answer from\b|\bauto_mode_stop_no_(?:verdict|result_for_calls)\b|temporarily unavailable\s*\([^)]{1,40}\),?\s*so auto mode cannot determine the safety of/i,
+    remedy: '上游自动模式分类器瞬时无法评估且已拦截，请稍后原样重试或检查分类器模型线路',
+  }),
 ])
 
 const SHORT_WINDOW_RATE_LIMIT_RE = /\b(per[- ]?minute|requests? per|tokens? per|rpm|tpm|retry[- ]?after)\b/i

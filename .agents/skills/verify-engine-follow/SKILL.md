@@ -29,7 +29,7 @@ description: Use when changing how ACP engines follow the CLI installed on this 
 
 - `node evidence/k229/host-resolve.mjs`：只读，列出本机每个清单解析到什么、身份前 12 位；开关开/关各一张表。不启动引擎。
 - `node evidence/k229/render.mjs <仓库绝对路径> <输出目录>`：真内核 + 假 CLI + 无头 Chromium，走「在飞回合中替换 → 切换 → 新版本起不来 → 恢复」，输出截图和时间线。改了界面文案或 `status.follow` 字段必须重跑并看图。
-- `node evidence/k229/mutate.mjs <树> [from] [to]`：逐处去掉一个判断，#229 用例必须变红。在 `git archive HEAD | tar -x` 的副本上按区间并行跑（副本里把 `frontend/node_modules` 链回来），每个区间首尾各有一次未变异的基线。新增判断就给它加一条变异；存活的变异要么补用例，要么像 M11/M45 那样用「两处同时去掉」证明是重复防线。
+- `evidence/k229/mutations.json` + `./.agents/tools/mutate`（推荐，#241 起；旧脚本 `node evidence/k229/mutate.mjs <树> [from] [to]` 保留兼容）：逐处去掉一个判断，#229 用例必须变红。先 `./.agents/tools/mutate evidence/k229/mutations.json --lint` 校验锚点，再直接 `./.agents/tools/mutate evidence/k229/mutations.json` 自动创建三份隔离副本并链接 `frontend/node_modules` 按区间并行执行、首尾基线校验、240s 进程组超时定位卡住用例并退出自动清理。新增判断就给它加一条变异；存活的变异要么补用例，要么像 M11/M45 那样用 `equivalent.pairedWith` 加「两处同时去掉」证明是重复防线。
 
 ## 写用例时的坑
 

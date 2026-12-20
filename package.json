@@ -1,6 +1,6 @@
 {
   "name": "infinite-code",
-  "version": "0.2.9",
+  "version": "0.2.10",
   "description": "Standalone harness-agnostic multi-agent coding workbench: native orchestration core (SQLite, Git worktrees, deterministic test gates, independent review, schedules, quotas), React 19 web UI, ACP agent runtime, and per-session MCP bridge.",
   "license": "Apache-2.0",
   "repository": {
@@ -22,7 +22,7 @@
     "doctor": "node main.mjs --doctor",
     "build:web": "npm --prefix frontend run build",
     "pretest": "node scripts/ensure-web-dist.mjs --quiet",
-    "test": "node --test test/*.test.mjs test/contracts/*.test.mjs",
+    "test": "node scripts/run-tests.mjs",
     "evidence": "bash scripts/evidence.sh"
   }
 }

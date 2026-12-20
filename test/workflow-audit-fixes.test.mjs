@@ -21,6 +21,7 @@ import { applyLiveSnapshot, applyStreamEvent, emptyLiveStream } from '../fronten
 import { QUOTA_RESUMED_BY_LABEL, resumedByLabel } from '../frontend/src/lib/quota-pause.js'
 import { summarizeAutomatedWake } from '../frontend/src/lib/workbench-ui.js'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
+import { createDeferredGate, createFileGate, waitUntil } from './helpers/deterministic.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 
@@ -225,6 +226,7 @@ test('#2 watchdog precision + stall.cleared + is_running=false detection + ACP c
     launch: { command: 'fake', args: [] },
     _meta: { 'infinite-code': { protocol: 'acp', engine: 'fake', mcp: { transport: 'http', verifyListed: false }, permission: 'allow' } },
   }
+  const promptArrived = createDeferredGate()
   const adapter = createAcpAdapter({
     manifest: fakeManifest,
     log: quiet,
@@ -235,7 +237,10 @@ test('#2 watchdog precision + stall.cleared + is_running=false detection + ACP c
       async initialize() { return { agentInfo: { name: 'fake', version: '1.0' }, agentCapabilities: {} } },
       request(method) {
         if (method === 'session/new') return Promise.resolve({ sessionId: 'acp-1' })
-        if (method === 'session/prompt') return new Promise(() => {}) // hangs forever ignoring cancel
+        if (method === 'session/prompt') {
+          promptArrived.enter()
+          return new Promise(() => {}) // hangs forever ignoring cancel
+        }
         return Promise.resolve({})
       },
       notify(method, params) { shutdown.push([method, params.sessionId]) },
@@ -244,11 +249,11 @@ test('#2 watchdog precision + stall.cleared + is_running=false detection + ACP c
   })
   await adapter.createSession({ sessionId: 'k-1', cwd: tmpdir(), mcpServers: [] })
   const promptPromise = adapter.prompt('k-1', 'hello')
-  await new Promise(r => setTimeout(r, 10))
+  await promptArrived.waitEntered(1, { label: 'session/prompt sent' })
   await adapter.cancel('k-1', { graceMs: 60 })
   await assert.rejects(() => promptPromise, /ACP cancel grace expired/)
   assert.deepEqual(shutdown, [['session/cancel', 'acp-1']], 'first grace only releases the prompt')
-  await new Promise(r => setTimeout(r, 100))
+  await waitUntil(() => shutdown.some(([m]) => m === 'dispose'), { timeoutMs: 5000, label: 'wedged adapter disposed after second grace' })
   assert.deepEqual(shutdown, [['session/cancel', 'acp-1'], ['session/cancel', 'acp-1'], ['dispose']],
     'a second silent grace with no other runs retries cancel before recycling the wedged process')
   await adapter.dispose()
@@ -303,26 +308,28 @@ test('#4 + #6 + #7 + #8: budgets, quota classifier, self-healing, reviewModelSta
   const rtDir = makeTempRoot('ic-wf-rt-')
   try {
     const emitter = new EventEmitter()
-    let releasePrompt = null
+    const promptGate = createDeferredGate()
     const fakeAdapter = {
       id: 'fake-acp',
       onUpdate: fn => { emitter.on('u', fn); return () => emitter.off('u', fn) },
       async createSession({ sessionId }) { return { sessionId, models: [], currentModelId: '' } },
-      async prompt() { return new Promise(resolve => { releasePrompt = () => resolve({ stopReason: 'end_turn', usage: null }) }) },
-      async cancel() { releasePrompt?.() },
+      async prompt() { await promptGate.enter(); return { stopReason: 'end_turn', usage: null } },
+      async cancel() { promptGate.release() },
     }
     const rt = createSessionRuntime({ dataDir: rtDir, adapter: fakeAdapter, log: quiet })
     const s = rt.createSession({ title: 'reasoning-test' })
     const r = rt.run(s.id, 'hi')
-    await new Promise(resolve => setTimeout(resolve, 25))
+    await promptGate.waitEntered(1, { label: 'reasoning prompt entered' })
     emitter.emit('u', { sessionId: s.id, type: 'reasoning.delta', text: '步骤一：分析' })
     emitter.emit('u', { sessionId: s.id, type: 'text.delta', text: '结论如下' })
     const live = rt.liveSnapshot(s.id)
     assert.equal(live.running, true)
     assert.equal(live.reasoning, '步骤一：分析')
     assert.equal(live.reasoningLength, 6)
-    releasePrompt()
-    await new Promise(resolve => setTimeout(resolve, 35))
+    promptGate.release()
+    await waitUntil(() => !rt.liveSnapshot(s.id).running && rt.messages(s.id, { limit: 1, tail: true }).messages.length === 1, {
+      timeoutMs: 5000, label: 'assistant reply persisted',
+    })
     const page = rt.messages(s.id, { limit: 1, tail: true })
     assert.equal(page.messages.length, 1)
     assert.equal(page.messages[0].role, 'assistant')
@@ -431,12 +438,13 @@ test('#9 + P0-P2: per-project gate timeout, cancellable gate + isCurrentBuild, e
 
     const builder = engine.db.saveAgent({ id: 'ag-p0-b', name: '主程', role: 'builder', harness: 'hermes-acp' })
     const reviewer = engine.db.saveAgent({ id: 'ag-p0-r', name: '审查官', role: 'reviewer', harness: 'codex-acp' })
+    const gateHold = createFileGate(root, 'cancel-gate')
     const { project } = await engine.dispatchRpc('add-project', {
       name: 'p-p0',
       repoPath: repoDir,
       ownerAgentId: builder.id,
       reviewerAgentId: reviewer.id,
-      testCommand: 'node -e "setTimeout(() => {}, 10000)"',
+      testCommand: gateHold.nodeWaitCommand({ maxMs: 30_000 }),
       testTimeoutSec: 600,
     })
     assert.equal(project.testTimeoutSec, 600)
@@ -450,7 +458,7 @@ test('#9 + P0-P2: per-project gate timeout, cancellable gate + isCurrentBuild, e
     writeFileSync(join(start1.todo.worktreePath, 'app.mjs'), 'export const v = 99\n')
     runtime.setReply(start1.sessionId, 'done')
     const settlePromise = engine.handleRuntimeEvent({ type: 'run.completed', data: { sessionId: start1.sessionId, runId: start1.runId } })
-    await new Promise(r => setTimeout(r, 120))
+    await gateHold.waitReady({ label: 'cancellable test gate started' })
     const t0 = Date.now()
     await engine.orchestrator.cancelBuild({ todoId: cancelCard.id })
     await settlePromise

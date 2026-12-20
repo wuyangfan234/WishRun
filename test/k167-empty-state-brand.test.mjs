@@ -26,6 +26,7 @@ import {
   waitFor,
 } from './helpers/real-render.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
+import { settleFrames } from './helpers/deterministic.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -663,7 +664,7 @@ renderTest('k167 真渲染：全站空态图形清晰、无虚线违和边框、
     // Release get-state -> cold-start WelcomeTransition plays automatically (no ?welcome=0)
     await evaluate('window.__k167ReleaseState?.(); true')
     await wait("document.querySelector('[data-testid=welcome-transition]')?.dataset.welcomePhase === 'showing'")
-    await evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 90))))')
+    await settleFrames(evaluate, 2)
     const coldWelcome = await evaluate(`(() => {
       const m = k167CheckEmpty('[data-testid=welcome-transition] .ic-welcome-card', { actionSelector: '[data-testid=welcome-skip]' })
       const ov = document.querySelector('[data-testid=welcome-transition]')
@@ -699,7 +700,7 @@ renderTest('k167 真渲染：全站空态图形清晰、无虚线违和边框、
     await evaluate("localStorage.removeItem('infinite-code:welcome-seen'); sessionStorage.removeItem('infinite-code:welcome-seen'); localStorage.setItem('infinite-code:locale', 'en'); true")
     await send('Page.navigate', { url: `${kernel.base}/?theme=dark` })
     await wait("document.documentElement.lang.startsWith('en') && document.querySelector('[data-testid=welcome-transition]')?.dataset.welcomePhase === 'showing'")
-    await evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 90))))')
+    await settleFrames(evaluate, 2)
     record(
       'welcome-coldstart-1440-dark-en',
       await evaluate("k167CheckEmpty('[data-testid=welcome-transition] .ic-welcome-card', { actionSelector: '[data-testid=welcome-skip]' })"),
@@ -711,7 +712,7 @@ renderTest('k167 真渲染：全站空态图形清晰、无虚线违和边框、
     await setViewport(390, 844)
     await evaluate("window.__icWelcome.replay(); true")
     await wait("document.querySelector('[data-testid=welcome-transition]')?.dataset.welcomePhase === 'showing'")
-    await evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 90))))')
+    await settleFrames(evaluate, 2)
     record(
       'welcome-coldstart-phone-390-dark-en',
       await evaluate("k167CheckEmpty('[data-testid=welcome-transition] .ic-welcome-card', { actionSelector: '[data-testid=welcome-skip]' })"),
@@ -724,7 +725,7 @@ renderTest('k167 真渲染：全站空态图形清晰、无虚线违和边框、
     await evaluate("localStorage.removeItem('infinite-code:welcome-seen'); sessionStorage.removeItem('infinite-code:welcome-seen'); localStorage.setItem('infinite-code:locale', 'zh'); true")
     await send('Page.navigate', { url: `${kernel.base}/?theme=light` })
     await wait("document.documentElement.lang.startsWith('zh') && document.querySelector('[data-testid=welcome-transition]')?.dataset.welcomePhase === 'showing'")
-    await evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 90))))')
+    await settleFrames(evaluate, 2)
     record(
       'welcome-coldstart-phone-360-light-zh',
       await evaluate("k167CheckEmpty('[data-testid=welcome-transition] .ic-welcome-card', { actionSelector: '[data-testid=welcome-skip]' })"),

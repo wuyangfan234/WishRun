@@ -105,7 +105,7 @@ export function harnessVersionLabel(h) {
 // #229 What the engine actually runs. Everything below is read from get-state.harnesses[].status (follow, set by the
 // kernel's launch resolver and the ACP follower); nothing is inferred here.
 
-/** A companion harness (an ACP wrapper around another CLI) shows the wrapper's own version next to the CLI's. */
+/** A companion harness (an ACP wrapper around another CLI) surfaces its wrapper version in Advanced & Diagnostics. */
 export function harnessAdapterLabel(h) {
   const v = String(h?.status?.adapterVersion || '')
   return v ? translate('harnessMatrix.adapterVersion', { version: v }) : ''
@@ -167,4 +167,128 @@ export function harnessFollowNotes(h, { formatTime = ms => formatShanghaiTime(ms
     add('pinned', '', 'harnessMatrix.followPinned', translate('harnessMatrix.followPinnedText', { version: f.pinnedVersion }))
   }
   return notes
+}
+
+// #242 Engine update view model (shared by SettingsView & HarnessMatrix).
+// Keeps all update i18n keys centralized in this module and strictly reflects kernel `status.update`.
+
+export const HARNESS_UPDATE_UI = Object.freeze({
+  get checkUpdates() { return translate('harnessMatrix.checkUpdates') },
+  get checkingUpdates() { return translate('harnessMatrix.checkingUpdates') },
+  get viewOutput() { return translate('harnessMatrix.updateViewOutput') },
+  get manualKind() { return translate('harnessMatrix.updateManualKind') },
+  checkToast(harnesses = []) {
+    const updates = (Array.isArray(harnesses) ? harnesses : []).filter(h => h?.status?.update?.updateAvailable).length
+    return updates > 0
+      ? translate('harnessMatrix.updateCheckFound', { count: updates })
+      : translate('harnessMatrix.updateCheckDone')
+  },
+  startedToast(label) {
+    return translate('harnessMatrix.updateStarted', { label })
+  },
+})
+
+function versionDisplay(raw) {
+  const v = String(raw || '').trim()
+  if (!v) return ''
+  return v.startsWith('v') ? v : `v${v}`
+}
+
+/**
+ * Pure UI projection of `h.status.update` for both Settings engine rows and the capability matrix.
+ * Returns null when the harness is not installed locally or has no `status.update`.
+ */
+export function harnessUpdateView(h, { formatTime = ms => formatShanghaiTime(ms, { includeSeconds: true }) } = {}) {
+  const u = h?.status?.update
+  if (!u || !isHarnessInstalled(h)) return null
+  const state = String(u.state || 'unknown')
+  const latestVersion = String(u.latestVersion || '').trim()
+  const updateAvailable = Boolean(u.updateAvailable && latestVersion)
+  const canUpdate = Boolean(u.canUpdate)
+  const checkError = String(u.checkError || '').trim()
+  const manualCommand = String(u.manualCommand || '').trim()
+  const manualReason = kernelText(String(u.manualReason || '').trim())
+  const outputTail = String(u.outputTail || '').trim()
+
+  const badgeByState = {
+    checking: { text: translate('harnessMatrix.updateStateChecking'), tone: 'info', title: translate('harnessMatrix.checkingUpdates') },
+    'up-to-date': { text: translate('harnessMatrix.updateStateUpToDate'), tone: 'success', title: latestVersion ? translate('harnessMatrix.updateLatestAvailable', { version: latestVersion }) : '' },
+    available: { text: translate('harnessMatrix.updateStateAvailable'), tone: 'info', title: latestVersion ? translate('harnessMatrix.updateLatestAvailable', { version: latestVersion }) : '' },
+    updating: { text: translate('harnessMatrix.updateStateUpdating'), tone: 'info', title: translate('harnessMatrix.updating') },
+    succeeded: { text: translate('harnessMatrix.updateStateSucceeded'), tone: 'success', title: '' },
+    failed: { text: translate('harnessMatrix.updateStateFailed'), tone: 'danger', title: kernelText(String(u.error || '')) },
+    manual: { text: translate('harnessMatrix.updateStateManual'), tone: '', title: manualReason || translate('harnessMatrix.updateManualPrefix') },
+    unknown: checkError
+      ? { text: translate('harnessMatrix.updateStateUnknown'), tone: '', title: translate('harnessMatrix.updateCheckError', { error: checkError }) }
+      : null,
+  }
+  const badge = Object.hasOwn(badgeByState, state) ? badgeByState[state] : null
+
+  const latestLabel = updateAvailable ? translate('harnessMatrix.updateLatestArrow', { version: latestVersion }) : ''
+
+  let button = null
+  if (state === 'updating') {
+    button = { label: translate('harnessMatrix.updating'), busy: true, disabled: true, primary: false, title: translate('harnessMatrix.updating') }
+  } else if (canUpdate && (state === 'available' || state === 'failed' || state === 'unknown')) {
+    button = {
+      label: state === 'failed' ? translate('harnessMatrix.updateRetry') : translate('harnessMatrix.updateAction'),
+      busy: false,
+      disabled: false,
+      primary: state === 'available',
+      title: u.command ? translate('harnessMatrix.updateClickTitle', { command: u.command }) : translate('harnessMatrix.updateAction'),
+    }
+  }
+
+  let detail = null
+  if (state === 'updating') {
+    const phaseKey = u.phase === 'switching'
+      ? 'harnessMatrix.updatePhaseSwitching'
+      : u.phase === 'preflighting'
+        ? 'harnessMatrix.updatePhasePreflighting'
+        : 'harnessMatrix.updatePhaseCommand'
+    detail = { tone: 'info', text: translate(phaseKey), title: translate(phaseKey), outputTail: '' }
+  } else if (state === 'succeeded' && Number(u.finishedAt) > 0) {
+    const from = versionDisplay(u.fromVersion)
+    const to = versionDisplay(u.toVersion || u.currentVersion)
+    const time = formatTime(u.finishedAt)
+    const text = from && to && from !== to
+      ? translate('harnessMatrix.updateSucceededText', { from, to, time })
+      : translate('harnessMatrix.updateSucceededSameText', { to: (to || u.toVersion || u.currentVersion || '—').replace(/^v/, ''), time })
+    detail = { tone: 'success', text, title: text, outputTail }
+  } else if (state === 'failed') {
+    const errText = kernelText(String(u.error || '').trim()) || translate('harnessMatrix.followNoReason')
+    const time = Number(u.finishedAt) > 0 ? formatTime(u.finishedAt) : ''
+    const from = versionDisplay(u.fromVersion)
+    const to = versionDisplay(u.toVersion)
+    const text = from && to && from !== to && time
+      ? translate('harnessMatrix.updateFailedVersions', { from, to, error: errText, time })
+      : time
+        ? translate('harnessMatrix.updateFailedText', { error: errText, time })
+        : errText
+    detail = { tone: 'danger', text, title: text, outputTail }
+  } else if (state === 'manual') {
+    const text = manualReason || translate('harnessMatrix.updateManualPrefix')
+    detail = { tone: '', text, title: text, outputTail: '' }
+  } else if (state === 'unknown' && checkError) {
+    const text = translate('harnessMatrix.updateCheckError', { error: checkError })
+    detail = { tone: '', text, title: text, outputTail: '' }
+  }
+
+  const manualCmd = state === 'manual' && manualCommand
+    ? { kind: translate('harnessMatrix.updateManualKind'), text: manualCommand }
+    : null
+
+  return {
+    state,
+    phase: String(u.phase || ''),
+    canUpdate,
+    installOrigin: String(u.installOrigin || ''),
+    latestVersion,
+    updateAvailable,
+    latestLabel,
+    badge,
+    button,
+    detail,
+    manualCommand: manualCmd,
+  }
 }

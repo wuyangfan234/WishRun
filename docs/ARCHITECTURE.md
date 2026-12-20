@@ -94,21 +94,26 @@
 - 每次请求超时 5 秒，失败后分别等待 1、2、4 秒重试。手动测试仅使用已保存的地址发送一次，忽略事件开关、间隔和静默。更换通道配置或关闭通道会取消旧队列。重启后保留去重记录，未完成的内存队列标为已取消。
 - `settings.notifications_json` 存储可用的通道凭据，请保护本机数据库及备份。专用用户 RPC 为 `get-notifications`、`save-notifications` 和 `test-notification`。通过 `GET /api/notifications` 也可读取掩码配置（SendKey 回显为 `SCT****`）、只读标记 `legacyWebhookConfigured` 与最近 20 项投递元数据。保存时保留原掩码可沿用凭据，更换飞书地址须重新填写签名密钥。通道配置不进入看板快照、MCP、事件流或投递日志。
 
-## 原生 MCP 工具（43 个）
+## 原生 MCP 工具（48 个）
 
-`src/core/mcp-tools.mjs` 的 `NATIVE_MCP_TOOL_NAMES` 是唯一清单，工具数由 `test/core-orchestrator-mcp.test.mjs`（`tools/list` 长度）与 `test/k73-reply-length.test.mjs` 等断言为 43。
+`src/core/mcp-tools.mjs` 的 `NATIVE_MCP_TOOL_NAMES` 是唯一清单，工具数由 `test/core-orchestrator-mcp.test.mjs`（`tools/list` 长度）与 `test/k73-reply-length.test.mjs` 等断言为 48。
 
 | 分组 | 工具 |
 | --- | --- |
 | 项目 / Agent | `list_projects` `inspect_project_repo` `list_agents` `configure_agent` `delete_agent` `release_agent_cooldown` `configure_project` `import_github_project` |
-| 任务卡 | `list_todos` `create_todo` `update_todo` `run_build` `get_todo_conversation` `get_todo_detail` `get_todo_diff` `run_review` `ask_user` `confirm_plan` `message_todo` `merge_build` `retry_merge` `watch_todos` `cancel_build` `complete_todo` `delete_todo` |
+| 任务卡 | `list_todos` `create_todo` `update_todo` `update_todo_progress` `run_build` `get_todo_conversation` `get_todo_detail` `get_todo_diff` `run_review` `ask_user` `confirm_plan` `message_todo` `merge_build` `retry_merge` `watch_todos` `cancel_build` `complete_todo` `delete_todo` |
 | 话题 | `rename_topic` `update_topic_brief` `set_topic_project` `get_topic_messages` |
 | 系统 | `get_system_config` `configure_chief` |
 | 记忆 | `list_memories` `get_memory` `manage_memory` `propose_memory` `curate_memories` |
 | 定时 | `list_schedules` `create_schedule` `update_schedule` `delete_schedule` |
 | 文档（#73、#154） | `save_document` `list_documents` `get_document` |
+| 声明式卡片（#248） | `list_cards` `get_card` `create_card` `get_delivery_snapshot` |
 
-`list_todos` 按更新时间倒序返回任务卡摘要，含依赖、阻塞和排队信息。每页默认 50 张，`limit` 可设为 1–100。若 `hasMore` 为真，沿用筛选条件，把 `nextCursor` 作为下一次的 `cursor`。单卡详情和对话分别用 `get_todo_detail` 和 `get_todo_conversation` 读取。列表不携带整批对话和差异，避免大项目触发 Hermes 的 10 MiB HTTP 响应上限。依赖信息过多时，每页可能少于 `limit` 张，是否还有下一页以 `hasMore` 为准。
+`list_todos` 按更新时间倒序返回任务卡摘要，含依赖、阻塞、排队与执行者进展信息。每页默认 50 张，`limit` 可设为 1–100。若 `hasMore` 为真，沿用筛选条件，把 `nextCursor` 作为下一次的 `cursor`。单卡详情和对话分别用 `get_todo_detail` 和 `get_todo_conversation` 读取。列表不携带整批对话和差异，避免大项目触发 Hermes 的 10 MiB HTTP 响应上限。依赖信息过多时，每页可能少于 `limit` 张，是否还有下一页以 `hasMore` 为准。
+
+`update_todo_progress`（#235）仅对正在执行（`phase=building`）的任务卡构建会话开放，只允许写入当前所属卡片的 `progress` 字段（上限 200 字、自动脱敏凭据并记录 `progressUpdatedAt`），实时经 `core.todo.progress` 事件同步至看板（卡片外展示 10 字以内单行摘要，超出截断加省略号）、卡片详情抽屉（完整进展与更新时间）与总管视角（在飞工作态快照、`list_todos`、`get_todo_detail` 与自动唤醒摘要）。越权跨卡、传入额外字段、总管会话、话题执行会话、已退役会话及只读审查会话均 fail-closed 拒绝；卡片合入/完成/关闭/取消/重启新构建时清空旧进展，失败/待决策/待审阶段保留最后进展便于排障与验收。
+
+声明式决策/交付卡片协议（#248，OPT-1 切片 1）持久化在 `cards` 与仅追加的 `card_observations` 表（纯声明式 JSON Schema，严禁 HTML/JS/CSS/iframe、预选选项或调用方伪造 `facts`），每张卡持有不可变 `lifecycle_id` 与随每次修订轮换的 `offer_id`，支持 `decision | delivery | plan | note` 四类及 `open | put_aside | resolved | declined` 四态。`ask_user` 向后兼容扩展 `questions[]`（多题、选项 `pro`/`con` 取舍、`recommended`/`default` 仅标记不预选、每题行内手写兜底）、`evidence[]` 与可选 7 维 `risk` 自评并保持 `todo.question`/`topic.waiting` 契约不变。拍板/暂搁/重开/拒绝仅通过工作台用户 RPC（`resolve-card` / `put-aside-card` / `reopen-card` / `decline-card`）执行且强制校验 `offerId` 防陈旧误点（陈旧返回 409 `CARD_STALE_OFFER`）；`get-delivery-snapshot` / `get_delivery_snapshot` 为 `review`（UI 确认/手动合入）、部署红线与完成卡提供来自内核真实记录的宿主权威事实快照。
 
 ### 话题内直接执行（#66、#68）
 
@@ -181,7 +186,7 @@
 
 ### 总管回复长度纪律与 `save_document`（#73）
 
-- **提示词**：`src/core/prompts.mjs` `buildChiefInstructions()` 在「执行准则」之后固定输出「回复长度纪律」一节（`buildReplyDisciplineSection`），上限取设置 `chiefReplyMaxChars`（默认 1200，范围 400–4000，设置页「会话」分区可改）；同一会话的后续每轮在用户输入后追加一行 `[回复纪律]` 提醒（`buildReplyDisciplineReminder`），防止长会话或压缩后丢失。
+- **提示词**：`src/core/prompts.mjs` `buildChiefInstructions()` 在「执行准则」之后固定输出「回复长度纪律」一节（`buildReplyDisciplineSection`），上限取设置 `chiefReplyMaxChars`（默认 1200，范围 400–10000，可在「设置 → 高级与诊断 → 运行阈值与安全阀」调整）；同一会话的后续每轮在用户输入后追加一行 `[回复纪律]` 提醒（`buildReplyDisciplineReminder`），防止长会话或压缩后丢失。
 - **`save_document`** 只要求 `title` 和 `content`（Markdown，正文上限 200000 字符，超限拒绝）。总管和任务卡会话新建文档默认 `kind=report`，传 `document_id` 更新时保留原类型。可选 `tags` 存入 `meta.tags`。显式传入的 `project_id`、`topic_id` 优先，省略时按 `todo_id` 指定的卡片确定归属。未传 `todo_id` 时，更新沿用原文档归属，新建沿用调用会话归属。
 - **引用语法**：`reference` 是普通 Markdown 链接 `[标题](/api/documents/<id> "N 字")`，源码可读、复制到外部不失真；`GET /api/documents/<id>` 返回 `text/markdown` 原文（`?download=1` 带下载头，不存在返回 404 `DOCUMENT_NOT_FOUND`）。前端 `RichContent` 把指向该路径的链接渲染成文档卡片（标题 + 字数 + 打开），点开为抽屉预览，可复制正文与下载 `.md`。
 - **度量**：每条总管回复落库时写 `topic_messages.meta = { charCount, replyLimit, overLength, docRefs }`（软提醒，不截断、不拦截）；`get-diagnostics.chiefReplies` 汇总近 50 条（超限次数、引用文档条数、最长/平均字数），在会话气泡操作栏与「诊断与额度」页可见。

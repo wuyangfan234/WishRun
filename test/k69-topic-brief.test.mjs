@@ -161,9 +161,9 @@ test('#69 前端接线：WorkbenchView 用同一状态驱动 /brief、按钮与�
   assert.doesNotMatch(block, /#[0-9a-fA-F]{3,8}\b/, 'no hard-coded hex in #69 block')
 })
 
-test('#69 MCP 工具数（总计 43）', t => {
+test('#69 MCP 工具数（总计 48）', t => {
   const { root, defer } = tempDir(t, 'ic-k69-')
   const engine = createCoreEngine({ dataDir: root })
   defer(() => engine.dispose())
-  assert.equal(engine.tools.size, 43)
+  assert.equal(engine.tools.size, 48)
 })

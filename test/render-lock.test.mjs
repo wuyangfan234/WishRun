@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { acquireRenderLock, renderLockDir, sweepRenderLocks, waitFor } from './helpers/real-render.mjs'
+import { acquireRenderLock, renderLockDir, slotLockDir, sweepRenderLocks, waitFor } from './helpers/real-render.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const helper = new URL('./helpers/real-render.mjs', import.meta.url)
@@ -35,15 +35,15 @@ function isolatedLock(t) {
 
 test('render-lock 互斥等待可取消，超时包含持有者，迟到释放不误删继任者', async t => {
   const dir = isolatedLock(t)
-  const release = await acquireRenderLock({ dir })
+  const release = await acquireRenderLock({ dir, slots: 1 })
   const [owner] = readdirSync(dir)
-  await assert.rejects(acquireRenderLock({ dir, timeoutMs: 20 }), err => {
+  await assert.rejects(acquireRenderLock({ dir, slots: 1, timeoutMs: 20 }), err => {
     t.diagnostic(err.message)
     return err.message.includes('20ms') && err.message.includes(owner) && err.message.includes(dir)
   })
-  await assert.rejects(acquireRenderLock({ dir, signal: AbortSignal.abort() }), { name: 'AbortError' })
+  await assert.rejects(acquireRenderLock({ dir, slots: 1, signal: AbortSignal.abort() }), { name: 'AbortError' })
   release()
-  const next = await acquireRenderLock({ dir })
+  const next = await acquireRenderLock({ dir, slots: 1 })
   const [successor] = readdirSync(dir)
   release()
   assert.deepEqual(readdirSync(dir), [successor])
@@ -55,7 +55,7 @@ test('render-lock 进程退出释放锁，SIGKILL 后按死亡 PID 接管', asyn
   const dir = isolatedLock(t)
   const run = code => spawnSync(process.execPath, ['--input-type=module', '-e', `
     import { acquireRenderLock } from '${helper}'
-    await acquireRenderLock({ dir: process.argv[1] })
+    await acquireRenderLock({ dir: process.argv[1], slots: 1 })
     ${code}
   `, dir], { timeout: 5000 })
   assert.equal(run('process.exit(17)').status, 17)
@@ -64,7 +64,7 @@ test('render-lock 进程退出释放锁，SIGKILL 后按死亡 PID 接管', asyn
   if (process.platform === 'win32') assert.notEqual(killed.status, 0, 'TerminateProcess exits without a POSIX signal')
   else assert.equal(killed.signal, 'SIGKILL')
   assert.ok(readdirSync(dir)[0].startsWith(killed.pid + '-'))
-  const release = await acquireRenderLock({ dir, timeoutMs: 1000 })
+  const release = await acquireRenderLock({ dir, slots: 1, timeoutMs: 1000 })
   release()
   assert.equal(existsSync(dir), false)
 })
@@ -72,7 +72,7 @@ test('render-lock 进程退出释放锁，SIGKILL 后按死亡 PID 接管', asyn
 test('render-lock 持有者 PID 仍在使用也能接管过期锁', async t => {
   const dir = isolatedLock(t)
   mkdirSync(join(dir, `${process.pid}-${Date.now() - 180_000}-expired`), { recursive: true })
-  const release = await acquireRenderLock({ dir, timeoutMs: 1000 })
+  const release = await acquireRenderLock({ dir, slots: 1, timeoutMs: 1000 })
   release()
   assert.equal(existsSync(dir), false)
 })
@@ -114,13 +114,13 @@ test('render-lock waitFor 取消后中断求值与轮询，不再调用条件', 
 test('render-lock IC_RENDER_LOCK_WAIT_MS 覆盖排队上限并拒绝无效值', async t => {
   const dir = isolatedLock(t)
   const original = process.env.IC_RENDER_LOCK_WAIT_MS
-  const release = await acquireRenderLock({ dir })
+  const release = await acquireRenderLock({ dir, slots: 1 })
   try {
     process.env.IC_RENDER_LOCK_WAIT_MS = '15'
-    await assert.rejects(acquireRenderLock({ dir }), /after 15ms waiting for render lock/)
+    await assert.rejects(acquireRenderLock({ dir, slots: 1 }), /after 15ms waiting for render lock/)
     for (const value of ['0', '-1', '1.5', 'NaN', '2147483647']) {
       process.env.IC_RENDER_LOCK_WAIT_MS = value
-      await assert.rejects(acquireRenderLock({ dir }), /IC_RENDER_LOCK_WAIT_MS/)
+      await assert.rejects(acquireRenderLock({ dir, slots: 1 }), /IC_RENDER_LOCK_WAIT_MS/)
     }
   } finally {
     release()
@@ -153,7 +153,7 @@ const CHILD = `
   const { acquireRenderLock, renderLockDir } = await import(o.helper)
   const dir = o.dir ?? renderLockDir()
   const say = event => process.stdout.write(JSON.stringify({ pid: process.pid, dir, ...event }) + '\\n')
-  const pending = acquireRenderLock({ dir, timeoutMs: o.timeoutMs })
+  const pending = acquireRenderLock({ dir, timeoutMs: o.timeoutMs, ...(o.slots !== undefined ? { slots: o.slots } : {}) })
   if (o.leave) {
     // The ticket is taken synchronously; leave the queue by exiting or by being killed.
     say({ event: 'queued', tickets: readdirSync(dir + '.queue') })
@@ -163,7 +163,7 @@ const CHILD = `
   let release
   try { release = await pending } catch (err) { say({ event: 'failed', message: err.message }); process.exit(2) }
   if (o.log) appendFileSync(o.log, o.name + '\\n')
-  say({ event: 'acquired' })
+  say({ event: 'acquired', slot: release.slot, slots: release.slots, slotDir: release.slotDir, owner: release.owner })
   if (o.holdUntilStdinEnds) { process.stdin.resume(); await new Promise(r => process.stdin.once('end', r)) }
   else await new Promise(r => setTimeout(r, o.hold ?? 0))
   release()
@@ -175,11 +175,11 @@ function isolatedRoot(t) {
   return root
 }
 
-function childEnv(tmp) {
+function childEnv(tmp, extra = {}) {
   const env = { ...process.env, TMPDIR: tmp }
   if (process.platform === 'win32') env.TEMP = env.TMP = tmp
-  for (const key of ['NODE_TEST_CONTEXT', 'IC_RENDER_LOCK_KEY', 'IC_RENDER_LOCK_WAIT_MS']) delete env[key]
-  return env
+  for (const key of ['NODE_TEST_CONTEXT', 'IC_RENDER_LOCK_KEY', 'IC_RENDER_LOCK_WAIT_MS', 'IC_RENDER_SLOTS']) delete env[key]
+  return { ...env, ...extra }
 }
 
 function child(t, options, env) {
@@ -240,7 +240,7 @@ test('render-lock 不同 worktree 可同时持锁，同一 worktree 的其他进
   const root = isolatedRoot(t)
   const tmp = join(root, 'tmp')
   mkdirSync(tmp)
-  const env = childEnv(tmp)
+  const env = childEnv(tmp, { IC_RENDER_SLOTS: '1' })
   const a = fakeWorktree(root, 'wt-a')
   const b = fakeWorktree(root, 'wt-b')
   const holder = child(t, { helper: a, name: 'a', holdUntilStdinEnds: true }, env)
@@ -270,16 +270,16 @@ test('render-lock 同一命名空间跨进程按到达顺序交接，锁刚空�
   const root = isolatedRoot(t)
   const dir = join(root, 'render.lock')
   const log = join(root, 'order.log')
-  const env = childEnv(root)
-  const release = await acquireRenderLock({ dir })
+  const env = childEnv(root, { IC_RENDER_SLOTS: '1' })
+  const release = await acquireRenderLock({ dir, slots: 1 })
   const kids = []
   for (const name of ['c1', 'c2', 'c3']) {
-    kids.push(child(t, { helper: helper.href, dir, name, log, hold: 20, timeoutMs: 30_000 }, env))
+    kids.push(child(t, { helper: helper.href, dir, name, log, hold: 20, timeoutMs: 30_000, slots: 1 }, env))
     await waitFor(() => tickets(dir).length === kids.length, 15_000, `${name} queued`)
   }
   release()
   // Same tick: the mutex is free and nobody has polled yet. Only the queue keeps this arrival at the back.
-  const late = acquireRenderLock({ dir, timeoutMs: 30_000, signal: t.signal }).then(next => { appendFileSync(log, 'late\n'); return next })
+  const late = acquireRenderLock({ dir, slots: 1, timeoutMs: 30_000, signal: t.signal }).then(next => { appendFileSync(log, 'late\n'); return next })
   for (const kid of kids) assert.equal((await kid.exit).code, 0, kid.stderr())
   ;(await late)()
   assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n'), ['c1', 'c2', 'c3', 'late'])
@@ -289,12 +289,12 @@ test('render-lock 同一命名空间跨进程按到达顺序交接，锁刚空�
 
 test('render-lock 取消或超时的排队者立即撤票，其余等待者顺序不变', async t => {
   const dir = isolatedLock(t)
-  const release = await acquireRenderLock({ dir })
+  const release = await acquireRenderLock({ dir, slots: 1 })
   const [owner] = readdirSync(dir)
   const got = []
   const enter = (name, options = {}) => {
     const before = tickets(dir).length
-    const pending = acquireRenderLock({ dir, timeoutMs: 20_000, signal: t.signal, ...options }).then(next => { got.push(name); return next })
+    const pending = acquireRenderLock({ dir, slots: 1, timeoutMs: 20_000, signal: t.signal, ...options }).then(next => { got.push(name); return next })
     assert.equal(tickets(dir).length, before + 1, `${name} takes its ticket on entry`)
     return pending
   }
@@ -334,14 +334,14 @@ test('render-lock 回收死亡或停更的票据，自己的票被清掉的等�
   writeFileSync(frozen, '')
   const past = new Date(Date.now() - 60_000)
   utimesSync(frozen, past, past)
-  const release = await acquireRenderLock({ dir, timeoutMs: 2000 })
+  const release = await acquireRenderLock({ dir, slots: 1, timeoutMs: 2000 })
   assert.equal(existsSync(dead), false)
   assert.equal(existsSync(frozen), false)
 
   const got = []
-  const w1 = acquireRenderLock({ dir, timeoutMs: 20_000, signal: t.signal }).then(next => { got.push('w1'); return next })
+  const w1 = acquireRenderLock({ dir, slots: 1, timeoutMs: 20_000, signal: t.signal }).then(next => { got.push('w1'); return next })
   const [first] = tickets(dir)
-  const w2 = acquireRenderLock({ dir, timeoutMs: 20_000, signal: t.signal }).then(next => { got.push('w2'); return next })
+  const w2 = acquireRenderLock({ dir, slots: 1, timeoutMs: 20_000, signal: t.signal }).then(next => { got.push('w2'); return next })
   const [, second] = tickets(dir)
   rmSync(join(queue, first))
   await waitFor(() => tickets(dir).length === 2 && tickets(dir)[0] === second, 5000, 'w1 requeued behind w2')
@@ -358,8 +358,8 @@ test('render-lock 回收死亡或停更的票据，自己的票被清掉的等�
 
 test('render-lock 排队者持续刷新票据，长时间等待不会被当成停更票据回收', async t => {
   const dir = isolatedLock(t)
-  const release = await acquireRenderLock({ dir })
-  const waiting = acquireRenderLock({ dir, timeoutMs: 20_000, signal: t.signal })
+  const release = await acquireRenderLock({ dir, slots: 1 })
+  const waiting = acquireRenderLock({ dir, slots: 1, timeoutMs: 20_000, signal: t.signal })
   const [ticket] = tickets(dir)
   const issued = Number(ticket.split('-')[2])
   await waitFor(() => statSync(join(`${dir}.queue`, ticket)).mtimeMs - issued >= 900, 5000, 'ticket heartbeat')
@@ -370,15 +370,15 @@ test('render-lock 排队者持续刷新票据，长时间等待不会被当成�
 
 test('render-lock 排队进程退出时撤票，被强杀的排队票据由释放者回收', async t => {
   const dir = isolatedLock(t)
-  const env = childEnv(dirname(dir))
-  const release = await acquireRenderLock({ dir })
-  const leaver = child(t, { helper: helper.href, dir, name: 'exit', leave: 'exit' }, env)
+  const env = childEnv(dirname(dir), { IC_RENDER_SLOTS: '1' })
+  const release = await acquireRenderLock({ dir, slots: 1 })
+  const leaver = child(t, { helper: helper.href, dir, name: 'exit', leave: 'exit', slots: 1 }, env)
   assert.equal((await leaver.event('queued')).tickets.length, 1)
   assert.equal((await leaver.exit).code, 3, leaver.stderr())
   assert.deepEqual(tickets(dir), [])
   assert.equal(existsSync(`${dir}.queue`), false)
 
-  const killed = child(t, { helper: helper.href, dir, name: 'kill', leave: 'kill' }, env)
+  const killed = child(t, { helper: helper.href, dir, name: 'kill', leave: 'kill', slots: 1 }, env)
   const queued = await killed.event('queued')
   const status = await killed.exit
   if (process.platform === 'win32') assert.notEqual(status.code, 0)
@@ -393,8 +393,8 @@ test('render-lock 锁所在目录被删除后，等待者报错退出而不重�
   const root = isolatedRoot(t)
   const dir = join(root, 'nested', 'render.lock')
   mkdirSync(dirname(dir))
-  const release = await acquireRenderLock({ dir })
-  const waiting = acquireRenderLock({ dir, timeoutMs: 20_000, signal: t.signal })
+  const release = await acquireRenderLock({ dir, slots: 1 })
+  const waiting = acquireRenderLock({ dir, slots: 1, timeoutMs: 20_000, signal: t.signal })
   assert.equal(tickets(dir).length, 1)
   rmSync(dirname(dir), { recursive: true, force: true })
   release()
@@ -405,9 +405,9 @@ test('render-lock 锁所在目录被删除后，等待者报错退出而不重�
 test('render-lock 多进程争用、超时之后不残留锁、队列或暂存目录', async t => {
   const root = isolatedRoot(t)
   const dir = join(root, 'render.lock')
-  const env = childEnv(root)
+  const env = childEnv(root, { IC_RENDER_SLOTS: '1' })
   const kids = Array.from({ length: 6 }, (_, i) =>
-    child(t, { helper: helper.href, dir, name: `k${i}`, hold: 10, timeoutMs: i % 3 === 2 ? 1 : 30_000 }, env))
+    child(t, { helper: helper.href, dir, name: `k${i}`, hold: 10, timeoutMs: i % 3 === 2 ? 1 : 30_000, slots: 1 }, env))
   const exits = await Promise.all(kids.map(kid => kid.exit))
   assert.ok(exits.every(e => e.code === 0 || e.code === 2), JSON.stringify(exits))
   assert.ok(exits.filter(e => e.code === 0).length >= 4, JSON.stringify(exits))
@@ -426,12 +426,22 @@ test('render-lock 清扫已死的锁命名空间，保留存活持有者、等�
     return name
   }
   entry(`${prefix}aaaaaaaaaaaa.lock`, `${dead}-${now}-x`)
+  entry(`${prefix}aaaaaaaaaaaa.lock.slot-1`, `${dead}-${now}-s1`)
+  entry(`${prefix}aaaaaaaaaaaa.lock.slot-2`)
+  entry(`${prefix}aaaaaaaaaaaa.lock.slot-1-Ab12Cd`, `${dead}-${now}-Ab12Cd`)
   const liveHolder = entry(`${prefix}bbbbbbbbbbbb.lock`, `${process.pid}-${now}-y`)
+  const liveSlot1 = entry(`${prefix}bbbbbbbbbbbb.lock.slot-1`, `${process.pid}-${now}-s1`)
   entry(`${prefix}cccccccccccc.lock.queue`, `000000000001-${dead}-${now}-abcdef`, true)
   const liveWaiter = entry(`${prefix}dddddddddddd.lock.queue`, `000000000001-${process.pid}-${now}-abcdef`, true)
   entry(`${prefix}eeeeeeeeeeee.lock-Ab12Cd`, `${dead}-${now}-Ab12Cd`)
   entry(`${prefix}ffffffffffff.lock`)
-  const unrelated = [entry(`${prefix}aaaaaaaaaaaa.lock.bak`, `${dead}-${now}-z`), entry('infinite-code-render-other.lock', `${dead}-${now}-z`)]
+  const unrelated = [
+    entry(`${prefix}aaaaaaaaaaaa.lock.bak`, `${dead}-${now}-z`),
+    entry(`${prefix}aaaaaaaaaaaa.lock.slot-0`, `${dead}-${now}-z`),
+    entry('infinite-code-render-other.lock', `${dead}-${now}-z`),
+  ]
   sweepRenderLocks(root)
-  assert.deepEqual(readdirSync(root).sort(), [liveHolder, liveWaiter, ...unrelated].sort())
+  assert.deepEqual(readdirSync(root).sort(), [liveHolder, liveSlot1, liveWaiter, ...unrelated].sort())
+  assert.equal(slotLockDir(join(root, 'x.lock'), 0), join(root, 'x.lock'))
+  assert.equal(slotLockDir(join(root, 'x.lock'), 2), join(root, 'x.lock.slot-2'))
 })

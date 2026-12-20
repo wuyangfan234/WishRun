@@ -1,7 +1,7 @@
 // Model failure classification and ordered fallback-chain cooldown manager for infinite-code.
 import { randomUUID } from 'node:crypto'
 import { MODEL_CONFIG_LIMITS, assertMaxLength, clampText } from './diff-budget.mjs'
-import { automaticQuotaProviders, kimiRowProvider } from './quota-engine.mjs'
+import { automaticQuotaProviders, kimiRowProvider, parseUsageTimestamp } from './quota-engine.mjs'
 import { HARNESS_FAILURE_RULES } from '../shared/failure-classifier.mjs'
 import { formatEffortLabel } from '../shared/reasoning-effort.mjs'
 import { ERRORS } from '../shared/errors.mjs'
@@ -11,6 +11,7 @@ export const MAX_MODEL_CONFIGS = 8
 export const DEFAULT_MODEL_COOLDOWN_MINUTES = 60
 export const MAX_MODEL_COOLDOWN_MINUTES = 43200
 export const DEFAULT_QUOTA_COOLDOWN_MINUTES = 360
+export const DEFAULT_QUOTA_SNAPSHOT_MAX_AGE_MS = 30 * 60 * 1000
 export const QUOTA_COOLDOWN_CATEGORY = 'quota_spent'
 export const VALID_AUTH_MODES = Object.freeze(['isolated', 'native', 'custom'])
 
@@ -263,6 +264,9 @@ export function selectNextFallbackConfig({
   agent,
   failedConfigId,
   cooldowns = [],
+  quotaSnapshots = [],
+  quotaMaxAgeMs = DEFAULT_QUOTA_SNAPSHOT_MAX_AGE_MS,
+  avoidFamily = '',
   nowMs = Date.now(),
   cooldownMs = agentCooldownMs(agent),
   quotaCooldownMs = agentQuotaCooldownMs(agent, cooldownMs),
@@ -281,12 +285,36 @@ export function selectNextFallbackConfig({
     if (trimmed) cooledIds.add(trimmed)
   }
 
+  const candidates = []
   for (let i = 0; i < configs.length; i += 1) {
     if (!cooledIds.has(configs[i].id)) {
-      return { config: configs[i], index: i }
+      candidates.push({ config: configs[i], index: i })
     }
   }
-  return null
+  if (!candidates.length) return null
+
+  const normAvoid = normalizeModelFamily(avoidFamily)
+  const hasQuota = Array.isArray(quotaSnapshots) && quotaSnapshots.length > 0
+  const isExhausted = c => (hasQuota && evaluateConfigQuota(c, quotaSnapshots, { nowMs, maxAgeMs: quotaMaxAgeMs }).state === 'exhausted')
+  const isCross = c => {
+    if (!normAvoid) return false
+    const f = detectModelFamily(c)
+    return Boolean(f && f !== normAvoid)
+  }
+
+  if (normAvoid) {
+    const crossHealthy = candidates.find(item => isCross(item.config) && !isExhausted(item.config))
+    if (crossHealthy) return crossHealthy
+  }
+  if (hasQuota) {
+    const healthy = candidates.find(item => !isExhausted(item.config))
+    if (healthy) return healthy
+  }
+  if (normAvoid) {
+    const crossAny = candidates.find(item => isCross(item.config))
+    if (crossAny) return crossAny
+  }
+  return candidates[0]
 }
 
 export function pickStartConfig({
@@ -294,6 +322,9 @@ export function pickStartConfig({
   preferredConfigId = '',
   explicit = false,
   cooldowns = [],
+  quotaSnapshots = [],
+  quotaMaxAgeMs = DEFAULT_QUOTA_SNAPSHOT_MAX_AGE_MS,
+  avoidFamily = '',
   nowMs = Date.now(),
   cooldownMs = agentCooldownMs(agent),
   quotaCooldownMs = agentQuotaCooldownMs(agent, cooldownMs),
@@ -308,13 +339,147 @@ export function pickStartConfig({
     ...(preferredRecord?.category === QUOTA_COOLDOWN_CATEGORY ? { preferredQuotaMs: quotaCooldownMs } : {}),
   }
   const cooling = coolingConfigIds(cooldowns, nowMs, cooldownMs, quotaCooldownMs)
-  if (!cooling.has(resolved.config.id)) return { ...base, config: resolved.config, index: resolved.index, reason: '' }
-  const hitExplicit = explicit && preferredConfigId && configs.some(c => c.id === preferredConfigId)
-  if (hitExplicit) return { ...base, config: resolved.config, index: resolved.index, reason: 'explicit-cooling' }
-  for (let i = 0; i < configs.length; i += 1) {
-    if (!cooling.has(configs[i].id)) return { ...base, config: configs[i], index: i, reason: 'skipped' }
+  const hasQuota = Array.isArray(quotaSnapshots) && quotaSnapshots.length > 0
+  const quotaById = new Map()
+  if (hasQuota) {
+    for (const cfg of configs) {
+      quotaById.set(cfg.id, evaluateConfigQuota(cfg, quotaSnapshots, { nowMs, maxAgeMs: quotaMaxAgeMs }))
+    }
   }
-  return { ...base, config: resolved.config, index: resolved.index, reason: 'all-cooling' }
+  const isQuotaExhausted = id => quotaById.get(id)?.state === 'exhausted'
+  const isAvailable = cfg => !cooling.has(cfg.id) && !isQuotaExhausted(cfg.id)
+
+  const prefCooling = cooling.has(resolved.config.id)
+  const prefQuota = quotaById.get(resolved.config.id) || null
+  const prefExhausted = prefQuota?.state === 'exhausted'
+  const hitExplicit = Boolean(explicit && preferredConfigId && configs.some(c => c.id === preferredConfigId))
+
+  // Fail-safe #1: an explicitly pinned config is always respected, even when cooling or quota-exhausted.
+  if (hitExplicit) {
+    if (prefCooling) return { ...base, config: resolved.config, index: resolved.index, reason: 'explicit-cooling' }
+    if (prefExhausted) {
+      return { ...base, config: resolved.config, index: resolved.index, reason: 'explicit-quota-exhausted', quota: prefQuota }
+    }
+    return { ...base, config: resolved.config, index: resolved.index, reason: '' }
+  }
+
+  // Optional soft preference for cross-family independent review (never overrides explicit pin).
+  const normAvoid = normalizeModelFamily(avoidFamily)
+  const prefFamily = normAvoid ? detectModelFamily(resolved.config) : ''
+  let crossFamily = null
+  if (normAvoid) {
+    const isCross = cfg => {
+      const f = detectModelFamily(cfg)
+      return Boolean(f && f !== normAvoid)
+    }
+    if (!prefCooling && !prefExhausted && isCross(resolved.config)) {
+      crossFamily = {
+        status: 'matched',
+        buildFamily: normAvoid,
+        preferredFamily: prefFamily,
+        selectedFamily: prefFamily,
+      }
+      return { ...base, config: resolved.config, index: resolved.index, reason: '', crossFamily }
+    }
+    let crossTotal = 0
+    let crossCooling = 0
+    let crossExhausted = 0
+    let pickedCross = null
+    for (let i = 0; i < configs.length; i += 1) {
+      const cfg = configs[i]
+      if (!isCross(cfg)) continue
+      crossTotal += 1
+      if (cooling.has(cfg.id)) {
+        crossCooling += 1
+        continue
+      }
+      if (isQuotaExhausted(cfg.id)) {
+        crossExhausted += 1
+        continue
+      }
+      if (!pickedCross) pickedCross = { config: cfg, index: i, family: detectModelFamily(cfg) }
+    }
+    if (pickedCross) {
+      crossFamily = {
+        status: 'selected',
+        buildFamily: normAvoid,
+        preferredFamily: prefFamily,
+        selectedFamily: pickedCross.family,
+        ...(crossCooling + crossExhausted > 0 ? { skippedUnavailableCount: crossCooling + crossExhausted } : {}),
+      }
+      const reason = prefCooling
+        ? 'skipped'
+        : (prefExhausted ? 'quota-exhausted-skipped' : 'cross-family')
+      return {
+        ...base,
+        config: pickedCross.config,
+        index: pickedCross.index,
+        reason,
+        ...(prefExhausted ? { quota: prefQuota } : {}),
+        crossFamily,
+      }
+    }
+    const reasons = []
+    if (crossCooling > 0) reasons.push(`${crossCooling} 个异家族配置处于冷却期`)
+    if (crossExhausted > 0) reasons.push(`${crossExhausted} 个异家族配置额度已耗尽`)
+    crossFamily = {
+      status: crossTotal === 0 ? 'no-candidate' : 'fallback',
+      buildFamily: normAvoid,
+      preferredFamily: prefFamily,
+      selectedFamily: prefFamily,
+      unavailableCount: crossCooling + crossExhausted,
+      coolingCount: crossCooling,
+      exhaustedCount: crossExhausted,
+      fallbackReason: crossTotal === 0
+        ? '备选链中无异家族模型配置'
+        : reasons.join('、'),
+    }
+  }
+
+  // Standard availability selection (preserving user's configured order).
+  if (!prefCooling && !prefExhausted) {
+    if (crossFamily && (crossFamily.status === 'fallback' || crossFamily.status === 'no-candidate')) {
+      return { ...base, config: resolved.config, index: resolved.index, reason: 'cross-family-fallback', crossFamily }
+    }
+    return { ...base, config: resolved.config, index: resolved.index, reason: '' }
+  }
+
+  if (prefCooling) {
+    // Prefer a config that is neither cooling nor freshly quota-exhausted; fall back to any non-cooling config.
+    let firstNonCooling = null
+    for (let i = 0; i < configs.length; i += 1) {
+      const cfg = configs[i]
+      if (cooling.has(cfg.id)) continue
+      if (!firstNonCooling) firstNonCooling = { config: cfg, index: i }
+      if (!isQuotaExhausted(cfg.id)) {
+        const cf = crossFamily ? { ...crossFamily, selectedFamily: detectModelFamily(cfg) } : null
+        return { ...base, config: cfg, index: i, reason: 'skipped', ...(cf ? { crossFamily: cf } : {}) }
+      }
+    }
+    if (firstNonCooling) {
+      const cf = crossFamily ? { ...crossFamily, selectedFamily: detectModelFamily(firstNonCooling.config) } : null
+      return { ...base, config: firstNonCooling.config, index: firstNonCooling.index, reason: 'skipped', ...(cf ? { crossFamily: cf } : {}) }
+    }
+    return { ...base, config: resolved.config, index: resolved.index, reason: 'all-cooling', ...(crossFamily ? { crossFamily } : {}) }
+  }
+
+  // Primary is not cooling, but its fresh quota snapshot is explicitly exhausted.
+  for (let i = 0; i < configs.length; i += 1) {
+    const cfg = configs[i]
+    if (cfg.id === resolved.config.id) continue
+    if (isAvailable(cfg)) {
+      const cf = crossFamily ? { ...crossFamily, selectedFamily: detectModelFamily(cfg) } : null
+      return { ...base, config: cfg, index: i, reason: 'quota-exhausted-skipped', quota: prefQuota, ...(cf ? { crossFamily: cf } : {}) }
+    }
+  }
+  return {
+    ...base,
+    config: resolved.config,
+    index: resolved.index,
+    reason: 'all-quota-exhausted',
+    quota: prefQuota,
+    ...(crossFamily ? { crossFamily } : {}),
+  }
 }
 
 // #75 quota gate. An agent is quota-paused only when EVERY one of its model configs sits in a still-running
@@ -357,16 +522,43 @@ export function describeStartPick(pick, cooldownMs) {
   if (!pick || !pick.reason) return ''
   const minutes = Math.round(Number(cooldownMs || 0) / 60000)
   const from = formatConfigLabel(pick.preferred, pick.preferredIndex)
+  const to = formatConfigLabel(pick.config, pick.index)
   const span = pick.preferredQuotaMs !== undefined
     ? `额度耗尽冷却期（${Math.round(Number(pick.preferredQuotaMs || 0) / 60000)} 分钟）`
     : `故障冷却期（${minutes} 分钟）`
+  const quotaLabel = pick.quota?.label || pick.quota?.providerName || '额度监控源'
+  const resetText = pick.quota?.resetAt
+    ? `，预计 ${formatShanghaiTime(pick.quota.resetAt)}（北京时间）重置`
+    : ''
+  const crossSuffix = pick.crossFamily?.status === 'selected'
+    ? `（同时满足跨家族审查软偏好：构建 ${pick.crossFamily.buildFamily} → 审查 ${pick.crossFamily.selectedFamily}）`
+    : ((pick.crossFamily?.status === 'fallback' || pick.crossFamily?.status === 'no-candidate')
+        ? `（异家族审查不可用：${pick.crossFamily.fallbackReason}，自动回退）`
+        : '')
+
   if (pick.reason === 'skipped') {
-    return `${from} 处于${span}，直接从 ${formatConfigLabel(pick.config, pick.index)} 起跑`
+    return `${from} 处于${span}，直接从 ${to} 起跑${crossSuffix}`
+  }
+  if (pick.reason === 'quota-exhausted-skipped') {
+    return `${from} 匹配额度源「${quotaLabel}」已耗尽${resetText}，起跑前平滑切换至 ${to}${crossSuffix}`
+  }
+  if (pick.reason === 'cross-family') {
+    return `${from} 与构建模型同属 ${pick.crossFamily?.buildFamily || '同'} 家族，按跨家族审查软偏好优先选用 ${to}（${pick.crossFamily?.selectedFamily || '异'} 家族）`
+  }
+  if (pick.reason === 'cross-family-fallback') {
+    const why = pick.crossFamily?.fallbackReason || '异家族配置不可用'
+    return `跨家族审查回退（构建模型 ${pick.crossFamily?.buildFamily || '同'} 家族；${why}），自动回退使用 ${to}`
   }
   if (pick.reason === 'explicit-cooling') {
     return `${from} 处于${span}，但它是本卡指定的配置，仍按指定配置起跑`
   }
-  return `全部配置都处于故障冷却期（${minutes} 分钟），按原顺序从 ${from} 起跑`
+  if (pick.reason === 'explicit-quota-exhausted') {
+    return `${from} 匹配额度源「${quotaLabel}」已耗尽${resetText}，但它是本卡指定的配置，仍按指定配置起跑`
+  }
+  if (pick.reason === 'all-quota-exhausted') {
+    return `全部可用配置均处于冷却或额度耗尽（${from} 额度源「${quotaLabel}」已耗尽${resetText}），无健康备选，保持原顺序从 ${from} 起跑${crossSuffix}`
+  }
+  return `全部配置都处于故障冷却期（${minutes} 分钟），按原顺序从 ${from} 起跑${crossSuffix}`
 }
 
 // ---- #91 bounded quota probe for wrapped failures ----
@@ -485,25 +677,241 @@ const QUOTA_PROVIDER_ALIASES = Object.freeze({
   claude: ['claude', 'anthropic'],
 })
 
-export function matchQuotaProvidersForAgent(agent, providers = []) {
-  const configs = normalizeModelConfigs(agent?.modelConfigs, agent || {})
-  const harnesses = new Set(configs.map(c => c.harness).filter(Boolean))
-  const hints = configs.map(c => `${c.provider || ''} ${c.model || ''}`.toLowerCase())
+const HARNESS_DEFAULT_QUOTA_PROVIDER = Object.freeze({
+  'codex-acp': 'codex',
+  'claude-acp': 'claude',
+  'kimi-acp': 'kimi',
+  'dsh-acp': 'deepseek',
+  'antigravity-cli': 'antigravity',
+})
+
+const MAX_QUOTA_FUTURE_SKEW_MS = 60_000
+
+const GENERIC_MODEL_PROVIDER_RE = /^(?:openrouter|custom(?::.*)?|native|default|local|ollama|gateway|proxy|direct|auto|unknown|models?)$/i
+
+const MODEL_FAMILY_RULES = Object.freeze([
+  ['anthropic', /(?:^|[/:_ -])(?:anthropic|claude|sonnet|opus|haiku)(?=$|[/:_ .-]|[0-9])/i],
+  ['openai', /(?:^|[/:_ -])(?:(?:openai|gpt|chatgpt|codex)(?=$|[/:_ .-]|[0-9])|o[134](?:[-.]?(?:mini|pro|preview|high|low|medium))?(?=$|[/:_ .-]))/i],
+  ['google', /(?:^|[/:_ -])(?:google|gemini|gemma|palm|vertex)(?=$|[/:_ .-]|[0-9])/i],
+  ['deepseek', /(?:^|[/:_ -])(?:deepseek(?=$|[/:_ .-]|[0-9])|dsh(?=$|[/:_ .-]))/i],
+  ['moonshot', /(?:^|[/:_ -])(?:kimi|moonshot)(?=$|[/:_ .-]|[0-9])/i],
+  ['qwen', /(?:^|[/:_ -])(?:qwen|qwq|tongyi|dashscope|alibaba)(?=$|[/:_ .-]|[0-9])/i],
+  ['zhipu', /(?:^|[/:_ -])(?:(?:glm|chatglm|zhipu|bigmodel)(?=$|[/:_ .-]|[0-9])|zai(?=$|[/:_ .-]))/i],
+  ['xai', /(?:^|[/:_ -])(?:grok(?=$|[/:_ .-]|[0-9])|xai(?=$|[/:_ .-]))/i],
+  ['minimax', /(?:^|[/:_ -])(?:minimax|abab)(?=$|[/:_ .-]|[0-9])/i],
+  ['mistral', /(?:^|[/:_ -])(?:mistral|mixtral|codestral|devstral|pixtral)(?=$|[/:_ .-]|[0-9])/i],
+  ['meta', /(?:^|[/:_ -])(?:llama|meta-llama)(?=$|[/:_ .-]|[0-9])/i],
+  ['bytedance', /(?:^|[/:_ -])(?:doubao|bytedance)(?=$|[/:_ .-]|[0-9])/i],
+])
+
+const HARNESS_MODEL_FAMILY = Object.freeze({
+  'codex-acp': 'openai',
+  'claude-acp': 'anthropic',
+  'kimi-acp': 'moonshot',
+  'dsh-acp': 'deepseek',
+  'qwen-acp': 'qwen',
+  'antigravity-cli': 'google',
+})
+
+export function normalizeModelFamily(raw) {
+  const text = String(raw || '').trim().toLowerCase()
+  if (!text) return ''
+  const stripped = text.replace(/^custom:[^:]+:/i, '')
+  for (const [family, re] of MODEL_FAMILY_RULES) {
+    if (re.test(stripped)) return family
+  }
+  if (!GENERIC_MODEL_PROVIDER_RE.test(stripped) && /^[a-z0-9][a-z0-9_-]{1,31}$/.test(stripped)) {
+    return stripped
+  }
+  return ''
+}
+
+export function detectModelFamily(input = {}) {
+  if (typeof input === 'string') return normalizeModelFamily(input)
+  if (!input || typeof input !== 'object') return ''
+  const rawModel = String(input.actualModelId || input.model || input.requestedModel || '').trim()
+  const strippedModel = rawModel.replace(/^custom:[^:]+:/i, '')
+  if (strippedModel) {
+    for (const [family, re] of MODEL_FAMILY_RULES) {
+      if (re.test(strippedModel)) return family
+    }
+    const slash = strippedModel.indexOf('/')
+    if (slash > 0) {
+      const prefix = strippedModel.slice(0, slash).trim().toLowerCase()
+      if (prefix && !GENERIC_MODEL_PROVIDER_RE.test(prefix) && /^[a-z0-9][a-z0-9_-]{1,31}$/.test(prefix)) {
+        for (const [family, re] of MODEL_FAMILY_RULES) {
+          if (re.test(prefix)) return family
+        }
+        return prefix
+      }
+    }
+  }
+  const rawProvider = String(input.provider || '').trim().toLowerCase()
+  if (rawProvider && !GENERIC_MODEL_PROVIDER_RE.test(rawProvider)) {
+    const fromProvider = normalizeModelFamily(rawProvider)
+    if (fromProvider) return fromProvider
+  }
+  const harness = String(input.harness || '').trim().toLowerCase()
+  if (harness && Object.hasOwn(HARNESS_MODEL_FAMILY, harness)) {
+    return HARNESS_MODEL_FAMILY[harness]
+  }
+  return ''
+}
+
+export function matchQuotaProvidersForConfig(config, providers = []) {
+  if (!config || typeof config !== 'object') return []
+  const harness = String(config.harness || '').trim()
+  const configProvider = String(config.provider || '').trim()
+  const hintText = `${configProvider} ${config.model || ''}`.toLowerCase()
   return (Array.isArray(providers) ? providers : []).filter(p => {
-    if (!p) return false
+    if (!p || typeof p !== 'object') return false
     const h = String(p.harness || '').trim()
-    if (h) return harnesses.has(h)
+    if (h) return Boolean(harness && harness === h)
     const raw = String(p.provider || '').trim().toLowerCase()
     const regional = kimiRowProvider(raw)
     const key = regional || raw
     const tokens = QUOTA_PROVIDER_ALIASES[key] || (key ? [key] : [])
     if (!tokens.length) return false
     const edge = regional ? '[^a-z0-9-]' : '[^a-z0-9]'
-    return hints.some(text => tokens.some(tok => {
+    const textHit = tokens.some(tok => {
       const escaped = String(tok).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      return new RegExp(`(?:^|${edge})${escaped}(?:$|${edge})`).test(text)
-    }))
+      return new RegExp(`(?:^|${edge})${escaped}(?:$|${edge})`).test(hintText)
+    })
+    if (textHit) return true
+    if (!regional && !configProvider && harness && HARNESS_DEFAULT_QUOTA_PROVIDER[harness] === key) {
+      return true
+    }
+    return false
   })
+}
+
+function extractQuotaSnapshotEnvelope(entry) {
+  if (!entry || typeof entry !== 'object') return null
+  if (entry.status && typeof entry.status === 'object') return entry.status
+  if (typeof entry.status === 'string') return entry
+  return null
+}
+
+function quotaWindowRemainingPct(w) {
+  if (!w || typeof w !== 'object') return NaN
+  if (w.remainingPct !== undefined && w.remainingPct !== null) return Number(w.remainingPct)
+  if (w.usedPct !== undefined && w.usedPct !== null) return 100 - Number(w.usedPct)
+  return NaN
+}
+
+function quotaWindowResetAtMs(w) {
+  if (!w || typeof w !== 'object') return 0
+  const direct = Number(w.resetAt || 0)
+  if (Number.isFinite(direct) && direct > 0) return direct
+  return parseUsageTimestamp(w.resetsAt || w.resetTime || w.reset_time || '')
+}
+
+export function evaluateConfigQuota(
+  config,
+  quotaSnapshots = [],
+  { nowMs = Date.now(), maxAgeMs = DEFAULT_QUOTA_SNAPSHOT_MAX_AGE_MS } = {},
+) {
+  const unknown = { state: 'unknown', provider: null, providerId: '', providerName: '', label: '', resetAt: 0, checkedAt: 0, detail: '' }
+  if (!config || typeof config !== 'object' || !Array.isArray(quotaSnapshots) || !quotaSnapshots.length) {
+    return unknown
+  }
+  const enabledRows = quotaSnapshots.filter(p => p && typeof p === 'object' && p.enabled !== false)
+  const matched = matchQuotaProvidersForConfig(config, enabledRows)
+  if (!matched.length) return unknown
+
+  const safeNow = Number(nowMs)
+  const safeMaxAge = Number(maxAgeMs)
+  let healthyHit = null
+  let staleHit = null
+
+  for (const row of matched) {
+    const snap = extractQuotaSnapshotEnvelope(row)
+    if (!snap) continue
+    const label = String(snap.label || row.label || row.provider || snap.provider || '').trim()
+    const providerId = String(row.id || snap.id || '').trim()
+    const providerName = String(row.provider || snap.provider || '').trim()
+
+    // Fail-safe: stale cached snapshots or non-'ok' statuses ('ready', 'error', 'empty', 'unconfigured')
+    // are never treated as exhausted.
+    if (snap.stale === true) {
+      if (!staleHit) {
+        staleHit = { state: 'stale', provider: row, providerId, providerName, label: label || providerName, resetAt: 0, checkedAt: Number(snap.checkedAt || row.lastCheckedAt || 0), detail: `${label || providerName}:stale` }
+      }
+      continue
+    }
+    if (snap.status !== 'ok') continue
+
+    const checkedAt = Number(snap.checkedAt || row.lastCheckedAt || 0)
+    if (!Number.isFinite(checkedAt) || checkedAt <= 0) continue
+
+    const ageMs = safeNow - checkedAt
+    if (!Number.isFinite(safeNow) || !Number.isFinite(safeMaxAge) || safeMaxAge <= 0 || ageMs > safeMaxAge || ageMs < -MAX_QUOTA_FUTURE_SKEW_MS) {
+      if (!staleHit) {
+        staleHit = { state: 'stale', provider: row, providerId, providerName, label: label || providerName, resetAt: 0, checkedAt, detail: `${label || providerName}:expired` }
+      }
+      continue
+    }
+
+    const isExhaustedFlag = snap.exhausted === true || snap.pace?.status === 'exhausted'
+    if (isExhaustedFlag) {
+      const reportedWins = (Array.isArray(snap.windows) ? snap.windows : []).filter(w => w && w.usageReported !== false)
+      const exhaustedWins = reportedWins.filter(w => {
+        const rem = quotaWindowRemainingPct(w)
+        return Number.isFinite(rem) && rem <= 0
+      })
+      const balanceZero = snap.isAvailable === false
+        || (typeof snap.numericBalance === 'number' && Number.isFinite(snap.numericBalance) && snap.numericBalance <= 0)
+      const resetTimes = exhaustedWins.map(quotaWindowResetAtMs)
+      const allWindowsPassedReset = exhaustedWins.length > 0
+        && !balanceZero
+        && resetTimes.every(t => t > 0 && t <= safeNow)
+      if (allWindowsPassedReset) {
+        if (!staleHit) {
+          staleHit = { state: 'stale', provider: row, providerId, providerName, label: label || providerName, resetAt: Math.max(...resetTimes), checkedAt, detail: `${label || providerName}:reset_passed` }
+        }
+        continue
+      }
+      const futureWinResets = resetTimes.filter(t => t > safeNow)
+      const topReset = Number(snap.resetAt || 0) || parseUsageTimestamp(snap.resetsAt || '')
+      const resetAt = futureWinResets.length
+        ? Math.max(...futureWinResets)
+        : (topReset > safeNow ? topReset : 0)
+      return {
+        state: 'exhausted',
+        provider: row,
+        providerId,
+        providerName,
+        label: label || providerName || providerId,
+        resetAt,
+        checkedAt,
+        detail: `${label || providerName || providerId}:exhausted`,
+      }
+    }
+
+    if (!healthyHit) {
+      healthyHit = {
+        state: 'healthy',
+        provider: row,
+        providerId,
+        providerName,
+        label: label || providerName || providerId,
+        resetAt: 0,
+        checkedAt,
+        detail: `${label || providerName || providerId}:ok`,
+      }
+    }
+  }
+
+  if (healthyHit) return healthyHit
+  if (staleHit) return staleHit
+  return unknown
+}
+
+export function matchQuotaProvidersForAgent(agent, providers = []) {
+  const configs = normalizeModelConfigs(agent?.modelConfigs, agent || {})
+  return (Array.isArray(providers) ? providers : []).filter(p => (
+    configs.some(cfg => matchQuotaProvidersForConfig(cfg, [p]).length > 0)
+  ))
 }
 
 // Default ground truth: the quota providers matching the agent's harnesses/models (quota-engine probeAllQuotaProviders).

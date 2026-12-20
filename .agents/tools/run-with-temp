@@ -1,0 +1,5 @@
+#!/usr/bin/env node
+// 用带卡号前缀且已登记的受管临时目录（TMPDIR）运行测试或命令，正常/失败/中止时自动清理，禁止裸跑 TMPDIR=$(mktemp -d)。
+import { runWithTempCli } from '../../scripts/run-with-temp.mjs'
+
+process.exitCode = await runWithTempCli(process.argv.slice(2))

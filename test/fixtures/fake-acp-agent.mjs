@@ -3,6 +3,12 @@
 // Env:
 //   FAKE_ACP_LOG          append every frame received from the client (one JSON line each)
 //   FAKE_ACP_CANCEL_DELAY_MS  delay the original prompt's cancelled response, as with a remote gateway
+//   FAKE_ACP_CANCEL_RELEASE_FILE  deterministic alternative to FAKE_ACP_CANCEL_DELAY_MS: hold the cancelled response
+//                         until this file exists (combine with FAKE_ACP_CANCEL_USAGE=1 to attach sample usage)
+//   FAKE_ACP_CANCEL_USAGE "1" → include sample usage on delayed/gated cancelled responses
+//   FAKE_ACP_BUSY_REJECT_COUNT  positive integer N: on session/cancel with FAKE_ACP_BUSY_FILE, reject the next N
+//                         session/resume calls with session_busy before clearing the busy file (deterministic
+//                         alternative to the 300ms timer)
 //   FAKE_ACP_IGNORE_CANCEL  owner = ignore in the prompt's process, always = gateway stays busy across restarts
 //   FAKE_ACP_CAPS         JSON agentCapabilities for initialize (default: resume supported, no load, no http MCP)
 //   FAKE_ACP_RESUME_FAIL  "1" → session/resume answers with an error
@@ -50,19 +56,22 @@
 //                         environment variable that holds the file's path instead (CLAUDE_CODE_EXECUTABLE, CODEX_PATH)
 //   FAKE_ACP_PROTOCOL_VERSION  protocolVersion of initialize (default 1)
 //   FAKE_ACP_INIT_ERROR   initialize answers a JSON-RPC error with this message (a CLI that needs a login)
+//   FAKE_ACP_INIT_ERROR_FILE  while this file exists, initialize answers a JSON-RPC error with its content
+//   FAKE_ACP_INIT_UNTIL_FILE  initialize waits until this file exists before answering or failing
 //   FAKE_ACP_EXIT_AT_START  exit at once with this code after writing "fake-acp: cannot start" to stderr
 //   FAKE_ACP_LATE_CONFIG  "1" → an "until=" turn announces its session's model list again (config_option_update) right
 //                         before it answers: what a process still finishing a turn can send after it was replaced
 //
-// Prompts: text containing "slow<ms>" (slow300) echoes after that many milliseconds, as a turn still running;
-// text containing "until=<path>" echoes once that file exists (a turn the test ends when it has looked at everything);
+// Prompts: text containing "ready=<path>" atomically writes that file when the prompt is admitted (can pair with
+// "until=<path>" or "hang"); text containing "until=<path>" echoes once that file exists (deterministic test gate);
+// legacy "slow<ms>" echoes after that many ms (prefer ready=/until= to avoid wall-clock races);
 // text containing "hang" never answers (until session/cancel); "perm" first asks session/request_permission
 // and echoes the chosen option; "twoallow" / "qaperm" ask ordinary approvals with two allow_once options / with
 // question+choices tool arguments; "execperm" asks a Hermes exec approval (perm-check-*), "clarify" a Hermes clarify card
 // (two answers + Skip; "clarify-open" only Skip, "clarify-noskip" answers only), "modelwarn" Hermes' guarded-model card,
 // and "elicit" an elicitation/create form (Hermes clarify for a client that declared elicitation.form), each echoing
 // the answer; anything else echoes `pid=<pid> echo:<text>`.
-import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 
 if (process.env.FAKE_ACP_EXIT_AT_START) {
@@ -167,10 +176,26 @@ rl.on('line', line => {
   const reply = result => send({ jsonrpc: '2.0', id: f.id, result })
   const fail = message => send({ jsonrpc: '2.0', id: f.id, error: { code: -32000, message } })
   switch (f.method) {
-    case 'initialize':
+    case 'initialize': {
       if (process.env.FAKE_ACP_HANG_INIT === '1') return
-      if (process.env.FAKE_ACP_INIT_ERROR) return fail(process.env.FAKE_ACP_INIT_ERROR)
-      return reply({ protocolVersion: Number(process.env.FAKE_ACP_PROTOCOL_VERSION) || 1, agentInfo: { name: 'fake-acp', version: declaredVersion || '1.2.3' }, agentCapabilities: caps })
+      const finishInit = () => {
+        const errFile = process.env.FAKE_ACP_INIT_ERROR_FILE
+        const initErr = (errFile && existsSync(errFile)) ? readFileSync(errFile, 'utf8').trim() : (process.env.FAKE_ACP_INIT_ERROR || '')
+        if (initErr) return fail(initErr)
+        return reply({ protocolVersion: Number(process.env.FAKE_ACP_PROTOCOL_VERSION) || 1, agentInfo: { name: 'fake-acp', version: declaredVersion || '1.2.3' }, agentCapabilities: caps })
+      }
+      const initGate = process.env.FAKE_ACP_INIT_UNTIL_FILE
+      if (initGate && !existsSync(initGate)) {
+        const timer = setInterval(() => {
+          if (rl.closed) return clearInterval(timer)
+          if (!existsSync(initGate)) return
+          clearInterval(timer)
+          finishInit()
+        }, 15)
+        return
+      }
+      return finishInit()
+    }
     case 'session/new': {
       if (process.env.FAKE_ACP_HANG_NEW === '1') return
       const sessionId = `fake-${process.pid}-${++seq}`
@@ -272,7 +297,15 @@ rl.on('line', line => {
     }
     case 'session/resume':
       if (isBusy(f.params.sessionId) && gatewayMode) mountedWhileBusy('session/resume', f.params.sessionId)
-      else if (isBusy(f.params.sessionId)) return send({ jsonrpc: '2.0', id: f.id, error: { code: -32603, message: 'Internal error', data: { details: 'session_busy' } } })
+      else if (isBusy(f.params.sessionId)) {
+        const rejectMatch = /^reject=(\d+)$/.exec(busyState()[1] || '')
+        if (rejectMatch) {
+          const left = Number(rejectMatch[1])
+          if (left <= 1) rmSync(busyFile, { force: true })
+          else writeFileSync(busyFile, `${f.params.sessionId}:reject=${left - 1}`)
+        }
+        return send({ jsonrpc: '2.0', id: f.id, error: { code: -32603, message: 'Internal error', data: { details: 'session_busy' } } })
+      }
       if (process.env.FAKE_ACP_RESUME_FAIL === '1') return fail('no such session')
       text(f.params.sessionId, 'HISTORY-REPLAY') // Hermes' resume replays history too (evidence/k6/20261209-k6-1-g13)
       return reply({})
@@ -288,15 +321,28 @@ rl.on('line', line => {
       if (ignore === 'always' || (ignore === 'owner' && held.has(f.params.sessionId))) return
       // Hermes cancels only the admission this process holds; a foreign turn keeps running.
       if (gatewayMode && !held.has(f.params.sessionId)) return
-      if (isBusy(f.params.sessionId)) setTimeout(() => rmSync(busyFile, { force: true }), 300) // settles a moment later
+      if (isBusy(f.params.sessionId)) {
+        const rejectCount = Number(process.env.FAKE_ACP_BUSY_REJECT_COUNT || '0')
+        if (Number.isInteger(rejectCount) && rejectCount > 0) writeFileSync(busyFile, `${f.params.sessionId}:reject=${rejectCount}`)
+        else setTimeout(() => rmSync(busyFile, { force: true }), 300) // settles a moment later
+      }
       const id = held.get(f.params.sessionId)
       if (id !== undefined) {
         held.delete(f.params.sessionId)
         const delay = Number(process.env.FAKE_ACP_CANCEL_DELAY_MS)
+        const releaseFile = process.env.FAKE_ACP_CANCEL_RELEASE_FILE || ''
+        const withUsage = delay > 0 || process.env.FAKE_ACP_CANCEL_USAGE === '1'
         const answer = () => send({ jsonrpc: '2.0', id, result: {
-          stopReason: 'cancelled', ...(delay > 0 ? { usage: { inputTokens: 11, outputTokens: 3 } } : {}),
+          stopReason: 'cancelled', ...(withUsage ? { usage: { inputTokens: 11, outputTokens: 3 } } : {}),
         } })
-        if (delay > 0) setTimeout(() => { if (!rl.closed) answer() }, delay)
+        if (releaseFile) {
+          const timer = setInterval(() => {
+            if (rl.closed) return clearInterval(timer)
+            if (!existsSync(releaseFile)) return
+            clearInterval(timer)
+            answer()
+          }, 15)
+        } else if (delay > 0) setTimeout(() => { if (!rl.closed) answer() }, delay)
         else answer()
       }
       return
@@ -304,6 +350,12 @@ rl.on('line', line => {
     case 'session/prompt': {
       const sid = f.params.sessionId
       const t = f.params.prompt.map(p => p.text || '').join('')
+      const ready = /ready=(\S+)/.exec(t)
+      if (ready) {
+        const tmp = `${ready[1]}.${process.pid}.tmp`
+        writeFileSync(tmp, String(process.pid))
+        renameSync(tmp, ready[1])
+      }
       const hangBusy = () => {
         held.set(sid, f.id)
         if (busyFile) writeFileSync(busyFile, process.env.FAKE_ACP_HANG_STATE ? `${sid}:${process.env.FAKE_ACP_HANG_STATE}` : sid)
@@ -461,13 +513,23 @@ rl.on('line', line => {
         reply({ stopReason: 'end_turn', usage: promptUsage })
       }
       const slow = /slow(\d+)/.exec(t)
-      if (slow) { setTimeout(() => { if (!rl.closed) answerEcho() }, Number(slow[1])); return }
+      if (slow) {
+        held.set(sid, f.id)
+        setTimeout(() => {
+          if (rl.closed || held.get(sid) !== f.id) return
+          held.delete(sid)
+          answerEcho()
+        }, Number(slow[1]))
+        return
+      }
       const gate = /until=(\S+)/.exec(t)
       if (gate) {
+        held.set(sid, f.id)
         const timer = setInterval(() => {
-          if (rl.closed) return clearInterval(timer)
+          if (rl.closed || held.get(sid) !== f.id) return clearInterval(timer)
           if (!existsSync(gate[1])) return
           clearInterval(timer)
+          held.delete(sid)
           const st = process.env.FAKE_ACP_LATE_CONFIG === '1' && sessionModels.get(sid)
           if (st) update(sid, { sessionUpdate: 'config_option_update', configOptions: buildConfigOptions(st) })
           answerEcho()

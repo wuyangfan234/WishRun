@@ -2,6 +2,7 @@
 // hermes_cli.models keeps the Hermes v1.0.4 disk-cache rules (_cache_entry_valid, _disk_serve_tier and
 // their windows) verbatim and derives each provider's credential identity from the selected profile's
 // .env, so the product helper src/harness/hermes-cache-rows.py runs unmodified against it.
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -97,6 +98,7 @@ export function fakeHermes(dir, { name = 'hermes', arms = '', defaultReply = 'pr
   writeFileSync(join(root, 'hermes_cli', 'models.py'), MODELS_PY)
   const python = join(root, 'python')
   writeFileSync(python, `#!/bin/sh
+if [ "$1" = --ic-warmup ]; then exit 0; fi
 case "$5" in
   *hermes-cache-rows.py) exec ${quote(PYTHON3)} "$@" ;;
   *hermes-default.py) ${defaultReply} ;;
@@ -112,6 +114,13 @@ ${arms}
   *) ${unexpected} ;;
 esac
 `, { mode: 0o755 })
+  // On macOS, the first exec of each newly written 0755 script triggers a syspolicyd assessment (~0.3-2.5s under load).
+  // Pre-warm both scripts with pure no-op flags during fixture setup so two sequential cold execs do not consume
+  // runHermesHelper's 5s wall-clock budget during concurrent test runs.
+  if (process.platform === 'darwin') {
+    execFileSync(bin, ['--print-runtime-command'], { stdio: 'ignore' })
+    execFileSync(python, ['--ic-warmup'], { stdio: 'ignore' })
+  }
   return bin
 }
 

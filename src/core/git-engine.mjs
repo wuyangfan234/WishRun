@@ -33,6 +33,10 @@ export const WORKTREE_BOOTSTRAP_LIMITS = Object.freeze({
 
 const IGNORE_WALK_DIRS = new Set(['.git', 'dist', 'build', 'out', 'coverage', '.next', '.nuxt', '.cache', '__pycache__', 'target'])
 const STALE_LOCK_MS = 60_000
+const COMMIT_SHA_RE = /^[0-9a-fA-F]{4,64}$/
+const FULL_OID_RE = /^[0-9a-fA-F]{40,64}$/
+const MAX_DRIFT_CONFLICT_FILES = 20
+const MAX_FIRST_PARENT_SCAN = 2000
 
 export function extraBinDirs(home = homedir()) {
   const dirs = process.platform === 'win32' ? [join(home, '.local', 'bin')] : [
@@ -288,28 +292,34 @@ export async function ensureWorktree({ repoPath, worktreePath, branchName, baseB
   mkdirSync(dirname(wt), { recursive: true })
 
   // Resolve base SHA (prefer local baseBranch, fall back to HEAD)
-  let baseShaRes = await gitTry(['rev-parse', base], { cwd: root })
-  if (!baseShaRes.ok) baseShaRes = await gitTry(['rev-parse', 'HEAD'], { cwd: root })
-  if (!baseShaRes.ok) throw new Error(`无法解析仓库基准分支 ${base}: ${baseShaRes.stderr}`)
-  const baseSha = baseShaRes.stdout.trim()
+  const baseTipSha = await resolveCommitSha(root, base) || await resolveCommitSha(root, 'HEAD')
+  if (!baseTipSha) {
+    const fallbackErr = await gitTry(['rev-parse', base], { cwd: root })
+    throw new Error(`无法解析仓库基准分支 ${base}: ${fallbackErr.stderr}`)
+  }
 
   if (existsSync(wt) && existsSync(join(wt, '.git'))) {
     const bootstrapped = bootstrapWorktreeDependencies(root, wt)
-    return { worktreePath: wt, branchName: branch, baseBranch: base, baseSha, bootstrapped, reused: true }
+    const wtHead = await resolveCommitSha(wt, 'HEAD')
+    const baseSha = (wtHead && await resolveMergeBase(wt, baseTipSha, wtHead)) || baseTipSha
+    return { worktreePath: wt, branchName: branch, baseBranch: base, baseSha, baseTipSha, bootstrapped, reused: true }
   }
 
   // Prune stale worktree records before adding
   await gitTry(['worktree', 'prune'], { cwd: root })
 
   const branchExists = (await gitTry(['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], { cwd: root })).ok
+  let baseSha = baseTipSha
   if (branchExists) {
     await gitExec(['worktree', 'add', wt, branch], { cwd: root, timeoutMs: GIT_SLOW_TIMEOUT_MS })
+    const wtHead = await resolveCommitSha(wt, 'HEAD')
+    baseSha = (wtHead && await resolveMergeBase(wt, baseTipSha, wtHead)) || baseTipSha
   } else {
-    await gitExec(['worktree', 'add', '-b', branch, wt, baseSha], { cwd: root, timeoutMs: GIT_SLOW_TIMEOUT_MS })
+    await gitExec(['worktree', 'add', '-b', branch, wt, baseTipSha], { cwd: root, timeoutMs: GIT_SLOW_TIMEOUT_MS })
   }
 
   const bootstrapped = bootstrapWorktreeDependencies(root, wt)
-  return { worktreePath: wt, branchName: branch, baseBranch: base, baseSha, bootstrapped, reused: false }
+  return { worktreePath: wt, branchName: branch, baseBranch: base, baseSha, baseTipSha, bootstrapped, reused: false }
 }
 
 // path.relative handles Windows drive letters, case and separators. A different drive yields an absolute path.
@@ -457,6 +467,25 @@ export async function readReviewBinding(worktreePath, { repoPath = '' } = {}) {
   }
 }
 
+/**
+ * Lists file paths changed between two commit SHAs (`git diff --name-only --no-renames <from> <to> --`).
+ * Returns `null` fail-closed when either SHA is invalid/missing or git cannot compare the two trees.
+ */
+export async function readChangedPathsBetweenCommits(worktreePath, fromSha, toSha, { repoPath = '' } = {}) {
+  const from = String(fromSha || '').trim()
+  const to = String(toSha || '').trim()
+  if (!COMMIT_SHA_RE.test(from) || !COMMIT_SHA_RE.test(to)) return null
+  if (from === to) return []
+  const cwd = resolveOptionalPath(worktreePath) || resolveOptionalPath(repoPath)
+  if (!cwd || !existsSync(cwd)) return null
+  try {
+    const { stdout } = await gitExec(['diff', '--name-only', '--no-renames', from, to, '--'], { cwd })
+    return stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  } catch {
+    return null
+  }
+}
+
 export function reviewBindingProblem(todo, binding) {
   if (!todo?.reviewSha) return '缺少审查绑定提交 SHA（reviewSha），请先运行独立审查'
   if (!binding?.headSha) return '工作树状态不可读，请检查 worktree'
@@ -512,16 +541,394 @@ function splitDiffByFile(unifiedDiff) {
   return map
 }
 
+async function resolveCommitSha(cwd, ref) {
+  const raw = String(ref || '').trim()
+  if (!raw || raw.includes('\0') || /\s/.test(raw)) return ''
+  if (raw === 'HEAD') {
+    const res = await gitTry(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], { cwd, timeoutMs: 10_000 })
+    const sha = res.ok ? res.stdout.trim() : ''
+    return FULL_OID_RE.test(sha) ? sha : ''
+  }
+  if (COMMIT_SHA_RE.test(raw)) {
+    const res = await gitTry(['rev-parse', '--verify', '--quiet', `${raw}^{commit}`], { cwd, timeoutMs: 10_000 })
+    const sha = res.ok ? res.stdout.trim() : ''
+    return FULL_OID_RE.test(sha) ? sha : ''
+  }
+  if (raw.startsWith('-')) return ''
+  let res = await gitTry(['rev-parse', '--verify', '--quiet', `refs/heads/${raw}^{commit}`], { cwd, timeoutMs: 10_000 })
+  if (!res.ok) {
+    res = await gitTry(['rev-parse', '--verify', '--quiet', '--end-of-options', `${raw}^{commit}`], { cwd, timeoutMs: 10_000 })
+  }
+  const sha = res.ok ? res.stdout.trim() : ''
+  return FULL_OID_RE.test(sha) ? sha : ''
+}
+
+async function resolveMergeBase(cwd, shaA, shaB) {
+  if (!shaA || !shaB) return ''
+  if (shaA === shaB) return shaA
+  const res = await gitTry(['merge-base', shaA, shaB], { cwd, timeoutMs: 15_000 })
+  const sha = res.ok ? res.stdout.trim() : ''
+  return FULL_OID_RE.test(sha) ? sha : ''
+}
+
+async function isCommitAncestor(cwd, ancestorSha, descendantSha) {
+  if (!ancestorSha || !descendantSha) return false
+  if (ancestorSha === descendantSha) return true
+  const res = await gitTry(['merge-base', '--is-ancestor', ancestorSha, descendantSha], { cwd, timeoutMs: 15_000 })
+  return res.ok
+}
+
+async function countCommitDivergence(cwd, leftSha, rightSha) {
+  if (!leftSha || !rightSha) return { left: 0, right: 0, ok: false }
+  if (leftSha === rightSha) return { left: 0, right: 0, ok: true }
+  const res = await gitTry(['rev-list', '--left-right', '--count', `${leftSha}...${rightSha}`], { cwd, timeoutMs: 15_000 })
+  if (!res.ok) return { left: 0, right: 0, ok: false }
+  const parts = res.stdout.trim().split(/\s+/)
+  const left = Number(parts[0])
+  const right = Number(parts[1])
+  if (!Number.isFinite(left) || !Number.isFinite(right)) return { left: 0, right: 0, ok: false }
+  return { left, right, ok: true }
+}
+
+async function isOnFirstParentChain(cwd, tipSha, targetSha, behindCount) {
+  if (!tipSha || !targetSha) return false
+  if (tipSha === targetSha) return true
+  const count = Math.max(1, Number(behindCount) || 1)
+  if (count > MAX_FIRST_PARENT_SCAN) return true
+  const res = await gitTry(['rev-list', '--first-parent', '-n', String(count + 1), tipSha], { cwd, timeoutMs: 15_000 })
+  if (!res.ok) return true
+  for (const line of res.stdout.split('\n')) {
+    if (line.trim() === targetSha) return true
+  }
+  return false
+}
+
+async function checkMergeTreeConflict(cwd, baseTipSha, headSha) {
+  if (!baseTipSha || !headSha) return { mergeable: null, conflictFiles: [], conflictCount: 0 }
+  const res = await gitTry(
+    ['merge-tree', '--write-tree', '--name-only', '--no-messages', '-z', baseTipSha, headSha],
+    { cwd, timeoutMs: 30_000 },
+  )
+  const tokens = String(res.stdout || '').split('\0')
+  if (res.ok && FULL_OID_RE.test(tokens[0] || '')) {
+    return { mergeable: true, conflictFiles: [], conflictCount: 0 }
+  }
+  if (!res.ok && res.error?.exitStatus === 1 && FULL_OID_RE.test(tokens[0] || '')) {
+    const seen = new Set()
+    const files = []
+    for (let i = 1; i < tokens.length; i += 1) {
+      const p = tokens[i]
+      if (!p) break
+      if (!seen.has(p)) {
+        seen.add(p)
+        files.push(p)
+      }
+    }
+    return {
+      mergeable: false,
+      conflictFiles: files.slice(0, MAX_DRIFT_CONFLICT_FILES),
+      conflictCount: files.length,
+    }
+  }
+  return { mergeable: null, conflictFiles: [], conflictCount: 0 }
+}
+
+function shortCommitSha(sha) {
+  return sha ? String(sha).slice(0, 8) : ''
+}
+
+export function formatBaseBranchDriftNotice(drift) {
+  if (!drift || !drift.available) return ''
+  const base = String(drift.baseBranch || 'main').trim() || 'main'
+  const diffRef = shortCommitSha(drift.diffBaseSha)
+  const recRef = shortCommitSha(drift.recordedBaseSha)
+  const headRef = shortCommitSha(drift.headSha)
+  if (drift.status === 'merged' || drift.alreadyMerged) {
+    if (Number(drift.behind || 0) > 0) {
+      return `当前分支提交（${headRef}）已合入基准分支 ${base}（领先 0 提交，${base} 此后又前进 ${drift.behind} 提交，无未合入改动）`
+    }
+    const advanceNote = recRef && recRef !== headRef && Number(drift.baseAdvanced || 0) > 0
+      ? `，自基线 ${recRef} 前进 ${drift.baseAdvanced} 提交`
+      : ''
+    return `当前分支与基准分支 ${base} 指向同一提交（${headRef}${advanceNote}，无未合入提交）`
+  }
+  if (drift.status === 'behind') {
+    const cumulative = drift.recordedBaseSha && Number(drift.baseAdvanced || 0) > Number(drift.behind || 0)
+      ? `（自建卡基线 ${recRef} 累计前进 ${drift.baseAdvanced} 提交）`
+      : ''
+    const diffNote = diffRef ? `；差异对比基于 ${diffRef}（不含 ${base} 新增改动）` : ''
+    return `基准分支 ${base} 已前进 ${drift.behind} 提交${cumulative}（当前分支落后 ${drift.behind} 提交、领先 0 提交），建议同步/合并 ${base}${diffNote}`
+  }
+  if (drift.status === 'diverged') {
+    const cumulative = drift.recordedBaseSha && Number(drift.baseAdvanced || 0) > Number(drift.behind || 0)
+      ? `自建卡基线 ${recRef} 累计前进 ${drift.baseAdvanced} 提交；`
+      : ''
+    const rewoundPart = Number(drift.baseRewound || 0) > 0 && recRef
+      ? `相对建卡基线 ${recRef} 回退 ${drift.baseRewound} 提交；`
+      : ''
+    let conflictClause = ''
+    let action = `建议同步/合并 ${base} 以降低合入冲突风险`
+    if (drift.mergeable === false) {
+      const files = Array.isArray(drift.conflictFiles) ? drift.conflictFiles : []
+      const shown = files.slice(0, 5)
+      const total = Math.max(shown.length, Number(drift.conflictCount || 0))
+      const fileList = shown.length
+        ? `：${shown.join('、')}${total > shown.length ? ` 等 ${total} 个文件` : ''}`
+        : ''
+      conflictClause = `，预检合并存在冲突${fileList}`
+      action = `建议先在工作树同步/合并 ${base} 解决冲突后再过门禁与审查`
+    } else if (drift.mergeable === true) {
+      conflictClause = '，预检合并无冲突'
+    }
+    const diffNote = diffRef ? `；差异对比基于 ${diffRef}` : ''
+    return `基准分支 ${base} 已前进 ${drift.behind} 提交（${cumulative}${rewoundPart}当前分支落后 ${drift.behind} 提交、领先 ${drift.ahead} 提交${conflictClause}），${action}${diffNote}`
+  }
+  if (drift.status === 'base_rewound') {
+    const diffNote = diffRef ? `，差异对比继续基于 ${diffRef}` : ''
+    return `基准分支 ${base} 相对建卡基线 ${recRef} 已回退 ${drift.baseRewound} 提交（当前分支领先 ${drift.ahead} 提交）${diffNote}`
+  }
+  return ''
+}
+
+export function formatBaseBranchDriftSummary(drift) {
+  if (!drift || !drift.available) return ''
+  const notice = drift.notice || formatBaseBranchDriftNotice(drift)
+  if (notice) return notice
+  const base = String(drift.baseBranch || 'main').trim() || 'main'
+  const diffRef = shortCommitSha(drift.diffBaseSha)
+  const recRef = shortCommitSha(drift.recordedBaseSha)
+  const headRef = shortCommitSha(drift.headSha)
+  if (drift.status === 'synced') {
+    return `基准分支 ${base} 自基线 ${recRef || diffRef} 前进 ${drift.baseAdvanced} 提交，当前分支已同步（落后 0 提交、领先 ${drift.ahead} 提交；差异对比基于 ${diffRef}）`
+  }
+  if (drift.status === 'ahead') {
+    return `当前分支领先基准分支 ${base} ${drift.ahead} 提交（落后 0 提交；差异对比基于 ${diffRef}）`
+  }
+  return `当前分支与基准分支 ${base} 持平（${headRef}）`
+}
+
+export function compactBaseBranchDrift(drift) {
+  if (!drift || !drift.available) return null
+  return {
+    baseBranch: drift.baseBranch || 'main',
+    recordedBaseSha: drift.recordedBaseSha || '',
+    baseTipSha: drift.baseTipSha || '',
+    headSha: drift.headSha || '',
+    mergeBaseSha: drift.mergeBaseSha || '',
+    diffBaseSha: drift.diffBaseSha || '',
+    diffBaseSource: drift.diffBaseSource || 'fallback',
+    ahead: Number(drift.ahead || 0),
+    behind: Number(drift.behind || 0),
+    baseAdvanced: Number(drift.baseAdvanced || 0),
+    baseRewound: Number(drift.baseRewound || 0),
+    alreadyMerged: Boolean(drift.alreadyMerged),
+    status: drift.status || 'unavailable',
+    needsSync: Boolean(drift.needsSync),
+    mergeable: drift.mergeable ?? null,
+    conflictFiles: Array.isArray(drift.conflictFiles) ? drift.conflictFiles.slice(0, MAX_DRIFT_CONFLICT_FILES) : [],
+    conflictCount: Number(drift.conflictCount || 0),
+    notice: String(drift.notice || ''),
+  }
+}
+
+/**
+ * Inspect how a card worktree relates to its base branch and recorded baseSha (strictly non-mutating:
+ * never merges, rebases, resets, or pushes). Computes ahead/behind commit counts, chooses a diff base
+ * (`recordedBaseSha` or `mergeBaseSha`) that never turns commits on `baseBranch` into fake deletions,
+ * and runs a non-destructive `git merge-tree --write-tree` conflict pre-check when the branches diverge.
+ */
+export async function inspectBaseBranchDrift({
+  repoPath = '',
+  worktreePath = '',
+  baseBranch = 'main',
+  baseSha = '',
+  checkConflict = true,
+} = {}) {
+  const wt = resolveOptionalPath(worktreePath)
+  const root = resolveOptionalPath(repoPath)
+  const base = String(baseBranch || 'main').trim() || 'main'
+  const unavailable = {
+    available: false,
+    baseBranch: base,
+    recordedBaseSha: '',
+    baseTipSha: '',
+    headSha: '',
+    mergeBaseSha: '',
+    diffBaseSha: '',
+    diffBaseSource: 'fallback',
+    ahead: 0,
+    behind: 0,
+    baseAdvanced: 0,
+    baseRewound: 0,
+    alreadyMerged: false,
+    status: 'unavailable',
+    needsSync: false,
+    mergeable: null,
+    conflictFiles: [],
+    conflictCount: 0,
+    notice: '',
+    summary: '',
+  }
+  if (!wt || !existsSync(wt)) return unavailable
+
+  const headSha = await resolveCommitSha(wt, 'HEAD')
+  if (!headSha) return unavailable
+
+  const baseTipSha = await resolveCommitSha(wt, base) || (root ? await resolveCommitSha(root, base) : '')
+  const cleanBaseSha = COMMIT_SHA_RE.test(String(baseSha || '').trim()) ? String(baseSha).trim() : ''
+  const recordedBaseSha = cleanBaseSha ? await resolveCommitSha(wt, cleanBaseSha) : ''
+  const mergeBaseSha = baseTipSha ? await resolveMergeBase(wt, baseTipSha, headSha) : ''
+
+  // Pick the safest diff base commit:
+  // - When the branch has not synced newer baseBranch (recordedBaseSha === mergeBaseSha), both agree.
+  // - When the branch merged/rebased newer baseBranch (recordedBaseSha < mergeBaseSha), use mergeBaseSha
+  //   so other people's commits merged from baseBranch are not shown as this card's changes.
+  // - When baseBranch was rewound/reset (recordedBaseSha not ancestor of mergeBaseSha, but still ancestor of HEAD),
+  //   keep recordedBaseSha so pre-card commits are not pulled into this card's diff.
+  // - When recordedBaseSha is absent (legacy cards), use mergeBaseSha (three-dot diff base) instead of baseTipSha.
+  let diffBaseSha = ''
+  let diffBaseSource = 'fallback'
+  let recordedIsAncestorOfMergeBase = false
+  let recordedIsAncestorOfHead = false
+  if (recordedBaseSha) {
+    recordedIsAncestorOfHead = await isCommitAncestor(wt, recordedBaseSha, headSha)
+    if (mergeBaseSha) {
+      recordedIsAncestorOfMergeBase = await isCommitAncestor(wt, recordedBaseSha, mergeBaseSha)
+    }
+  }
+  if (recordedBaseSha && mergeBaseSha) {
+    if (recordedBaseSha === mergeBaseSha) {
+      diffBaseSha = mergeBaseSha
+      diffBaseSource = 'base_sha'
+    } else if (recordedIsAncestorOfMergeBase) {
+      diffBaseSha = mergeBaseSha
+      diffBaseSource = 'merge_base'
+    } else if (recordedIsAncestorOfHead) {
+      diffBaseSha = recordedBaseSha
+      diffBaseSource = 'base_sha'
+    } else {
+      diffBaseSha = mergeBaseSha
+      diffBaseSource = 'merge_base'
+    }
+  } else if (mergeBaseSha) {
+    diffBaseSha = mergeBaseSha
+    diffBaseSource = 'merge_base'
+  } else if (recordedBaseSha) {
+    diffBaseSha = recordedBaseSha
+    diffBaseSource = 'base_sha'
+  } else {
+    diffBaseSha = baseTipSha || headSha
+    diffBaseSource = 'fallback'
+  }
+
+  if (!baseTipSha) {
+    const partial = {
+      ...unavailable,
+      available: true,
+      recordedBaseSha,
+      headSha,
+      diffBaseSha,
+      diffBaseSource,
+      status: recordedBaseSha && recordedBaseSha !== headSha ? 'ahead' : 'up_to_date',
+    }
+    return { ...partial, summary: formatBaseBranchDriftSummary(partial) }
+  }
+
+  const headVsBase = await countCommitDivergence(wt, baseTipSha, headSha)
+  const behind = headVsBase.ok ? headVsBase.left : 0
+  const ahead = headVsBase.ok ? headVsBase.right : 0
+
+  let baseAdvanced = behind
+  let baseRewound = 0
+  if (recordedBaseSha) {
+    const recVsBase = await countCommitDivergence(wt, recordedBaseSha, baseTipSha)
+    if (recVsBase.ok) {
+      baseRewound = recVsBase.left
+      baseAdvanced = recVsBase.right
+    }
+  }
+
+  let alreadyMerged = false
+  if (ahead === 0 && mergeBaseSha === headSha) {
+    if (headSha !== baseTipSha) {
+      const onFirstParent = await isOnFirstParentChain(wt, baseTipSha, headSha, behind)
+      if (!onFirstParent) alreadyMerged = true
+    } else if (recordedBaseSha && headSha !== recordedBaseSha && recordedIsAncestorOfHead) {
+      alreadyMerged = true
+    }
+  }
+
+  let status = 'up_to_date'
+  if (alreadyMerged) {
+    status = 'merged'
+  } else if (ahead > 0 && behind > 0) {
+    status = 'diverged'
+  } else if (behind > 0 && ahead === 0) {
+    status = 'behind'
+  } else if (ahead > 0 && behind === 0) {
+    if (baseRewound > 0) status = 'base_rewound'
+    else if (baseAdvanced > 0) status = 'synced'
+    else status = 'ahead'
+  } else if (baseRewound > 0) {
+    status = 'base_rewound'
+  } else {
+    status = 'up_to_date'
+  }
+
+  let mergeable = null
+  let conflictFiles = []
+  let conflictCount = 0
+  if (status === 'diverged') {
+    if (checkConflict) {
+      const check = await checkMergeTreeConflict(wt, baseTipSha, headSha)
+      mergeable = check.mergeable
+      conflictFiles = check.conflictFiles
+      conflictCount = check.conflictCount
+    }
+  } else if (status === 'up_to_date' || status === 'ahead' || status === 'synced' || status === 'merged') {
+    mergeable = true
+  } else if (status === 'base_rewound' && behind === 0) {
+    mergeable = true
+  }
+
+  const result = {
+    available: true,
+    baseBranch: base,
+    recordedBaseSha,
+    baseTipSha,
+    headSha,
+    mergeBaseSha,
+    diffBaseSha,
+    diffBaseSource,
+    ahead,
+    behind,
+    baseAdvanced,
+    baseRewound,
+    alreadyMerged,
+    status,
+    needsSync: behind > 0 && !alreadyMerged,
+    mergeable,
+    conflictFiles,
+    conflictCount,
+    notice: '',
+    summary: '',
+  }
+  result.notice = formatBaseBranchDriftNotice(result)
+  result.summary = formatBaseBranchDriftSummary(result)
+  return result
+}
+
 export async function captureWorktreeSnapshot({ repoPath = '', worktreePath, baseBranch = 'main', baseSha = '' }) {
   const wt = resolveOptionalPath(worktreePath)
   if (!wt || !existsSync(wt)) {
-    return { diffs: [], diffStat: { files: 0, additions: 0, deletions: 0 }, headSha: '', clean: true }
+    return { diffs: [], diffStat: { files: 0, additions: 0, deletions: 0 }, headSha: '', clean: true, baseDrift: null }
   }
-  const ref = baseSha || baseBranch || 'HEAD'
-  const headRes = await gitTry(['rev-parse', 'HEAD'], { cwd: wt })
-  const headSha = headRes.ok ? headRes.stdout.trim() : ''
+  const baseDrift = await inspectBaseBranchDrift({ repoPath, worktreePath: wt, baseBranch, baseSha })
+  const headSha = baseDrift.headSha || await resolveCommitSha(wt, 'HEAD')
+  const ref = baseDrift.diffBaseSha || baseSha || baseBranch || 'HEAD'
 
-  // Committed + unstaged tracked diff relative to base ref
+  // Committed + unstaged tracked diff relative to the resolved diff base (baseSha / merge-base),
+  // never the moved tip of baseBranch, so concurrent commits on main never appear as fake deletions.
   const nameStatusRes = await gitTry(['diff', '--name-status', ref], { cwd: wt })
   const numstatRes = await gitTry(['diff', '--numstat', ref], { cwd: wt })
   const patchRes = await gitTry(['diff', '--unified=3', ref], { cwd: wt })
@@ -570,13 +977,187 @@ export async function captureWorktreeSnapshot({ repoPath = '', worktreePath, bas
   const totalAdditions = budgeted.reduce((acc, d) => acc + Number(d.additions || 0), 0)
   const totalDeletions = budgeted.reduce((acc, d) => acc + Number(d.deletions || 0), 0)
   const clean = await isWorktreeClean(wt)
+  const diffStat = {
+    files: budgeted.length,
+    additions: totalAdditions,
+    deletions: totalDeletions,
+    ...(baseDrift.available ? {
+      diffBaseSha: baseDrift.diffBaseSha,
+      diffBaseSource: baseDrift.diffBaseSource,
+      baseTipSha: baseDrift.baseTipSha,
+      baseBehind: baseDrift.behind,
+      baseAhead: baseDrift.ahead,
+      baseAdvanced: baseDrift.baseAdvanced,
+      baseRewound: baseDrift.baseRewound,
+      baseDriftStatus: baseDrift.status,
+    } : {}),
+  }
 
   return {
     diffs: budgeted,
-    diffStat: { files: budgeted.length, additions: totalAdditions, deletions: totalDeletions },
+    diffStat,
     headSha,
     clean,
     repoPath: repoPath ? resolve(String(repoPath)) : '',
+    baseDrift,
+  }
+}
+
+const MAX_HANDOFF_LOG_COMMITS = 50
+
+/**
+ * Strictly read-only incremental review handoff inspection between a previous reviewed commit
+ * (`prevHeadSha`) and current `HEAD` (or `headSha`).
+ * - Linear progression (`prevHeadSha` is an ancestor of `headSha`): returns `git log --oneline prev..HEAD`
+ *   and `git diff --stat prev..HEAD`.
+ * - Branch rewrite / rebase / amend (`prevHeadSha` exists but is not an ancestor of `headSha`): computes
+ *   `git range-diff` (when common/recorded bases are resolvable) plus net `git diff --stat prev HEAD` and
+ *   an explicit explanation so the reviewer knows history changed.
+ * - Unreachable `prevHeadSha` (e.g. GC'd after rewrite) or identical SHA: returns an explicit status & note.
+ */
+export async function inspectIncrementalReviewHandoff({
+  worktreePath = '',
+  prevHeadSha = '',
+  headSha = '',
+  baseSha = '',
+  diffBaseSha = '',
+} = {}) {
+  const wt = resolveOptionalPath(worktreePath)
+  const cleanPrev = String(prevHeadSha || '').trim()
+  const empty = {
+    available: false,
+    status: 'none',
+    prevHeadSha: '',
+    headSha: '',
+    commitCount: 0,
+    commits: '',
+    diffStat: '',
+    rangeDiff: '',
+    rangeDiffAvailable: false,
+    rewritten: false,
+    note: '',
+  }
+  if (!wt || !existsSync(wt) || !cleanPrev) return empty
+
+  const resolvedHead = (headSha && await resolveCommitSha(wt, headSha)) || await resolveCommitSha(wt, 'HEAD')
+  if (!resolvedHead) return empty
+  const shortHead = shortCommitSha(resolvedHead)
+
+  const resolvedPrev = COMMIT_SHA_RE.test(cleanPrev) ? await resolveCommitSha(wt, cleanPrev) : ''
+  const shortPrev = shortCommitSha(resolvedPrev || cleanPrev)
+  if (!resolvedPrev) {
+    return {
+      ...empty,
+      available: true,
+      status: 'missing_prev',
+      prevHeadSha: cleanPrev,
+      headSha: resolvedHead,
+      rewritten: true,
+      note: `上轮审查提交 ${shortPrev} 在当前仓库中已不可达（可能发生历史重写或对象清理），无法计算 ${shortPrev}..HEAD 增量，请基于对比基线进行全量核对。`,
+    }
+  }
+
+  if (resolvedPrev === resolvedHead) {
+    return {
+      ...empty,
+      available: true,
+      status: 'unchanged',
+      prevHeadSha: resolvedPrev,
+      headSha: resolvedHead,
+      note: `当前 HEAD (${shortHead}) 与上轮审查提交 (${shortPrev}) 相同，期间无新增提交。`,
+    }
+  }
+
+  const linear = await isCommitAncestor(wt, resolvedPrev, resolvedHead)
+  if (linear) {
+    const countRes = await gitTry(['rev-list', '--count', `${resolvedPrev}..${resolvedHead}`], { cwd: wt, timeoutMs: 15_000 })
+    const logRes = await gitTry(['log', '--oneline', '-n', String(MAX_HANDOFF_LOG_COMMITS), `${resolvedPrev}..${resolvedHead}`], { cwd: wt, timeoutMs: 15_000 })
+    const statRes = await gitTry(['diff', '--stat', `${resolvedPrev}..${resolvedHead}`], { cwd: wt, timeoutMs: 15_000 })
+    const commits = logRes.ok ? logRes.stdout.trim() : ''
+    const diffStat = statRes.ok ? statRes.stdout.trim() : ''
+    const parsedCount = countRes.ok ? Number(countRes.stdout.trim()) : NaN
+    const commitCount = Number.isFinite(parsedCount) && parsedCount >= 0
+      ? parsedCount
+      : (commits ? commits.split('\n').filter(Boolean).length : 0)
+    return {
+      available: true,
+      status: 'incremental',
+      prevHeadSha: resolvedPrev,
+      headSha: resolvedHead,
+      commitCount,
+      commits,
+      diffStat,
+      rangeDiff: '',
+      rangeDiffAvailable: false,
+      rewritten: false,
+      note: `自上轮审查提交 ${shortPrev} 至当前 HEAD ${shortHead} 新增 ${commitCount} 个提交（基线连续，可先对照下方增量提交与文件统计核验返工修复）。`,
+    }
+  }
+
+  // History was rewritten or diverged (e.g. git commit --amend / rebase / reset).
+  const mergeBasePrevHead = await resolveMergeBase(wt, resolvedPrev, resolvedHead)
+  const resolvedRecordedBase = COMMIT_SHA_RE.test(String(baseSha || '').trim()) ? await resolveCommitSha(wt, baseSha) : ''
+  const resolvedDiffBase = COMMIT_SHA_RE.test(String(diffBaseSha || '').trim()) ? await resolveCommitSha(wt, diffBaseSha) : ''
+
+  let oldBase = ''
+  if (resolvedRecordedBase && await isCommitAncestor(wt, resolvedRecordedBase, resolvedPrev)) {
+    oldBase = resolvedRecordedBase
+  } else if (mergeBasePrevHead) {
+    oldBase = mergeBasePrevHead
+  }
+
+  let newBase = ''
+  if (resolvedDiffBase && await isCommitAncestor(wt, resolvedDiffBase, resolvedHead)) {
+    newBase = resolvedDiffBase
+  } else if (resolvedRecordedBase && await isCommitAncestor(wt, resolvedRecordedBase, resolvedHead)) {
+    newBase = resolvedRecordedBase
+  } else if (mergeBasePrevHead) {
+    newBase = mergeBasePrevHead
+  }
+
+  let rangeDiff = ''
+  let rangeDiffAvailable = false
+  if (oldBase && newBase) {
+    const rdRes = await gitTry(
+      ['range-diff', '--no-color', `${oldBase}..${resolvedPrev}`, `${newBase}..${resolvedHead}`],
+      { cwd: wt, timeoutMs: 20_000 },
+    )
+    if (rdRes.ok && rdRes.stdout.trim()) {
+      rangeDiff = rdRes.stdout.trim()
+      rangeDiffAvailable = true
+    }
+  }
+
+  const netStatRes = await gitTry(['diff', '--stat', resolvedPrev, resolvedHead], { cwd: wt, timeoutMs: 15_000 })
+  const diffStat = netStatRes.ok ? netStatRes.stdout.trim() : ''
+  let commits = ''
+  let commitCount = 0
+  if (newBase && newBase !== resolvedHead) {
+    const countRes = await gitTry(['rev-list', '--count', `${newBase}..${resolvedHead}`], { cwd: wt, timeoutMs: 15_000 })
+    const logRes = await gitTry(['log', '--oneline', '-n', String(MAX_HANDOFF_LOG_COMMITS), `${newBase}..${resolvedHead}`], { cwd: wt, timeoutMs: 15_000 })
+    commits = logRes.ok ? logRes.stdout.trim() : ''
+    const parsedCount = countRes.ok ? Number(countRes.stdout.trim()) : NaN
+    commitCount = Number.isFinite(parsedCount) && parsedCount >= 0
+      ? parsedCount
+      : (commits ? commits.split('\n').filter(Boolean).length : 0)
+  }
+
+  const note = rangeDiffAvailable
+    ? `检测到分支历史相对上轮审查提交 ${shortPrev} 已重写/分叉（${shortPrev} 不再是 ${shortHead} 的祖先），已提供 range-diff 与净变更统计，请结合全量对比基线复核。`
+    : `检测到分支历史相对上轮审查提交 ${shortPrev} 已重写/分叉（${shortPrev} 不再是 ${shortHead} 的祖先），且 range-diff 不可用或为空；已附两提交间净变更统计，请务必结合对比基线做全量复核。`
+
+  return {
+    available: true,
+    status: 'rewritten',
+    prevHeadSha: resolvedPrev,
+    headSha: resolvedHead,
+    commitCount,
+    commits,
+    diffStat,
+    rangeDiff,
+    rangeDiffAvailable,
+    rewritten: true,
+    note,
   }
 }
 
@@ -693,9 +1274,10 @@ export async function mergeWorktreeBranch({
     // A checkout hook or another Git process can move the ref after verification.
     const mergeRes = await gitTry(['merge', '--no-ff', branchHead, '-m', msg], { cwd: root, timeoutMs: GIT_SLOW_TIMEOUT_MS })
     if (!mergeRes.ok) {
-      const outcome = classifyMergeOutcome(mergeRes.stderr || mergeRes.stdout)
+      const detail = [mergeRes.stdout, mergeRes.error?.stderr].map(s => String(s || '').trim()).filter(Boolean).join('\n') || mergeRes.stderr
+      const outcome = classifyMergeOutcome(detail)
       await gitTry(['merge', '--abort'], { cwd: root })
-      throw new MergeVerificationError(`合并分支 ${branch} 到 ${base} 失败（${outcome}）: ${mergeRes.stderr || mergeRes.stdout}`, outcome)
+      throw new MergeVerificationError(`合并分支 ${branch} 到 ${base} 失败（${outcome}）: ${detail}`, outcome)
     }
 
     mergeCommitSha = (await gitExec(['rev-parse', 'HEAD'], { cwd: root })).stdout.trim()

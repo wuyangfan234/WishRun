@@ -12,6 +12,7 @@ import {
 } from '../src/harness/cli-version.mjs'
 import { harnessVersionLabel } from '../frontend/src/lib/harness-matrix.js'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
+import { createFileGate, waitUntil } from './helpers/deterministic.mjs'
 
 const posix = process.platform !== 'win32'
 const registry = createHarnessRegistry({ log: {} })
@@ -32,13 +33,7 @@ function fakeCli(path, body) {
 const runs = path => existsSync(`${path}.runs`) ? readFileSync(`${path}.runs`, 'utf8').split('\n').filter(Boolean).length : 0
 const row = (manifest, status) => ({ version: manifest.version, status })
 const statusOf = (manifest, env, PATH) => harnessStatus({ manifest, adapter: null, env, PATH })
-const until = async (check, ms = 8000) => {
-  const end = Date.now() + ms
-  while (!check()) {
-    if (Date.now() > end) throw new Error('timed out waiting')
-    await new Promise(r => setTimeout(r, 25))
-  }
-}
+const until = (check, ms = 8000) => waitUntil(check, { timeoutMs: ms, intervalMs: 25, label: 'k158 condition' })
 
 test('#158 parseCliVersion: the first semantic version of the answer, else nothing', () => {
   assert.equal(parseCliVersion('2.10.1\n'), '2.10.1')
@@ -124,8 +119,10 @@ test('#158 failed reads: no version, no old version, no respawn per list; retrie
     assert.equal(runs(bin), 3)
 
     // A CLI that reads stdin before answering gets EOF, not a wait until the timeout.
+    // Keep the default CLI_VERSION_TIMEOUT_MS (6s) so parallel macOS Gatekeeper execve scans under multi-worktree
+    // stress do not falsely time out; a broken open stdin still blocks indefinitely until timeout.
     fakeCli(bin, 'read line; echo 2.15.0')
-    assert.equal(await requestCliVersion('kimi-acp', bin, { timeoutMs: 3000 }), true)
+    assert.equal(await requestCliVersion('kimi-acp', bin), true)
     assert.equal(cliInstallVersion('kimi-acp', bin), '2.15.0')
 
     // No version in the answer, or no answer at all: unknown.
@@ -139,10 +136,13 @@ test('#158 failed reads: no version, no old version, no respawn per list; retrie
     assert.equal(cliInstallVersion('kimi-acp', bin), '')
 
     // The binary is replaced while it is being read: that answer belongs to neither build.
-    fakeCli(bin, 'sleep 0.4; echo 2.13.0')
+    // Handshake via file gate so parallel CPU load cannot race spawn vs replace vs exit.
+    const replaceGate = createFileGate(dir, 'replace')
+    fakeCli(bin, replaceGate.shWait('echo 2.13.0'))
     const read = requestCliVersion('kimi-acp', bin)
-    await new Promise(r => setTimeout(r, 100))
+    await replaceGate.waitReady({ label: 'old binary started' })
     fakeCli(bin, 'echo 2.14.0')
+    replaceGate.release()
     assert.equal(await read, false)
     assert.equal(cliInstallVersion('kimi-acp', bin), '')
     assert.equal(await requestCliVersion('kimi-acp', bin), true)

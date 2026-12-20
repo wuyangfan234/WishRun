@@ -418,6 +418,26 @@ export function sortLaneCards(cards = [], laneId = 'todo') {
   })
 }
 
+/** #235 Maximum character count for the concise progress summary shown on the outside of a Kanban card. */
+export const CARD_PROGRESS_SUMMARY_MAX_CHARS = 10
+
+/**
+ * #235 Truncate worker-reported progress into a concise summary for the outside of a Kanban card.
+ * Counts by Unicode code points (Chinese characters count as 1 each; never splits surrogate pairs).
+ * Keeps strings within `maxChars` verbatim; truncates longer strings to <= `maxChars` with a trailing `…`.
+ */
+export function formatCardProgressSummary(text, maxChars = CARD_PROGRESS_SUMMARY_MAX_CHARS) {
+  const clean = String(text ?? '').replace(/\s+/g, ' ').trim()
+  if (!clean) return ''
+  const limit = Number.isFinite(Number(maxChars)) ? Math.floor(Number(maxChars)) : CARD_PROGRESS_SUMMARY_MAX_CHARS
+  if (limit <= 0) return ''
+  const chars = Array.from(clean)
+  if (chars.length <= limit) return clean
+  if (limit === 1) return '…'
+  const head = chars.slice(0, limit - 1).join('').trimEnd()
+  return head ? `${head}…` : '…'
+}
+
 function formatCompactMmSs(ms) {
   const totalSec = Math.max(0, Math.floor(Number(ms || 0) / 1000))
   const hours = Math.floor(totalSec / 3600)

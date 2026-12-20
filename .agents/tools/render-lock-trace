@@ -1,5 +1,5 @@
 #!/bin/sh
-# 汇总 IC_RENDER_TRACE=lock|1 的 npm test 日志：通过/失败数、锁超时、各渲染锁命名空间的取锁与等锁/持锁分布、同命名空间重叠、跨日志并行持锁秒数、浏览器强杀升级数。
+# 汇总 IC_RENDER_TRACE=lock|1 的 npm test 日志：通过/失败数、锁超时、多槽并发度/槽内重叠/同工作树并行持锁秒数、各命名空间取锁与等锁/持锁分布、跨日志并行持锁秒数、浏览器强杀升级数。
 # usage: .agents/tools/render-lock-trace <npm-test.log>...
 exec node --input-type=module - "$@" <<'EOF'
 import { readFileSync } from 'node:fs'
@@ -13,6 +13,19 @@ if (!files.length) {
 const LINE = /^(?:# )?\[render (\S+) \+\d+ms pid=(\d+) ([^\]]*)\] lock (\w+) (.*)$/
 const seconds = ms => Math.round(ms / 100) / 10
 
+function mergeIntervals(spans) {
+  if (!spans.length) return []
+  const sorted = [...spans].sort((a, b) => a[0] - b[0] || a[1] - b[1])
+  const merged = [sorted[0].slice()]
+  for (let i = 1; i < sorted.length; i++) {
+    const [s, e] = sorted[i]
+    const last = merged[merged.length - 1]
+    if (s <= last[1]) last[1] = Math.max(last[1], e)
+    else merged.push([s, e])
+  }
+  return merged
+}
+
 const runs = files.map(file => {
   const text = readFileSync(file, 'utf8')
   const lines = text.split('\n')
@@ -23,6 +36,8 @@ const runs = files.map(file => {
   const released = new Map()
   const queued = new Set()
   const spaces = new Set()
+  const slotsUsed = new Set()
+  let slotsObserved = 1
   for (const line of lines) {
     const m = LINE.exec(line)
     if (!m) continue
@@ -32,20 +47,56 @@ const runs = files.map(file => {
     pids.add(pid)
     const space = /ns=(\S+)/.exec(rest)?.[1] ?? 'legacy-global'
     const owner = /owner=(\S+)/.exec(rest)?.[1]
+    const slotMatch = /slot=(\d+)(?:\/(\d+))?/.exec(rest)
+    const slotsMatch = /slots=(\d+)/.exec(rest) || /busy=\d+\/(\d+)/.exec(rest)
+    const slot = slotMatch ? Number(slotMatch[1]) : 0
+    if (slotMatch?.[2]) slotsObserved = Math.max(slotsObserved, Number(slotMatch[2]))
+    if (slotsMatch?.[1]) slotsObserved = Math.max(slotsObserved, Number(slotsMatch[1]))
     if (kind === 'acquired') {
       spaces.add(space)
-      acquired.push({ t: Date.parse(iso), owner, space, waited: Number(/waited=(\d+)ms/.exec(rest)?.[1] ?? 0) })
+      slotsUsed.add(slot)
+      acquired.push({ t: Date.parse(iso), owner, space, slot, waited: Number(/waited=(\d+)ms/.exec(rest)?.[1] ?? 0) })
     } else if (kind === 'released') {
-      released.set(owner, { t: Date.parse(iso), held: Number(/held=(\d+)ms/.exec(rest)?.[1] ?? 0) })
-    } else if (kind === 'queued' && owner) queued.add(owner)
+      released.set(owner, { t: Date.parse(iso), held: Number(/held=(\d+)ms/.exec(rest)?.[1] ?? 0), slot })
+    } else if (kind === 'queued') {
+      const ownersList = /owners=(\S+)/.exec(rest)?.[1]
+      if (ownersList) {
+        for (const item of ownersList.split(',')) {
+          const id = item.includes(':') ? item.slice(item.indexOf(':') + 1) : item
+          if (id) queued.add(id)
+        }
+      } else if (owner) queued.add(owner)
+    }
   }
   const intervals = acquired.filter(a => released.has(a.owner))
-    .map(a => [a.t, released.get(a.owner).t, a.space]).sort((x, y) => x[0] - y[0])
-  let overlaps = 0
-  const lastEnd = new Map()
-  for (const [start, end, space] of intervals) {
-    if (lastEnd.has(space) && start < lastEnd.get(space) - 1) overlaps++
-    lastEnd.set(space, Math.max(lastEnd.get(space) ?? 0, end))
+    .map(a => ({ start: a.t, end: released.get(a.owner).t, space: a.space, slot: a.slot }))
+    .sort((x, y) => x.start - y.start || x.end - y.end)
+  let sameNamespaceOverlaps = 0
+  let sameSlotOverlaps = 0
+  const lastEndBySpace = new Map()
+  const lastEndBySlot = new Map()
+  const eventsBySpace = new Map()
+  for (const { start, end, space, slot } of intervals) {
+    if (lastEndBySpace.has(space) && start < lastEndBySpace.get(space) - 1) sameNamespaceOverlaps++
+    lastEndBySpace.set(space, Math.max(lastEndBySpace.get(space) ?? 0, end))
+    const slotKey = `${space}#${slot}`
+    if (lastEndBySlot.has(slotKey) && start < lastEndBySlot.get(slotKey) - 1) sameSlotOverlaps++
+    lastEndBySlot.set(slotKey, Math.max(lastEndBySlot.get(slotKey) ?? 0, end))
+    if (!eventsBySpace.has(space)) eventsBySpace.set(space, [])
+    eventsBySpace.get(space).push([start, 1], [end, -1])
+  }
+  let maxSameNamespaceConcurrency = 0
+  let sameNamespaceParallelMs = 0
+  for (const events of eventsBySpace.values()) {
+    events.sort((a, b) => a[0] - b[0] || a[1] - b[1])
+    let active = 0
+    let prevT = events[0]?.[0] ?? 0
+    for (const [t, delta] of events) {
+      if (active >= 2 && t > prevT) sameNamespaceParallelMs += t - prevT
+      active += delta
+      if (active > maxSameNamespaceConcurrency) maxSameNamespaceConcurrency = active
+      prevT = t
+    }
   }
   const waited = acquired.map(a => a.waited).sort((a, b) => a - b)
   const held = [...released.values()].map(r => r.held)
@@ -55,15 +106,22 @@ const runs = files.map(file => {
     notOk: lines.filter(l => /^not ok \d+ /.test(l)).map(l => l.replace(/^not ok \d+ - /, '')),
     lockTimeouts: lines.filter(l => l.includes('waiting for render lock') && !l.includes('ic-lock-test-')).length,
     acquisitions: acquired.length,
+    slotsObserved,
+    slotsUsed: [...slotsUsed].sort((a, b) => a - b),
+    maxSameNamespaceConcurrency,
+    sameSlotOverlaps,
+    sameNamespaceParallelHoldS: seconds(sameNamespaceParallelMs),
     waitedS: { max: seconds(waited.at(-1) ?? 0), median: seconds(waited[Math.floor(waited.length / 2)] ?? 0) },
     heldS: { max: seconds(Math.max(0, ...held)), sum: seconds(held.reduce((a, b) => a + b, 0)) },
     namespaces: [...spaces].sort(),
-    sameNamespaceOverlaps: overlaps,
+    sameNamespaceOverlaps,
     queuedBehindOtherProcesses: [...queued].filter(o => !pids.has(o.split('-')[0])).length,
-    // Only present in IC_RENDER_TRACE=1 logs: browser launches and stops that had to escalate to SIGKILL.
+    // Only present in IC_RENDER_TRACE=1 logs: browser launches, shared reuses, and stops that escalated to SIGKILL.
     browserSpawns: lines.filter(l => /\.test\.mjs\] spawned /.test(l) && !l.includes('real-render-stop.test.mjs')).length,
+    sharedBrowserSpawns: lines.filter(l => /\.test\.mjs\] spawned shared /.test(l) && !l.includes('real-render-stop.test.mjs')).length,
+    sharedBrowserReuses: lines.filter(l => /\.test\.mjs\] shared reuse /.test(l) && !l.includes('real-render-stop.test.mjs')).length,
     cleanupSigkills: lines.filter(l => /\.test\.mjs\] cleanup SIGKILL /.test(l) && !l.includes('real-render-stop.test.mjs')).length,
-    intervals,
+    activeSpans: mergeIntervals(intervals.map(i => [i.start, i.end])),
   }
 })
 
@@ -71,10 +129,10 @@ const crossOverlapS = {}
 for (let i = 0; i < runs.length; i++) {
   for (let j = i + 1; j < runs.length; j++) {
     let ms = 0
-    for (const [s1, e1] of runs[i].intervals) for (const [s2, e2] of runs[j].intervals) ms += Math.max(0, Math.min(e1, e2) - Math.max(s1, s2))
+    for (const [s1, e1] of runs[i].activeSpans) for (const [s2, e2] of runs[j].activeSpans) ms += Math.max(0, Math.min(e1, e2) - Math.max(s1, s2))
     crossOverlapS[`${runs[i].log}~${runs[j].log}`] = seconds(ms)
   }
 }
-for (const run of runs) delete run.intervals
+for (const run of runs) delete run.activeSpans
 console.log(JSON.stringify({ runs, crossOverlapS }, null, 1))
 EOF

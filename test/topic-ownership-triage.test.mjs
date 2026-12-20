@@ -5,14 +5,14 @@
 //   B. lead instructions and the rules hot-update notice (src/core/prompts.mjs); the rules version and the numbered
 //      rules stay as they are, #186 omitted-project rows stay attached to the map, and no MCP tool is added
 //   C. wiring guards: pill in the chat header only, ProjectAvatar, fixed-position menu, CSS placement, paired i18n
-//   D. a real lead turn on an in-process kernel carries the triage for an unassigned topic only (43 native MCP tools)
+//   D. a real lead turn on an in-process kernel carries the triage for an unassigned topic only (48 native MCP tools)
 //   E. real Chromium: create independent → lead set_topic_project (#193 push + #188 delta, no manual refresh) → board
 //      follows → change / un-assign from the pill, keyboard (↑↓/Home/End/Esc/Tab) + outside click, focused chat full
 //      label, missing project, no-project hidden state, zh/en + light/dark, 1440 / 390 / 360px phones (with #210 T-xx)
 // IC_K211_EVIDENCE=1 node --test test/topic-ownership-triage.test.mjs writes screenshots & DOM report to evidence/k211-pr28/.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as O from '../frontend/src/lib/topic-ownership.js'
@@ -31,6 +31,7 @@ import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { waitCssSettled } from './helpers/deterministic.mjs'
 import { makeTempRoot, removeTempRoot, tempDir } from './helpers/temp-dir.mjs'
 
 const repo = fileURLToPath(new URL('../', import.meta.url))
@@ -99,8 +100,8 @@ test('B1 未归属话题的总管指令：项目映射之后追加三态分诊�
   assert.match(unbound, /态 1【明确指向单一项目】[^\n]*set_topic_project\(topic_id=topic-triage, project_id=<该项目 ID>, reason=/)
   assert.match(unbound, /态 2【跨项目讨论或非项目事务】[^\n]*保持独立/)
   assert.match(unbound, /态 3【意图模糊[^\n]*ask_user\(topic_id=topic-triage/)
-  assert.match(unbound, /聊天头的归属胶囊/)
-  assert.doesNotMatch(unbound, /顶栏|返回体含|若本话题聚焦单一项目，可先调用/)
+  assert.match(unbound, /侧栏话题右键「归属」菜单/)
+  assert.doesNotMatch(unbound, /聊天头的归属胶囊|顶栏|返回体含|若本话题聚焦单一项目，可先调用/)
   // Numbered rules untouched: rule 9 verbatim, rule 10 right after it, nothing numbered inside the triage.
   assert.ok(unbound.includes(RULE_9))
   assert.ok(unbound.indexOf('10. 话题命名') > unbound.indexOf(RULE_9))
@@ -138,6 +139,8 @@ test('B2 热更新：未归属话题的规则指纹带分诊标签（老话题�
   const triage = notice.indexOf('### 新话题归属三态分诊')
   assert.ok(map > 0 && triage > notice.indexOf('- proj-b Nimbus'), notice)
   assert.match(notice, /set_topic_project\(topic_id=topic-old/)
+  assert.match(notice, /侧栏话题右键「归属」菜单/)
+  assert.doesNotMatch(notice, /聊天头的归属胶囊/)
   assert.doesNotMatch(buildChiefRulesUpdateNotice({ ...base, project: projA, projects: [projA, projB], topic: { id: 'x' } }), /新话题归属三态分诊/)
 })
 
@@ -151,57 +154,49 @@ function sliceBetween(source, start, end) {
   return source.slice(a, b)
 }
 
-test('C1 接线：新建话题不带当前项目；看板跟随；胶囊只在聊天头；ProjectAvatar；菜单 portal + fixed + 复用侧栏浮层；不新增 MCP 工具', () => {
+test('C1 接线：新建话题不带当前项目；看板跟随；聊天头与顶栏均无归属胶囊，由侧栏右键菜单承担；不新增 MCP 工具', () => {
   const app = read('frontend/src/App.jsx')
   const create = sliceBetween(app, 'const handleCreateTopic = async () => {', 'const handleDeleteTopic')
   assert.match(create, /rpc\('create-topic', \{ \.\.\.newTopicPayload\(\) \}\)/)
   assert.doesNotMatch(create, /activeProjectId/)
   assert.match(app, /if \(!shouldFollowTopicProject\(prev, next\)\) return\n\s*if \(projects\.some\(p => p\.id === next\.projectId\)\) setActiveProjectId\(next\.projectId\)/)
-  assert.match(app, /onAssignTopic=\{handleAssignTopic\}\n\s*\/>/)
+  assert.match(app, /onAssignTopic=\{handleAssignTopic\}/)
   assert.doesNotMatch(sliceBetween(app, '<header className="ic-topbar">', '</header>'), /TopicOwnershipPill|ic-topic-owner/)
   const wb = read('frontend/src/components/WorkbenchView.jsx')
   const header = sliceBetween(wb, '<div className="ic-chat-header" data-testid="chat-header">', '<div className="ic-chat-header-actions">')
-  assert.match(header, /<TopicOwnershipPill topic=\{activeTopic\} projects=\{state\?\.projects \|\| \[\]\} onAssign=\{onAssignTopic\} \/>/)
-  const pill = read('frontend/src/components/TopicOwnershipPill.jsx')
-  assert.match(pill, /<ProjectAvatar project=\{badge\.project\} size=\{16\}/)
-  assert.match(pill, /<ProjectAvatar project=\{opt\.project\} size="sm" \/>/)
-  assert.match(pill, /createPortal\(/)
-  assert.match(pill, /className=\{`ic-rail-pop ic-topic-assign-pop ic-topic-owner-menu/)
-  assert.match(pill, /usePresence\(Boolean\(menu\), 130, 'ic-pop-exit'\)/)
-  assert.match(pill, /role="menuitemradio"/)
-  assert.match(read('frontend/src/styles/app.css'), /\.ic-rail-pop \{\s*position: fixed;/, 'the reused popover is fixed-position')
+  assert.doesNotMatch(wb, /TopicOwnershipPill/, 'WorkbenchView no longer imports or renders TopicOwnershipPill')
+  assert.doesNotMatch(header, /TopicOwnershipPill|chat-topic-owner|ic-topic-owner-pill/, 'chat header omits ownership pill')
+  assert.equal(existsSync(join(repo, 'frontend/src/components/TopicOwnershipPill.jsx')), false, 'unused TopicOwnershipPill.jsx removed')
+  const sb = read('frontend/src/components/Sidebar.jsx')
+  assert.match(sb, /data-testid="topic-ctx-assign"/)
+  assert.match(sb, /data-testid="topic-assign-pop"/)
+  assert.match(sb, /<ProjectAvatar project=\{p\} size="sm" \/>/)
+  assert.match(sb, /role="menuitemradio"/)
+  assert.match(sb, /createPortal\(/)
+  assert.match(read('frontend/src/styles/app.css'), /\.ic-rail-pop \{\s*position: fixed;/, 'the sidebar assignment popover is fixed-position')
   const tools = read('src/core/mcp-tools.mjs')
   assert.equal([...tools.matchAll(/^\s*name: '([a-z_]+)',$/gm)].filter(m => m[1] === 'set_topic_project').length, 1)
 })
 
-test('C2 样式：整块位于 k170 之后、移动端触控目标块之前的顶层；只用语义变量，字号 >= 12px；不碰顶栏', () => {
+test('C2 样式：聊天头归属胶囊样式已清理，侧栏分配浮层样式保留且 #81 仍在末尾', () => {
   const css = read('frontend/src/styles/app.css')
-  const start = css.indexOf(' * Topic ownership pill in the chat header')
-  const k170 = css.indexOf(' * k170 Project custom avatar')
-  const k81 = css.indexOf(' * #81 Mobile touch targets')
-  assert.ok(k170 > 0 && start > k170 && k81 > start, 'k170 < this block < #81')
-  const head = css.lastIndexOf('/* ====', start)
-  let depth = 0
-  for (const ch of css.slice(0, head)) depth += ch === '{' ? 1 : ch === '}' ? -1 : 0
-  assert.equal(depth, 0, 'the block starts at the top level, outside every @media')
-  const end = css.indexOf('/* ====', start + 10)
-  const block = css.slice(head, end)
-  assert.doesNotMatch(block, /#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(/, 'tokens only, comments included')
-  assert.doesNotMatch(block, /transition\s*:\s*all\b|@keyframes|!important|\.ic-topbar/)
-  for (const m of block.matchAll(/font-size:\s*([^;]+);/g)) assert.match(m[1], /^var\(--fs-(xs|sm|base)\)$/, m[0])
-  assert.match(block, /\.ic-chat-header \.ic-topic-owner-pill \{/)
-  assert.match(read('web/dist/app.css'), /\.ic-topic-owner-pill/, 'shipped in web/dist')
+  assert.doesNotMatch(css, /\.ic-topic-owner-pill\b|\.ic-topic-owner-menu\b/, 'removed unused chat header pill styles from app.css')
+  assert.doesNotMatch(read('web/dist/app.css'), /\.ic-topic-owner-pill\b|\.ic-topic-owner-menu\b/, 'removed from web/dist/app.css')
+  assert.match(css, /\.ic-topic-assign-pop\b/, 'sidebar assign popover styles retained')
+  assert.ok(css.indexOf(' * #81 Mobile touch targets') > 0)
 })
 
-test('C3 i18n：topicOwnership.* / topicOwnershipPill.* 中英成对、参数一致、英文无中文', () => {
-  const keys = Object.keys(zh).filter(k => /^topicOwnership(Pill)?\./.test(k)).sort()
-  assert.deepEqual(keys, Object.keys(en).filter(k => /^topicOwnership(Pill)?\./.test(k)).sort())
-  assert.equal(keys.length, 11)
+test('C3 i18n：topicOwnership.* 中英成对、参数一致、英文无中文；已删组件的 topicOwnershipPill.* 已清理', () => {
+  const keys = Object.keys(zh).filter(k => /^topicOwnership\./.test(k)).sort()
+  assert.deepEqual(keys, Object.keys(en).filter(k => /^topicOwnership\./.test(k)).sort())
+  assert.equal(keys.length, 7)
   const params = s => (s.match(/\{\w+\}/g) || []).sort()
   for (const k of keys) {
     assert.deepEqual(params(zh[k]), params(en[k]), k)
     assert.doesNotMatch(en[k], /\p{Script=Han}/u, k)
   }
+  assert.deepEqual(Object.keys(zh).filter(k => /^topicOwnershipPill\./.test(k)), [])
+  assert.deepEqual(Object.keys(en).filter(k => /^topicOwnershipPill\./.test(k)), [])
 })
 
 // ---------------------------------------------------------------- D. a real lead turn
@@ -222,7 +217,7 @@ function recordingAdapter(prompts) {
   }
 }
 
-test('D 真内核：新建话题（create-topic 只传空 projectId）独立，总管首回合带三态分诊；已归属话题首回合不带；原生工具仍为 43 个', async t => {
+test('D 真内核：新建话题（create-topic 只传空 projectId）独立，总管首回合带三态分诊；已归属话题首回合不带；原生工具仍为 48 个', async t => {
   const { root, defer } = tempDir(t, 'ic-topic-triage-')
   const prompts = []
   let core
@@ -233,7 +228,7 @@ test('D 真内核：新建话题（create-topic 只传空 projectId）独立，�
   core = createOrchestrator({ dataDir: root, workspaceDir: root, runtime, log: {} })
   defer(() => { core.dispose(); runtime.close() })
   await core.startupRecovery
-  assert.equal(core.tools.size, 43, 'no MCP tool added (local main has 43 native tools)')
+  assert.equal(core.tools.size, 48, 'no MCP tool added (local main has 48 native tools)')
   const p = core.db.createProject({ name: '北辰台', autoDispatch: false })
   const { topic } = await core.dispatchRpc('create-topic', O.newTopicPayload())
   assert.equal(topic.projectId, '', 'independent')
@@ -264,33 +259,31 @@ function pageHooks() {
   sessionStorage.setItem('infinite-code:welcome-seen', '1')
 }
 
-// Pill + menu geometry: inside the viewport, the pill inside the chat header, every option reachable (not clipped).
+// Header + sidebar assign popover geometry: no ownership pill in chat header or topbar, assign popover inside viewport.
 const PROBE = `(() => {
   const pill = document.querySelector('[data-testid="chat-topic-owner"]')
   const code = document.querySelector('[data-testid="chat-topic-code"]')
+  const titleBtn = document.querySelector('.ic-chat-header .ic-chat-title-btn')
   const header = document.querySelector('.ic-chat-header')
-  const menu = document.querySelector('[data-testid="chat-topic-owner-menu"]')
+  const menu = document.querySelector('[data-testid="topic-assign-pop"]')
   const box = el => { if (!el) return null; const r = el.getBoundingClientRect(); return { left: Math.round(r.left * 10) / 10, right: Math.round(r.right * 10) / 10, top: Math.round(r.top * 10) / 10, bottom: Math.round(r.bottom * 10) / 10, w: Math.round(r.width * 10) / 10, h: Math.round(r.height * 10) / 10 } }
-  const p = box(pill), c = box(code), h = box(header), m = box(menu)
-  const reachable = menu ? [...menu.querySelectorAll('[role="menuitemradio"]')].every(el => {
+  const p = box(pill), c = box(code), tb = box(titleBtn), h = box(header), m = box(menu)
+  const reachable = menu ? [...menu.querySelectorAll('[role="menuitemradio"], [role="menuitem"]')].every(el => {
     const r = el.getBoundingClientRect()
     if (r.bottom > m.bottom + 0.5) return true // scrolled list: off-screen rows are fine
     const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
     return !!hit && el.contains(hit)
   }) : null
-  return JSON.stringify({ p, c, h, m, vw: innerWidth, vh: innerHeight, reachable,
-    inHeader: !!(p && h && p.left >= h.left - 0.5 && p.right <= h.right + 0.5 && p.top >= h.top - 0.5 && p.bottom <= h.bottom + 0.5),
-    codeInHeader: !c || !!(h && c.left >= h.left - 0.5 && c.right <= h.right + 0.5),
-    pillAfterCode: !(p && c) || p.left >= c.right - 0.5,
+  return JSON.stringify({ p, c, tb, h, m, vw: innerWidth, vh: innerHeight, reachable,
+    noOwnerPill: !p,
+    noCodeBadge: !c,
     headerOverflow: header ? header.scrollWidth - header.clientWidth : -1,
     docOverflow: document.documentElement.scrollWidth - innerWidth,
-    kind: pill?.dataset.kind || '', text: pill?.innerText || '', title: pill?.title || '',
-    avatar: !!pill?.querySelector('.ic-project-avatar'), expanded: pill?.getAttribute('aria-expanded') || '',
-    menuPosition: menu ? getComputedStyle(menu).position : '', focused: document.activeElement?.dataset?.testid || '',
+    menuPosition: menu ? getComputedStyle(menu).position : '',
     inTopbar: document.querySelectorAll('.ic-topbar [data-testid="chat-topic-owner"], .ic-topbar .ic-topic-owner-pill').length })
 })()`
 
-renderTest('E 真渲染：新建话题独立 → 总管 set_topic_project 实时推送归属 → 看板跟随 → 胶囊改绑 / 保持独立 / 键盘与点外 / 仅对话全称 / 原项目已删 / 无项目隐藏；1440 与 390 / 360 手机零溢出、菜单不被裁剪', {
+renderTest('E 真渲染：新建话题独立 → 总管 set_topic_project 实时推送归属 → 看板跟随 → 聊天头无归属胶囊，侧栏右键「归属」可改绑与取消归属；1440 与 390 / 360 手机零溢出', {
   skip: !binary && !evidenceDir && '未找到 Chromium 或 Chrome', timeout: 110000,
 }, async (signal, t) => {
   const [debugPort] = await freePorts(1)
@@ -316,7 +309,22 @@ renderTest('E 真渲染：新建话题独立 → 总管 set_topic_project 实时
     const wait = (expr, what = expr) => waitFor(() => evaluate(expr), what)
     const probe = async () => JSON.parse(await evaluate(PROBE))
     const topbarTitle = `document.querySelector('.ic-topbar-title')?.textContent`
-    const refresh = topicId => web.broadcast({ type: 'core.topic.message', data: { topicId } })
+    const openSidebarCtx = async topicId => {
+      await evaluate(`(() => {
+        const row = document.querySelector('[data-testid="topic-row-${topicId}"]')
+        const r = row.getBoundingClientRect()
+        row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 40, clientY: r.top + r.height / 2 }))
+      })()`)
+      await wait(`document.querySelector('[data-testid="topic-ctx-menu"]')?.dataset.presence === 'open'`, `ctx menu ${topicId}`)
+    }
+    const openSidebarAssign = async topicId => {
+      await openSidebarCtx(topicId)
+      const hint = await evaluate(`document.querySelector('[data-testid="topic-ctx-assign"] .ic-topic-ctx-hint')?.textContent?.trim() || ''`)
+      await evaluate(`document.querySelector('[data-testid="topic-ctx-assign"]').click()`)
+      await wait(`document.querySelector('[data-testid="topic-assign-pop"]')?.dataset.presence === 'open'`, `assign pop ${topicId}`)
+      await waitCssSettled(evaluate, '[data-testid="topic-assign-pop"]', { label: `assign pop settled ${topicId}` })
+      return hint
+    }
     const shot = async (name, data = {}) => {
       report.scenarios[name] = data
       if (!evidenceDir) return
@@ -331,11 +339,11 @@ renderTest('E 真渲染：新建话题独立 → 总管 set_topic_project 实时
     await send('Page.navigate', { url: `${base}/?theme=light&welcome=0` })
     await wait(`!!document.querySelector('.ic-shell[data-ic-ready="true"] [data-testid="topic-row-${seed.id}"]')`, 'ready')
 
-    // 1. User is looking at 北辰台 (selected through its topic), then creates a topic: it starts independent, board stays put.
+    // 1. User is looking at 北辰台 (selected through its topic), then creates a topic: it starts independent, board stays put, no chat header pill.
     await evaluate(`document.querySelector('[data-testid="topic-row-${seed.id}"]').click()`)
-    await wait(`${topbarTitle} === '北辰台' && document.querySelector('[data-testid="chat-topic-owner"]')?.dataset.kind === 'project'`, 'seed topic on 北辰台')
+    await wait(`${topbarTitle} === '北辰台'`, 'seed topic on 北辰台')
     let s = await probe()
-    assert.ok(s.avatar && s.inHeader && s.codeInHeader && s.pillAfterCode && s.inTopbar === 0 && /北辰台/.test(s.text), JSON.stringify(s))
+    assert.ok(s.noOwnerPill && s.noCodeBadge && s.inTopbar === 0 && s.headerOverflow <= 0 && s.docOverflow === 0, JSON.stringify(s))
     await evaluate(`document.querySelector('[data-testid="sidebar-new-btn"]').click()`)
     await wait(`!!document.querySelector('[data-testid="new-menu-topic"]')`, 'new menu')
     const before = new Set(core.db.listTopics({}).map(x => x.id))
@@ -343,143 +351,94 @@ renderTest('E 真渲染：新建话题独立 → 总管 set_topic_project 实时
     await waitFor(() => core.db.listTopics({}).some(x => !before.has(x.id)), 'topic created')
     const fresh = core.db.listTopics({}).find(x => !before.has(x.id))
     assert.equal(fresh.projectId, '', 'a new topic never inherits the selected project')
-    await wait(`document.querySelector('[data-testid="chat-topic-owner"]')?.dataset.kind === 'unassigned'`, 'unassigned pill')
+    await wait(`!!document.querySelector('[data-testid="topic-row-${fresh.id}"].active')`, 'fresh topic active')
     s = await probe()
-    assert.equal(s.text.trim(), '未归属', 'split layout: compact label')
-    assert.match(s.title, /大总管会在首回合按你的意图判断归属/)
-    assert.ok(s.inHeader && s.codeInHeader && s.pillAfterCode && s.headerOverflow <= 0 && s.docOverflow === 0, JSON.stringify(s))
+    assert.ok(s.noOwnerPill && s.noCodeBadge && s.headerOverflow <= 0 && s.docOverflow === 0, JSON.stringify(s))
     assert.equal(await evaluate(topbarTitle), '北辰台', 'creating a topic leaves the board alone')
     await shot('01-desktop-1440-light-zh-new-independent', { probe: s, topbar: '北辰台' })
 
-    // 2. Lead triages it to 星图 via set_topic_project (#193 emits core.topic.updated → #188 delta sync refreshes pill + board with NO manual refresh).
+    // 2. Lead triages it to 星图 via set_topic_project (#193 emits core.topic.updated → #188 delta sync refreshes board with NO manual refresh).
     const res = await core.tools.get('set_topic_project').execute({ topic_id: fresh.id, project_id: pb.id, reason: '用户点名星图' }, {})
     assert.equal(res.ok, true)
     assert.equal(res.data.changed, true)
-    await wait(`document.querySelector('[data-testid="chat-topic-owner"]')?.dataset.kind === 'project' && ${topbarTitle} === '星图'`, 'assigned via #193 push + board followed')
+    await wait(`${topbarTitle} === '星图'`, 'assigned via #193 push + board followed')
     s = await probe()
-    assert.ok(s.avatar && /星图/.test(s.text), JSON.stringify(s))
+    assert.ok(s.noOwnerPill && s.inTopbar === 0, JSON.stringify(s))
     await shot('02-desktop-1440-light-zh-lead-assigned', { probe: s, topbar: '星图' })
 
-    // 3. User opens the pill menu: fixed, clamped in viewport, every item reachable, focus on current project, keyboard ↑↓/Home/End/Esc/Tab + outside click.
-    await evaluate(`document.querySelector('[data-testid="chat-topic-owner"]').click()`)
-    await wait(`document.querySelector('[data-testid="chat-topic-owner-menu"]')?.dataset.presence === 'open'`, 'menu open')
-    await new Promise(r => setTimeout(r, 250))
+    // 3. Sidebar right-click context menu「归属」→ assign popover: fixed, clamped in viewport, every option reachable, reassigns + unassigns cleanly.
+    const hintBefore = await openSidebarAssign(fresh.id)
+    assert.equal(hintBefore, '星图', 'sidebar context menu shows current project hint')
     s = await probe()
     assert.equal(s.menuPosition, 'fixed')
-    assert.equal(s.expanded, 'true')
-    assert.ok(s.m.left >= 0 && s.m.right <= s.vw && s.m.top >= s.p.bottom && s.m.bottom <= s.vh, JSON.stringify(s))
-    assert.equal(s.reachable, true, 'no option clipped or covered')
-    assert.equal(s.focused, `chat-topic-owner-option-${pb.id}`, 'focus starts on the current project')
-    assert.equal(await evaluate(`document.querySelectorAll('[data-testid="chat-topic-owner-menu"] [role="menuitemradio"][aria-checked="true"]').length`), 1)
-    await shot('03-desktop-1440-light-zh-pill-menu', { probe: s })
+    assert.ok(s.m.left >= 0 && s.m.right <= s.vw && s.m.top >= 0 && s.m.bottom <= s.vh, JSON.stringify(s))
+    assert.equal(s.reachable, true, 'no assign option clipped or covered')
+    assert.equal(await evaluate(`document.querySelectorAll('[data-testid="topic-assign-pop"] [role="menuitemradio"][aria-checked="true"]').length`), 1)
+    await shot('03-desktop-1440-light-zh-sidebar-assign-menu', { probe: s })
 
-    const order = JSON.parse(await evaluate(`JSON.stringify([...document.querySelectorAll('[data-testid="chat-topic-owner-menu"] [role="menuitemradio"]')].map(el => el.dataset.testid))`))
-    assert.deepEqual([...order].sort(), [`chat-topic-owner-option-${pa.id}`, `chat-topic-owner-option-${pb.id}`, 'chat-topic-owner-independent'].sort())
-    assert.equal(order.at(-1), 'chat-topic-owner-independent', '「keep independent」 closes the list')
-    const key = (k, code) => send('Input.dispatchKeyEvent', { type: 'keyDown', key: k, code: k, windowsVirtualKeyCode: code })
-    const focusIs = (id, what) => wait(`document.activeElement?.dataset?.testid === ${JSON.stringify(id)}`, what)
-    const at = order.indexOf(`chat-topic-owner-option-${pb.id}`)
-    await key('ArrowDown', 40)
-    await focusIs(order[(at + 1) % order.length], 'arrow down moves focus')
-    await key('ArrowUp', 38)
-    await focusIs(order[at], 'arrow up moves back')
-    await key('End', 35)
-    await focusIs(order.at(-1), 'end')
-    await key('Home', 36)
-    await focusIs(order[0], 'home')
-    await evaluate(`document.querySelector('[data-testid="chat-topic-owner-option-${pa.id}"]').click()`)
-    await wait(`/北辰台/.test(document.querySelector('[data-testid="chat-topic-owner"]')?.innerText || '') && ${topbarTitle} === '北辰台'`, 'reassigned + board followed')
+    // Reassign to 北辰台 → board follows
+    await evaluate(`document.querySelector('[data-testid="topic-assign-${pa.id}"]').click()`)
+    await wait(`${topbarTitle} === '北辰台' && !document.querySelector('[data-testid="topic-assign-pop"]')`, 'reassigned + board followed')
     assert.equal(core.db.getTopic(fresh.id).projectId, pa.id)
-    await wait(`!document.querySelector('[data-testid="chat-topic-owner-menu"]') && document.activeElement?.dataset?.testid === 'chat-topic-owner'`, 'menu closed, focus back on the pill')
 
-    // Keyboard: Enter opens, Escape closes & restores focus; Enter opens, Tab closes & moves on from the pill; outside pointerdown closes without stealing focus.
-    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' })
-    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
-    await wait(`document.activeElement?.dataset?.testid === 'chat-topic-owner-option-${pa.id}'`, 'enter opens with focus inside')
-    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
-    await wait(`!document.querySelector('[data-testid="chat-topic-owner-menu"]') && document.activeElement?.dataset?.testid === 'chat-topic-owner'`, 'escape closes')
-
-    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' })
-    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
-    await wait(`document.activeElement?.dataset?.testid === 'chat-topic-owner-option-${pa.id}'`, 'enter opens again')
-    await key('Tab', 9)
-    await wait(`(() => { const a = document.activeElement
-      return !document.querySelector('[data-testid="chat-topic-owner-menu"]') && !!a?.closest('.ic-chat-header') && a.dataset?.testid !== 'chat-topic-owner' })()`, 'tab moves on from the pill')
-
-    // Outside click closes menu
-    await evaluate(`document.querySelector('[data-testid="chat-topic-owner"]').click()`)
-    await wait(`document.querySelector('[data-testid="chat-topic-owner-menu"]')?.dataset.presence === 'open'`, 'menu open for outside click')
-    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 1100, y: 450, button: 'left', clickCount: 1 })
-    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 1100, y: 450, button: 'left', clickCount: 1 })
-    await wait(`!document.querySelector('[data-testid="chat-topic-owner-menu"]')`, 'outside click closes menu')
-
-    // 「Keep independent」 un-assigns while leaving the board on 北辰台
-    await evaluate(`document.querySelector('[data-testid="chat-topic-owner"]').click()`)
-    await wait(`!!document.querySelector('[data-testid="chat-topic-owner-independent"]')`, 'menu again')
-    await evaluate(`document.querySelector('[data-testid="chat-topic-owner-independent"]').click()`)
-    await wait(`document.querySelector('[data-testid="chat-topic-owner"]')?.dataset.kind === 'unassigned' && !document.querySelector('[data-testid="chat-topic-owner-menu"]')`, 'independent again and menu closed')
-    assert.equal(core.db.getTopic(fresh.id).projectId, '')
+    // Remove assignment via sidebar right-click menu → unassigns while leaving the board on 北辰台
+    const hintAfter = await openSidebarAssign(fresh.id)
+    assert.equal(hintAfter, '北辰台', 'sidebar context menu reflects reassigned project')
+    await evaluate(`document.querySelector('[data-testid="topic-assign-clear"]').click()`)
+    await wait(`!document.querySelector('[data-testid="topic-assign-pop"]')`, 'assign pop closed after clear')
+    await waitFor(() => core.db.getTopic(fresh.id).projectId === '', 'topic unassigned in db')
     assert.equal(await evaluate(topbarTitle), '北辰台', 'un-assigning leaves the board alone')
+    await openSidebarCtx(fresh.id)
+    assert.equal(await evaluate(`document.querySelector('[data-testid="topic-ctx-assign"] .ic-topic-ctx-hint')?.textContent?.trim()`), '未归属')
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+    await wait(`!document.querySelector('[data-testid="topic-ctx-menu"]')`, 'ctx menu closed on Escape')
 
-    // 4. Focused chat layout shows full label「未归属 · 自动判断」
+    // 4. Focused chat layout toggle via icon-only btn-toggle-right-panel works cleanly without ownership pill
     await evaluate(`document.querySelector('[data-testid="btn-toggle-right-panel"]').click()`)
-    await wait(`!!document.querySelector('.ic-workbench.chat-only') && document.querySelector('[data-testid="chat-topic-owner"]').innerText.trim() === '未归属 · 自动判断'`, 'full label in the focused chat layout')
+    await wait(`!!document.querySelector('.ic-workbench.chat-only')`, 'focused chat layout')
     s = await probe()
-    assert.ok(s.inHeader && s.headerOverflow <= 0 && s.docOverflow === 0, JSON.stringify(s))
-    await shot('04-desktop-1440-light-zh-chat-only-full', { probe: s })
+    assert.ok(s.noOwnerPill && s.headerOverflow <= 0 && s.docOverflow === 0, JSON.stringify(s))
+    await shot('04-desktop-1440-light-zh-chat-only', { probe: s })
     await evaluate(`document.querySelector('[data-testid="btn-toggle-right-panel"]').click()`)
     await wait(`!document.querySelector('.ic-workbench.chat-only')`, 'split again')
 
-    // 5. Missing project: warning state with project id in title
+    // 5. Missing project: sidebar context menu shows unassigned fallback and no pill in chat header
     core.db.updateTopic(seed.id, { projectId: 'proj-gone' })
-    refresh(seed.id)
+    web.broadcast({ type: 'core.topic.message', data: { topicId: seed.id } })
     await evaluate(`document.querySelector('[data-testid="topic-row-${seed.id}"]').click()`)
-    await wait(`document.querySelector('[data-testid="chat-topic-owner"]')?.dataset.kind === 'missing'`, 'missing project')
+    await wait(`!!document.querySelector('[data-testid="topic-row-${seed.id}"].active')`, 'missing project topic open')
     s = await probe()
-    assert.match(s.text, /原项目已不存在/)
-    assert.match(s.title, /proj-gone/)
-    await shot('05-desktop-1440-light-zh-missing-project', { probe: s })
+    assert.ok(s.noOwnerPill && s.headerOverflow <= 0 && s.docOverflow === 0, JSON.stringify(s))
 
-    // 6. Dark English desktop: full label & pill menu readable
+    // 6. Dark English desktop: clean header without ownership pill
     await evaluate(`localStorage.setItem('infinite-code:locale', 'en')`)
     await send('Page.navigate', { url: `${base}/?theme=dark&welcome=0&topic=${fresh.id}` })
-    await wait(`document.querySelector('[data-testid="chat-topic-owner"]')?.dataset.kind === 'unassigned'`, 'en dark ready')
+    await wait(`!!document.querySelector('.ic-shell[data-ic-ready="true"] .ic-chat-header') && document.documentElement.lang.startsWith('en')`, 'en dark ready')
     await evaluate(`document.querySelector('[data-testid="btn-toggle-right-panel"]').click()`)
-    await wait(`document.querySelector('[data-testid="chat-topic-owner"]')?.innerText.trim() === 'Unassigned · auto'`, 'en full label')
+    await wait(`!!document.querySelector('.ic-workbench.chat-only')`, 'en chat-only')
     s = await probe()
-    assert.ok(s.inHeader && s.headerOverflow <= 0 && s.docOverflow === 0 && s.inTopbar === 0, JSON.stringify(s))
-    await shot('06-desktop-1440-dark-en-chat-only', { probe: s })
+    assert.ok(s.noOwnerPill && s.headerOverflow <= 0 && s.docOverflow === 0 && s.inTopbar === 0, JSON.stringify(s))
+    await shot('05-desktop-1440-dark-en-chat-only', { probe: s })
     await evaluate(`document.querySelector('[data-testid="btn-toggle-right-panel"]').click()`)
     await wait(`!document.querySelector('.ic-workbench.chat-only')`, 'en split again')
     await evaluate(`localStorage.setItem('infinite-code:locale', 'zh')`)
 
-    // 7. Phones (390 and 360): pill + #210 T-xx badge both in header, zero overflow, 40px tall hit area, menu clamped in viewport
-    for (const [width, height, theme, locale, expectedText, shotName] of [
-      [390, 844, 'dark', 'en', 'Unassigned', '07-phone-390-dark-en'],
-      [360, 780, 'light', 'zh', '未归属', '08-phone-360-light-zh'],
+    // 7. Phones (390 and 360): clean chat header (no owner pill, no T-xx badge), zero overflow
+    for (const [width, height, theme, locale, shotName] of [
+      [390, 844, 'dark', 'en', '06-phone-390-dark-en'],
+      [360, 780, 'light', 'zh', '07-phone-360-light-zh'],
     ]) {
       await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile: true })
       await evaluate(`localStorage.setItem('infinite-code:locale', ${JSON.stringify(locale)})`)
       await send('Page.navigate', { url: `${base}/?theme=${theme}&welcome=0&topic=${fresh.id}` })
-      await wait(`document.querySelector('[data-testid="chat-topic-owner"]')?.dataset.kind === 'unassigned'`, `phone ${width}`)
-      await new Promise(r => setTimeout(r, 300))
+      await wait(`innerWidth === ${width} && !!document.querySelector('.ic-shell[data-ic-ready="true"] .ic-chat-header')`, `phone ${width}`)
+      await waitCssSettled(evaluate, '.ic-chat-header', { label: `phone header settled ${width}` })
       s = await probe()
-      assert.ok(s.inHeader && s.codeInHeader && s.pillAfterCode && s.headerOverflow <= 0 && s.docOverflow === 0 && s.inTopbar === 0, `${width} ${JSON.stringify(s)}`)
-      assert.equal(s.text.trim(), expectedText)
-      const hit = await evaluate(`(() => { const el = document.querySelector('[data-testid="chat-topic-owner"]'); const r = el.getBoundingClientRect(); const x = r.left + r.width / 2
-        return [r.top + r.height / 2 - 17, r.top + r.height / 2 + 17].every(y => el.contains(document.elementFromPoint(x, y))) })()`)
-      assert.equal(hit, true, `${width}: 40px tall hit area`)
-      await evaluate(`document.querySelector('[data-testid="chat-topic-owner"]').click()`)
-      await wait(`document.querySelector('[data-testid="chat-topic-owner-menu"]')?.dataset.presence === 'open'`, `phone menu ${width}`)
-      await new Promise(r => setTimeout(r, 250))
-      const ms = await probe()
-      assert.ok(ms.m.left >= 0 && ms.m.right <= ms.vw && ms.m.bottom <= ms.vh && ms.reachable === true, `${width} ${JSON.stringify(ms)}`)
-      await shot(shotName, { idle: s, menu: ms, hit40px: hit })
-      await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
-      await wait(`!document.querySelector('[data-testid="chat-topic-owner-menu"]')`, `phone menu closed ${width}`)
+      assert.ok(s.noOwnerPill && s.noCodeBadge && s.headerOverflow <= 0 && s.docOverflow === 0 && s.inTopbar === 0, `${width} ${JSON.stringify(s)}`)
+      await shot(shotName, { idle: s })
     }
 
-    // 8. No projects at all: unassigned topic hides the pill completely (kind === 'none').
+    // 8. No projects at all: still no pill and zero errors.
     await core.dispatchRpc('delete-project', { id: pa.id })
     await core.dispatchRpc('delete-project', { id: pb.id })
     await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
@@ -487,7 +446,7 @@ renderTest('E 真渲染：新建话题独立 → 总管 set_topic_project 实时
     await send('Page.navigate', { url: `${base}/?theme=light&welcome=0&topic=${fresh.id}` })
     await wait(`!!document.querySelector('.ic-shell[data-ic-ready="true"] .ic-chat-header')`, 'no-project ready')
     assert.equal(await evaluate(`document.querySelector('[data-testid="chat-topic-owner"]')`), null, 'no pill when no project exists')
-    report.scenarios['09-no-projects-hidden'] = { pillPresent: false }
+    report.scenarios['08-no-projects'] = { pillPresent: false }
 
     assert.deepEqual(await evaluate('window.__errors.slice()'), [], 'no page errors')
     report.pageErrors = []

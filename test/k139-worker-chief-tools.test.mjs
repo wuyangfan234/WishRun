@@ -117,7 +117,7 @@ test('#139 worker/plan/review/follow-up prompts never instruct Chief-only write 
     for (const name of ['update_topic_brief', 'rename_topic', 'set_topic_project', 'run_build', 'merge_build']) {
       assert.ok(chiefOnly.includes(name), `${name} should be Chief-only, derived=${chiefOnly.join(',')}`)
     }
-    for (const name of ['ask_user', 'save_document', 'manage_memory', 'propose_memory']) {
+    for (const name of ['ask_user', 'save_document', 'manage_memory', 'propose_memory', 'update_todo_progress']) {
       assert.ok(workerWritable.includes(name), `${name} should stay callable from card sessions`)
     }
 

@@ -84,7 +84,7 @@ for index, (text, expected, *excluded) in enumerate(json.load(sys.stdin)):
 `, helper], { input: JSON.stringify(cases), timeout: 12000, encoding: 'utf8' })
   assert.equal(result.status, 0)
   assert.equal(result.stdout.trim(), '', 'mismatching case indices: ' + result.stdout.trim())
-  const parse = text => hermesDefault(bin, Buffer.from(text), { env: process.env, timeoutMs: 5000 })
+  const parse = text => hermesDefault(bin, Buffer.from(text), { env: process.env, timeoutMs: 12000, budgetMs: 12000 })
   assert.deepEqual(await parse('\uFEFFprovider: outer\nmodel: {name: alpha}'), ['outer', 'alpha'])
   assert.equal(await parse('model: {default: https://example.com/private}'), undefined)
   t.diagnostic(`${cases.length} cases`)

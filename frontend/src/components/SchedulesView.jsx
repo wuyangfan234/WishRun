@@ -3,13 +3,15 @@ import { kernelText, scheduleDetail } from '../lib/i18n/kernel.js'
 import { t as translate } from '../lib/i18n/index.js'
 import React, { useCallback, useEffect, useState } from 'react'
 import { CalendarClock, Check, Pencil, Play, Plus, RefreshCw, Trash2, X } from 'lucide-react'
-import { formatShanghaiTime, rpc } from '../lib/api.js'
+import { rpc } from '../lib/api.js'
 import { imeGuardProps } from '../lib/ime.js'
 import { SCHEDULE_PRESETS, activePresetId } from '../lib/schedule-presets.js'
 import {
   RETRY_MODES,
   SCHEDULE_TARGET_OPTIONS,
   collectRecentRuns,
+  formatScheduleRunAt,
+  formatScheduleTime,
   normalizeScheduleTargetIds,
   resolveScheduleEditSelection,
   retryAfterFromForm,
@@ -291,7 +293,8 @@ export default function SchedulesView({ state, notify }) {
         ) : (
         <>
         <div className="ic-card">
-          <table className="ic-table ic-sched-table">
+          <div className="ic-sched-table-scroll" data-testid="schedule-table-scroll">
+            <table className="ic-table ic-sched-table ic-sched-rules">
               <thead>
                 <tr>
                   <th>{translate('schedules.target')}</th>
@@ -306,8 +309,13 @@ export default function SchedulesView({ state, notify }) {
                 {schedules.map(s => {
                   const tv = scheduleTargetView(s, ctx)
                   const rv = scheduleResultView(s)
+                  const nextRun = formatScheduleTime(s.nextRunAt)
+                  const lastRun = formatScheduleTime(s.lastRunAt)
+                  const retry = s.enabled && s.retryAt > 0 ? `${translate('preview.retry')} ${formatScheduleTime(s.retryAt)}` : ''
+                  const policy = s.retryAfter ? retryPolicyLabel(s.retryAfter) : ''
+                  const result = kernelText(rv.text)
                   const freqDesc = s.frequency === 'once'
-                    ? translate('schedules.once2', { runAtIso: s.runAtIso })
+                    ? translate('schedules.once2', { runAtIso: formatScheduleRunAt(s.runAtIso) })
                     : s.frequency === 'hourly'
                       ? translate('schedules.hourly2', { value: String(s.minute).padStart(2, '0') })
                       : s.frequency === 'weekly'
@@ -324,20 +332,20 @@ export default function SchedulesView({ state, notify }) {
                         {(tv.warning || rv.disabledReason) && (
                           <div className="ic-sched-warn" data-testid="schedule-target-warning">{kernelText(rv.disabledReason) || translate('schedules.scheduleDisabledAutomatically', { warning: tv.warning })}</div>
                         )}
-                        {s.note && <div className="ic-hint">{s.note}</div>}
+                        {s.note && <div className="ic-hint ic-sched-note" title={s.note}>{s.note}</div>}
                       </td>
                       <td data-label={translate('schedules.frequency')}>
                         <span className="ic-badge">{FREQ_LABELS[s.frequency] || s.frequency}</span>
-                        <div className="ic-hint ic-mono">{freqDesc}</div>
-                        {s.retryAfter && <div className="ic-hint">{retryPolicyLabel(s.retryAfter)}</div>}
+                        <div className="ic-hint ic-mono" title={freqDesc}>{freqDesc}</div>
+                        {policy && <div className="ic-hint" title={policy}>{policy}</div>}
                       </td>
                       <td className="ic-mono" data-label={translate('schedules.nextRun')}>
-                        <div>{formatShanghaiTime(s.nextRunAt)}</div>
-                        {s.enabled && s.retryAt > 0 && <div className="ic-sched-retry">{translate('preview.retry')} {formatShanghaiTime(s.retryAt)}</div>}
+                        <div title={nextRun}>{nextRun}</div>
+                        {retry && <div className="ic-sched-retry" title={retry}>{retry}</div>}
                       </td>
                       <td data-label={translate('schedules.lastRun')}>
-                        <div className="ic-mono">{formatShanghaiTime(s.lastRunAt)}</div>
-                        <div className={`ic-sched-result tone-${rv.tone}`}>{kernelText(rv.text)}</div>
+                        <div className="ic-mono" title={lastRun}>{lastRun}</div>
+                        <div className={`ic-sched-result tone-${rv.tone}`} title={result}>{result}</div>
                         {rv.error && <div className="ic-sched-error" title={kernelText(rv.error)}>{rv.code && !rv.error.includes(rv.code) ? `[${rv.code}] ` : ''}{kernelText(rv.error)}</div>}
                         {rv.remedy && <div className="ic-hint ic-sched-remedy" title={kernelText(rv.remedy)}>{translate('common.suggestedAction')}{kernelText(rv.remedy)}</div>}
                       </td>
@@ -367,6 +375,7 @@ export default function SchedulesView({ state, notify }) {
               </tbody>
             </table>
           </div>
+        </div>
 
           <div className="ic-card ic-sched-runs" data-testid="schedule-runs">
             <div className="ic-sched-runs-head">
@@ -376,30 +385,37 @@ export default function SchedulesView({ state, notify }) {
             {recentRuns.length === 0 ? (
               <div className="ic-hint">{translate('schedules.noTriggersYet')}</div>
             ) : (
-              <table className="ic-table ic-sched-table">
-                <thead>
-                  <tr>
-                    <th>{translate('schedules.time')}</th>
-                    <th>{translate('schedules.target')}</th>
-                    <th>{translate('board.type')}</th>
-                    <th>{translate('schedules.result')}</th>
-                    <th>{translate('schedules.quotaBackoff')}</th>
-                    <th>{translate('common.description')}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {recentRuns.map(r => (
-                    <tr key={r.id}>
-                      <td className="ic-mono" data-label={translate('schedules.time')}>{formatShanghaiTime(r.at, { includeSeconds: true })}</td>
-                      <td data-label={translate('schedules.target')}>{r.targetKind} · {r.targetName}</td>
-                      <td data-label={translate('board.type')}>{runKindLabel(r.kind)}</td>
-                      <td data-label={translate('schedules.result')}>{runResultLabel(r.result)}{r.errorCode ? ` [${r.errorCode}]` : ''}</td>
-                      <td data-label={translate('schedules.quotaBackoff')}>{r.quotaBackoff ? translate('schedules.yes') : translate('schedules.no')}</td>
-                      <td data-label={translate('common.description')}><div className="ic-sched-detail">{scheduleDetail(r.detail) || '—'}{r.remedy ? translate('schedules.suggested', { remedy: kernelText(r.remedy) }) : ''}</div></td>
+              <div className="ic-sched-table-scroll">
+                <table className="ic-table ic-sched-table">
+                  <thead>
+                    <tr>
+                      <th>{translate('schedules.time')}</th>
+                      <th>{translate('schedules.target')}</th>
+                      <th>{translate('board.type')}</th>
+                      <th>{translate('schedules.result')}</th>
+                      <th>{translate('schedules.quotaBackoff')}</th>
+                      <th>{translate('common.description')}</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {recentRuns.map(r => {
+                      const at = formatScheduleTime(r.at, { includeSeconds: true })
+                      const target = `${r.targetKind} · ${r.targetName}`
+                      const result = runResultLabel(r.result) + (r.errorCode ? ` [${r.errorCode}]` : '')
+                      return (
+                        <tr key={r.id}>
+                          <td className="ic-mono" data-label={translate('schedules.time')} title={at}>{at}</td>
+                          <td data-label={translate('schedules.target')}><div className="ic-sched-target-name" title={target}>{target}</div></td>
+                          <td data-label={translate('board.type')}>{runKindLabel(r.kind)}</td>
+                          <td data-label={translate('schedules.result')} title={result}>{result}</td>
+                          <td data-label={translate('schedules.quotaBackoff')}>{r.quotaBackoff ? translate('schedules.yes') : translate('schedules.no')}</td>
+                          <td data-label={translate('common.description')}><div className="ic-sched-detail">{scheduleDetail(r.detail) || '—'}{r.remedy ? translate('schedules.suggested', { remedy: kernelText(r.remedy) }) : ''}</div></td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
             )}
           </div>
         </>

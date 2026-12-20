@@ -177,7 +177,7 @@ test('#86 diff-budget: BRIEF_SOFT_LIMITS exported & frozen, clampBrief 2000/2001
   )
 })
 
-test('#86 MCP update_topic_brief over real createMcpBridge: returns oversized hints without rejecting or mutating content; tool count stays 43', async () => {
+test('#86 MCP update_topic_brief over real createMcpBridge: returns oversized hints without rejecting or mutating content; tool count stays 48', async () => {
   const root = makeTempRoot('ic-k86-mcp-')
   const runtime = createFakeRuntime()
   const engine = createCoreEngine({
@@ -196,15 +196,15 @@ test('#86 MCP update_topic_brief over real createMcpBridge: returns oversized hi
   })
 
   try {
-    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 43)
-    assert.equal(engine.tools.size, 43)
+    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 48)
+    assert.equal(engine.tools.size, 48)
 
     await bridge.listen(0)
     const token = bridge.issueToken({ sessionId: 'chief-k86', userId: 1, profile: 'default' })
     const url = bridge.urlFor(token)
 
     const listRes = await mcpPost(url, 'tools/list', {}, 1)
-    assert.equal(listRes.result.tools.length, 43)
+    assert.equal(listRes.result.tools.length, 48)
     const toolMeta = listRes.result.tools.find(t => t.name === 'update_topic_brief')
     assert.ok(toolMeta, 'update_topic_brief is registered')
     assert.match(toolMeta.description, /goal ≤200.*progress ≤400.*next ≤100/)

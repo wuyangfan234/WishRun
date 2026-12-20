@@ -603,9 +603,16 @@ renderTest('#198 真渲染（PR #22）：桌面 1440 与手机 390 明暗双语�
         }
       }
 
-      // Mount 2: Sidebar topic assign menu (passive <span> inside <button>)
-      await wait('Boolean(document.querySelector("[data-testid=topic-assign-btn-topic-demo]"))', 'topic assign btn')
-      await evaluate('document.querySelector("[data-testid=topic-assign-btn-topic-demo]").click(); true')
+      // Mount 2: Sidebar topic assign menu opened from topic context menu (passive <span> inside <button>)
+      await wait('Boolean(document.querySelector("[data-testid=topic-row-topic-demo]"))', 'topic row')
+      await evaluate(`(() => {
+        const row = document.querySelector("[data-testid=topic-row-topic-demo]")
+        const r = row.getBoundingClientRect()
+        row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 40, clientY: r.top + 10 }))
+        return true
+      })()`)
+      await wait('Boolean(document.querySelector("[data-testid=topic-ctx-assign]"))', 'topic ctx assign')
+      await evaluate('document.querySelector("[data-testid=topic-ctx-assign]").click(); true')
       await wait('Boolean(document.querySelector("[data-testid=topic-assign-pop]"))', 'topic assign pop')
       await raf2()
       const assignMenu = await inspectMenuContainer('[data-testid="topic-assign-pop"]')

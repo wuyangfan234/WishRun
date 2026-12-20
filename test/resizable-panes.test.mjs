@@ -249,9 +249,11 @@ test('wiring: sidebar handle outside the keyed view panel, drawer handle on the 
   has(block, /@media \(min-width: 861px\) \{\s*\.ic-drawer\.has-custom-width \{\s*width: var\(--ic-drawer-w\);/)
   has(block, /@media \(prefers-reduced-motion: reduce\) \{\s*\.ic-pane-resize::after \{\s*transition: none;/)
   has(block, /:root\[data-pane-resizing="col"\] \* \{\s*cursor: col-resize !important;/)
-  // A narrow head wraps, keeps its height under a long list, and the switch may wrap its own segments.
+  // A narrow head wraps the scope group under the title, keeps its height under a long list, and keeps all four
+  // scope controls on a single line down to 196px via a desktop container query.
   has(block, /\.ic-body\.has-sidebar-width \.ic-sidebar \.ic-section-head\.ic-topic-section-head \{\s*flex-wrap: wrap;\s*flex-shrink: 0;/)
-  has(block, /\.ic-body\.has-sidebar-width \.ic-sidebar \.ic-topic-scope \{\s*flex-wrap: wrap;/)
+  has(block, /\.ic-body\.has-sidebar-width \.ic-sidebar \.ic-topic-scope \{\s*flex-wrap: nowrap;/)
+  has(block, /@container sidebar \(min-width: 120px\) and \(max-width: 244px\)/)
   hasNot(block, /ic-drawer-tab-body|ic-view-panel|position: fixed/)
   hasNot(block, /#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(/, 'token colours only')
   hasNot(block, /\.ic-split-handle \{\n {4}display: none;/, 'k41 slices its block by this exact text')
@@ -358,10 +360,51 @@ function pageTools({ send, evaluate }) {
     writeFileSync(join(evidenceDir, `${filename}.png`), Buffer.from(data, 'base64'))
     evidenceReport.screenshots.push({ file: `${filename}.png`, ...meta })
   }
+  /**
+   * Wait until a separator handle's enclosing view panel / drawer has finished its enter animation (e.g. ic-panel-fade
+   * translates .ic-view-panel-anim by 6px vertically while the horizontal composer handle is only 8px tall), the
+   * handle's centre hits itself, and its bounding box is unchanged across two consecutive animation frames.
+   */
+  const stableHandleBox = sel => evaluate(`new Promise(resolve => {
+    const read = () => {
+      const el = document.querySelector(${JSON.stringify(sel)})
+      if (!el) return null
+      const panel = el.closest('.ic-view-panel')
+      if (panel) {
+        const cs = getComputedStyle(panel)
+        if (cs.transform !== 'none' || cs.opacity !== '1') return null
+        if (panel.getAnimations().some(a => a.playState === 'running')) return null
+      }
+      const drawer = el.closest('.ic-drawer')
+      if (drawer) {
+        const cs = getComputedStyle(drawer)
+        if (cs.opacity !== '1' || (cs.transform !== 'none' && cs.transform !== 'matrix(1, 0, 0, 1, 0, 0)')) return null
+        if (drawer.getAnimations().some(a => a.playState === 'running')) return null
+      }
+      const r = el.getBoundingClientRect()
+      if (!r.width || !r.height) return null
+      const x = r.x + r.width / 2
+      const y = r.y + r.height / 2
+      const hit = document.elementFromPoint(x, y)
+      if (!hit || (hit !== el && !el.contains(hit))) return null
+      return {
+        x: Math.round(r.x * 10) / 10,
+        y: Math.round(r.y * 10) / 10,
+        w: Math.round(r.width * 10) / 10,
+        h: Math.round(r.height * 10) / 10,
+      }
+    }
+    const a = read()
+    if (!a) return resolve(null)
+    requestAnimationFrame(() => {
+      const b = read()
+      if (!b || a.x !== b.x || a.y !== b.y || a.w !== b.w || a.h !== b.h) return resolve(null)
+      resolve(b)
+    })
+  })`)
   /** Real pointer drag from the handle's centre; `sample` runs after every move (frame-by-frame checks). */
   const drag = async (sel, dx, dy, sample) => {
-    const r = await box(sel)
-    assert.ok(r, `${sel} rendered`)
+    const r = await waitFor(() => stableHandleBox(sel), `stable handle ${sel}`)
     const x = r.x + r.w / 2
     const y = r.y + r.h / 2
     await mouse('mouseMoved', x, y, { button: 'none' })
@@ -375,9 +418,10 @@ function pageTools({ send, evaluate }) {
     await evaluate('new Promise(r => setTimeout(() => requestAnimationFrame(() => r(1)), 50))')
   }
   const realDblClick = async sel => {
-    const r = await box(sel)
+    const r = await waitFor(() => stableHandleBox(sel), `stable handle ${sel}`)
     const x = r.x + r.w / 2
     const y = r.y + r.h / 2
+    await mouse('mouseMoved', x, y, { button: 'none' })
     for (const clickCount of [1, 2]) {
       await mouse('mousePressed', x, y, { buttons: 1, clickCount })
       await mouse('mouseReleased', x, y, { buttons: 0, clickCount })
@@ -404,17 +448,46 @@ function pageTools({ send, evaluate }) {
     assert.ok(got.doc <= 0, `${what}: page scrollWidth exceeds the window by ${got.doc}px`)
     assert.deepEqual(got.out, [], `${what}: elements outside ${host}`)
   }
-  /** Every scope segment sits inside the sidebar and is what a click on its centre hits (no topic row on top). */
+  /** Every scope segment sits on ONE single row inside the sidebar/head, unclipped and hittable (no wrapping). */
   const scopeReachable = async what => {
     const got = await evaluate(`(() => {
       const side = document.querySelector('.ic-sidebar').getBoundingClientRect()
-      return [...document.querySelectorAll('.ic-topic-scope .ic-topic-scope-btn')].map(b => {
+      const headEl = document.querySelector('.ic-sidebar .ic-topic-section-head')
+      const head = headEl.getBoundingClientRect()
+      const scope = document.querySelector('.ic-sidebar .ic-topic-scope')
+      const sr = scope.getBoundingClientRect()
+      const btns = [...scope.querySelectorAll('.ic-topic-scope-btn')].map(b => {
         const r = b.getBoundingClientRect()
         const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)
-        return { id: b.dataset.testid, inside: r.left >= side.left && r.right <= side.right, hit: b.contains(hit) }
+        const hasCornerBadge = Boolean(b.querySelector('.ic-topic-attn-count'))
+        const svg = b.querySelector('svg')?.getBoundingClientRect()
+        const clipped = hasCornerBadge
+          ? Boolean(svg && (svg.left < r.left - 0.5 || svg.right > r.right + 0.5))
+          : b.scrollWidth > b.clientWidth + 0.5
+        return {
+          id: b.dataset.testid,
+          top: Math.round(r.top * 10) / 10,
+          w: Math.round(r.width * 10) / 10,
+          inside: r.left >= sr.left - 0.5 && r.right <= sr.right + 0.5
+            && r.left >= side.left - 0.5 && r.right <= side.right + 0.5
+            && r.left >= head.left - 0.5 && r.right <= head.right + 0.5,
+          clipped,
+          hit: b.contains(hit),
+        }
       })
+      const tops = btns.map(b => b.top)
+      return {
+        scopeInside: sr.left >= side.left - 0.5 && sr.right <= side.right + 0.5 && sr.left >= head.left - 0.5 && sr.right <= head.right + 0.5,
+        headOverflow: headEl.scrollWidth > headEl.clientWidth + 0.5,
+        topSpread: tops.length ? Math.round((Math.max(...tops) - Math.min(...tops)) * 10) / 10 : -1,
+        btns,
+      }
     })()`)
-    assert.ok(got.length >= 3 && got.every(c => c.inside && c.hit), `${what}: ${JSON.stringify(got)}`)
+    assert.ok(
+      got.scopeInside && !got.headOverflow && got.btns.length === 4 && got.topSpread <= 1
+        && got.btns.every(c => c.inside && !c.clipped && c.hit),
+      `${what}: ${JSON.stringify(got)}`,
+    )
     return got
   }
   return { frame, box, width, viewport, stored, mouse, pressKey, installErrorTrap, assertNoPageErrors, snap, drag, realDblClick, noOverflow, scopeReachable }
@@ -471,13 +544,14 @@ renderTest('real page: sidebar and composer drag, persist across reloads and vie
 
     // #207 Knowledge Base fixed header slots stay 0px-stable with sidebar dragged to 196px.
     const nav = label => evaluate(`document.querySelector('.ic-sidebar button.ic-rail-btn[aria-label=${JSON.stringify(label)}]').click(); true`)
-    await nav(zh['nav.knowledge'])
-    await waitFor(() => evaluate(`(() => {
-      const p = document.querySelector('[data-view-panel="knowledge"]')
-      if (!p || !document.querySelector('[data-testid=kb-artifacts]')) return false
+    const viewSettled = (panel, extra = 'true') => `(() => {
+      const p = document.querySelector(${JSON.stringify(`[data-view-panel="${panel}"]`)})
+      if (!p || !(${extra})) return false
       const cs = getComputedStyle(p)
       return cs.transform === 'none' && cs.opacity === '1' && p.getAnimations().every(a => a.playState !== 'running')
-    })()`), 'knowledge view settled at 196px')
+    })()`
+    await nav(zh['nav.knowledge'])
+    await waitFor(() => evaluate(viewSettled('knowledge', "document.querySelector('[data-testid=kb-artifacts]')")), 'knowledge view settled at 196px')
     await frame()
     const measureKbTabs = () => evaluate(`(() => {
       const btns = [...document.querySelectorAll('[data-testid=kb-artifacts]')[0].closest('.ic-tab-group').querySelectorAll('.ic-tab-btn')]
@@ -499,21 +573,26 @@ renderTest('real page: sidebar and composer drag, persist across reloads and vie
     await snap('03-desktop-1440-light-zh-kb-sidebar-196', { viewport: '1440x900', theme: 'light', locale: 'zh', sidebarW: 196 })
     recordEvidence('kbAt196', { sidebarW: 196, kbMem, kbDoc })
     await nav(zh['nav.workbench'])
-    await waitFor(() => evaluate(ready), 'back from knowledge to workbench')
+    await waitFor(() => evaluate(viewSettled('workbench', ready)), 'back from knowledge to workbench')
 
     await drag(sbHandle, 400, 0)
     assert.equal(await width('.ic-sidebar'), 420, 'capped at 420 (1440 - 640 leaves room)')
-    // #211 TopicOwnershipPill in chat header stays inside bounds and hittable at 420px sidebar.
-    const pillAt420 = await evaluate(`(() => {
-      const p = document.querySelector('[data-testid=chat-topic-owner]')
-      if (!p) return null
-      const r = p.getBoundingClientRect()
-      const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)
-      return { w: Math.round(r.width), hittable: p.contains(hit), docOverflow: document.documentElement.scrollWidth - window.innerWidth }
+    // #259: chat header removes TopicOwnershipPill and uses a compact icon toggle button, staying clean at 420px sidebar.
+    const headerAt420 = await evaluate(`(() => {
+      const pill = document.querySelector('[data-testid=chat-topic-owner]')
+      const toggle = document.querySelector('[data-testid=btn-toggle-right-panel]')
+      const r = toggle?.getBoundingClientRect()
+      const hit = r ? document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) : null
+      return {
+        hasOwnerPill: Boolean(pill),
+        toggleW: r ? Math.round(r.width) : 0,
+        toggleHittable: Boolean(toggle && hit && toggle.contains(hit)),
+        docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+      }
     })()`)
-    assert.ok(pillAt420 && pillAt420.hittable && pillAt420.docOverflow <= 0, `#211 pill at 420px sidebar: ${JSON.stringify(pillAt420)}`)
+    assert.ok(!headerAt420.hasOwnerPill && headerAt420.toggleW > 0 && headerAt420.toggleW <= 30 && headerAt420.toggleHittable && headerAt420.docOverflow <= 0, `#259 chat header at 420px sidebar: ${JSON.stringify(headerAt420)}`)
     await noOverflow('sidebar 420', '.ic-sidebar')
-    await snap('02-desktop-1440-light-zh-sidebar-420-owner-pill', { viewport: '1440x900', theme: 'light', locale: 'zh', sidebarW: 420, pillAt420 })
+    await snap('02-desktop-1440-light-zh-sidebar-420-header', { viewport: '1440x900', theme: 'light', locale: 'zh', sidebarW: 420, headerAt420 })
 
     await drag(sbHandle, -60, 0)
     assert.equal(await width('.ic-sidebar'), 360)
@@ -534,7 +613,7 @@ renderTest('real page: sidebar and composer drag, persist across reloads and vie
     assert.equal(await evaluate(`window.__sbHandle === document.querySelector('${sbHandle}') && window.__sbHandle.isConnected`), true, 'same handle node')
     assert.equal(await evaluate("Boolean(document.querySelector('[data-testid=composer-resize-handle]'))"), false)
     await nav(zh['nav.workbench'])
-    await waitFor(() => evaluate(ready), 'back to the workbench')
+    await waitFor(() => evaluate(viewSettled('workbench', ready)), 'back to the workbench')
     assert.equal(await width('.ic-sidebar'), 360)
 
     // Keyboard on the focused separator: ArrowRight +16, reload keeps it, double-click resets to 252px.
@@ -580,11 +659,12 @@ renderTest('real page: sidebar and composer drag, persist across reloads and vie
     await noOverflow('composer tall')
     await snap('04-desktop-1440-light-zh-composer-tall', { viewport: '1440x900', theme: 'light', locale: 'zh', composerH: tall, messagesH: msgsTall })
 
-    // A view switch remounts the workbench; the height comes back from storage.
+    // A view switch remounts the workbench; wait for the view enter animation (.ic-view-panel-anim, translateY 6px->0)
+    // and restored height to settle before double-clicking the 8px-tall composer separator.
     await nav(zh['nav.agents'])
     await waitFor(() => evaluate("document.querySelector('[data-view-panel]')?.dataset.viewPanel === 'agents'"), 'agents view')
     await nav(zh['nav.workbench'])
-    await waitFor(() => evaluate(ready), 'workbench again')
+    await waitFor(() => evaluate(viewSettled('workbench', ready)), 'workbench settled after remount')
     await waitFor(async () => (await taH()) === tall, 'height restored after the remount')
 
     // A typed draft leaves an inline auto-grow height: a tap keeps it, a drag is not frozen by it.
@@ -655,7 +735,7 @@ renderTest('real page: sidebar and composer drag, persist across reloads and vie
     recordEvidence('caseA', {
       narrowSidebarMeta,
       scope196,
-      pillAt420,
+      headerAt420,
       sidebarDragSamples: widths,
       composerAutoH: autoH,
       composerTall: tall,
@@ -694,7 +774,7 @@ renderTest('real page: drawer drag on the frame, release over the backdrop, tabs
     await send('Page.navigate', { url: `${kernel.base}/?theme=light&welcome=0` })
     await waitFor(() => evaluate("Boolean(document.querySelector('.ic-sidebar'))"), 'app')
     await evaluate(`localStorage.setItem('infinite-code:locale', 'en'); ${JSON.stringify(PANE_KEYS)}.forEach(k => localStorage.removeItem('infinite-code:' + k)); true`)
-    // English, three-digit counts, narrowest sidebar: the scope switch wraps instead of overflowing or hiding.
+    // English, three-digit counts, narrowest sidebar: all four scope controls stay on one line without overflowing or clipping.
     await evaluate("localStorage.setItem('infinite-code:sidebar-width', '196'); true")
     await send('Page.reload', {})
     await waitFor(async () => (await width('.ic-sidebar')) === 196 && (await evaluate("document.documentElement.lang.startsWith('en')")), 'English sidebar at 196')

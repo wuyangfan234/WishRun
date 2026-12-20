@@ -61,6 +61,7 @@ test('binding a topic writes the project, pushes core.topic.updated and returns 
       autoDispatch: ctx.alpha.autoDispatch,
       autoMergeAfterReview: ctx.alpha.autoMergeAfterReview,
       requireHumanForDeploy: ctx.alpha.requireHumanForDeploy,
+      requireUiConfirm: ctx.alpha.requireUiConfirm,
     })
     assert.equal(Object.hasOwn(res.data.project, 'repoPath'), false, 'no local filesystem path in the summary')
     assert.equal(Object.hasOwn(res.data.project, 'remoteUrl'), false, 'no remote URL or credentials in the summary')

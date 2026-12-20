@@ -2,6 +2,7 @@
 // Zero external dependencies (Node built-ins only).
 import { createHash } from 'node:crypto'
 import { hasSecret, redactText } from '../shared/redact.mjs'
+import { MAX_TODO_PROGRESS_CHARS, clampText } from './diff-budget.mjs'
 
 export const READD_GUARD_WINDOW_MS = 14 * 24 * 60 * 60 * 1000
 export const READD_SIMILARITY_THRESHOLD = 0.8
@@ -15,6 +16,15 @@ const EXTRA_SECRET_PATTERNS = [
   /\bgh[pousr]_[A-Za-z0-9]{16,}\b/g,
   /\bAKIA[0-9A-Z]{16}\b/g,
   /\bglpat-[A-Za-z0-9_-]{16,}\b/g,
+]
+
+const PROGRESS_SECRET_PATTERNS = [
+  ...EXTRA_SECRET_PATTERNS,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
+  /\bSCT[0-9A-Za-z]{8,}\b/g,
+  /https?:\/\/open\.feishu\.cn\/open-apis\/bot\/v2\/hook\/[^\s]+/gi,
+  /https?:\/\/sctapi\.ftqq\.com\/[^\s]+/gi,
 ]
 
 const PROTECTED_DECISION_RE = /(?:用户(?:决定|要求|拍板|明令|指定)|owner(?:'s)?\s+(?:decision|rule|call)|铁律|硬约束|硬性要求|严禁|永不|\[(?:keep|pin|pinned)\])/i
@@ -309,6 +319,31 @@ export function computeMemoryDelta({ previousKnown = null, injected = [], allAct
   return { changed, added, updated, removed, nextKnown }
 }
 
+/** Normalize, redact credentials from, and cap a worker-reported card progress note (#235). */
+export function normalizeTodoProgress(raw, maxChars = MAX_TODO_PROGRESS_CHARS) {
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'progress 必须是字符串' }
+  }
+  const limit = Number.isFinite(Number(maxChars)) && Number(maxChars) > 0
+    ? Math.floor(Number(maxChars))
+    : MAX_TODO_PROGRESS_CHARS
+  const flattened = raw
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
+    .replace(/```+/g, "'''")
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!flattened) {
+    return { ok: false, error: 'update_todo_progress 需要非空 progress 进展说明' }
+  }
+  const cleaned = redactText(flattened, PROGRESS_SECRET_PATTERNS)
+  const redacted = cleaned !== flattened
+  const originalChars = cleaned.length
+  const truncated = originalChars > limit
+  const progress = clampText(cleaned, limit)
+  return { ok: true, progress, redacted, truncated, originalChars, maxChars: limit }
+}
+
 /** Strip backtick fences and control characters so injected data cannot spoof structural turn markers. */
 export function sanitizeTurnText(text, maxChars = 160) {
   const cleaned = String(text ?? '')
@@ -384,7 +419,9 @@ export function formatActiveWorkSnapshot({
     if (projName) metaParts.push(`proj:${sanitizeTurnText(projName, 24)}`)
     if (agentName) metaParts.push(`agent:${sanitizeTurnText(agentName, 24)}`)
     const metaSuffix = metaParts.length ? ` (${metaParts.join(' | ')})` : ''
-    const line = `- #${t.number} (${t.id}) [${tags.join(' | ')}] ${sanitizeTurnText(t.title, 64)}${metaSuffix}`
+    const progressText = t.progress ? sanitizeTurnText(t.progress, 80) : ''
+    const progressSuffix = progressText ? ` | 进展:${progressText}` : ''
+    const line = `- #${t.number} (${t.id}) [${tags.join(' | ')}] ${sanitizeTurnText(t.title, 64)}${metaSuffix}${progressSuffix}`
     const lineBytes = Buffer.byteLength(`${line}\n`, 'utf8')
     if (rows.length >= maxRows || bytes + lineBytes > maxBytes) {
       omitted++
@@ -392,7 +429,8 @@ export function formatActiveWorkSnapshot({
     }
     rows.push(line)
     bytes += lineBytes
-    keyParts.push(`${t.id}:${t.phase}:${t.agentId || ''}:${stalled ? 1 : 0}:${qPos}:${unmet.map(d => d.id).join(',')}:${t.reworkCount || 0}`)
+    const progressKey = progressText ? `:p=${shortHash(t.progress, 6)}` : ''
+    keyParts.push(`${t.id}:${t.phase}:${t.agentId || ''}:${stalled ? 1 : 0}:${qPos}:${unmet.map(d => d.id).join(',')}:${t.reworkCount || 0}${progressKey}`)
   }
   if (omitted > 0) {
     rows.push(`- （另有 ${omitted} 张未完成任务卡，需全量请调 list_todos）`)

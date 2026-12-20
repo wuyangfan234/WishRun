@@ -25,6 +25,7 @@ import {
   summarizeDiagnosticsDetails,
   toggleAllDiagnosticsDetails,
 } from '../lib/diagnostics-view.js'
+import { harnessAdapterLabel } from '../lib/harness-matrix.js'
 import KbPager from './KbPager.jsx'
 
 function DiagDisclosure({
@@ -391,15 +392,28 @@ export default function DiagnosticsView({ notify, embedded = false }) {
                 <div className="ic-inline-empty">{translate('diagnostics.noExternalHarnessesRegisteredMountHarnesses')}</div>
               ) : (
                 <div className="ic-diag-harness-grid" data-testid="diag-harness-list">
-                  {diag.harnesses.map(h => (
-                    <div key={h.id} className="ic-diag-harness-item">
-                      <div className="ic-diag-harness-ident">
-                        <strong className="ic-mono">{h.id}</strong>
-                        <span className="ic-hint">{h.name}</span>
+                  {diag.harnesses.map(h => {
+                    const adapterLabel = harnessAdapterLabel(h)
+                    return (
+                      <div key={h.id} className="ic-diag-harness-item" data-testid={`diag-harness-item-${h.id}`}>
+                        <div className="ic-diag-harness-ident">
+                          <strong className="ic-mono">{h.id}</strong>
+                          <span className="ic-hint">{h.name}</span>
+                        </div>
+                        <div className="ic-diag-harness-meta">
+                          {adapterLabel && (
+                            <span
+                              className="ic-badge ic-mono ic-diag-harness-adapter"
+                              data-testid={`diag-harness-adapter-${h.id}`}
+                            >
+                              {adapterLabel}
+                            </span>
+                          )}
+                          <span className="ic-badge ic-mono ic-diag-harness-engine">engine: {h.engine}</span>
+                        </div>
                       </div>
-                      <span className="ic-badge ic-mono ic-diag-harness-engine">engine: {h.engine}</span>
-                    </div>
-                  ))}
+                    )
+                  })}
                 </div>
               )}
             </div>

@@ -101,28 +101,39 @@ test('#73 prompt: Chief instructions carry the hard length section right after t
   assert.match(text, /不得把长文直接铺在会话里/)
   for (const s of ['多个文件的逐行证据', '完整测试输出', '长表格', '逐步推理', '可复用的方案说明']) assert.ok(text.includes(s), `进文档: ${s}`)
   for (const s of ['结论', '需要用户拍板的选项', '失败项', '卡片编号与阶段']) assert.ok(text.includes(s), `留会话: ${s}`)
-  // configurable + clamped to [400, 4000]; missing settings → default 1200
+  // configurable + clamped to [400, 10000]; missing settings → default 1200
   assert.match(buildChiefInstructions({ settings: { chiefReplyMaxChars: 2500 } }), /≤ 2500 字/)
   assert.match(buildChiefInstructions({ settings: { chiefReplyMaxChars: 50 } }), /≤ 400 字/)
-  assert.match(buildChiefInstructions({ settings: { chiefReplyMaxChars: 99999 } }), /≤ 4000 字/)
+  assert.match(buildChiefInstructions({ settings: { chiefReplyMaxChars: 5000 } }), /≤ 5000 字/)
+  assert.match(buildChiefInstructions({ settings: { chiefReplyMaxChars: 10001 } }), /≤ 10000 字/)
   assert.match(buildChiefInstructions({}), /≤ 1200 字/)
   assert.match(buildReplyDisciplineReminder(1800), /≤ 1800 字.*save_document/)
+  assert.match(buildReplyDisciplineReminder(5000), /≤ 5000 字/)
+  assert.match(buildReplyDisciplineReminder(10001), /≤ 10000 字/)
 })
 
-test('#73 settings: chiefReplyMaxChars defaults to 1200, persists, clamps to 400–4000; settings page drafts round-trip it', () => {
+test('#73 settings: chiefReplyMaxChars defaults to 1200, persists, clamps to 400–10000; settings page drafts round-trip it', () => {
   const { root, db, engine } = setup()
   try {
     assert.equal(db.getSettings().chiefReplyMaxChars, DEFAULT_CHIEF_REPLY_MAX_CHARS)
     assert.equal(db.updateSettings({ chiefReplyMaxChars: 2000 }).chiefReplyMaxChars, 2000)
     assert.equal(db.updateSettings({ chiefReplyMaxChars: 10 }).chiefReplyMaxChars, 400)
-    assert.equal(db.updateSettings({ chiefReplyMaxChars: 1e9 }).chiefReplyMaxChars, 4000)
-    assert.equal(db.updateSettings({ chiefReplyMaxChars: 'abc' }).chiefReplyMaxChars, 4000, 'garbage keeps the current value')
-    assert.equal(db.updateSettings({ maxConcurrentBuilds: 3 }).chiefReplyMaxChars, 4000, 'unrelated patch keeps it')
+    assert.equal(db.updateSettings({ chiefReplyMaxChars: 5000 }).chiefReplyMaxChars, 5000)
+    assert.equal(db.getSettings().chiefReplyMaxChars, 5000)
+    assert.equal(db.updateSettings({ maxConcurrentBuilds: 3 }).chiefReplyMaxChars, 5000, 'unrelated patch keeps it')
+    assert.equal(db.db.prepare('SELECT chief_reply_max_chars AS n FROM settings WHERE id = 1').get().n, 5000)
+    assert.equal(draftsFromSettings(db.getSettings()).chiefReplyMaxChars, '5000')
+    assert.equal(db.updateSettings({ chiefReplyMaxChars: 1e9 }).chiefReplyMaxChars, 10000)
+    assert.equal(db.getSettings().chiefReplyMaxChars, 10000)
+    assert.equal(db.updateSettings({ chiefReplyMaxChars: 'abc' }).chiefReplyMaxChars, 10000, 'garbage keeps the current value')
+    assert.equal(db.updateSettings({ contextWarnPercent: 85 }).chiefReplyMaxChars, 10000, 'unrelated patch keeps the ceiling')
     assert.equal(normalizeChiefReplyMaxChars(undefined), 1200)
     assert.ok(DRAFT_SAVE_KEYS.includes('chiefReplyMaxChars'))
     const drafts = { ...draftsFromSettings(db.getSettings()), chiefReplyMaxChars: '900' }
     assert.deepEqual(buildSettingsPatch(drafts, ['chiefReplyMaxChars']), { chiefReplyMaxChars: 900 })
     assert.deepEqual(buildSettingsPatch({ ...drafts, chiefReplyMaxChars: '9' }, ['chiefReplyMaxChars']), { chiefReplyMaxChars: 400 })
+    assert.deepEqual(buildSettingsPatch({ ...drafts, chiefReplyMaxChars: '5000' }, ['chiefReplyMaxChars']), { chiefReplyMaxChars: 5000 })
+    assert.deepEqual(buildSettingsPatch({ ...drafts, chiefReplyMaxChars: '10001' }, ['chiefReplyMaxChars']), { chiefReplyMaxChars: 10000 })
   } finally {
     engine.dispose?.()
     rmSync(root, { recursive: true, force: true })
@@ -186,9 +197,9 @@ test('#73 save_document over real MCP bridge: tool #39, lands in documents with 
   })
   const http = createStandaloneServer({ core: engine, runtime, log: quiet })
   try {
-    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 43)
+    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 48)
     assert.ok(NATIVE_MCP_TOOL_NAMES.includes('save_document'))
-    assert.equal(engine.tools.size, 43)
+    assert.equal(engine.tools.size, 48)
     assert.equal(MAX_DOCUMENT_CONTENT_CHARS, 200_000, 'document cap is still 200000')
 
     const { project } = await engine.dispatchRpc('add-project', { name: 'k73-proj' })
@@ -203,7 +214,7 @@ test('#73 save_document over real MCP bridge: tool #39, lands in documents with 
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
     })).json()
-    assert.equal(list.result.tools.length, 43)
+    assert.equal(list.result.tools.length, 48)
     const schema = list.result.tools.find(t => t.name === 'save_document').inputSchema
     assert.deepEqual(schema.required, ['title', 'content'])
     for (const k of ['title', 'content', 'document_id', 'project_id', 'topic_id', 'todo_id', 'tags']) assert.ok(schema.properties[k], k)

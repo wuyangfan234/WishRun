@@ -11,7 +11,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { DEFAULT_TIMEOUTS, modelMatchesTarget, normalizeModelTarget } from './harness/acp/adapter.mjs'
+import { DEFAULT_TIMEOUTS, isReadOnlySession, modelMatchesTarget, normalizeModelTarget } from './harness/acp/adapter.mjs'
 import {
   collectModelWindowsMap,
   parseContextUsed,
@@ -303,6 +303,30 @@ function ensureSessionColumn(db, columnName, columnDef) {
   }
 }
 
+function ensureRunColumn(db, columnName, columnDef) {
+  const cols = db.prepare('PRAGMA table_info(runs)').all()
+  if (!cols.some(c => c.name === columnName)) {
+    db.exec(`ALTER TABLE runs ADD COLUMN ${columnName} ${columnDef};`)
+  }
+}
+
+function isSqliteLockError(err) {
+  const msg = String(err?.message || err || '')
+  return /database is locked|database table is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(msg)
+}
+
+function withKernelTx(db, fn) {
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const out = fn()
+    db.exec('COMMIT')
+    return out
+  } catch (err) {
+    try { db.exec('ROLLBACK') } catch {}
+    throw err
+  }
+}
+
 function safeParseJson(raw) {
   if (!raw || typeof raw !== 'string') return null
   try {
@@ -351,6 +375,33 @@ function openStore(dataDir) {
   ensureSessionColumn(db, 'inflight_acp_prompt', 'TEXT')
   // #134: persisted per-session cumulative usage cycle baseline (e.g. Hermes gateway session counters).
   ensureSessionColumn(db, 'usage_state_json', 'TEXT')
+  // Session permissions are immutable. A different lock requires a new session, even on the same engine.
+  ensureSessionColumn(db, 'read_only', 'INTEGER NOT NULL DEFAULT 0')
+  // #254 (OPT-5 Slice 1): settlement metadata & stop intent on runs + durable settlement_outbox table.
+  ensureRunColumn(db, 'topic_id', "TEXT NOT NULL DEFAULT ''")
+  ensureRunColumn(db, 'todo_id', "TEXT NOT NULL DEFAULT ''")
+  ensureRunColumn(db, 'stop_intent', 'INTEGER NOT NULL DEFAULT 0')
+  ensureRunColumn(db, 'settlement_meta_json', 'TEXT')
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS settlement_outbox (
+      run_id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      topic_id TEXT NOT NULL DEFAULT '',
+      todo_id TEXT NOT NULL DEFAULT '',
+      terminal_kind TEXT NOT NULL,
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      created_at INTEGER NOT NULL,
+      applied_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_settlement_outbox_pending
+      ON settlement_outbox(created_at ASC) WHERE applied_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_settlement_outbox_session
+      ON settlement_outbox(session_id, created_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_settlement_outbox_topic
+      ON settlement_outbox(topic_id, created_at ASC) WHERE topic_id <> '';
+    CREATE INDEX IF NOT EXISTS idx_settlement_outbox_todo
+      ON settlement_outbox(todo_id, created_at ASC) WHERE todo_id <> '';
+  `)
   return db
 }
 
@@ -402,13 +453,56 @@ export function createSessionRuntime({
   const db = openStore(dataDir)
   // Reconcile orphaned running/queued runs left behind by a prior crash or restart so reused sessions
   // never replay stale pre-crash prompts ahead of new input or report phantom queue_length.
+  // #254: if a topic run already recorded a user stop_intent before the crash, emit a durable outbox entry
+  // in the same transaction so boot reconciliation preserves the pause intent instead of dropping it.
   const bootReconciledAt = Date.now()
-  const bootInterrupted = Number(db.prepare(
-    "UPDATE runs SET status = 'interrupted', error = COALESCE(NULLIF(error, ''), 'runtime restarted while running'), ended_at = ? WHERE status = 'running'",
-  ).run(bootReconciledAt).changes || 0)
-  const bootAbandoned = Number(db.prepare(
-    "UPDATE runs SET status = 'abandoned', error = COALESCE(NULLIF(error, ''), 'runtime restarted before dispatch'), ended_at = ? WHERE status = 'queued'",
-  ).run(bootReconciledAt).changes || 0)
+  const { bootInterrupted, bootAbandoned } = withKernelTx(db, () => {
+    const stoppingRuns = db.prepare(
+      "SELECT id, session_id, topic_id, todo_id, status, settlement_meta_json FROM runs WHERE status IN ('running', 'queued') AND topic_id <> '' AND stop_intent = 1",
+    ).all()
+    const interrupted = Number(db.prepare(
+      "UPDATE runs SET status = 'interrupted', error = COALESCE(NULLIF(error, ''), 'runtime restarted while running'), ended_at = ? WHERE status = 'running'",
+    ).run(bootReconciledAt).changes || 0)
+    const abandoned = Number(db.prepare(
+      "UPDATE runs SET status = 'abandoned', error = COALESCE(NULLIF(error, ''), 'runtime restarted before dispatch'), ended_at = ? WHERE status = 'queued'",
+    ).run(bootReconciledAt).changes || 0)
+    for (const r of stoppingRuns) {
+      const meta = safeParseJson(r.settlement_meta_json) || {}
+      const payload = {
+        version: 1,
+        runId: r.id,
+        sessionId: r.session_id,
+        topicId: r.topic_id || '',
+        todoId: r.todo_id || '',
+        outcome: RUN_STATUS.stopped,
+        stopIntent: true,
+        bootRecoveredStop: true,
+        reply: '',
+        reasoning: '',
+        assistantMessageId: '',
+        error: r.status === 'running' ? 'runtime restarted while stopping' : 'runtime restarted before dispatch',
+        failure: null,
+        model: '',
+        effort: '',
+        endedAt: bootReconciledAt,
+        agentId: String(meta.agentId || ''),
+        configId: String(meta.configId || ''),
+        executor: meta.executor || null,
+        dispatchId: String(meta.dispatchId || ''),
+        userMessageId: String(meta.messageId || ''),
+        wakeIds: Array.isArray(meta.wakeIds) ? meta.wakeIds : [],
+        triedConfigIds: Array.isArray(meta.triedConfigIds) ? meta.triedConfigIds : [],
+        previousContext: meta.previousContext || null,
+        diagnosing: false,
+      }
+      db.prepare(`
+        INSERT INTO settlement_outbox (run_id, session_id, topic_id, todo_id, terminal_kind, payload_json, created_at, applied_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+        ON CONFLICT(run_id) DO NOTHING
+      `).run(r.id, r.session_id, r.topic_id || '', r.todo_id || '', RUN_STATUS.stopped, JSON.stringify(payload), bootReconciledAt)
+    }
+    return { bootInterrupted: interrupted, bootAbandoned: abandoned }
+  })
   const reconciledOnBoot = Object.freeze({ interrupted: bootInterrupted, abandoned: bootAbandoned })
   if (bootInterrupted || bootAbandoned) {
     log?.info?.(`[session-runtime] startup reconciliation: interrupted=${bootInterrupted} abandoned=${bootAbandoned}`)
@@ -495,6 +589,10 @@ export function createSessionRuntime({
   const sessionModelStates = new Map() // sessionId -> last applyModelConfig result
   const sessionUsageStates = new Map() // sessionId -> persisted cumulative usage cycle baseline
   const runModelConfigs = new Map() // runId -> config captured at admission, including the engine default
+  const runSettlementMeta = new Map() // runId -> settlement context passed at run() admission
+  const pendingKernelCommits = new Map() // runId -> buffered terminal commit waiting for transient kernel.sqlite lock to clear
+  const pendingStopIntents = new Map() // sessionId -> { runId, topicId, at } buffered while kernel.sqlite is locked
+  let lastFlushLockAt = 0
   const waiters = new Map() // runId -> resolve a waiting caller after the terminal write
   function settleWaiter(runId, status = RUN_STATUS.stopped, { error, usage } = {}) {
     const entry = waiters.get(runId)
@@ -546,6 +644,716 @@ export function createSessionRuntime({
     if (status !== RUN_STATUS.running) settleWaiter(runId, status, extra)
   }
 
+  function sanitizeSettlementMeta(raw) {
+    if (!raw || typeof raw !== 'object') return null
+    const topicId = String(raw.topicId || '').trim()
+    const todoId = String(raw.todoId || '').trim()
+    if (!topicId && !todoId) return null
+    const stage = String(raw.stage || (todoId && !topicId ? 'build' : 'topic')).trim()
+    return {
+      stage,
+      topicId,
+      todoId,
+      agentId: String(raw.agentId || ''),
+      configId: String(raw.configId || ''),
+      executor: raw.executor && typeof raw.executor === 'object' ? { ...raw.executor } : null,
+      dispatchId: String(raw.dispatchId || ''),
+      messageId: String(raw.messageId || ''),
+      wakeIds: Array.isArray(raw.wakeIds) ? [...new Set(raw.wakeIds.map(String).filter(Boolean))] : [],
+      triedConfigIds: Array.isArray(raw.triedConfigIds) ? [...new Set(raw.triedConfigIds.map(String).filter(Boolean))] : [],
+      previousContext: raw.previousContext && typeof raw.previousContext === 'object' ? raw.previousContext : null,
+      ...(raw.withPlan !== undefined ? { withPlan: Boolean(raw.withPlan) } : {}),
+      ...(raw.instructions ? { instructions: String(raw.instructions) } : {}),
+      ...(raw.targetHeadSha ? { targetHeadSha: String(raw.targetHeadSha) } : {}),
+      ...(raw.routing && typeof raw.routing === 'object' ? { routing: raw.routing } : {}),
+      ...(raw.handoff && typeof raw.handoff === 'object' ? { handoff: raw.handoff } : {}),
+      ...(raw.verdictNudged !== undefined ? { verdictNudged: Boolean(raw.verdictNudged) } : {}),
+      ...(raw.priorReviewSummary ? { priorReviewSummary: String(raw.priorReviewSummary) } : {}),
+      ...(raw.priorReviewFullChars ? { priorReviewFullChars: Number(raw.priorReviewFullChars) || 0 } : {}),
+      ...(raw.priorReviewTruncated !== undefined ? { priorReviewTruncated: Boolean(raw.priorReviewTruncated) } : {}),
+    }
+  }
+
+  function mapRunRow(row) {
+    if (!row) return null
+    return {
+      id: row.id,
+      sessionId: row.session_id,
+      status: row.status,
+      error: row.error || '',
+      startedAt: row.started_at ? Number(row.started_at) : 0,
+      endedAt: row.ended_at ? Number(row.ended_at) : 0,
+      createdAt: Number(row.created_at || 0),
+      usage: safeParseJson(row.usage),
+      topicId: row.topic_id || '',
+      todoId: row.todo_id || '',
+      stopIntent: Boolean(row.stop_intent),
+      meta: safeParseJson(row.settlement_meta_json) || null,
+    }
+  }
+
+  function mapOutboxRow(row, { buffered = false } = {}) {
+    if (!row) return null
+    const payload = typeof row.payload_json === 'string'
+      ? (safeParseJson(row.payload_json) || {})
+      : (row.payload && typeof row.payload === 'object' ? row.payload : {})
+    return {
+      runId: String(row.run_id || row.runId || ''),
+      sessionId: String(row.session_id || row.sessionId || ''),
+      topicId: String(row.topic_id || row.topicId || ''),
+      todoId: String(row.todo_id || row.todoId || ''),
+      terminalKind: String(row.terminal_kind || row.terminalKind || ''),
+      payload,
+      createdAt: Number(row.created_at || row.createdAt || 0),
+      appliedAt: row.applied_at === null || row.applied_at === undefined ? null : Number(row.applied_at),
+      buffered: Boolean(buffered),
+    }
+  }
+
+  function buildOutboxPayload(record, { curRun = null, existingPayload = null, messageId = '', finalStatus, stopIntent }) {
+    const storedMeta = safeParseJson(curRun?.settlement_meta_json) || {}
+    const meta = { ...storedMeta, ...(record.meta || {}) }
+    const effectiveTopicId = String(record.topicId || curRun?.topic_id || existingPayload?.topicId || '')
+    const effectiveTodoId = String(record.todoId || curRun?.todo_id || existingPayload?.todoId || '')
+    const stage = String(meta.stage || existingPayload?.stage || (effectiveTodoId && !effectiveTopicId ? 'build' : 'topic')).trim()
+    const prevReply = typeof existingPayload?.reply === 'string' ? existingPayload.reply : ''
+    const nextReply = finalStatus === RUN_STATUS.completed
+      ? (record.assistantText || prevReply)
+      : (prevReply || '')
+    const nextReasoning = finalStatus === RUN_STATUS.completed
+      ? (record.reasoningText || String(existingPayload?.reasoning || ''))
+      : String(existingPayload?.reasoning || '')
+    const toolCallsCount = Array.isArray(record.toolCalls) && record.toolCalls.length > 0
+      ? record.toolCalls.length
+      : Number(existingPayload?.toolCallsCount || 0)
+    const stopReason = String(record.stopReason || record.failureInfo?.stopReason || existingPayload?.stopReason || '')
+    return {
+      version: 1,
+      stage,
+      runId: record.runId,
+      sessionId: record.sessionId,
+      topicId: effectiveTopicId,
+      todoId: effectiveTodoId,
+      outcome: finalStatus,
+      stopIntent: Boolean(stopIntent),
+      reply: nextReply,
+      reasoning: nextReasoning,
+      toolCallsCount,
+      assistantMessageId: messageId || String(existingPayload?.assistantMessageId || ''),
+      error: finalStatus === RUN_STATUS.completed ? '' : String(record.errorText || existingPayload?.error || ''),
+      ...(stopReason ? { stopReason } : {}),
+      failure: finalStatus === RUN_STATUS.failed
+        ? (record.failureInfo
+          ? {
+              code: String(record.failureInfo.code || ''),
+              remedy: String(record.failureInfo.remedy || ''),
+              matchedRuleId: String(record.failureInfo.matchedRuleId || ''),
+              ...(record.failureInfo.stopReason ? { stopReason: String(record.failureInfo.stopReason) } : {}),
+            }
+          : (existingPayload?.failure || null))
+        : null,
+      model: String(record.appliedModelId || existingPayload?.model || ''),
+      effort: String(record.appliedEffort || existingPayload?.effort || ''),
+      endedAt: Number(record.endedAt || existingPayload?.endedAt || now()),
+      agentId: String(meta.agentId || existingPayload?.agentId || ''),
+      configId: String(meta.configId || existingPayload?.configId || ''),
+      executor: meta.executor || existingPayload?.executor || null,
+      dispatchId: String(meta.dispatchId || existingPayload?.dispatchId || ''),
+      userMessageId: String(meta.messageId || existingPayload?.userMessageId || ''),
+      wakeIds: Array.isArray(meta.wakeIds) && meta.wakeIds.length
+        ? meta.wakeIds
+        : (Array.isArray(existingPayload?.wakeIds) ? existingPayload.wakeIds : []),
+      triedConfigIds: Array.isArray(meta.triedConfigIds) && meta.triedConfigIds.length
+        ? meta.triedConfigIds
+        : (Array.isArray(existingPayload?.triedConfigIds) ? existingPayload.triedConfigIds : []),
+      previousContext: meta.previousContext || existingPayload?.previousContext || null,
+      diagnosing: Boolean(record.diagnosing ?? existingPayload?.diagnosing ?? false),
+      ...(existingPayload?.diagnosedFailure ? { diagnosedFailure: existingPayload.diagnosedFailure } : {}),
+      ...(meta.withPlan !== undefined || existingPayload?.withPlan !== undefined ? { withPlan: Boolean(meta.withPlan ?? existingPayload?.withPlan) } : {}),
+      ...(meta.instructions || existingPayload?.instructions ? { instructions: String(meta.instructions || existingPayload?.instructions || '') } : {}),
+      ...(meta.targetHeadSha || existingPayload?.targetHeadSha ? { targetHeadSha: String(meta.targetHeadSha || existingPayload?.targetHeadSha || '') } : {}),
+      ...(meta.routing || existingPayload?.routing ? { routing: meta.routing || existingPayload?.routing } : {}),
+      ...(meta.handoff || existingPayload?.handoff ? { handoff: meta.handoff || existingPayload?.handoff } : {}),
+      ...(meta.verdictNudged !== undefined || existingPayload?.verdictNudged !== undefined ? { verdictNudged: Boolean(meta.verdictNudged ?? existingPayload?.verdictNudged) } : {}),
+      ...(meta.priorReviewSummary || existingPayload?.priorReviewSummary ? { priorReviewSummary: String(meta.priorReviewSummary || existingPayload?.priorReviewSummary || '') } : {}),
+      ...(meta.priorReviewFullChars || existingPayload?.priorReviewFullChars ? { priorReviewFullChars: Number(meta.priorReviewFullChars || existingPayload?.priorReviewFullChars || 0) } : {}),
+      ...(meta.priorReviewTruncated !== undefined || existingPayload?.priorReviewTruncated !== undefined ? { priorReviewTruncated: Boolean(meta.priorReviewTruncated ?? existingPayload?.priorReviewTruncated) } : {}),
+    }
+  }
+
+  // Single-transaction commit in kernel.sqlite: assistant message + runs terminal row + settlement_outbox.
+  function commitTerminalInKernelTx(record) {
+    return withKernelTx(db, () => {
+      const curRun = db.prepare(
+        'SELECT id, session_id, status, topic_id, todo_id, stop_intent, settlement_meta_json FROM runs WHERE id = ?',
+      ).get(String(record.runId))
+      const existingOutbox = db.prepare(
+        'SELECT run_id, session_id, topic_id, todo_id, terminal_kind, payload_json, created_at, applied_at FROM settlement_outbox WHERE run_id = ?',
+      ).get(String(record.runId))
+      const existingPayload = safeParseJson(existingOutbox?.payload_json) || null
+
+      let messageId = record.assistantMessageId || ''
+      if (record.hasAssistantOutput && !messageId) {
+        messageId = appendMessage(record.sessionId, {
+          role: 'assistant',
+          content: record.assistantText,
+          reasoning: record.reasoningText || undefined,
+          tool_calls: record.toolCalls.length ? record.toolCalls : undefined,
+          finish_reason: record.outcome === RUN_STATUS.completed ? 'stop' : record.outcome === RUN_STATUS.stopped ? 'cancelled' : 'error',
+          timestamp: record.endedAt,
+        })
+      }
+
+      const pendingStop = pendingStopIntents.get(record.sessionId)
+      const matchesPendingStop = Boolean(pendingStop && (!pendingStop.runId || pendingStop.runId === record.runId))
+      const stopIntent = Boolean(
+        record.stopIntent
+        || matchesPendingStop
+        || Number(curRun?.stop_intent || 0) === 1
+        || existingPayload?.stopIntent,
+      )
+      // Never downgrade an already-committed completed run to failed/stopped.
+      const finalStatus = (curRun?.status === RUN_STATUS.completed || existingOutbox?.terminal_kind === RUN_STATUS.completed)
+        ? RUN_STATUS.completed
+        : record.outcome
+      const effectiveTopicId = String(record.topicId || curRun?.topic_id || existingOutbox?.topic_id || '')
+      const effectiveTodoId = String(record.todoId || curRun?.todo_id || existingOutbox?.todo_id || '')
+
+      db.prepare(`
+        UPDATE runs
+        SET status = ?, error = COALESCE(?, error), ended_at = COALESCE(?, ended_at),
+            usage = COALESCE(?, usage), stop_intent = CASE WHEN ? = 1 THEN 1 ELSE stop_intent END
+        WHERE id = ?
+      `).run(
+        finalStatus,
+        finalStatus === RUN_STATUS.completed ? null : (record.errorText || null),
+        record.endedAt,
+        record.usage ? JSON.stringify(record.usage) : null,
+        stopIntent ? 1 : 0,
+        String(record.runId),
+      )
+
+      let outboxEntry = null
+      const skipShutdownOutbox = Boolean(record.shutdownCancel && finalStatus === RUN_STATUS.stopped && !stopIntent && !existingOutbox)
+      if ((effectiveTopicId || effectiveTodoId) && !skipShutdownOutbox) {
+        const payload = buildOutboxPayload(record, { curRun, existingPayload, messageId, finalStatus, stopIntent })
+        const payloadJson = JSON.stringify(payload)
+        if (existingOutbox) {
+          db.prepare(`
+            UPDATE settlement_outbox
+            SET topic_id = COALESCE(NULLIF(?, ''), topic_id),
+                todo_id = COALESCE(NULLIF(?, ''), todo_id),
+                terminal_kind = ?,
+                payload_json = ?
+            WHERE run_id = ?
+          `).run(effectiveTopicId, effectiveTodoId, finalStatus, payloadJson, String(record.runId))
+        } else {
+          db.prepare(`
+            INSERT INTO settlement_outbox (run_id, session_id, topic_id, todo_id, terminal_kind, payload_json, created_at, applied_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+          `).run(String(record.runId), String(record.sessionId), effectiveTopicId, effectiveTodoId, finalStatus, payloadJson, record.endedAt)
+        }
+        outboxEntry = mapOutboxRow(db.prepare('SELECT * FROM settlement_outbox WHERE run_id = ?').get(String(record.runId)))
+      }
+
+      return { messageId, finalStatus, stopIntent, outboxEntry, matchesPendingStop }
+    })
+  }
+
+  // #256 (OPT-5 Slice 2): Single-transaction commit in kernel.sqlite for non-run task card terminals (e.g. merge).
+  function commitExternalOutboxInKernelTx(record) {
+    return withKernelTx(db, () => {
+      const rid = String(record.runId || '').trim()
+      const sid = String(record.sessionId || '')
+      const tid = String(record.topicId || '')
+      const tdId = String(record.todoId || '')
+      const kind = String(record.terminalKind || '').trim()
+      const createdAt = Number(record.endedAt || now())
+      const existing = db.prepare('SELECT * FROM settlement_outbox WHERE run_id = ?').get(rid)
+      if (existing) {
+        // Never downgrade a committed merge/complete success or reopen an already-applied entry.
+        if (existing.applied_at !== null && existing.applied_at !== undefined) {
+          return { outboxEntry: mapOutboxRow(existing), alreadyExists: true }
+        }
+        if (existing.terminal_kind === 'merge_completed' || existing.terminal_kind === 'complete_completed') {
+          return { outboxEntry: mapOutboxRow(existing), alreadyExists: true }
+        }
+        const mergedPayload = { ...(safeParseJson(existing.payload_json) || {}), ...(record.payload || {}) }
+        db.prepare(`
+          UPDATE settlement_outbox
+          SET session_id = COALESCE(NULLIF(?, ''), session_id),
+              topic_id = COALESCE(NULLIF(?, ''), topic_id),
+              todo_id = COALESCE(NULLIF(?, ''), todo_id),
+              terminal_kind = ?,
+              payload_json = ?
+          WHERE run_id = ?
+        `).run(sid, tid, tdId, kind, JSON.stringify(mergedPayload), rid)
+        return { outboxEntry: mapOutboxRow(db.prepare('SELECT * FROM settlement_outbox WHERE run_id = ?').get(rid)), alreadyExists: true }
+      }
+      db.prepare(`
+        INSERT INTO settlement_outbox (run_id, session_id, topic_id, todo_id, terminal_kind, payload_json, created_at, applied_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+      `).run(rid, sid, tid, tdId, kind, JSON.stringify(record.payload || {}), createdAt)
+      return { outboxEntry: mapOutboxRow(db.prepare('SELECT * FROM settlement_outbox WHERE run_id = ?').get(rid)), alreadyExists: false }
+    })
+  }
+
+  function commitExternalOutbox({ runId, sessionId = '', topicId = '', todoId = '', terminalKind, payload = {}, createdAt = now() } = {}) {
+    const rid = String(runId || '').trim()
+    const tid = String(topicId || '').trim()
+    const tdId = String(todoId || '').trim()
+    const kind = String(terminalKind || '').trim()
+    if (!rid || !kind || (!tid && !tdId)) {
+      throw new Error('commitExternalOutbox requires runId, terminalKind, and topicId or todoId')
+    }
+    const record = {
+      external: true,
+      runId: rid,
+      sessionId: String(sessionId || ''),
+      topicId: tid,
+      todoId: tdId,
+      terminalKind: kind,
+      payload: payload && typeof payload === 'object' ? { ...payload } : {},
+      endedAt: Number(createdAt || now()),
+    }
+    try {
+      const res = commitExternalOutboxInKernelTx(record)
+      pendingKernelCommits.delete(rid)
+      return { committed: true, buffered: false, outboxEntry: res.outboxEntry, alreadyExists: res.alreadyExists }
+    } catch (err) {
+      if (isSqliteLockError(err)) {
+        pendingKernelCommits.set(rid, record)
+        log.warn?.('[runtime] external outbox commit deferred (locked)', {
+          runId: rid, todoId: tdId, terminalKind: kind, error: String(err?.message || err),
+        })
+        return {
+          committed: false,
+          buffered: true,
+          deferred: true,
+          outboxEntry: bufferedToOutboxEntry(record),
+          error: String(err?.message || err),
+        }
+      }
+      throw err
+    }
+  }
+
+  function persistStopIntentInKernel({ runId = '', sessionId = '', topicId = '' } = {}) {
+    const sid = String(sessionId || '')
+    const rid = String(runId || '')
+    const tid = String(topicId || '')
+    if (!sid && !rid) return false
+    return withKernelTx(db, () => {
+      const targetRun = rid
+        ? db.prepare('SELECT * FROM runs WHERE id = ?').get(rid)
+        : db.prepare('SELECT * FROM runs WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(sid)
+      if (!targetRun) return false
+      db.prepare('UPDATE runs SET stop_intent = 1 WHERE id = ?').run(targetRun.id)
+      const effectiveTopicId = tid || targetRun.topic_id || ''
+      const existingOutbox = db.prepare('SELECT * FROM settlement_outbox WHERE run_id = ?').get(targetRun.id)
+      if (existingOutbox) {
+        const payload = safeParseJson(existingOutbox.payload_json) || {}
+        if (!payload.stopIntent) {
+          payload.stopIntent = true
+          // If the run had already been applied without stopIntent, reopen applied_at=NULL only if caller needs replay;
+          // keep applied_at null if not yet applied so consumer enforces queue pause atomically.
+          db.prepare('UPDATE settlement_outbox SET payload_json = ? WHERE run_id = ?')
+            .run(JSON.stringify(payload), targetRun.id)
+        }
+      } else if (effectiveTopicId && targetRun.status !== RUN_STATUS.running && targetRun.status !== RUN_STATUS.queued) {
+        const meta = safeParseJson(targetRun.settlement_meta_json) || {}
+        const terminalKind = targetRun.status === RUN_STATUS.completed ? RUN_STATUS.completed : RUN_STATUS.stopped
+        const payload = {
+          version: 1,
+          runId: targetRun.id,
+          sessionId: targetRun.session_id,
+          topicId: effectiveTopicId,
+          todoId: targetRun.todo_id || '',
+          outcome: terminalKind,
+          stopIntent: true,
+          reply: '',
+          reasoning: '',
+          assistantMessageId: '',
+          error: targetRun.error || '',
+          failure: null,
+          model: '',
+          effort: '',
+          endedAt: Number(targetRun.ended_at || now()),
+          agentId: String(meta.agentId || ''),
+          configId: String(meta.configId || ''),
+          executor: meta.executor || null,
+          dispatchId: String(meta.dispatchId || ''),
+          userMessageId: String(meta.messageId || ''),
+          wakeIds: Array.isArray(meta.wakeIds) ? meta.wakeIds : [],
+          triedConfigIds: Array.isArray(meta.triedConfigIds) ? meta.triedConfigIds : [],
+          previousContext: meta.previousContext || null,
+          diagnosing: false,
+        }
+        db.prepare(`
+          INSERT INTO settlement_outbox (run_id, session_id, topic_id, todo_id, terminal_kind, payload_json, created_at, applied_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+          ON CONFLICT(run_id) DO NOTHING
+        `).run(targetRun.id, targetRun.session_id, effectiveTopicId, targetRun.todo_id || '', terminalKind, JSON.stringify(payload), now())
+      }
+      return true
+    })
+  }
+
+  function flushPendingCommits({ force = true } = {}) {
+    if (pendingKernelCommits.size === 0 && pendingStopIntents.size === 0) {
+      return { flushed: 0, remaining: 0 }
+    }
+    if (!force && lastFlushLockAt && (now() - lastFlushLockAt) < 100) {
+      return { flushed: 0, remaining: pendingKernelCommits.size + pendingStopIntents.size }
+    }
+    let flushed = 0
+    let hitLock = false
+    for (const [rid, record] of [...pendingKernelCommits.entries()]) {
+      try {
+        if (record.external) {
+          commitExternalOutboxInKernelTx(record)
+        } else {
+          const res = commitTerminalInKernelTx(record)
+          if (res?.messageId) record.assistantMessageId = res.messageId
+          if (res?.matchesPendingStop) pendingStopIntents.delete(record.sessionId)
+        }
+        pendingKernelCommits.delete(rid)
+        flushed += 1
+      } catch (err) {
+        if (isSqliteLockError(err)) {
+          lastFlushLockAt = now()
+          hitLock = true
+          break
+        }
+        log.warn?.('[runtime] deferred kernel commit dropped on non-lock error', { runId: rid, error: String(err?.message || err) })
+        pendingKernelCommits.delete(rid)
+      }
+    }
+    if (!hitLock) {
+      for (const [sid, intent] of [...pendingStopIntents.entries()]) {
+        // Do not delete an active run's in-memory stopIntent until it is persisted on runs/outbox.
+        try {
+          if (persistStopIntentInKernel(intent)) {
+            pendingStopIntents.delete(sid)
+            flushed += 1
+          }
+        } catch (err) {
+          if (isSqliteLockError(err)) {
+            lastFlushLockAt = now()
+            break
+          }
+          pendingStopIntents.delete(sid)
+        }
+      }
+    }
+    if (!hitLock && flushed > 0) lastFlushLockAt = 0
+    return { flushed, remaining: pendingKernelCommits.size + pendingStopIntents.size }
+  }
+
+  function safeGetRun(runId) {
+    const rid = String(runId || '')
+    if (!rid) return null
+    const buffered = pendingKernelCommits.get(rid)
+    let row = null
+    try {
+      row = mapRunRow(db.prepare('SELECT * FROM runs WHERE id = ?').get(rid))
+    } catch {}
+    if (!buffered) return row
+    const pendingStop = pendingStopIntents.get(buffered.sessionId)
+    const stopIntent = Boolean(buffered.stopIntent || row?.stopIntent || (pendingStop && (!pendingStop.runId || pendingStop.runId === rid)))
+    const finalStatus = row?.status === RUN_STATUS.completed ? RUN_STATUS.completed : buffered.outcome
+    return {
+      id: rid,
+      sessionId: buffered.sessionId,
+      status: finalStatus,
+      error: finalStatus === RUN_STATUS.completed ? '' : (buffered.errorText || row?.error || ''),
+      startedAt: row?.startedAt || 0,
+      endedAt: buffered.endedAt || row?.endedAt || 0,
+      createdAt: row?.createdAt || buffered.endedAt || 0,
+      usage: buffered.usage || row?.usage || null,
+      topicId: buffered.topicId || row?.topicId || '',
+      todoId: buffered.todoId || row?.todoId || '',
+      stopIntent,
+      meta: buffered.meta || row?.meta || null,
+    }
+  }
+
+  function getRun(runId) {
+    try { flushPendingCommits({ force: false }) } catch {}
+    return safeGetRun(runId)
+  }
+
+  function bufferedToOutboxEntry(record) {
+    if (!record || (!record.topicId && !record.todoId)) return null
+    if (record.external) {
+      return mapOutboxRow({
+        run_id: record.runId,
+        session_id: record.sessionId || '',
+        topic_id: record.topicId || '',
+        todo_id: record.todoId || '',
+        terminal_kind: record.terminalKind,
+        payload: record.payload || {},
+        created_at: record.endedAt,
+        applied_at: null,
+      }, { buffered: true })
+    }
+    const pendingStop = pendingStopIntents.get(record.sessionId)
+    const stopIntent = Boolean(record.stopIntent || (pendingStop && (!pendingStop.runId || pendingStop.runId === record.runId)))
+    const payload = buildOutboxPayload(record, { messageId: record.assistantMessageId || '', finalStatus: record.outcome, stopIntent })
+    return mapOutboxRow({
+      run_id: record.runId,
+      session_id: record.sessionId,
+      topic_id: record.topicId || '',
+      todo_id: record.todoId || '',
+      terminal_kind: record.outcome,
+      payload,
+      created_at: record.endedAt,
+      applied_at: null,
+    }, { buffered: true })
+  }
+
+  function getOutboxEntry(runId) {
+    const rid = String(runId || '')
+    if (!rid) return null
+    try { flushPendingCommits({ force: false }) } catch {}
+    const buffered = pendingKernelCommits.get(rid)
+    if (buffered) return bufferedToOutboxEntry(buffered)
+    try {
+      return mapOutboxRow(db.prepare('SELECT * FROM settlement_outbox WHERE run_id = ?').get(rid))
+    } catch {
+      return null
+    }
+  }
+
+  function listPendingOutbox({ topicId = '', todoId = '', sessionId = '' } = {}) {
+    try { flushPendingCommits({ force: false }) } catch {}
+    const tid = String(topicId || '')
+    const tdId = String(todoId || '')
+    const sid = String(sessionId || '')
+    const byId = new Map()
+    try {
+      const clauses = ['applied_at IS NULL']
+      const params = []
+      if (tid) { clauses.push('topic_id = ?'); params.push(tid) }
+      if (tdId) { clauses.push('todo_id = ?'); params.push(tdId) }
+      if (sid) { clauses.push('session_id = ?'); params.push(sid) }
+      const rows = db.prepare(`SELECT * FROM settlement_outbox WHERE ${clauses.join(' AND ')} ORDER BY created_at ASC, rowid ASC`).all(...params)
+      for (const r of rows) {
+        const entry = mapOutboxRow(r)
+        if (entry) byId.set(entry.runId, entry)
+      }
+    } catch {}
+    for (const [rid, record] of pendingKernelCommits.entries()) {
+      if (tid && record.topicId !== tid) continue
+      if (tdId && record.todoId !== tdId) continue
+      if (sid && record.sessionId !== sid) continue
+      const entry = bufferedToOutboxEntry(record)
+      if (entry) byId.set(rid, entry)
+    }
+    return [...byId.values()].sort((a, b) => (a.createdAt - b.createdAt) || a.runId.localeCompare(b.runId))
+  }
+
+  function hasPendingOutboxForRun(runId) {
+    const rid = String(runId || '')
+    if (!rid) return false
+    if (pendingKernelCommits.has(rid)) {
+      const rec = pendingKernelCommits.get(rid)
+      return Boolean(rec?.topicId || rec?.todoId)
+    }
+    try {
+      return Boolean(db.prepare('SELECT 1 FROM settlement_outbox WHERE run_id = ? AND applied_at IS NULL LIMIT 1').get(rid))
+    } catch {
+      return false
+    }
+  }
+
+  function hasPendingOutboxForSession(sessionId) {
+    const sid = String(sessionId || '')
+    if (!sid) return false
+    for (const rec of pendingKernelCommits.values()) {
+      if (rec.sessionId === sid && (rec.topicId || rec.todoId)) return true
+    }
+    try {
+      return Boolean(db.prepare('SELECT 1 FROM settlement_outbox WHERE session_id = ? AND applied_at IS NULL LIMIT 1').get(sid))
+    } catch {
+      return false
+    }
+  }
+
+  function hasPendingOutboxForTodo(todoId) {
+    const tdId = String(todoId || '')
+    if (!tdId) return false
+    for (const rec of pendingKernelCommits.values()) {
+      if (rec.todoId === tdId && !rec.topicId) return true
+    }
+    try {
+      return Boolean(db.prepare("SELECT 1 FROM settlement_outbox WHERE todo_id = ? AND topic_id = '' AND applied_at IS NULL LIMIT 1").get(tdId))
+    } catch {
+      return false
+    }
+  }
+
+  function getLatestRunForSession(sessionId) {
+    const sid = String(sessionId || '').trim()
+    if (!sid) return null
+    try { flushPendingCommits({ force: false }) } catch {}
+    let latestBuffered = null
+    for (const rec of pendingKernelCommits.values()) {
+      if (rec.external || rec.sessionId !== sid) continue
+      if (!latestBuffered || Number(rec.endedAt || 0) >= Number(latestBuffered.endedAt || 0)) latestBuffered = rec
+    }
+    let row = null
+    try {
+      row = mapRunRow(db.prepare('SELECT * FROM runs WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(sid))
+    } catch {}
+    if (latestBuffered && (!row || row.id === latestBuffered.runId || Number(latestBuffered.endedAt || 0) >= Number(row.createdAt || 0))) {
+      return safeGetRun(latestBuffered.runId) || row
+    }
+    return row
+  }
+
+  function removeTodoOutbox(todoId) {
+    const tdId = String(todoId || '').trim()
+    if (!tdId) return 0
+    for (const [rid, rec] of [...pendingKernelCommits.entries()]) {
+      if (rec.todoId === tdId && !rec.topicId) pendingKernelCommits.delete(rid)
+    }
+    try {
+      const res = db.prepare("DELETE FROM settlement_outbox WHERE todo_id = ? AND topic_id = ''").run(tdId)
+      return Number(res.changes || 0)
+    } catch {
+      return 0
+    }
+  }
+
+  function markOutboxApplied(runId, appliedAt = now()) {
+    const rid = String(runId || '')
+    if (!rid) return false
+    try { flushPendingCommits() } catch {}
+    if (pendingKernelCommits.has(rid)) return false
+    const res = db.prepare('UPDATE settlement_outbox SET applied_at = ? WHERE run_id = ? AND applied_at IS NULL')
+      .run(Number(appliedAt || now()), rid)
+    return Number(res.changes || 0) > 0
+  }
+
+  function recordStopIntent({ runId = '', sessionId = '', topicId = '' } = {}) {
+    const sid = String(sessionId || '')
+    const state = sid ? active.get(sid) : null
+    const effectiveRunId = String(runId || state?.runId || '')
+    const tid = String(topicId || state?.settlement?.topicId || '')
+    if (state && (!effectiveRunId || state.runId === effectiveRunId)) {
+      state.stopIntent = true
+    }
+    if (effectiveRunId && pendingKernelCommits.has(effectiveRunId)) {
+      pendingKernelCommits.get(effectiveRunId).stopIntent = true
+    }
+    if (sid) pendingStopIntents.set(sid, { runId: effectiveRunId, topicId: tid, at: now() })
+    try {
+      const persisted = persistStopIntentInKernel({ runId: effectiveRunId, sessionId: sid, topicId: tid })
+      if (persisted && sid) pendingStopIntents.delete(sid)
+      return { ok: true, persisted }
+    } catch (err) {
+      if (isSqliteLockError(err)) {
+        log.warn?.('[runtime] recordStopIntent deferred (locked)', { sessionId: sid, runId: effectiveRunId })
+        return { ok: false, deferred: true, error: String(err?.message || err) }
+      }
+      log.warn?.('[runtime] recordStopIntent failed', { sessionId: sid, runId: effectiveRunId, error: String(err?.message || err) })
+      return { ok: false, error: String(err?.message || err) }
+    }
+  }
+
+  function clearStopIntent({ runId = '', sessionId = '' } = {}) {
+    const sid = String(sessionId || '')
+    const rid = String(runId || '')
+    const state = sid ? active.get(sid) : null
+    // Guard: never clear stop intent once a run has ended or already recorded a stopped terminal / pending outbox.
+    if (state && (!rid || state.runId === rid)) {
+      if (state.terminalCommitted || state.terminalPending) return false
+      state.stopIntent = false
+    }
+    if (rid && pendingKernelCommits.has(rid)) return false
+    const bufferedStop = sid ? pendingStopIntents.get(sid) : null
+    if (bufferedStop && (!rid || !bufferedStop.runId || bufferedStop.runId === rid)) {
+      pendingStopIntents.delete(sid)
+    }
+    try {
+      const targetId = rid || state?.runId || ''
+      if (targetId) {
+        const res = db.prepare("UPDATE runs SET stop_intent = 0 WHERE id = ? AND status IN ('running', 'queued')").run(targetId)
+        return Number(res.changes || 0) > 0
+      }
+    } catch {}
+    return true
+  }
+
+  function updateRunSettlementMeta(runId, patch = {}) {
+    const rid = String(runId || '')
+    if (!rid || !patch || typeof patch !== 'object') return false
+    const curMem = runSettlementMeta.get(rid)
+    if (curMem) Object.assign(curMem, patch)
+    for (const state of active.values()) {
+      if (state.runId === rid && state.settlement) Object.assign(state.settlement, patch)
+    }
+    if (pendingKernelCommits.has(rid)) {
+      const rec = pendingKernelCommits.get(rid)
+      rec.meta = { ...(rec.meta || {}), ...patch }
+      if (patch.diagnosing !== undefined) rec.diagnosing = Boolean(patch.diagnosing)
+    }
+    try {
+      return withKernelTx(db, () => {
+        const runRow = db.prepare('SELECT settlement_meta_json FROM runs WHERE id = ?').get(rid)
+        if (runRow) {
+          const merged = { ...(safeParseJson(runRow.settlement_meta_json) || {}), ...patch }
+          db.prepare('UPDATE runs SET settlement_meta_json = ? WHERE id = ?').run(JSON.stringify(merged), rid)
+        }
+        const outboxRow = db.prepare('SELECT payload_json FROM settlement_outbox WHERE run_id = ?').get(rid)
+        if (outboxRow) {
+          const payload = safeParseJson(outboxRow.payload_json) || {}
+          if (patch.messageId) payload.userMessageId = String(patch.messageId)
+          if (patch.diagnosing !== undefined) payload.diagnosing = Boolean(patch.diagnosing)
+          if (patch.diagnosedFailure !== undefined) payload.diagnosedFailure = patch.diagnosedFailure
+          db.prepare('UPDATE settlement_outbox SET payload_json = ? WHERE run_id = ?').run(JSON.stringify(payload), rid)
+        }
+        return Boolean(runRow || outboxRow)
+      })
+    } catch {
+      return false
+    }
+  }
+
+  function getAuthoritativeRunState(runId) {
+    const rid = String(runId || '')
+    if (!rid) return null
+    try { flushPendingCommits({ force: false }) } catch {}
+    const outbox = getOutboxEntry(rid)
+    const runRow = safeGetRun(rid)
+    if (!outbox && !runRow) return null
+    const status = (outbox?.terminalKind === RUN_STATUS.completed || runRow?.status === RUN_STATUS.completed)
+      ? RUN_STATUS.completed
+      : (outbox?.terminalKind || runRow?.status || '')
+    return {
+      runId: rid,
+      sessionId: runRow?.sessionId || outbox?.sessionId || '',
+      topicId: outbox?.topicId || runRow?.topicId || '',
+      todoId: outbox?.todoId || runRow?.todoId || '',
+      stage: String(outbox?.payload?.stage || (outbox?.topicId ? 'topic' : (outbox?.todoId ? 'build' : ''))),
+      status,
+      terminalKind: outbox?.terminalKind || (status !== RUN_STATUS.running && status !== RUN_STATUS.queued ? status : ''),
+      stopIntent: Boolean(outbox?.payload?.stopIntent || runRow?.stopIntent),
+      reply: typeof outbox?.payload?.reply === 'string' ? outbox.payload.reply : '',
+      ...(outbox?.payload?.mergeCommitSha ? { mergeCommitSha: String(outbox.payload.mergeCommitSha) } : {}),
+      error: status === RUN_STATUS.completed || status === 'merge_completed' || status === 'complete_completed'
+        ? ''
+        : String(outbox?.payload?.error || runRow?.error || ''),
+      failure: outbox?.payload?.failure || null,
+      endedAt: Number(outbox?.payload?.endedAt || runRow?.endedAt || 0),
+      outboxPending: Boolean(outbox && outbox.appliedAt === null),
+      appliedAt: outbox ? outbox.appliedAt : null,
+      buffered: Boolean(outbox?.buffered || pendingKernelCommits.has(rid)),
+      source: outbox ? (outbox.buffered ? 'kernel_buffered' : 'settlement_outbox') : 'runs',
+    }
+  }
+
   function persistSessionModelConfig(sessionId, modelConfig) {
     const sid = String(sessionId)
     const serialized = modelConfig && typeof modelConfig === 'object' ? JSON.stringify(modelConfig) : null
@@ -591,15 +1399,16 @@ export function createSessionRuntime({
   let coldPromptProvider = null
   function getSessionContext(sid) {
     const row = getSessionRow(sid)
-    return row && { sessionId: row.id, role: row.session_role, projectId: row.project_id, agentId: row.agent_id }
+    return row && { sessionId: row.id, role: row.session_role, projectId: row.project_id, agentId: row.agent_id, ...(row.read_only ? { readOnly: true } : {}) }
   }
 
-  function createSession({ title = 'Session', agent, projectId = '', agentId = '', cwd = defaultCwd, categoryId = null, modelConfig = null, role = '' } = {}) {
+  function createSession({ title = 'Session', agent, projectId = '', agentId = '', cwd = defaultCwd, categoryId = null, modelConfig = null, role = '', readOnly = false } = {}) {
     const id = `kernel-${randomUUID().slice(0, 12)}`
     const serialized = modelConfig && typeof modelConfig === 'object' ? JSON.stringify(modelConfig) : null
     const cleanRole = String(role || '').trim()
-    db.prepare('INSERT INTO sessions (id, title, agent, cwd, category_id, created_at, model_config_json, session_role, project_id, agent_id) VALUES (?,?,?,?,?,?,?,?,?,?)')
-      .run(id, String(title).slice(0, 500), String(agent || defaultEngine), String(cwd), categoryId, now(), serialized, cleanRole, String(projectId), String(agentId))
+    const locked = isReadOnlySession(cleanRole, modelConfig, readOnly)
+    db.prepare('INSERT INTO sessions (id, title, agent, cwd, category_id, created_at, model_config_json, session_role, project_id, agent_id, read_only) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+      .run(id, String(title).slice(0, 500), String(agent || defaultEngine), String(cwd), categoryId, now(), serialized, cleanRole, String(projectId), String(agentId), locked ? 1 : 0)
     if (modelConfig && typeof modelConfig === 'object') {
       sessionModelConfigs.set(id, { ...modelConfig })
     }
@@ -759,7 +1568,10 @@ export function createSessionRuntime({
     if (restoredStops.has(row.id) && !(await waitForStop(row.id))) throw new Error('上一回合尚未确认停止')
     const mcpServers = mcpServersFor(row.id, cfgForRun)
     const sessionRole = String(row?.session_role || '').trim() || 'chief'
-    const created = await target.createSession({ sessionId: row.id, cwd: row.cwd, mcpServers, sessionRole, modelConfig: cfgForRun })
+    const created = await target.createSession({
+      sessionId: row.id, cwd: row.cwd, mcpServers, sessionRole, modelConfig: cfgForRun,
+      ...(row.read_only ? { readOnly: true } : {}),
+    })
     if (shuttingDown) discardAdapterSession(target, row.id)
     else ownedSessions.set(row.id, target)
     return { row, created: created && typeof created === 'object' ? created : null }
@@ -770,9 +1582,20 @@ export function createSessionRuntime({
     if (!run || run.status !== RUN_STATUS.queued) return
     const sessionId = run.session_id
     const startedAt = now()
+    const settlementMeta = runSettlementMeta.get(run.id) || sanitizeSettlementMeta({
+      ...(safeParseJson(run.settlement_meta_json) || {}),
+      topicId: run.topic_id || '',
+      todoId: run.todo_id || '',
+    })
     const state = {
-      runId: run.id, startedAt, promptStartedAt: 0, lastActivityAt: startedAt, openTools: 0, cancelled: false, adapter: null,
+      runId: run.id, startedAt, promptStartedAt: 0, lastActivityAt: startedAt, openTools: 0,
+      cancelled: false, stopIntent: Boolean(run.stop_intent), terminalCommitted: false, terminalPending: false,
+      settlement: settlementMeta, adapter: null,
       interrupt: Promise.withResolvers(), finished: Promise.withResolvers(),
+    }
+    const pendingStopAtStart = pendingStopIntents.get(sessionId)
+    if (pendingStopAtStart && (!pendingStopAtStart.runId || pendingStopAtStart.runId === run.id)) {
+      state.stopIntent = true
     }
     active.set(sessionId, state)
     setRunStatus(run.id, RUN_STATUS.running, { startedAt })
@@ -882,6 +1705,7 @@ export function createSessionRuntime({
     let off = null
     let outcome = RUN_STATUS.completed
     let errorText = '', failureInfo = null
+    let stopReason = ''
     let rawResultUsage = null
     let usage = null
     let usageCycleId = ''
@@ -1015,6 +1839,7 @@ export function createSessionRuntime({
         const result = await Promise.race([state.prompt, state.interrupt.promise])
         rawResultUsage = normalizeUsage(result?.usage)
         const reason = result?.stopReason
+        stopReason = String(reason || '')
         const failure = acpStopFailure(reason)
         if (state.cancelled || reason === 'cancelled') outcome = RUN_STATUS.stopped
         else if (failure) {
@@ -1033,6 +1858,7 @@ export function createSessionRuntime({
       }
     } finally {
       runModelConfigs.delete(run.id)
+      runSettlementMeta.delete(run.id)
       try { off?.() } catch {}
       active.delete(sessionId)
       state.finished.resolve()
@@ -1062,18 +1888,6 @@ export function createSessionRuntime({
         })
       }
       return
-    }
-    if (assistantText || reasoningText || toolCalls.length) {
-      const messageId = appendMessage(sessionId, {
-        role: 'assistant',
-        content: assistantText,
-        reasoning: reasoningText || undefined,
-        tool_calls: toolCalls.length ? toolCalls : undefined,
-        finish_reason: outcome === RUN_STATUS.completed ? 'stop' : outcome === RUN_STATUS.stopped ? 'cancelled' : 'error',
-        timestamp: now(),
-      })
-      emitConnect(sessionId, 'message.completed', { run_id: run.id, message_id: messageId, content: assistantText, ...(reasoningText ? { reasoning: reasoningText } : {}) })
-      emitPlugin(PLUGIN_EVENTS.messageCreated, { session_id: sessionId, run_id: run.id, message_id: messageId, content: assistantText, ...(reasoningText ? { reasoning: reasoningText } : {}) })
     }
 
     // Reconcile streamed + prompt-result usage once per run (never double-counting a cumulative reading
@@ -1150,7 +1964,61 @@ export function createSessionRuntime({
         sessionModelStates.set(sessionId, mergedState)
         persistSessionModelState(sessionId, mergedState)
       }
-      setRunStatus(run.id, outcome, { endedAt: now(), error: errorText || null, usage })
+    }
+
+    const endedAt = now()
+    const hasAssistantOutput = Boolean(assistantText || reasoningText || toolCalls.length)
+    const commitRecord = {
+      runId: run.id,
+      sessionId,
+      topicId: String(state.settlement?.topicId || run.topic_id || ''),
+      todoId: String(state.settlement?.todoId || run.todo_id || ''),
+      meta: state.settlement || safeParseJson(run.settlement_meta_json) || null,
+      outcome,
+      stopIntent: Boolean(state.stopIntent),
+      hasAssistantOutput,
+      assistantText,
+      reasoningText,
+      toolCalls,
+      assistantMessageId: '',
+      errorText,
+      failureInfo,
+      stopReason,
+      usage,
+      appliedModelId,
+      appliedEffort,
+      endedAt,
+      diagnosing: false,
+      shutdownCancel: Boolean(shuttingDown && outcome === RUN_STATUS.stopped),
+    }
+
+    let committed = null
+    try {
+      committed = commitTerminalInKernelTx(commitRecord)
+      if (committed?.messageId) commitRecord.assistantMessageId = committed.messageId
+      if (committed?.matchesPendingStop) pendingStopIntents.delete(sessionId)
+      state.terminalCommitted = true
+    } catch (err) {
+      if (isSqliteLockError(err)) {
+        pendingKernelCommits.set(run.id, commitRecord)
+        state.terminalPending = true
+        log.warn?.('[runtime] kernel terminal commit deferred (locked)', {
+          sessionId, runId: run.id, outcome, error: String(err?.message || err),
+        })
+      } else {
+        throw err
+      }
+    }
+
+    const finalOutcome = committed?.finalStatus || outcome
+    const finalStopIntent = Boolean(committed?.stopIntent || commitRecord.stopIntent)
+    settleWaiter(run.id, finalOutcome, { endedAt, error: errorText || null, usage })
+
+    if (hasAssistantOutput && committed?.messageId) {
+      emitConnect(sessionId, 'message.completed', { run_id: run.id, message_id: committed.messageId, content: assistantText, ...(reasoningText ? { reasoning: reasoningText } : {}) })
+      emitPlugin(PLUGIN_EVENTS.messageCreated, { session_id: sessionId, run_id: run.id, message_id: committed.messageId, content: assistantText, ...(reasoningText ? { reasoning: reasoningText } : {}) })
+    }
+    if (usage) {
       emitConnect(sessionId, CONNECT_EVENTS.usage, { run_id: run.id, usage })
       emitPlugin(PLUGIN_EVENTS.usage, {
         session_id: sessionId,
@@ -1159,23 +2027,34 @@ export function createSessionRuntime({
         ...(streamedContext ? { context_usage: { contextUsed: streamedContext.contextUsed, contextSize: streamedContext.contextSize } } : {}),
         model: appliedModelId,
       })
-    } else {
-      setRunStatus(run.id, outcome, { endedAt: now(), error: errorText || null })
     }
 
-    // Terminal event: exactly one per run id, and only after the message row exists.
-    if (outcome === RUN_STATUS.completed) {
+    // Terminal event: exactly one per run id, and only after the message + outbox commit (or lock-buffered commit).
+    if (finalOutcome === RUN_STATUS.completed) {
       emitConnect(sessionId, CONNECT_EVENTS.completed, { run_id: run.id, stop_reason: 'end_turn', model: appliedModelId, effort: appliedEffort })
-      emitPlugin(PLUGIN_EVENTS.completed, { session_id: sessionId, run_id: run.id, usage, model: appliedModelId, effort: appliedEffort })
-    } else if (outcome === RUN_STATUS.stopped) {
-      emitStopped(sessionId, run.id)
+      emitPlugin(PLUGIN_EVENTS.completed, {
+        session_id: sessionId,
+        run_id: run.id,
+        usage,
+        model: appliedModelId,
+        effort: appliedEffort,
+        ...(finalStopIntent ? { stop_intent: true } : {}),
+      })
+    } else if (finalOutcome === RUN_STATUS.stopped) {
+      emitStopped(sessionId, run.id, { stopIntent: finalStopIntent })
     } else {
       const failureFields = {
         error_code: failureInfo.code, remedy: failureInfo.remedy, matched_rule_id: failureInfo.matchedRuleId,
         ...(failureInfo.stopReason ? { stop_reason: failureInfo.stopReason } : {}),
       }
       emitConnect(sessionId, CONNECT_EVENTS.failed, { run_id: run.id, error: errorText, ...failureFields })
-      emitPlugin(PLUGIN_EVENTS.failed, { session_id: sessionId, run_id: run.id, error: errorText, ...failureFields })
+      emitPlugin(PLUGIN_EVENTS.failed, {
+        session_id: sessionId,
+        run_id: run.id,
+        error: errorText,
+        ...failureFields,
+        ...(finalStopIntent ? { stop_intent: true } : {}),
+      })
     }
 
     pumpSafe(sessionId)
@@ -1183,9 +2062,13 @@ export function createSessionRuntime({
 
   // G1: the connect stream says `abort.completed` (what the plugin page treats as terminal); the business event
   // stays chat.run.stopped. Used for the active run and, since G5, for every queued run a stop() drops.
-  function emitStopped(sessionId, runId) {
+  function emitStopped(sessionId, runId, { stopIntent = false } = {}) {
     emitConnect(sessionId, CONNECT_EVENTS.stopped, { run_id: runId })
-    emitPlugin(PLUGIN_EVENTS.stopped, { session_id: String(sessionId), run_id: runId })
+    emitPlugin(PLUGIN_EVENTS.stopped, {
+      session_id: String(sessionId),
+      run_id: runId,
+      ...(stopIntent ? { stop_intent: true } : {}),
+    })
   }
 
   async function pump(sessionId) {
@@ -1209,9 +2092,20 @@ export function createSessionRuntime({
       const home = coldPromptProvider(getSessionContext(sid))
       if (home) text = home + '\n\n' + text
     }
-    db.prepare('INSERT INTO runs (id, session_id, status, input, created_at) VALUES (?,?,?,?,?)')
-      .run(runId, sid, RUN_STATUS.queued, text, now())
+    const settlement = sanitizeSettlementMeta(options.settlement)
+    db.prepare('INSERT INTO runs (id, session_id, status, input, created_at, topic_id, todo_id, stop_intent, settlement_meta_json) VALUES (?,?,?,?,?,?,?,0,?)')
+      .run(
+        runId,
+        sid,
+        RUN_STATUS.queued,
+        text,
+        now(),
+        settlement?.topicId || '',
+        settlement?.todoId || '',
+        settlement ? JSON.stringify(settlement) : null,
+      )
     runModelConfigs.set(runId, config)
+    if (settlement) runSettlementMeta.set(runId, settlement)
     if (override) setSessionModelConfig(sid, override)
     // Register before queued listeners run. A listener may synchronously stop or remove the session.
     const waiting = options.wait === true ? new Promise(resolve => waiters.set(runId, { sid, resolve })) : null
@@ -1228,23 +2122,72 @@ export function createSessionRuntime({
     return { status: busy ? 'queued' : 'accepted', session_id: sid, run_id: runId, ...(busy ? { queue_id: runId } : {}) }
   }
 
-  function stopQueued(sid) {
+  function stopQueued(sid, { stopIntent = false } = {}) {
     // G5: every queued run ends here with exactly one terminal event (it never reaches execute(), so this is
     // its only one). Done synchronously before awaiting the cancel, so pump() cannot pick one up in between.
-    const queued = db.prepare("SELECT id FROM runs WHERE session_id = ? AND status = 'queued' ORDER BY created_at ASC, rowid ASC").all(sid)
+    const endedAt = now()
+    const queued = withKernelTx(db, () => {
+      const rows = db.prepare("SELECT id, session_id, topic_id, todo_id, stop_intent, settlement_meta_json FROM runs WHERE session_id = ? AND status = 'queued' ORDER BY created_at ASC, rowid ASC").all(sid)
+      for (const r of rows) {
+        const effectiveStopIntent = Boolean(stopIntent || r.stop_intent)
+        db.prepare('UPDATE runs SET status = ?, ended_at = ?, stop_intent = CASE WHEN ? = 1 THEN 1 ELSE stop_intent END WHERE id = ?')
+          .run(RUN_STATUS.stopped, endedAt, effectiveStopIntent ? 1 : 0, r.id)
+        if ((r.topic_id || r.todo_id) && !(shuttingDown && !effectiveStopIntent)) {
+          const meta = runSettlementMeta.get(r.id) || safeParseJson(r.settlement_meta_json) || {}
+          const payload = buildOutboxPayload({
+            runId: r.id,
+            sessionId: sid,
+            topicId: r.topic_id || '',
+            todoId: r.todo_id || '',
+            meta,
+            outcome: RUN_STATUS.stopped,
+            stopIntent: effectiveStopIntent,
+            assistantText: '',
+            reasoningText: '',
+            errorText: '',
+            failureInfo: null,
+            appliedModelId: '',
+            appliedEffort: '',
+            endedAt,
+          }, { curRun: r, finalStatus: RUN_STATUS.stopped, stopIntent: effectiveStopIntent })
+          db.prepare(`
+            INSERT INTO settlement_outbox (run_id, session_id, topic_id, todo_id, terminal_kind, payload_json, created_at, applied_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+            ON CONFLICT(run_id) DO UPDATE SET terminal_kind = excluded.terminal_kind, payload_json = excluded.payload_json
+          `).run(r.id, sid, r.topic_id || '', r.todo_id || '', RUN_STATUS.stopped, JSON.stringify(payload), endedAt)
+        }
+      }
+      return rows
+    })
     for (const r of queued) {
       runModelConfigs.delete(r.id)
-      setRunStatus(r.id, RUN_STATUS.stopped, { endedAt: now() })
-      emitStopped(sid, r.id)
+      runSettlementMeta.delete(r.id)
+      settleWaiter(r.id, RUN_STATUS.stopped, { endedAt })
+      emitStopped(sid, r.id, { stopIntent: Boolean(stopIntent || r.stop_intent) })
     }
     return queued.length
   }
 
-  async function stop(sessionId) {
+  async function stop(sessionId, options = {}) {
     const sid = String(sessionId)
+    const wantStopIntent = Boolean(options?.stopIntent)
+    const topicId = String(options?.topicId || '')
     const state = active.get(sid)
-    if (state) state.cancelled = true
-    const queued = stopQueued(sid)
+    const activeRunId = String(options?.runId || state?.runId || '')
+    if (state) {
+      state.cancelled = true
+      if (wantStopIntent) state.stopIntent = true
+    }
+    if (wantStopIntent) {
+      recordStopIntent({ runId: activeRunId, sessionId: sid, topicId })
+    }
+    let queued = 0
+    try {
+      queued = stopQueued(sid, { stopIntent: wantStopIntent })
+    } catch (err) {
+      if (!isSqliteLockError(err)) throw err
+      log.warn?.('[runtime] stopQueued deferred (locked)', { sessionId: sid, error: String(err?.message || err) })
+    }
     const pending = pendingCancellation(sid)
     if (state || pending) {
       const target = state?.adapter || ownedSessions.get(sid) || resolveAdapter(getSessionRow(sid)?.agent)
@@ -1253,13 +2196,38 @@ export function createSessionRuntime({
           if (restoredStops.has(sid)) await waitForStop(sid)
           else await target.cancel(sid)
         } catch (err) {
-          if (state) state.cancelled = false
           const message = String(err?.message || err)
+          // #254: distinguish an explicit cancel rejection (turn still running, no terminal/outbox/pending stop)
+          // from a cancel receipt exception raised after cancel already ended the run or while DB was locked.
+          const runRow = activeRunId ? safeGetRun(activeRunId) : null
+          const runEnded = Boolean(
+            state && (
+              active.get(sid) !== state
+              || state.terminalCommitted
+              || state.terminalPending
+            ),
+          )
+          const cancelEffective = Boolean(
+            runEnded
+            || runRow?.status === RUN_STATUS.stopped
+            || runRow?.status === RUN_STATUS.completed
+            || pendingCancellation(sid)
+            || (activeRunId ? hasPendingOutboxForRun(activeRunId) : hasPendingOutboxForSession(sid)),
+          )
+          if (cancelEffective) {
+            if (wantStopIntent) recordStopIntent({ runId: activeRunId, sessionId: sid, topicId })
+            try { flushPendingCommits() } catch {}
+            log.warn?.('[runtime] cancel threw after stop took effect; preserving stop intent', { sessionId: sid, runId: activeRunId, error: message })
+            return { ok: false, error: message, stopped: true, cancelEffective: true }
+          }
+          if (state) state.cancelled = false
+          if (wantStopIntent) clearStopIntent({ runId: activeRunId, sessionId: sid })
           log.warn?.('[runtime] cancel failed', { error: message })
-          return { ok: false, error: message, stopped: false }
+          return { ok: false, error: message, stopped: false, rejected: true }
         }
       }
     }
+    try { flushPendingCommits() } catch {}
     return { ok: true, stopped: Boolean(state || pending) || queued > 0 }
   }
 
@@ -1454,13 +2422,22 @@ export function createSessionRuntime({
     for (const r of existingRuns) {
       settleWaiter(r.id)
       runModelConfigs.delete(r.id)
+      runSettlementMeta.delete(r.id)
+      pendingKernelCommits.delete(r.id)
       assistantByRun.delete(r.id)
       reasoningByRun.delete(r.id)
       toolsByRun.delete(r.id)
     }
-    db.prepare('DELETE FROM messages WHERE session_id = ?').run(sid)
-    db.prepare('DELETE FROM runs WHERE session_id = ?').run(sid)
-    db.prepare('DELETE FROM sessions WHERE id = ?').run(sid)
+    for (const [rid, rec] of [...pendingKernelCommits.entries()]) {
+      if (rec.sessionId === sid) pendingKernelCommits.delete(rid)
+    }
+    pendingStopIntents.delete(sid)
+    withKernelTx(db, () => {
+      db.prepare('DELETE FROM settlement_outbox WHERE session_id = ?').run(sid)
+      db.prepare('DELETE FROM messages WHERE session_id = ?').run(sid)
+      db.prepare('DELETE FROM runs WHERE session_id = ?').run(sid)
+      db.prepare('DELETE FROM sessions WHERE id = ?').run(sid)
+    })
     listeners.delete(sid)
     hydratedSessions.delete(sid)
     sessionModelConfigs.delete(sid)
@@ -1508,6 +2485,10 @@ export function createSessionRuntime({
     db,
     createSession, listSessions, getSession, liveSnapshot, messages, run, stop, waitForStop, pendingCancellation, connect,
     stopStatus, acknowledgeStop, pendingStopSessions,
+    getRun, getLatestRunForSession, getOutboxEntry, listPendingOutbox, markOutboxApplied,
+    commitExternalOutbox, hasPendingOutboxForTodo, removeTodoOutbox,
+    recordStopIntent, clearStopIntent, updateRunSettlementMeta,
+    flushPendingCommits, getAuthoritativeRunState,
     remove, rename, archive, setWorkspace, setCategory,
     setSessionModelConfig, getSessionModelConfig, getSessionModelState, hasLiveSession, getSessionContext,
     setColdPromptProvider(fn) { coldPromptProvider = fn },
@@ -1515,6 +2496,7 @@ export function createSessionRuntime({
     reconciledOnBoot,
     pump, shutdown,
     close() {
+      try { flushPendingCommits() } catch {}
       for (const runId of waiters.keys()) settleWaiter(runId)
       try { db.close() } catch {}
     },

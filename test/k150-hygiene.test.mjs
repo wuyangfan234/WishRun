@@ -21,9 +21,11 @@ import {
 } from '../src/core/hygiene.mjs'
 import { capLogFiles, logHygiene, rotateLogFiles } from '../src/core/log-retention.mjs'
 import {
-  canonicalPath, isProcessAlive, makeRegisteredTemp, processGroupAlive, readTempRegistry, registerTemp, releaseGoneTemps,
+  buildCardTempPrefix, canonicalPath, EXCLUDED_TEMP_NAME, inferCardNumberFromPath, isProcessAlive, makeRegisteredTemp,
+  OWNED_TEMP_NAME, parseCardNumber, processGroupAlive, readTempRegistry, registerTemp, releaseGoneTemps,
   TEMP_REGISTRY_DIRNAME, tempEntryName, unregisterTemp,
 } from '../src/shared/temp-registry.mjs'
+import { parseRunWithTempArgs, resolveCardIdentity } from '../scripts/run-with-temp.mjs'
 import { freePorts } from './helpers/real-render.mjs'
 import {
   runChromeSingletonOutsideProbe, runChromeSingletonProbe, runChromeSingletonRemoveFailureProbe, runChromeSymlinkTempRootsProbe,
@@ -1571,4 +1573,462 @@ test('#150 wiring: the ACP test helper creates its temp roots through the regist
   const src = readFileSync(new URL('./harness-acp.test.mjs', import.meta.url), 'utf8')
   assert.match(src, /const tempDir = \(\) => makeTempRoot\('infinite-code-acp-'\)/)
   assert.doesNotMatch(src, /mkdtempSync\([^)]*'infinite-code-acp-'/, 'no unregistered mkdtemp for ACP roots')
+})
+
+// ── #233: 门禁与受管测试临时根（带卡号前缀 + 归属登记 + 退出自删） ──────────────────────────────────────────────────
+
+test('#233 buildCardTempPrefix, inferCardNumberFromPath & makeRegisteredTemp: card tag sanitization, safe chars, owned-only enforcement', t => {
+  assert.equal(parseCardNumber(233), 233)
+  assert.equal(parseCardNumber('233'), 233)
+  assert.equal(parseCardNumber('#233'), 233)
+  assert.equal(parseCardNumber('k233'), 233)
+  assert.equal(parseCardNumber('K42'), 42)
+  for (const bad of [0, -1, 1.5, '', 'td-00000000', 'k0', null, undefined]) assert.equal(parseCardNumber(bad), null, String(bad))
+
+  assert.equal(inferCardNumberFromPath('/tmp/worktrees/proj-00000000-233-3550'), 233)
+  assert.equal(inferCardNumberFromPath('/tmp/plain', 'infinite-code/proj-00000000-233'), 233)
+  assert.equal(inferCardNumberFromPath('/tmp/plain', 'main'), null)
+
+  const cases = [
+    [{ todoNumber: 233 }, 'ic-k233-gate-'],
+    [{ todoNumber: 'k42', role: 'test' }, 'ic-k42-test-'],
+    [{ todoId: 'td-00000000' }, 'ic-td-00000000-gate-'],
+    [{ todoNumber: 233, todoId: 'td-00000000' }, 'ic-k233-gate-'],
+    [{ todoId: '../../etc/passwd?a=b c' }, 'ic-etc-passwd-a-b-c-gate-'],
+    [{ todoId: 'npx-cache' }, 'ic-card-npx-cache-gate-'],
+    [{ todoId: 'gate', role: 'node' }, 'ic-card-gate-node-'],
+    [{ brand: 'infinite-code', todoId: 'render' }, 'infinite-code-card-render-gate-'],
+    [{ todoId: '///...' }, 'ic-gate-'],
+    [{}, 'ic-gate-'],
+  ]
+  for (const [input, expected] of cases) {
+    const prefix = buildCardTempPrefix(input)
+    assert.equal(prefix, expected, JSON.stringify(input))
+    assert.match(prefix, /^[A-Za-z0-9_-]+-$/, `${prefix}: safe chars only`)
+    assert.equal(OWNED_TEMP_NAME.test(`${prefix}AbC123`), true, `${prefix}: owned shape`)
+    assert.equal(EXCLUDED_TEMP_NAME.test(prefix), false, `${prefix}: not excluded`)
+    assert.notEqual(prefix, 'ic-gate-node-', `${prefix}: distinct from gate node shim`)
+  }
+
+  const base = mkRoot(t)
+  for (const bad of ['k233-', 'tmp.', 'ic-npx-cache-', 'infinite-code-render-x-', 'ic bad-']) {
+    assert.throws(() => makeRegisteredTemp(bad, { base }), /owned temp name/, bad)
+  }
+  assert.deepEqual(readdirSync(base), [], 'rejected prefixes create nothing')
+  const created = makeRegisteredTemp('ic-k233-script-', { base, worktree: base, todoId: 'td-233' })
+  const [entry] = readTempRegistry(base)
+  assert.equal(entry.valid, true)
+  assert.deepEqual([entry.entry.kind, entry.entry.todoId, entry.entry.worktree], ['script-temp', 'td-233', base])
+  rmSync(created, { recursive: true, force: true })
+  releaseGoneTemps()
+  assert.deepEqual(readTempRegistry(base), [])
+})
+
+test('#233 gate temp lifecycle: card-prefixed TMPDIR registered during run, cleaned on pass/fail/timeout/abort/concurrent runs, bystanders untouched, cleanup failure kept & reclaimed', async t => {
+  const root = mkRoot(t)
+  const tempBase = dir(join(root, 'tmp'))
+  const wt = dir(join(root, 'wt'))
+  // Bystander entries that gate cleanup must never touch: shared npx cache, render lock, unrelated session dir.
+  const npxCache = dir(join(tempBase, 'ic-npx-cache-demo'), { keep: 'cache' })
+  const renderLock = dir(join(tempBase, 'infinite-code-render-999-abcdef012345.lock'), { owner: 'live' })
+  const otherDir = dir(join(tempBase, 'other-session-dir'), { note: 'untouched' })
+  const assertBystandersIntact = label => {
+    assert.equal(readFileSync(join(npxCache, 'keep'), 'utf8'), 'cache', `${label}: npx cache intact`)
+    assert.equal(readFileSync(join(renderLock, 'owner'), 'utf8'), 'live', `${label}: render lock intact`)
+    assert.equal(readFileSync(join(otherDir, 'note'), 'utf8'), 'untouched', `${label}: unrelated dir intact`)
+  }
+  const gateEntries = () => readdirSync(tempBase).filter(n => n.startsWith('ic-k233-') || n.startsWith('ic-td-'))
+
+  // 1) Pass: inspect live registration while gate is still running (deterministic file barrier, no wall-clock race).
+  const readyFile = join(root, 'pass.ready')
+  const goFile = join(root, 'pass.go')
+  const passScript = join(wt, 'pass.mjs')
+  writeFileSync(passScript, [
+    "import { existsSync, renameSync, writeFileSync } from 'node:fs'",
+    "import { join } from 'node:path'",
+    "writeFileSync(join(process.env.TMPDIR, 'probe.txt'), 'ok')",
+    `writeFileSync(${JSON.stringify(`${readyFile}.tmp`)}, JSON.stringify({ tmp: process.env.TMPDIR }))`,
+    `renameSync(${JSON.stringify(`${readyFile}.tmp`)}, ${JSON.stringify(readyFile)})`,
+    `while (!existsSync(${JSON.stringify(goFile)})) await new Promise(r => setTimeout(r, 20))`,
+    "console.log('pass-ok')",
+  ].join('\n'))
+  const passPromise = runDeterministicTestGate({
+    command: `node ${JSON.stringify(passScript)}`,
+    cwd: wt,
+    tempBase,
+    todoId: 'td-233',
+    todoNumber: 233,
+    timeoutMs: 15_000,
+  })
+  assert.ok(await waitUntil(() => existsSync(readyFile), 10_000), 'pass gate reached barrier')
+  const { tmp: passTmp } = JSON.parse(readFileSync(readyFile, 'utf8'))
+  assert.equal(canonicalPath(dirname(passTmp)), tempBase, 'gate TMPDIR lives under tempBase')
+  assert.match(basename(passTmp), /^ic-k233-gate-[A-Za-z0-9]{6}$/)
+  const liveReg = readTempRegistry(tempBase)
+  assert.equal(liveReg.length, 1)
+  assert.equal(liveReg[0].valid, true)
+  assert.deepEqual(
+    [liveReg[0].entry.kind, liveReg[0].entry.todoId, liveReg[0].entry.worktree, liveReg[0].entry.holders[0].group],
+    ['test-temp', 'td-233', canonicalPath(wt), process.platform !== 'win32'],
+  )
+  writeFileSync(goFile, '1')
+  const pass = await passPromise
+  assert.deepEqual([pass.exitCode, pass.tempCleanup], [0, undefined], pass.summary)
+  assert.equal(existsSync(passTmp), false, 'cleaned on pass')
+  assert.deepEqual([gateEntries(), readTempRegistry(tempBase)], [[], []])
+  assertBystandersIntact('after pass')
+
+  // 2) Fail (non-zero exit): temp dir still cleaned and unregistered.
+  const failMarker = join(root, 'fail.txt')
+  const failScript = join(wt, 'fail.mjs')
+  writeFileSync(failScript, [
+    "import { writeFileSync } from 'node:fs'",
+    "import { join } from 'node:path'",
+    "writeFileSync(join(process.env.TMPDIR, 'x'), '1')",
+    `writeFileSync(${JSON.stringify(failMarker)}, process.env.TMPDIR)`,
+    'process.exit(1)',
+  ].join('\n'))
+  const fail = await runDeterministicTestGate({
+    command: `node ${JSON.stringify(failScript)}`,
+    cwd: wt,
+    tempBase,
+    todoId: 'td-233',
+    todoNumber: 233,
+    timeoutMs: 10_000,
+  })
+  const failTmp = readFileSync(failMarker, 'utf8')
+  assert.equal(fail.exitCode, 1)
+  assert.match(basename(failTmp), /^ic-k233-gate-[A-Za-z0-9]{6}$/)
+  assert.equal(existsSync(failTmp), false, 'cleaned on failure')
+  assert.deepEqual([gateEntries(), readTempRegistry(tempBase)], [[], []])
+
+  // 3) Timeout (rc=124): temp dir cleaned and unregistered after timeout kill.
+  const toMarker = join(root, 'timeout.txt')
+  const toScript = join(wt, 'timeout.mjs')
+  writeFileSync(toScript, [
+    "import { writeFileSync } from 'node:fs'",
+    "import { join } from 'node:path'",
+    "writeFileSync(join(process.env.TMPDIR, 't'), '1')",
+    `writeFileSync(${JSON.stringify(toMarker)}, process.env.TMPDIR)`,
+    'setTimeout(() => {}, 30000)',
+  ].join('\n'))
+  const timed = await runDeterministicTestGate({
+    command: `node ${JSON.stringify(toScript)}`,
+    cwd: wt,
+    tempBase,
+    todoId: 'td-233',
+    todoNumber: 233,
+    timeoutMs: 350,
+  })
+  const timedTmp = readFileSync(toMarker, 'utf8')
+  assert.deepEqual([timed.timedOut, timed.exitCode], [true, 124])
+  assert.match(basename(timedTmp), /^ic-k233-gate-[A-Za-z0-9]{6}$/)
+  assert.equal(existsSync(timedTmp), false, 'cleaned on timeout')
+  assert.deepEqual([gateEntries(), readTempRegistry(tempBase)], [[], []])
+
+  // 4) Abort (rc=130) with todoId-only tag (no todoNumber).
+  const abReady = join(root, 'abort.ready')
+  const abScript = join(wt, 'abort.mjs')
+  writeFileSync(abScript, [
+    "import { renameSync, writeFileSync } from 'node:fs'",
+    `writeFileSync(${JSON.stringify(`${abReady}.tmp`)}, process.env.TMPDIR)`,
+    `renameSync(${JSON.stringify(`${abReady}.tmp`)}, ${JSON.stringify(abReady)})`,
+    'setTimeout(() => {}, 30000)',
+  ].join('\n'))
+  const controller = new AbortController()
+  const abPromise = runDeterministicTestGate({
+    command: `node ${JSON.stringify(abScript)}`,
+    cwd: wt,
+    tempBase,
+    todoId: 'td-ab12',
+    signal: controller.signal,
+    timeoutMs: 15_000,
+  })
+  assert.ok(await waitUntil(() => existsSync(abReady), 10_000), 'abort gate started')
+  const abortTmp = readFileSync(abReady, 'utf8')
+  controller.abort()
+  const aborted = await abPromise
+  assert.deepEqual([aborted.aborted, aborted.exitCode], [true, 130])
+  assert.match(basename(abortTmp), /^ic-td-ab12-gate-[A-Za-z0-9]{6}$/)
+  assert.equal(existsSync(abortTmp), false, 'cleaned on abort')
+  assert.deepEqual([gateEntries(), readTempRegistry(tempBase)], [[], []])
+
+  // 5) Concurrent same-card runs never collide on temp root name and both clean up cleanly.
+  const c1Ready = join(root, 'c1.ready')
+  const c2Ready = join(root, 'c2.ready')
+  const cGo = join(root, 'c.go')
+  const writeConcScript = (name, ready) => {
+    const file = join(wt, name)
+    writeFileSync(file, [
+      "import { existsSync, renameSync, writeFileSync } from 'node:fs'",
+      `writeFileSync(${JSON.stringify(`${ready}.tmp`)}, process.env.TMPDIR)`,
+      `renameSync(${JSON.stringify(`${ready}.tmp`)}, ${JSON.stringify(ready)})`,
+      `while (!existsSync(${JSON.stringify(cGo)})) await new Promise(r => setTimeout(r, 20))`,
+    ].join('\n'))
+    return `node ${JSON.stringify(file)}`
+  }
+  const [p1, p2] = [
+    runDeterministicTestGate({ command: writeConcScript('c1.mjs', c1Ready), cwd: wt, tempBase, todoId: 'td-233', todoNumber: 233, timeoutMs: 15_000 }),
+    runDeterministicTestGate({ command: writeConcScript('c2.mjs', c2Ready), cwd: wt, tempBase, todoId: 'td-233', todoNumber: 233, timeoutMs: 15_000 }),
+  ]
+  assert.ok(await waitUntil(() => existsSync(c1Ready) && existsSync(c2Ready), 10_000), 'both concurrent gates running')
+  const [t1, t2] = [readFileSync(c1Ready, 'utf8'), readFileSync(c2Ready, 'utf8')]
+  assert.notEqual(t1, t2, 'same-card concurrent runs get distinct temp roots')
+  assert.equal(readTempRegistry(tempBase).length, 2, 'both concurrent runs registered')
+  writeFileSync(cGo, '1')
+  const [r1, r2] = await Promise.all([p1, p2])
+  assert.deepEqual([r1.exitCode, r2.exitCode], [0, 0])
+  assert.deepEqual([gateEntries(), readTempRegistry(tempBase)], [[], []])
+  assertBystandersIntact('after concurrent runs')
+
+  // 6) Cleanup failure (locked subdir) keeps registration and reports tempCleanup; sweep reclaims once unlocked.
+  if (UID !== 0 && process.platform !== 'win32') {
+    const lockMarker = join(root, 'lock.txt')
+    const lockCmd = `d="$TMPDIR" && printf '%s' "$d" > ${JSON.stringify(lockMarker)} && mkdir "$d/locked" && : > "$d/locked/held" && chmod 500 "$d/locked"`
+    const lockedRes = await runDeterministicTestGate({ command: lockCmd, cwd: wt, tempBase, todoId: 'td-233', todoNumber: 233, timeoutMs: 15_000 })
+    const lockedTmp = readFileSync(lockMarker, 'utf8')
+    assert.equal(lockedRes.exitCode, 0, lockedRes.summary)
+    assert.deepEqual([lockedRes.tempCleanup?.removed, lockedRes.tempCleanup?.registration], [false, 'kept'])
+    assert.match(lockedRes.tempCleanup.error, /EACCES|EPERM|ENOTEMPTY/)
+    assert.ok(existsSync(lockedTmp), 'locked gate temp root kept on disk')
+    const kept = readTempRegistry(tempBase)
+    assert.deepEqual(kept.map(e => [e.valid, e.entry.kind, basename(e.entry.path), e.entry.todoId]), [[true, 'test-temp', basename(lockedTmp), 'td-233']])
+    try {
+      const stuck = await sweepTemp({ roots: [tempBase], registeredMinAgeMs: 0 })
+      assert.deepEqual(stuck.errors.map(e => [e.name, e.reason]), [[basename(lockedTmp), 'remove-failed']])
+      assert.equal(readTempRegistry(tempBase).length, 1, 'registration kept after failed sweep')
+    } finally {
+      chmodSync(join(lockedTmp, 'locked'), 0o700)
+    }
+    const swept = await sweepTemp({ roots: [tempBase], registeredMinAgeMs: 0 })
+    assert.deepEqual(names(swept.removed), [basename(lockedTmp)])
+    assert.deepEqual([gateEntries(), readTempRegistry(tempBase)], [[], []])
+    assertBystandersIntact('after locked reclaim')
+  }
+})
+
+test('#233 gate parent SIGKILLed mid-run: child process group keeps card-prefixed temp root alive until killed, then card cleanup reclaims it', { skip: process.platform === 'win32' && 'POSIX process groups' }, async t => {
+  const root = mkRoot(t)
+  const tmp = dir(join(root, 'tmp'))
+  const wt = dir(join(root, 'wt'))
+  const marker = join(root, 'gate-sigkill.json')
+  const runner = join(root, 'run-gate.mjs')
+  writeFileSync(runner, [
+    `import { runDeterministicTestGate } from ${JSON.stringify(new URL('../src/core/gate-runner.mjs', import.meta.url).href)}`,
+    `const cmd = ${JSON.stringify(`sleep 60 & echo "$TMPDIR|$$" > ${marker}.tmp && mv ${marker}.tmp ${marker} && wait`)}`,
+    `await runDeterministicTestGate({ command: cmd, cwd: ${JSON.stringify(wt)}, tempBase: ${JSON.stringify(tmp)}, todoId: 'td-kill233', todoNumber: 233, timeoutMs: 30000 })`,
+  ].join('\n'))
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('INFINITE_CODE_') && k !== 'NODE_TEST_CONTEXT'))
+  const parent = spawn(process.execPath, [runner], { env, stdio: 'ignore' })
+  let gatePgid = 0
+  t.after(() => {
+    try { parent.kill('SIGKILL') } catch {}
+    if (gatePgid) { try { process.kill(-gatePgid, 'SIGKILL') } catch {} }
+  })
+  const parentExit = new Promise(r => parent.once('exit', r))
+  assert.ok(await waitUntil(() => existsSync(marker), 10_000), 'gate child wrote marker')
+  const [gateTmp, pgidStr] = readFileSync(marker, 'utf8').trim().split('|')
+  gatePgid = Number(pgidStr)
+  assert.match(basename(gateTmp), /^ic-k233-gate-[A-Za-z0-9]{6}$/)
+  assert.ok(Number.isInteger(gatePgid) && gatePgid > 0)
+
+  // Simulate abrupt kernel death (SIGKILL) before gate-runner's finish() can run.
+  parent.kill('SIGKILL')
+  await parentExit
+  assert.ok(existsSync(gateTmp), 'gate temp dir remains after abrupt parent SIGKILL')
+  assert.equal(processGroupAlive(gatePgid), true, 'detached gate process group is still running')
+  const reg = readTempRegistry(tmp)
+  assert.deepEqual(reg.map(e => [e.valid, e.entry.kind, basename(e.entry.path), e.entry.todoId, e.entry.holders[0].group]),
+    [[true, 'test-temp', basename(gateTmp), 'td-kill233', true]])
+
+  // While the gate process group is still running, neither card cleanup nor sweep may touch the dir.
+  const cardBusy = await cleanupCardTemp({ roots: [tmp], todoId: 'td-kill233' })
+  assert.deepEqual(cardBusy.skipped.map(s => [s.name, s.reason]), [[basename(gateTmp), 'active-pid']])
+  const sweepBusy = await sweepTemp({ roots: [tmp], registeredMinAgeMs: 0 })
+  assert.deepEqual(sweepBusy.skipped.map(s => [s.name, s.reason]), [[basename(gateTmp), 'active-pid']])
+  assert.ok(existsSync(gateTmp))
+
+  // Once the orphaned process group is killed, card cleanup immediately reclaims it.
+  process.kill(-gatePgid, 'SIGKILL')
+  assert.ok(await waitUntil(() => !processGroupAlive(gatePgid), 5000), 'gate process group exited')
+  const cardClean = await cleanupCardTemp({ roots: [tmp], todoId: 'td-kill233' })
+  assert.deepEqual(names(cardClean.removed), [basename(gateTmp)])
+  assert.equal(existsSync(gateTmp), false)
+  assert.deepEqual(readTempRegistry(tmp), [])
+})
+
+test('#233 orchestrator runTrackedTestGate passes card number and todoId to gate temp root', async t => {
+  const root = mkRoot(t)
+  const temp = dir(join(root, 'tmp'))
+  const repo = dir(join(root, 'repo'))
+  const dataDir = join(root, 'data')
+  const wt = join(dataDir, 'worktrees', 'wt-card')
+  git(repo, 'init', '-b', 'main')
+  git(repo, 'config', 'user.name', 'Test')
+  git(repo, 'config', 'user.email', 'test@example.org')
+  git(repo, 'commit', '--allow-empty', '-m', 'v1')
+  git(repo, 'worktree', 'add', '-b', 'card/233', wt)
+  const snapshotFile = join(root, 'gate-reg-snapshot.json')
+  writeFileSync(join(wt, 'probe.mjs'), [
+    "import { writeFileSync } from 'node:fs'",
+    `import { readTempRegistry } from ${JSON.stringify(new URL('../src/shared/temp-registry.mjs', import.meta.url).href)}`,
+    `writeFileSync(${JSON.stringify(snapshotFile)}, JSON.stringify({ tmpdir: process.env.TMPDIR, entries: readTempRegistry(${JSON.stringify(temp)}) }))`,
+    "console.log('ok')",
+  ].join('\n'))
+  git(wt, 'add', 'probe.mjs')
+  git(wt, 'commit', '-m', 'add probe')
+  const sha = git(wt, 'rev-parse', 'HEAD')
+
+  const savedTmp = process.env.TMPDIR
+  process.env.TMPDIR = temp
+  t.after(() => {
+    if (savedTmp === undefined) delete process.env.TMPDIR
+    else process.env.TMPDIR = savedTmp
+  })
+
+  const core = hygieneCore(t, root, { tempRoots: [temp] })
+  const { db, orchestrator: o } = core
+  const project = db.createProject({ name: 'repo', repoPath: repo, testCommand: 'node probe.mjs' })
+  const td = db.createTodo({ projectId: project.id, title: 'gate temp wiring', kind: 'code' })
+  db.updateTodo(td.id, { phase: 'review', branchName: 'card/233', worktreePath: wt, reviewSha: sha, review: { verdict: 'APPROVED' } })
+
+  const { todo } = await o.mergeBuild({ todoId: td.id })
+  assert.equal(todo.phase, 'done')
+  assert.equal(todo.testGate.exitCode, 0)
+  const snap = JSON.parse(readFileSync(snapshotFile, 'utf8'))
+  assert.match(basename(snap.tmpdir), new RegExp(`^ic-k${td.number}-gate-[A-Za-z0-9]{6}$`))
+  assert.equal(snap.entries.length, 1)
+  assert.deepEqual([snap.entries[0].valid, snap.entries[0].entry.kind, snap.entries[0].entry.todoId], [true, 'test-temp', td.id])
+  assert.equal(existsSync(snap.tmpdir), false, 'gate temp dir cleaned up after orchestrator gate')
+  assert.deepEqual(readTempRegistry(temp), [])
+})
+
+test('#233 run-with-temp helper: auto-detects card from worktree/flag, cleans on pass/fail/SIGTERM, --keep unregisters, SIGKILLed wrapper reclaimed by sweep', async t => {
+  // Unit checks for arg parser & card inference.
+  assert.deepEqual(parseRunWithTempArgs(['--card', '233', '--', 'npm', 'test']),
+    { card: '233', todoId: '', role: 'test', keep: false, help: false, cmd: ['npm', 'test'], error: '' })
+  assert.deepEqual(parseRunWithTempArgs(['node', '--test', 'a.mjs']),
+    { card: '', todoId: '', role: 'test', keep: false, help: false, cmd: ['node', '--test', 'a.mjs'], error: '' })
+  assert.match(parseRunWithTempArgs(['--bogus', 'npm', 'test']).error, /unknown option/)
+  assert.deepEqual(resolveCardIdentity({ cwd: '/x/worktrees/proj-00000000-233-9999', env: {}, readBranch: () => '' }),
+    { todoNumber: 233, todoId: '' })
+  assert.deepEqual(resolveCardIdentity({ card: 'td-demo', cwd: '/x/plain', env: {}, readBranch: () => '' }),
+    { todoNumber: null, todoId: 'td-demo' })
+  assert.deepEqual(resolveCardIdentity({ cwd: '/x/plain', env: { INFINITE_CODE_TODO_NUMBER: '77', INFINITE_CODE_TODO_ID: 'td-77' }, readBranch: () => '' }),
+    { todoNumber: 77, todoId: 'td-77' })
+
+  const root = mkRoot(t)
+  const tmp = dir(join(root, 'tmp'))
+  const fakeWt = dir(join(root, 'proj-00000000-233-cafe'))
+  const toolBin = fileURLToPath(new URL('../.agents/tools/run-with-temp', import.meta.url))
+  const scriptBin = fileURLToPath(new URL('../scripts/run-with-temp.mjs', import.meta.url))
+  const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('INFINITE_CODE_') && k !== 'NODE_TEST_CONTEXT'))
+  const env = { ...cleanEnv, TMPDIR: tmp }
+
+  // 1) Auto-detect card #233 from worktree dirname + pass (rc=0) via .agents/tools/run-with-temp.
+  const pass = spawnSync(process.execPath, [toolBin, '--', process.execPath, '-e', 'console.log(process.env.TMPDIR)'], {
+    cwd: fakeWt, env, encoding: 'utf8', timeout: 15_000,
+  })
+  assert.equal(pass.status, 0, pass.stderr)
+  const passDir = pass.stdout.trim()
+  assert.match(basename(passDir), /^ic-k233-test-[A-Za-z0-9]{6}$/)
+  assert.equal(existsSync(passDir), false, 'cleaned on pass')
+  assert.deepEqual(readTempRegistry(tmp), [])
+
+  // 2) Fail (rc=7) with explicit --card 99: exit code preserved, temp cleaned.
+  const fail = spawnSync(process.execPath, [scriptBin, '--card', '99', '--', process.execPath, '-e', 'console.log(process.env.TMPDIR);process.exit(7)'], {
+    cwd: root, env, encoding: 'utf8', timeout: 15_000,
+  })
+  assert.equal(fail.status, 7, fail.stderr)
+  const failDir = fail.stdout.trim()
+  assert.match(basename(failDir), /^ic-k99-test-[A-Za-z0-9]{6}$/)
+  assert.equal(existsSync(failDir), false, 'cleaned on failure')
+  assert.deepEqual(readTempRegistry(tmp), [])
+
+  // 3) --keep: keeps dir on disk, drops registry entry (per #150), notes path on stderr.
+  const kept = spawnSync(process.execPath, [scriptBin, '--card', '233', '--keep', '--', process.execPath, '-e', 'console.log(process.env.TMPDIR)'], {
+    cwd: root, env, encoding: 'utf8', timeout: 15_000,
+  })
+  assert.equal(kept.status, 0, kept.stderr)
+  const keptDir = kept.stdout.trim()
+  assert.match(basename(keptDir), /^ic-k233-test-[A-Za-z0-9]{6}$/)
+  assert.ok(existsSync(keptDir), '--keep preserves dir')
+  assert.deepEqual(readTempRegistry(tmp), [], '--keep drops registry entry')
+  assert.match(kept.stderr, /kept temp dir/)
+  rmSync(keptDir, { recursive: true, force: true })
+
+  if (process.platform !== 'win32') {
+    // 4) SIGTERM to wrapper: forwards to child process group, cleans temp dir & unregisters.
+    const termMarker = join(root, 'term.txt')
+    const termProc = spawn(process.execPath, [
+      scriptBin, '--card', '233', '--',
+      process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(`${termMarker}.tmp`)},process.env.TMPDIR);require('node:fs').renameSync(${JSON.stringify(`${termMarker}.tmp`)},${JSON.stringify(termMarker)});setTimeout(()=>{},30000)`,
+    ], { cwd: root, env, stdio: 'ignore' })
+    t.after(() => { try { termProc.kill('SIGKILL') } catch {} })
+    const termExit = new Promise(r => termProc.once('exit', code => r(code)))
+    assert.ok(await waitUntil(() => existsSync(termMarker), 10_000), 'SIGTERM child started')
+    const termDir = readFileSync(termMarker, 'utf8')
+    termProc.kill('SIGTERM')
+    const code = await termExit
+    assert.equal(code, 143)
+    assert.match(basename(termDir), /^ic-k233-test-[A-Za-z0-9]{6}$/)
+    assert.equal(existsSync(termDir), false, 'cleaned on SIGTERM')
+    assert.deepEqual(readTempRegistry(tmp), [])
+
+    // 5) SIGKILL to wrapper while child runs: child group holder keeps dir alive; once child killed, sweep reclaims it.
+    const killMarker = join(root, 'kill.txt')
+    const killProc = spawn(process.execPath, [
+      scriptBin, '--card', '233', '--todo-id', 'td-rwt233', '--',
+      '/bin/sh', '-c', `sleep 60 & echo "$TMPDIR|$$" > ${killMarker}.tmp && mv ${killMarker}.tmp ${killMarker} && wait`,
+    ], { cwd: fakeWt, env, stdio: 'ignore' })
+    let childPgid = 0
+    t.after(() => {
+      try { killProc.kill('SIGKILL') } catch {}
+      if (childPgid) { try { process.kill(-childPgid, 'SIGKILL') } catch {} }
+    })
+    const killExit = new Promise(r => killProc.once('exit', r))
+    assert.ok(await waitUntil(() => existsSync(killMarker), 10_000), 'SIGKILL child started')
+    const [killDir, pidStr] = readFileSync(killMarker, 'utf8').trim().split('|')
+    childPgid = Number(pidStr)
+    assert.match(basename(killDir), /^ic-k233-test-[A-Za-z0-9]{6}$/)
+
+    killProc.kill('SIGKILL')
+    await killExit
+    assert.ok(existsSync(killDir), 'dir stays while child process group runs')
+    const reg = readTempRegistry(tmp)
+    assert.equal(reg.length, 1)
+    assert.equal(reg[0].valid, true)
+    assert.equal(reg[0].entry.kind, 'script-temp')
+    assert.equal(reg[0].entry.todoId, 'td-rwt233')
+    assert.ok(reg[0].entry.holders.some(h => h.pid === childPgid && h.group === true), 'child process group registered as holder')
+    const busySweep = await sweepTemp({ roots: [tmp], registeredMinAgeMs: 0 })
+    assert.deepEqual(busySweep.skipped.map(s => [s.name, s.reason]), [[basename(killDir), 'active-pid']])
+
+    process.kill(-childPgid, 'SIGKILL')
+    assert.ok(await waitUntil(() => !processGroupAlive(childPgid), 5000), 'child process group exited')
+    const cleanSweep = await sweepTemp({ roots: [tmp], registeredMinAgeMs: 0 })
+    assert.deepEqual(names(cleanSweep.removed), [basename(killDir)])
+    assert.equal(existsSync(killDir), false)
+    assert.deepEqual(readTempRegistry(tmp), [])
+  }
+})
+
+test('#233 wiring & doc guard: run-with-temp tool is executable and docs/skills forbid bare TMPDIR=$(mktemp -d)', () => {
+  const toolPath = fileURLToPath(new URL('../.agents/tools/run-with-temp', import.meta.url))
+  const toolSrc = readFileSync(toolPath, 'utf8')
+  assert.match(toolSrc, /^#!\/usr\/bin\/env node\n\/\/ .+run-with-temp|TMPDIR=\$\(mktemp -d\)/)
+  if (process.platform !== 'win32') {
+    assert.ok((statSync(toolPath).mode & 0o111) !== 0, '.agents/tools/run-with-temp must be executable')
+  }
+  const hygieneDoc = readFileSync(new URL('../docs/hygiene.md', import.meta.url), 'utf8')
+  const contribDoc = readFileSync(new URL('../CONTRIBUTING.md', import.meta.url), 'utf8')
+  const skillDoc = readFileSync(new URL('../.agents/skills/hygiene-sweep/SKILL.md', import.meta.url), 'utf8')
+  const topicSkill = readFileSync(new URL('../.agents/skills/verify-topic-executor/SKILL.md', import.meta.url), 'utf8')
+  for (const [name, text] of [['docs/hygiene.md', hygieneDoc], ['CONTRIBUTING.md', contribDoc], ['hygiene-sweep SKILL', skillDoc]]) {
+    assert.match(text, /run-with-temp/, `${name} documents run-with-temp`)
+    assert.match(text, /ic-k<N>-gate-/, `${name} documents card-prefixed gate temp root`)
+    assert.match(text, /(?:严禁|禁止).*TMPDIR=\$\(mktemp -d\)/, `${name} forbids bare TMPDIR=$(mktemp -d)`)
+  }
+  assert.doesNotMatch(contribDoc, /^S=\$\(mktemp -d\)/m, 'CONTRIBUTING.md no longer uses bare S=$(mktemp -d)')
+  assert.doesNotMatch(topicSkill, /^root=\$\(mktemp -d\)/m, 'verify-topic-executor SKILL no longer uses bare root=$(mktemp -d)')
 })

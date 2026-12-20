@@ -196,7 +196,7 @@ test('#62 old query shapes still work (positive control, green on old code too)'
     assert.deepEqual(engine.db.listMemories({ status: 'approved' }).map(m => m.title), ['G'])
     assert.deepEqual(engine.db.listMemories({ scope: 'project', scopeId: p1.id }).map(m => m.title), ['P'])
     assert.deepEqual(engine.db.listMemories({ query: 'G' }).map(m => m.title), ['G'])
-    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 43, 'expected native MCP tool count')
+    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 48, 'expected native MCP tool count')
   })
 })
 

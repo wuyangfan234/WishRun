@@ -18,7 +18,12 @@ import { homedir, tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { killTree, pathDirs, windowsShell } from '../harness/cli-process.mjs'
 import { DEFAULT_TEST_GATE_TIMEOUT_MS } from '../shared/limits.mjs'
-import { registerTemp, unregisterTemp } from '../shared/temp-registry.mjs'
+import {
+  buildCardTempPrefix,
+  inferCardNumberFromPath,
+  registerTemp,
+  unregisterTemp,
+} from '../shared/temp-registry.mjs'
 
 const MAX_CAPTURE_BYTES = 24 * 1024
 export const MAX_TEST_FAILURES = 8
@@ -220,11 +225,12 @@ function createFailureCollector() {
 }
 
 /**
- * #150: remove the gate's node shim dir and drop its registry entry only once the dir is confirmed gone (lstat ENOENT).
- * A failed removal keeps the entry, so the hygiene sweep can still reclaim the dir once its holders are gone; the
- * failure is returned ({ removed: false, error }) and lands on the gate result as `shimCleanup`. null = cleaned up.
+ * #150 / #233: remove a gate-owned temp dir (node shim or gate TMPDIR) and drop its registry entry only once the dir
+ * is confirmed gone (lstat ENOENT). A failed removal keeps the entry, so the hygiene sweep can still reclaim the dir
+ * once its holders are gone; the failure is returned ({ removed: false, error, registration: 'kept' }) and lands on
+ * the gate result as `shimCleanup` / `tempCleanup`. null = cleaned up.
  */
-export function releaseGateShim(dir) {
+export function releaseGateTemp(dir) {
   let error = ''
   try { rmSync(dir, { recursive: true, force: true }) } catch (err) { error = String(err?.code || err?.message || err) }
   try {
@@ -239,12 +245,35 @@ export function releaseGateShim(dir) {
   return { removed: false, error: error || 'still-present', registration: 'kept' }
 }
 
+export const releaseGateShim = releaseGateTemp
+
+export function applyTempEnv(targetEnv, tempDir, windows = process.platform === 'win32') {
+  if (!tempDir) return targetEnv
+  if (windows) {
+    for (const key of Object.keys(targetEnv)) {
+      const upper = key.toUpperCase()
+      if (upper === 'TMPDIR' || upper === 'TEMP' || upper === 'TMP') delete targetEnv[key]
+    }
+    targetEnv.TMPDIR = tempDir
+    targetEnv.TEMP = tempDir
+    targetEnv.TMP = tempDir
+  } else {
+    targetEnv.TMPDIR = tempDir
+    if ('TEMP' in targetEnv) targetEnv.TEMP = tempDir
+    if ('TMP' in targetEnv) targetEnv.TMP = tempDir
+  }
+  return targetEnv
+}
+
 export async function runDeterministicTestGate({
   command,
   cwd,
   timeoutMs = DEFAULT_TEST_GATE_TIMEOUT_MS,
   env = process.env,
   signal = null,
+  todoId = '',
+  todoNumber = null,
+  tempBase = '',
 } = {}) {
   const cmd = String(command || '').trim()
   if (!cmd) {
@@ -282,22 +311,39 @@ export async function runDeterministicTestGate({
     ...(nodeResolution.declared?.label ? { nodeDeclared: nodeResolution.declared.label } : {}),
   }
 
+  const windows = process.platform === 'win32'
+  const baseDir = tempBase ? String(tempBase) : tmpdir()
+  const cleanTodoId = String(todoId || '')
+  const resolvedCardNumber = todoNumber ?? inferCardNumberFromPath(cwd)
+  const gateTempPrefix = buildCardTempPrefix({ todoNumber: resolvedCardNumber, todoId: cleanTodoId, role: 'gate' })
+
   let shimDir = ''
+  let gateTempDir = ''
   const childEnv = { ...env }
-  if (nodeResolution.declared && process.platform === 'win32') {
-    // Candidates are already named node.exe. Prefer their directory without requiring symlink privileges.
-    childEnv.PATH = [dirname(nodeResolution.binary), ...pathDirs(env)].join(delimiter)
-    delete childEnv.Path
-    delete childEnv.path
-  } else if (nodeResolution.shimRequired) {
-    shimDir = mkdtempSync(join(tmpdir(), 'ic-gate-node-'))
-    try {
-      symlinkSync(nodeResolution.binary, join(shimDir, 'node'))
-      childEnv.PATH = `${shimDir}${delimiter}${childEnv.PATH || ''}`
-    } catch {}
+  try {
+    if (nodeResolution.declared && windows) {
+      // Candidates are already named node.exe. Prefer their directory without requiring symlink privileges.
+      childEnv.PATH = [dirname(nodeResolution.binary), ...pathDirs(env)].join(delimiter)
+      delete childEnv.Path
+      delete childEnv.path
+    } else if (nodeResolution.shimRequired) {
+      shimDir = mkdtempSync(join(baseDir, 'ic-gate-node-'))
+      try {
+        symlinkSync(nodeResolution.binary, join(shimDir, 'node'))
+        childEnv.PATH = `${shimDir}${delimiter}${childEnv.PATH || ''}`
+      } catch {}
+    }
+    // #233: every gate execution gets an owned, card-prefixed temp root as its TMPDIR (instead of raw mktemp -d or
+    // dumping untracked scratch into the host temp dir), registered under the gate process group and removed on finish.
+    gateTempDir = mkdtempSync(join(baseDir, gateTempPrefix))
+    applyTempEnv(childEnv, gateTempDir, windows)
+  } catch (err) {
+    if (shimDir) releaseGateShim(shimDir)
+    if (gateTempDir) releaseGateTemp(gateTempDir)
+    throw err
   }
 
-  return new Promise(resolvePromise => {
+  return new Promise((resolvePromise, rejectPromise) => {
     let settled = false
     let timedOut = false
     let aborted = false
@@ -306,20 +352,30 @@ export async function runDeterministicTestGate({
     const collector = createFailureCollector()
 
     // This is the configured shell command. /s removes the outer pair, retaining e.g. node -e "…".
-    const windows = process.platform === 'win32'
     const shellBin = windows ? windowsShell() : '/bin/sh'
     const shellArgs = windows ? ['/d', '/s', '/c', '"' + cmd + '"'] : ['-c', cmd]
 
-    const child = spawn(shellBin, shellArgs, {
-      cwd,
-      env: childEnv,
-      detached: !windows,
-      windowsVerbatimArguments: windows,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    })
-    // #150: an owned temp root; if the kernel dies mid-gate, the hygiene sweep reclaims it once this pid is gone.
-    if (shimDir) registerTemp({ path: shimDir, kind: 'gate-shim', holders: [{ pid: child.pid || process.pid, group: Boolean(child.pid) && !windows }], worktree: cwd })
+    let child
+    try {
+      child = spawn(shellBin, shellArgs, {
+        cwd,
+        env: childEnv,
+        detached: !windows,
+        windowsVerbatimArguments: windows,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      })
+    } catch (err) {
+      if (shimDir) releaseGateShim(shimDir)
+      if (gateTempDir) releaseGateTemp(gateTempDir)
+      rejectPromise(err)
+      return
+    }
+    // #150 / #233: owned temp roots; if the kernel dies mid-gate, hygiene sweep / card cleanup reclaims them once the
+    // gate child's process group is gone.
+    const gateHolders = [{ pid: child.pid || process.pid, group: Boolean(child.pid) && !windows }]
+    if (shimDir) registerTemp({ path: shimDir, kind: 'gate-shim', holders: gateHolders, worktree: cwd, todoId: cleanTodoId })
+    if (gateTempDir) registerTemp({ path: gateTempDir, kind: 'test-temp', holders: gateHolders, worktree: cwd, todoId: cleanTodoId })
 
     const append = chunk => {
       const text = chunk.toString('utf8')
@@ -336,7 +392,12 @@ export async function runDeterministicTestGate({
       try { child.stdout?.destroy() } catch {}
       try { child.stderr?.destroy() } catch {}
       const shimCleanup = shimDir ? releaseGateShim(shimDir) : null
-      resolvePromise(shimCleanup ? { ...result, shimCleanup } : result)
+      const tempCleanup = gateTempDir ? releaseGateTemp(gateTempDir) : null
+      resolvePromise({
+        ...result,
+        ...(shimCleanup ? { shimCleanup } : {}),
+        ...(tempCleanup ? { tempCleanup } : {}),
+      })
     }
 
     const summarize = rawExit => {

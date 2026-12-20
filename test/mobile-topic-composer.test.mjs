@@ -146,14 +146,14 @@ renderTest('#39 / #41 compact composer, queue, and board progress at touch and m
       assert.ok(await page.evaluate(`(() => {
         const row = document.querySelector('.ic-topic-row')
         const label = row.querySelector('.ic-nav-item-label').getBoundingClientRect()
-        const targets = [...row.querySelectorAll('.ic-topic-tail button, .ic-topic-auto')]
-        return row.offsetHeight <= 48 && targets.length === 4 && targets.every(el => {
+        const clutter = row.querySelectorAll('.ic-topic-auto, .ic-topic-assign-btn, .ic-topic-unassigned').length
+        const targets = [...row.querySelectorAll('.ic-topic-tail button')].filter(el => el.offsetHeight > 0)
+        return clutter === 0 && row.offsetHeight <= 48 && targets.length === 1 && targets[0].matches('.ic-topic-more-btn') && targets.every(el => {
           const r = el.getBoundingClientRect()
-          const w = el.matches('.ic-topic-auto') ? 24 : 40
-          return r.width === w && r.height >= 40 && r.left >= label.right && r.right <= row.getBoundingClientRect().right &&
+          return r.width === 40 && r.height >= 40 && r.left >= label.right && r.right <= row.getBoundingClientRect().right &&
             [1, 39].every(x => [1, 39].every(y => el.contains(document.elementFromPoint(r.right - x, r.top + y))))
         })
-      })()`), 'touch targets on one line')
+      })()`), 'minimal mobile topic row keeps single 40px actions target on one line without lightning/pin/assign clutter')
       await click('.ic-topic-row')
       const options = '[data-testid=composer-options]'
       const secondary = JSON.stringify(['.ic-quota-strip', '.ic-auto-pill', '.ic-composer-meta', '[data-testid=btn-chat-mention]',

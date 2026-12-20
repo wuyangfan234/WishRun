@@ -36,4 +36,4 @@ description: 改首启向导、默认角色或「无引擎」路径时，用真�
 - HTTP RPC 返回 `{ ok, result }`，`seedDemoProject` 的 `call` 要返回 `result`；内核 `dispatchRpc` 直接返回结果。两种调用方都要包对。
 - 命令里的包名（`@agentclientprotocol/codex-acp@2.14.1`）默认会在 `-` 和 `/` 后折行。现役做法是按空格拆词、每个词再在 `/` 后拆段，段内 `white-space: nowrap`，段间 `<wbr>`。断言用 Range 量每段 `getClientRects()` 只有一行，另断言 `scrollWidth <= clientWidth + 1`（不许横向裁切）。
 - 截图看 `vision_analyze` 前用 `K71_SHOTS=<scratch 目录>` 让测试写图，别写进仓库。
-- 往 `src/core/db.mjs` 前段加行会让 `src/shared/errors.mjs` 与 `docs/errors.md` 里指向 db.mjs 的 `firstSeen` 行号失效（`test/errors-registry.test.mjs` 变红），两处同步改。
+- `src/shared/errors.mjs` 与 `docs/errors.md` 的 `firstSeen` 已采用稳定符号锚点（`文件#符号`），往 `src/core/db.mjs` 增删行不再导致锚点失效；仅在新增错误码或改名/移除错误码所在函数时同步两处（可运行 `node scripts/errors-registry.mjs --sync`）。

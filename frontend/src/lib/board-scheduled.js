@@ -136,11 +136,23 @@ export function topicSchedulesHiddenByFilters(filters) {
   return filterOn(f.stage) && f.stage !== 'todo'
 }
 
+// Keep this module i18n-only. Tests compare this formatter with topic-locator and the kernel.
+export function scheduledTopicCode(topic) {
+  const n = Number(topic?.number)
+  return Number.isSafeInteger(n) && n > 0 ? `T-${n < 10 ? `0${n}` : n}` : ''
+}
+
 function topicEntryMatchesQuery(entry, query) {
   const q = normalizeQuery(query)
   if (!q) return true
   const hay = [entry.schedule.note, entry.topicTitle, entry.schedule.topicId].filter(Boolean).join(' ').toLowerCase()
-  return q.split(' ').every(term => hay.includes(term))
+  return q.split(' ').every(term => {
+    // Number terms are exact even when a note mentions another topic or the id contains digits.
+    const code = /^t-?0*(\d{1,9})$/.exec(term)
+    if (code) return Number(code[1]) > 0 && Number(code[1]) === Number(entry.topic?.number)
+    if (/^#?\d+$/.test(term)) return false
+    return hay.includes(term)
+  })
 }
 
 /**
@@ -165,7 +177,7 @@ export function topicScheduleEntries(schedules = [], { topicsById = null, boardS
     const topicTitle = topic?.title || s.targetName || s.topicId
     const headline = scheduleNoteHeadline(s.note)
     const entry = {
-      kind: 'topic', key: `topic:${s.id}`, schedule: s, topic, projectId, topicTitle,
+      kind: 'topic', key: `topic:${s.id}`, schedule: s, topic, projectId, topicTitle, topicCode: scheduledTopicCode(topic),
       title: headline || topicTitle, hasNote: Boolean(headline), nextRunAt: scheduleNextRunMs(s),
     }
     if (filters && !topicEntryMatchesQuery(entry, filters.search)) continue
@@ -280,7 +292,7 @@ export function scheduledEntryTooltip(entry, { nowMs = Date.now() } = {}) {
     const headline = scheduleNoteHeadline(s.note, 200)
     lines.push(headline || entry.topicTitle)
     if (fullNote && fullNote !== headline) lines.push(translate('boardScheduled.tipNote', { note: fullNote }))
-    lines.push(translate('boardScheduled.tipTopic', { title: entry.topicTitle }))
+    lines.push(translate('boardScheduled.tipTopic', { title: [entry.topicCode, entry.topicTitle].filter(Boolean).join(' ') }))
   }
   const next = scheduleNextRunMs(s)
   // A timed once-rule says "Once" here: the next line already carries the moment, so it is not repeated.

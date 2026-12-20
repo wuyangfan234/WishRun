@@ -79,7 +79,12 @@ export const STREAM_JSON_PROMPT_MODES = Object.freeze(['arg', 'stdin'])
 export const STREAM_JSON_PLACEHOLDERS = Object.freeze(['prompt', 'cwd', 'model', 'effort', 'mcpName', 'mcpUrl', 'mcpUrlJson', 'mcpConfigJson', 'mcpServersJson'])
 const STREAM_JSON_KEYS = Object.freeze(['dialect', 'prompt', 'mcpArgs', 'versionArgs', 'modelArgs', 'effortArgs'])
 const TOP_KEYS = Object.freeze(['id', 'name', 'version', 'description', 'repository', 'license', 'license_url', 'distribution', 'launch', '_meta'])
-const META_KEYS = Object.freeze(['engine', 'vendor', 'protocol', 'acpProtocolVersion', 'modes', 'mcp', 'envAllowlist', 'permission', 'mode', 'timeouts', 'capabilities', 'redact', 'setup', 'streamJson', 'follow'])
+const META_KEYS = Object.freeze(['engine', 'vendor', 'protocol', 'acpProtocolVersion', 'modes', 'mcp', 'envAllowlist', 'permission', 'mode', 'timeouts', 'capabilities', 'redact', 'setup', 'streamJson', 'follow',
+  // ACP read-only lock: applied to read-only sessions only (reviewer sessions, read-only builder / executor sessions).
+  'readOnlyMode', 'readOnlyWorkerTools', 'readOnlySessionMeta'])
+/** Placeholders allowed in readOnlySessionMeta strings (substituted per session). */
+export const READ_ONLY_META_PLACEHOLDERS = Object.freeze(['cwd', 'tmpdir'])
+const READ_ONLY_META_PLACEHOLDER_RE = /\{([^{}]*)\}/g
 const MCP_KEYS = Object.freeze(['transport', 'ignoreAdvertisedCapability', 'verifyListed'])
 /**
  * #229 `_meta["infinite-code"].follow`: how an ACP harness follows the CLI installed on this host (launch-resolver.mjs).
@@ -202,6 +207,20 @@ function checkStreamJson(id, meta, manifest, p) {
   if (caps.http_mcp !== injects) throw invalid(id, `${p}.capabilities.http_mcp`, `must be ${injects}: ${injects ? 'streamJson.mcpArgs injects' : 'without streamJson.mcpArgs the kernel cannot inject'} the per-session MCP`)
 }
 
+// readOnlySessionMeta is plain JSON; any `{name}` in a string must be a known placeholder.
+function checkReadOnlyMeta(id, field, value) {
+  if (typeof value === 'string') {
+    for (const m of value.matchAll(READ_ONLY_META_PLACEHOLDER_RE)) {
+      if (!READ_ONLY_META_PLACEHOLDERS.includes(m[1])) throw invalid(id, field, `unknown placeholder {${m[1]}} (allowed: ${READ_ONLY_META_PLACEHOLDERS.join(', ')})`)
+    }
+    return
+  }
+  if (value === null || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) return
+  if (Array.isArray(value)) { value.forEach((v, i) => checkReadOnlyMeta(id, `${field}[${i}]`, v)); return }
+  if (isObject(value)) { for (const [k, v] of Object.entries(value)) checkReadOnlyMeta(id, `${field}.${k}`, v); return }
+  throw invalid(id, field, 'must be JSON (string, number, boolean, null, array or object)')
+}
+
 function checkMeta(id, meta, manifest = {}) {
   const p = `_meta.${META_KEY}`
   if (!isObject(meta)) throw invalid(id, p, 'required object')
@@ -225,6 +244,18 @@ function checkMeta(id, meta, manifest = {}) {
   if (meta.mode !== undefined && meta.mode !== null && !isText(meta.mode)) throw invalid(id, `${p}.mode`, 'must be a non-empty string or null')
   if (streamJson && meta.mode) throw invalid(id, `${p}.mode`, 'is ACP session/set_mode; a stream-json harness sets its mode in launch.args')
   if (!streamJson && meta.streamJson !== undefined) throw invalid(id, `${p}.streamJson`, 'only allowed with protocol "stream-json"')
+  // Read-only lock keys: ACP only (they ride on session/new, resume, load and set_mode).
+  if (meta.readOnlyMode !== undefined && meta.readOnlyMode !== null && !isText(meta.readOnlyMode)) throw invalid(id, `${p}.readOnlyMode`, 'must be a non-empty string or null')
+  if (meta.readOnlyWorkerTools !== undefined && typeof meta.readOnlyWorkerTools !== 'boolean') throw invalid(id, `${p}.readOnlyWorkerTools`, 'must be boolean')
+  if (meta.readOnlySessionMeta !== undefined && meta.readOnlySessionMeta !== null) {
+    if (!isObject(meta.readOnlySessionMeta)) throw invalid(id, `${p}.readOnlySessionMeta`, 'must be an object or null')
+    checkReadOnlyMeta(id, `${p}.readOnlySessionMeta`, meta.readOnlySessionMeta)
+  }
+  if (streamJson) {
+    for (const k of ['readOnlyMode', 'readOnlyWorkerTools', 'readOnlySessionMeta']) {
+      if (meta[k] !== undefined) throw invalid(id, `${p}.${k}`, 'is ACP-only; a stream-json harness has no session/new _meta or session/set_mode')
+    }
+  }
   if (meta.timeouts !== undefined) {
     if (!isObject(meta.timeouts)) throw invalid(id, `${p}.timeouts`, 'must be an object')
     checkKeys(id, meta.timeouts, streamJson ? STREAM_JSON_TIMEOUT_KEYS : TIMEOUT_KEYS, `${p}.timeouts`)

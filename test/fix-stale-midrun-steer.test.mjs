@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { registerNativeMcpTools } from '../src/core/mcp-tools.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
+import { createFileGate } from './helpers/deterministic.mjs'
 
 const REPO = fileURLToPath(new URL('..', import.meta.url))
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
@@ -337,13 +338,14 @@ test('P1-2 & P1-3: Chief mid-run steer during test gate auto-cancels on gate pas
     log: quiet,
   })
   rt.setEventSink(ev => engine.handleRuntimeEvent(ev))
+  const gateHold = createFileGate(dataDir, 'gate-steer')
   try {
     const builder = engine.db.saveAgent({ id: 'ag-dev', name: 'Dev', role: 'builder', harness: 'hermes-acp', modelConfigs: [{ id: 'c1', harness: 'hermes-acp', model: 'm1' }] })
     const { project } = await engine.dispatchRpc('add-project', {
       name: 'demo',
       repoPath: repoDir,
       ownerAgentId: builder.id,
-      testCommand: 'node -e "setTimeout(() => process.exit(0), 250)"',
+      testCommand: gateHold.nodeWaitCommand({ exitCode: 0 }),
     })
 
     // Part A (P1-2): Chief message_todo during Turn 1 AND again during active test gate -> both auto-cancel when gate passes!
@@ -358,8 +360,10 @@ test('P1-2 & P1-3: Chief mid-run steer during test gate auto-cancels on gate pas
     rt.sessions.get(runs[0].sessionId).is_running = false
     const settleP = engine.handleRuntimeEvent({ type: 'chat.run.completed', data: { session_id: runs[0].sessionId, run_id: runs[0].runId } })
     await gateStartP
+    await gateHold.waitReady({ label: 'gate process running' })
     const duringGate = await engine.orchestrator.messageTodo({ todoId: cGate.id, note: '门禁中纠偏2', caller: 'chief' })
     assert.equal(duringGate.queuedDuringActiveRun, true, 'Chief steer during gate keeps mid-run tag')
+    gateHold.release()
     await settleP
     assert.equal(engine.db.getTodo(cGate.id).phase, 'review')
     assert.equal(engine.db.getTodoQueueItem(cGate.id), null, 'both Chief mid-run steers auto-cancelled when gate passed')
@@ -375,6 +379,7 @@ test('P1-2 & P1-3: Chief mid-run steer during test gate auto-cancels on gate pas
     assert.equal(engine.db.getTodoQueueItem(cAsk.id), null, 'mid-run queue discarded when worker asked user')
     assert.equal(runs.length, 2, 'NO concurrent rt.run() pushed onto asking worker')
   } finally {
+    gateHold.release()
     engine.dispose()
     rmSync(dataDir, { recursive: true, force: true })
     rmSync(repoDir, { recursive: true, force: true })
@@ -660,25 +665,35 @@ test('Review round-2 regressions: reservingBuilds post-stop drain never starves 
     rt.sessions.get(revRun.sessionId).messages.push({ role: 'assistant', content: 'Looks good.\nVERDICT: APPROVED' })
     rt.sessions.get(revRun.sessionId).is_running = false
 
+    let stopCalledDuringSettle = false
+    const origRtStop = rt.stop
+    rt.stop = async (...args) => {
+      stopCalledDuringSettle = true
+      return origRtStop(...args)
+    }
     const settlePromise = engine.handleRuntimeEvent({
       type: 'chat.run.completed',
       data: { session_id: revRun.sessionId, run_id: revRun.runId },
     })
     try {
-      // Yield microtasks until serializeSessionEvent (prev.catch().then(fn)) enters settleReviewRun,
-      // removes activeReviews, adds settlingRuns, writes the review chat message, and suspends at async readReviewBinding.
-      for (let i = 0; i < 6 && !(engine.db.getTodo(cAutoMerge.id).buildChat || []).some(m => m.src === 'review' && m.runId === revRun.runId); i++) {
-        await Promise.resolve()
-      }
+      // Yield microtasks until serializeTodoSettlement (prev.catch().then(fn)) enters consumeReviewSettlement,
+      // removes activeReviews, adds settlingRuns, and suspends at async readReviewBinding (before atomic DB tx).
+      for (let i = 0; i < 6; i++) await Promise.resolve()
       const midSettleTodo = engine.db.getTodo(cAutoMerge.id)
-      assert.equal(midSettleTodo.phase, 'reviewing', 'settleReviewRun is mid-flight in reviewing')
-      assert.ok((midSettleTodo.buildChat || []).some(m => m.src === 'review' && m.runId === revRun.runId), 'proves settleReviewRun already removed activeReviews and entered settlingRuns')
+      assert.equal(midSettleTodo.phase, 'reviewing', 'consumeReviewSettlement is mid-flight in reviewing')
+      assert.equal(
+        (midSettleTodo.buildChat || []).some(m => m.src === 'review' && m.runId === revRun.runId),
+        false,
+        'OPT-5 atomic settlement must not leak review buildChat before single-tx commit',
+      )
 
       const rcDuringSettle = await engine.orchestrator.requestChanges({ todoId: cAutoMerge.id, note: '紧急退回：禁止自动合入', caller: 'user' })
-      assert.equal(rcDuringSettle.queued, true, 'queued while settleReviewRun still holds settlingRuns')
+      assert.equal(stopCalledDuringSettle, false, 'proves consumeReviewSettlement already removed activeReviews and entered settlingRuns')
+      assert.equal(rcDuringSettle.queued, true, 'queued while consumeReviewSettlement still holds settlingRuns')
       assert.equal(engine.db.getTodo(cAutoMerge.id).phase, 'queued', 'phase immediately switched to queued to invalidate isCurrentReview')
       assert.equal(engine.db.getTodo(cAutoMerge.id).reviewSha, '', 'reviewSha cleared immediately')
     } finally {
+      rt.stop = origRtStop
       await settlePromise
     }
     const afterSettle = engine.db.getTodo(cAutoMerge.id)
