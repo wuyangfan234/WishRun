@@ -95,7 +95,11 @@ renderTest('#259 real render: icon-only chat toggle frees title width at 1280/14
     const projB = core.db.createProject({ id: 'proj-beta', name: '清风引擎', autoDispatch: false })
     core.db.db.prepare("UPDATE projects SET created_at = ?, updated_at = ? WHERE id = 'proj-beta'").run(projA.createdAt - 60000, projA.updatedAt - 60000)
 
-    const mainTopic = core.db.createTopic({ title: '额度自动刷新与多引擎故障切换方案讨论', projectId: projA.id })
+    // Fill the title slot even when narrow fallback glyphs replace CJK on Linux.
+    const mainTopic = core.db.createTopic({
+      title: '额度自动刷新与多引擎故障切换方案讨论 · Automatic quota refresh and multi-engine failover review',
+      projectId: projA.id,
+    })
     core.db.appendTopicMessage(mainTopic.id, { role: 'user', content: '核验界面细节' })
     core.db.appendTopicMessage(mainTopic.id, { role: 'assistant', content: '已完成核验' })
 
@@ -165,6 +169,7 @@ renderTest('#259 real render: icon-only chat toggle frees title width at 1280/14
         .join('')
       return {
         titleW: Math.round(title.getBoundingClientRect().width),
+        titleEllipsized: title.scrollWidth > title.clientWidth && getComputedStyle(title).textOverflow === 'ellipsis',
         headerOverflow: header.scrollWidth - header.clientWidth,
         docOverflow: document.documentElement.scrollWidth - window.innerWidth,
         hasOwnerPill: Boolean(document.querySelector('[data-testid="chat-topic-owner"]')),
@@ -185,6 +190,7 @@ renderTest('#259 real render: icon-only chat toggle frees title width at 1280/14
       await openView({ vw, vh, theme: 'light', locale: 'zh', sidebarW: null })
       const h = await measureHeader()
       assert.equal(h.hasOwnerPill, false, `${vw}: no ownership pill in chat header`)
+      assert.ok(h.titleEllipsized, `${vw}: long title fills the available width and truncates`)
       assert.ok(h.titleW >= minTitleW, `${vw}: title width ${h.titleW}px >= ${minTitleW}px`)
       assert.ok(h.btnW <= 30 && h.btnH <= 30 && h.btnHit, `${vw}: compact icon toggle (${h.btnW}x${h.btnH})`)
       assert.equal(h.visibleText, '', `${vw}: no visible text inside toggle button`)
@@ -233,9 +239,12 @@ renderTest('#259 real render: icon-only chat toggle frees title width at 1280/14
           const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
           const hasCornerBadge = Boolean(b.querySelector('.ic-topic-attn-count'))
           const svg = b.querySelector('svg')?.getBoundingClientRect()
+          const text = document.createRange()
+          text.selectNodeContents(b)
+          const label = !svg && text.getBoundingClientRect()
           const clipped = hasCornerBadge
             ? Boolean(svg && (svg.left < r.left - 0.5 || svg.right > r.right + 0.5))
-            : b.scrollWidth > b.clientWidth + 0.5
+            : b.scrollWidth > b.clientWidth + 0.5 || (label && (label.left < r.left || label.right > r.right))
           return {
             id: b.dataset.testid,
             top: Math.round(r.top * 10) / 10,

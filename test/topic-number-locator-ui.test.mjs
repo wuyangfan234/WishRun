@@ -25,7 +25,7 @@ import { createOrchestrator } from '../src/core/index.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { DESKTOP_MOUSE_ARGS, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
@@ -476,7 +476,7 @@ renderTest('D 真渲染：侧栏/归档/flyout 编号默认无感、悬停与键
     const { port } = await web.listen(0)
     const base = `http://127.0.0.1:${port}`
 
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
+    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome'), extraArgs: DESKTOP_MOUSE_ARGS })
     page = await openPage(debugPort)
     const { send, evaluate } = page
     const wait = (expr, what = expr) => waitFor(() => evaluate(expr), what)
@@ -510,6 +510,7 @@ renderTest('D 真渲染：侧栏/归档/flyout 编号默认无感、悬停与键
     // ---------- 1. with real #201 fields
     await desktop()
     await open(`theme=light&keep=1&topic=${ids[0]}`)
+    assert.ok(await evaluate("matchMedia('(hover: hover) and (pointer: fine)').matches"), 'desktop mouse media')
     await wait(`!!document.querySelector('[data-testid="topic-error-${ids[1]}"]')`, 'red mark')
     const hoverEl = async selector => {
       const pt = await evaluate(`(() => { const r = document.querySelector(${sel(selector)}).getBoundingClientRect(); return { x: Math.round(r.left + Math.min(40, r.width / 2)), y: Math.round(r.top + r.height / 2) } })()`)
@@ -791,6 +792,7 @@ renderTest('D 真渲染：侧栏/归档/flyout 编号默认无感、悬停与键
     }
 
     // 360px phone: zero horizontal overflow on page, chat header and drawer rows; chat header leads with title (no badge); drawer codes stay visually hidden
+    await send('Emulation.setTouchEmulationEnabled', { enabled: true })
     await send('Emulation.setDeviceMetricsOverride', { width: 360, height: 780, deviceScaleFactor: 2, mobile: true })
     await open(`theme=light&topic=${ids[1]}`)
     await wait(`innerWidth === 360 && document.querySelector('.ic-chat-header .ic-chat-title-text')?.textContent === '出错的话题' && !!document.querySelector('[data-testid="topic-error-copy-diagnostic"]')`, 'phone chat')
@@ -862,6 +864,7 @@ renderTest('D 真渲染：侧栏/归档/flyout 编号默认无感、悬停与键
 
     // ---------- 2. without the fields (older kernel without #201)
     withFields = false
+    await send('Emulation.setTouchEmulationEnabled', { enabled: false })
     await desktop()
     await open(`theme=light&topic=${ids[1]}`)
     await wait(`!!document.querySelector('[data-testid="topic-error-${ids[1]}"]')`, 'legacy red mark from the tail message')

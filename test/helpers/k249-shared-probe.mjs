@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { waitUntil } from './deterministic.mjs'
 import { fetchBounded, findChromium, renderLockDir, shutdownSharedBrowser } from './real-render.mjs'
 import { makeTempRoot, removeTempRoot } from './temp-dir.mjs'
-import { processGroupAlive, readTempRegistry } from '../../src/shared/temp-registry.mjs'
+import { CHROME_SINGLETON_NAME, processGroupAlive, readTempRegistry } from '../../src/shared/temp-registry.mjs'
 
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url))
 const REAL_RENDER_URL = pathToFileURL(fileURLToPath(new URL('./real-render.mjs', import.meta.url))).href
@@ -49,11 +49,13 @@ function spawnCollect(cmd, args, opts = {}) {
   return { proc, exit, stdout: () => stdout, stderr: () => stderr }
 }
 
-function listSharedLeftovers(tmp) {
+// Each probe owns its TMPDIR. Use the same singleton names as the registry and SingletonSocket
+// lookup. Linux Chrome also creates URL fetcher scratch there, removed with the probe's root.
+export function listSharedLeftovers(tmp) {
   return readdirSync(tmp).filter(n =>
     n.startsWith('ic-shared-chrome-')
     || n.startsWith('infinite-code-render-')
-    || /^(?:\.?)(?:com\.google\.chrome\.for\.testing|com\.google\.Chrome|org\.chromium\.Chromium)\./.test(n))
+    || CHROME_SINGLETON_NAME.test(n))
 }
 
 function writeRenderFixtureFile(path, { helperUrl = REAL_RENDER_URL, recordPath, label, secondTest = false, failTest = false, afterFirstHook = '' }) {

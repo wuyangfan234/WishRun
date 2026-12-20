@@ -25,7 +25,8 @@ function seed(root) {
     for (let i = 1; i < total; i++) {
       db.createTopic({ title: titles[i % titles.length] + ' · ' + i, projectId: 'atlas' + (i % 10 + 1), autopilot: i % 3 === 0 })
     }
-    db.createTopic({ id: 'long', title: '为星图手册设计适合夜间观测的低亮度配色方案' })
+    // Exercise real truncation even with narrow CJK fallback glyphs in headless Linux.
+    db.createTopic({ id: 'long', title: '为星图手册设计适合夜间观测的低亮度配色方案 · Star atlas night mode and contrast review' })
     db.setTopicPinned('long', true)
     // Keep the order stable when several rows are created in one millisecond.
     db.db.prepare('UPDATE projects SET updated_at = ? + rowid WHERE system_key IS NULL').run(Date.now() - 1000)

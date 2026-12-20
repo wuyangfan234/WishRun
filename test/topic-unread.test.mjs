@@ -23,7 +23,7 @@ import { createOrchestrator } from '../src/core/index.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { DESKTOP_MOUSE_ARGS, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { settleFrames } from './helpers/deterministic.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
@@ -366,7 +366,7 @@ renderTest('real page: dot on new replies, filter, read only on a visible workbe
     const { port } = await web.listen(0)
     const base = `http://127.0.0.1:${port}`
     const [debugPort] = await freePorts(1)
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
+    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome'), extraArgs: DESKTOP_MOUSE_ARGS })
     page = await openPage(debugPort)
     const { send, evaluate } = page
     await send('Page.enable')
@@ -521,6 +521,7 @@ renderTest('real page: dot on new replies, filter, read only on a visible workbe
     assert.ok(compat.topicCodes >= 100, '#210 topic codes present')
     assert.equal(compat.ownerPill, false, '#259 chat ownership pill removed from chat header')
     assert.ok(compat.loadMoreDisplay && compat.loadMoreDisplay !== 'none' && compat.loadMoreHeight > 0, `#59 desktop load-more button stays visible (${JSON.stringify(compat)})`)
+    assert.ok(await evaluate("matchMedia('(hover: hover) and (pointer: fine)').matches"), 'desktop mouse media')
     assert.equal(compat.rowMoreDisplay, 'none', '#244 desktop row-tail more button stays hidden on hover:hover')
     report.checks.baseline = { unreadDots: 0, attentionCount: '1', compat }
     await snap('01-desktop-1440-light-zh-baseline', { viewport: '1440x900', theme: 'light', locale: 'zh' })

@@ -19157,6 +19157,8 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
     }
 
     html:lang(en) .ic-topic-scope .ic-topic-scope-btn:not(.ic-topic-archived-toggle):not(.ic-topic-attn-toggle) {
+      /* Let wide English labels use the padding before pushing the fixed icon buttons out. */
+      min-width: 0;
       padding: 2px 3px;
       font-size: 9.5px;
       letter-spacing: -0.015em;

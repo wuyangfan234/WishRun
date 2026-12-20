@@ -5,11 +5,12 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import {
-  copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync,
+  copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync,
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createFileGate, waitUntil } from './deterministic.mjs'
+import { listSharedLeftovers } from './k249-shared-probe.mjs'
 import { findChromium, renderLockDir, slotLockDir } from './real-render.mjs'
 import { makeTempRoot, removeTempRoot } from './temp-dir.mjs'
 import { processGroupAlive, readTempRegistry } from '../../src/shared/temp-registry.mjs'
@@ -50,13 +51,6 @@ function spawnCollect(cmd, args, opts = {}) {
   proc.stderr.on('data', d => { stderr += String(d) })
   const exit = new Promise(resolve => proc.once('exit', (code, signal) => resolve({ code, signal })))
   return { proc, exit, stdout: () => stdout, stderr: () => stderr }
-}
-
-function listSharedLeftovers(tmp) {
-  return readdirSync(tmp).filter(n =>
-    n.startsWith('ic-shared-chrome-')
-    || n.startsWith('infinite-code-render-')
-    || /^(?:\.?)(?:com\.google\.chrome\.for\.testing|com\.google\.Chrome|org\.chromium\.Chromium)\./.test(n))
 }
 
 function writeBarrierRenderFile(path, {
@@ -260,7 +254,7 @@ export async function runPerSlotCrashIsolationProbe(t) {
 import assert from 'node:assert/strict'
 import { appendFileSync, existsSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { findChromium, freePorts, launchChromium, openPage, renderLockDir, renderTest, stop } from ${JSON.stringify(REAL_RENDER_URL)}
+import { findChromium, freePorts, launchChromium, openPage, renderLockDir, renderTest, stop, waitFor } from ${JSON.stringify(REAL_RENDER_URL)}
 
 const binary = findChromium()
 const record = entry => appendFileSync(${JSON.stringify(recordPath)}, JSON.stringify(entry) + '\\n')
@@ -298,6 +292,8 @@ renderTest('recover-2', { timeout: 60_000 }, async () => {
     browser = await launchChromium({ binary, debugPort, userDataDir: join(process.env.TMPDIR, 'unused-v2') })
     page = await openPage(debugPort)
     await page.send('Page.navigate', { url: ${JSON.stringify(originUrl)} + '/v2' })
+    // Page.navigate can resolve before the recovered renderer parses the response.
+    await waitFor(() => page.evaluate("document.getElementById('ok') !== null"), 5_000, 'recovered page marker')
     assert.equal(await page.evaluate("document.getElementById('ok')?.textContent"), 'ready')
     record({ tag: 'recover-2', slot: browser.slot ?? 0, browserPid: browser.proc.pid, debugPort: browser.debugPort })
   } finally {

@@ -519,6 +519,12 @@ export function renderTest(name, { timeout = 120_000, isolatedBrowser = false, .
   })
 }
 
+// A desktop viewport alone can still report no mouse on headless Linux. Opt in only for
+// tests of mouse-specific media queries (Blink pointer:fine = 4, hover:hover = 2).
+export const DESKTOP_MOUSE_ARGS = Object.freeze([
+  '--blink-settings=primaryPointerType=4,availablePointerTypes=4,primaryHoverType=2,availableHoverTypes=2',
+])
+
 export function findChromium() {
   const env = process.env.INFINITE_CODE_CHROMIUM
   const candidates = env ? [env] : []

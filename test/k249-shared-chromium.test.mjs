@@ -5,12 +5,13 @@
 // and multi-worktree isolation.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { basename, join } from 'node:path'
 import { after, test } from 'node:test'
 import { buildNodeTestArgs, collectDefaultTestFiles } from '../scripts/run-tests.mjs'
 import {
+  listSharedLeftovers,
   runCrashRecoveryProbe,
   runCrossProcessSharedProbe,
   runInProcessSingleFileProbe,
@@ -66,6 +67,27 @@ test('#249 shouldUseSharedBrowser honors isolatedBrowser, extraArgs, custom temp
   assert.equal(shouldUseSharedBrowser({ binary: '/bin/chrome', ctx, extraArgs: ['--blink-settings=primaryPointerType=4'], env: {} }), false)
   assert.equal(shouldUseSharedBrowser({ binary: '/bin/chrome', ctx, hasCustomTempRoots: true, env: {} }), false)
   assert.equal(shouldUseSharedBrowser({ binary: '/bin/chrome', ctx, env: { IC_RENDER_ISOLATED_BROWSER: '1' } }), false)
+})
+
+test('#249/#253 probe detects shared roots, every lock artifact and Chromium singletons alongside Linux fetcher scratch', t => {
+  const tmp = makeTempRoot('ic-k285-probe-')
+  t.after(() => removeTempRoot(tmp))
+  const fetcher = 'com.google.Chrome.chrome_chrome_url_fetcher_.AbC123'
+  mkdirSync(join(tmp, fetcher))
+  mkdirSync(join(tmp, 'org.chromium.Chromium.chromium_chrome_url_fetcher_.AbC123'))
+  mkdirSync(join(tmp, 'org.chromium.Chromium.chromium_chrome_Unpacker_BeginUnzipping.AbC123'))
+  assert.deepEqual(listSharedLeftovers(tmp), [])
+
+  const lock = basename(renderLockDir({ identity: 'probe', root: tmp }))
+  const dirs = [
+    'ic-shared-chrome-AbC123', lock, `${lock}.queue`, `${lock}.slot-1`, `${lock}.slot-1-AbC123`,
+    'com.google.Chrome.AbC123', '.org.chromium.Chromium.AbC123', 'com.google.chrome.for.testing.AbC123',
+  ]
+  const files = [`${lock}.browser.json`, `${lock}.slot-1.browser.json`, `${lock}.slot-1.browser.json.123.tmp`]
+  for (const name of dirs) mkdirSync(join(tmp, name))
+  for (const name of files) writeFileSync(join(tmp, name), '{}')
+  assert.deepEqual(listSharedLeftovers(tmp).sort(), [...dirs, ...files].sort())
+  assert.ok(existsSync(join(tmp, fetcher)), 'inspection leaves unrelated scratch for the probe root teardown')
 })
 
 test('#249 sweepRenderLocks removes dead/corrupt .browser.json and orphan .tmp while preserving live shared hosts', t => {

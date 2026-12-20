@@ -2,21 +2,21 @@
   "schema": "infinite-code/public-tree-manifest@1",
   "generatedBy": "scripts/export-public-tree.mjs",
   "source": {
-    "commit": "c204e89e5e453584f46625d06bdca2a1022b2394",
-    "tree": "0f452a403ccea1715e0722b293a3f2935e752674"
+    "commit": "770ae741e1c82df0d247136a429b246e6b63350b",
+    "tree": "5d424ec64a8995b8f5549f5c98cde96fcaf125de"
   },
   "counts": {
-    "sourceBlobs": 5168,
+    "sourceBlobs": 5175,
     "exportedBlobs": 670,
-    "excludedBlobs": 4498,
+    "excludedBlobs": 4505,
     "transformedFiles": 6
   },
-  "filesSha256": "2838d0e258855d582c09575201e29d7c6910253d1b50193e3ae172b35238671b",
+  "filesSha256": "6140f60c71f14200bcc690c1013b46c0c3719bee69f97a1b47a3b7d8b12c6f95",
   "excluded": {
     "evidence": {
       "reason": "真实进程取证件，不随公开树发布",
-      "count": 4448,
-      "pathsSha256": "05e2af5e22b48216e08750fbad72c349cbd005e809ca6f33ed5a4abf78042fd0"
+      "count": 4455,
+      "pathsSha256": "7f2cb36378726bd45e40c65a3d3c2de116108e4095c9f950088de04fd885e4ca"
     },
     "local-runtime": {
       "reason": "本机运行时产物目录",
@@ -1233,7 +1233,7 @@
     {
       "path": "frontend/src/styles/app.css",
       "mode": "100644",
-      "blob": "3b8c0f2a42f213c3537b5075b8b960375fe19dea"
+      "blob": "2a6c2c822836eef2f20273d9034bf331eb2a32e6"
     },
     {
       "path": "frontend/src/styles/tokens.css",
@@ -2443,12 +2443,12 @@
     {
       "path": "test/helpers/k249-shared-probe.mjs",
       "mode": "100644",
-      "blob": "14c8684f41b87033ef3083ac2b74885663f5ba13"
+      "blob": "9e51ef730c85e22a9ebe784700fed98c79a0d742"
     },
     {
       "path": "test/helpers/k253-slots-probe.mjs",
       "mode": "100644",
-      "blob": "f5e08611a11e82cd468ea59b85b2d232457086a5"
+      "blob": "1725b9d1a2b6807f47794aff32839eaecee516a7"
     },
     {
       "path": "test/helpers/k49-palette-contrast.mjs",
@@ -2483,7 +2483,7 @@
     {
       "path": "test/helpers/real-render.mjs",
       "mode": "100644",
-      "blob": "65920842c077964a3f9e375a70510f278462114b"
+      "blob": "1aa87c08cd7bf306fb30078c0315c1287ff4685c"
     },
     {
       "path": "test/helpers/runtime-event-forwarder.mjs",
@@ -2803,7 +2803,7 @@
     {
       "path": "test/k249-shared-chromium.test.mjs",
       "mode": "100644",
-      "blob": "568bb87a78eed6690354d75968323c5320b4d40d"
+      "blob": "28fb672a7f5fdb0aa76b229a7c0965f1d06b9c3a"
     },
     {
       "path": "test/k251-model-routing-review-handoff.test.mjs",
@@ -2853,7 +2853,7 @@
     {
       "path": "test/k259-ui-header-sidebar.test.mjs",
       "mode": "100644",
-      "blob": "154a7ab4443d31e2f820491d30fc42acf4096a24"
+      "blob": "4d52d8a7dc33473d7a0965f4ae0860f1a3fcde2b"
     },
     {
       "path": "test/k260-wish-desk-rename.test.mjs",
@@ -3278,7 +3278,7 @@
     {
       "path": "test/mobile-sidebar.test.mjs",
       "mode": "100644",
-      "blob": "019b03d54329f7dfbcb718525c1bf58a91c109c5"
+      "blob": "29c205e977f7ff1fd8fec708c84cc3cf38b9671b"
     },
     {
       "path": "test/mobile-topbar.test.mjs",
@@ -3483,7 +3483,7 @@
     {
       "path": "test/topic-number-locator-ui.test.mjs",
       "mode": "100644",
-      "blob": "655360ead81b60512bd4f43cda2da2b2908a9594"
+      "blob": "0245bd74f39093aa45eb01ea5e8fef1df5e25234"
     },
     {
       "path": "test/topic-ownership-triage.test.mjs",
@@ -3493,7 +3493,7 @@
     {
       "path": "test/topic-unread.test.mjs",
       "mode": "100644",
-      "blob": "f703251396377d367aeb0a590089f7fd4edf8795"
+      "blob": "4509c638292c1dfecd29c7eebfc202df92c74d0e"
     },
     {
       "path": "test/update-check-render.test.mjs",
