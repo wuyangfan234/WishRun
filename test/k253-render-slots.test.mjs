@@ -17,7 +17,7 @@ import {
   runPerSlotCrashIsolationProbe,
 } from './helpers/k253-slots-probe.mjs'
 import {
-  acquireRenderLock, defaultRenderSlots, findChromium, renderLockDir, resolveRenderSlots,
+  acquireRenderLock, defaultRenderSlots, findChromium, renderLockDir, requestRetirement, resolveRenderSlots,
   shouldRetryEnqueueError, shutdownSharedBrowser, slotLockDir, sweepRenderLocks,
 } from './helpers/real-render.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
@@ -359,6 +359,79 @@ test('#253 high-frequency multi-process enqueue/release hammering on 2 slots com
     assert.equal(results[i].code, 0, `hammer worker ${i} failed: ${kids[i].stderr()}`)
   }
   assert.deepEqual(readdirSync(root), [], 'zero lock/queue/staging leftovers after 120 concurrent handoffs')
+})
+
+test('#328 requestRetirement treats EINVAL as an exited host only on macOS and only once the marker is gone', t => {
+  const root = lockRoot(t)
+  // Each call gets its own marker. `gone` removes it before the write fails, like a host exiting mid-request.
+  const attempt = (platform, code, { gone }) => {
+    const marker = join(root, `${platform}-${code}-${gone}`)
+    mkdirSync(marker)
+    let writes = 0
+    requestRetirement({ retire: join(marker, 'retire') }, {
+      platform,
+      write() {
+        writes++
+        if (gone) rmSync(marker, { recursive: true })
+        throw Object.assign(new Error(`${code}: injected`), { code })
+      },
+    })
+    return writes
+  }
+  assert.equal(attempt('darwin', 'EINVAL', { gone: true }), 1, 'macOS create-vs-rmdir race: the host has exited')
+  assert.throws(() => attempt('darwin', 'EINVAL', { gone: false }), { code: 'EINVAL' }, 'the host is still there')
+  for (const platform of ['linux', 'win32']) {
+    assert.throws(() => attempt(platform, 'EINVAL', { gone: true }), { code: 'EINVAL' }, platform)
+  }
+  for (const platform of ['darwin', 'linux', 'win32']) {
+    for (const code of ['EACCES', 'EPERM', 'ENOTDIR', 'EMFILE', 'EIO']) {
+      assert.throws(() => attempt(platform, code, { gone: true }), { code }, `${platform} ${code}`)
+    }
+    for (const code of ['ENOENT', 'EEXIST']) assert.equal(attempt(platform, code, { gone: false }), 1, `${platform} ${code}`)
+  }
+})
+
+test('#328 macOS: retirement requests racing real host exits hit EINVAL and never throw', {
+  skip: process.platform !== 'darwin' && 'macOS create-vs-rmdir race',
+  timeout: 30_000,
+}, async t => {
+  const root = lockRoot(t)
+  const rounds = 1000
+  const markerOf = i => join(root, `m-${i}`)
+  for (let i = 0; i < rounds; i++) mkdirSync(markerOf(i))
+  const gate = createFileGate(root, 'exits')
+  // Another process removes the markers in order the way dropClaim() does, while this one keeps asking.
+  const host = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { existsSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
+    const [root, rounds, ready, release] = process.argv.slice(1)
+    writeFileSync(ready, '')
+    while (!existsSync(release)) {}
+    for (let i = 0; i < Number(rounds); i++) {
+      for (;;) {
+        try { unlinkSync(root + '/m-' + i + '/retire') } catch (err) { if (err.code !== 'ENOENT') throw err }
+        try { rmdirSync(root + '/m-' + i); break } catch (err) { if (err.code !== 'ENOTEMPTY') throw err }
+      }
+    }
+  `, root, String(rounds), gate.readyPath, gate.releasePath], { stdio: ['ignore', 'ignore', 'pipe'] })
+  t.after(() => { if (host.exitCode === null && host.signalCode === null) host.kill('SIGKILL') })
+  let stderr = ''
+  host.stderr.on('data', d => { stderr += String(d) })
+  const exited = new Promise(resolve => host.once('exit', resolve))
+  await gate.waitReady({ signal: t.signal })
+  gate.release()
+  const codes = {}
+  const write = (...args) => {
+    try { writeFileSync(...args) } catch (err) {
+      codes[err.code] = (codes[err.code] || 0) + 1
+      throw err
+    }
+  }
+  for (let i = 0; i < rounds; i++) {
+    while (existsSync(markerOf(i))) requestRetirement({ retire: join(markerOf(i), 'retire') }, { write })
+  }
+  assert.equal(await exited, 0, stderr)
+  t.diagnostic(JSON.stringify(codes))
+  assert.ok(codes.EINVAL > 0, `the race must actually produce EINVAL: ${JSON.stringify(codes)}`)
 })
 
 // ── 2. Real Chromium multi-slot integration probes ───────────────────────────────────────────────────────────

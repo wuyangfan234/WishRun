@@ -259,16 +259,20 @@ export default function TodoDetailDrawer({
   }, [todoId, loadDetail])
 
   // Esc closes the drawer unless a dialog / lightbox is open above it (those handle their own Esc).
+  // The listener stays registered while the drawer is open. App passes a new onClose on every render, and React can
+  // render between two window keydown listeners; re-adding this one at that moment would drop the Esc (#328).
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
   useEffect(() => {
-    if (!todoId) return undefined
+    if (!isOpen) return undefined
     const onKey = e => {
       if (e.key !== 'Escape' || e.defaultPrevented) return
       if (document.querySelector('.ic-backdrop, .ic-lightbox-backdrop, [role="alertdialog"]')) return
-      onClose?.()
+      onCloseRef.current?.()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [todoId, onClose])
+  }, [isOpen])
 
   if (!mounted) return null
 

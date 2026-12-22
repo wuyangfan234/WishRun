@@ -836,31 +836,37 @@ recoveryCase('#60 复审 会话已空闲且首次全局补查超时，仍在两�
   await syncIdleTopic(ctx)
   // Keep the topic idle in the browser throughout this external turn. Only
   // the session stream sees it start, and only a session GET observes its end.
-  await read("streams.filter(s => !s.url.endsWith('/stream')).forEach(s => s.close())")
+  // The workbench goes silent as a whole: a refresh armed by its last event leaves up to 180 ms after the
+  // stream is closed, and would fetch the reply itself or be taken for the first recheck (#326). Only a
+  // recheck carries a deadline (signal).
+  await read(`(() => {
+    const normal = window.fetch
+    window.aborted = false
+    window.checks = 0
+    window.fetch = (url, init) => {
+      if (!url.endsWith('/get-state')) return normal(url, init)
+      if (!init.signal) return new Promise(() => {})
+      checks++
+      init.signal.addEventListener('abort', () => { window.aborted = true })
+      return normal(url, init)
+    }
+    streams.filter(s => !s.url.endsWith('/stream')).forEach(s => s.close())
+  })()`)
   await wait("streams.every(s => s.url.endsWith('/stream') || s.readyState === EventSource.CLOSED) && streams.some(s => s.url.endsWith('/stream') && s.readyState === EventSource.OPEN)")
   await f.send('只有会话流看到本轮')
   await f.ready(2)
   f.write('流式开头')
   await wait("byId('live-run-block')?.textContent.includes('流式开头')")
-  await read(`(() => {
-    streams.forEach(s => s.close())
-    const normal = window.fetch
-    window.aborted = false
-    window.checks = 0
-    window.fetch = (url, init) => {
-      if (url.endsWith('/get-state')) {
-        checks++
-        init.signal?.addEventListener('abort', () => { window.aborted = true })
-      }
-      return normal(url, init)
-    }
-  })()`)
+  await read('streams.forEach(s => s.close())')
+  // Hang the first recheck that would bring the saved reply back. One sent while the turn was still running
+  // is answered as usual, so a slow machine cannot use up the stall before there is anything to recover.
   const rpc = f.core.dispatchRpc
-  let count = 0
   const stallGate = createDeferredGate()
   f.core.dispatchRpc = async (name, ...args) => {
     const result = await rpc(name, ...args)
-    if (name === 'get-state' && ++count === 1) await stallGate.enter()
+    if (name !== 'get-state' || stallGate.enteredCount) return result
+    const topic = result.topics.find(t => t.id === f.topicId)
+    if (!topic.running && topic.messages.some(m => m.content.includes('仅正式回复可见'))) await stallGate.enter()
     return result
   }
   let observed
@@ -868,18 +874,21 @@ recoveryCase('#60 复审 会话已空闲且首次全局补查超时，仍在两�
     const obs = await armInPageObserver(read, {
       key: '__icIdleRecover',
       readyExpr: "!byId('live-run-block') && !!byId('btn-send-chat') && chat().textContent.includes('仅正式回复可见')",
+      captureExpr: '({ aborted: window.aborted, checks: window.checks })',
       timeoutMs: 3000,
     })
     f.write('仅正式回复可见')
     f.finish()
+    await stallGate.waitEntered(1, { timeoutMs: 3000, label: '首次能带回正式回复的补查' })
     observed = await obs.wait()
+    assert.equal(stallGate.parkedCount, 1, '恢复时首次补查仍挂起')
   } finally {
     stallGate.release()
   }
   const elapsed = Math.round(observed.elapsedMs)
-  console.log('空闲补查超时后恢复', elapsed, 'ms，补查次数', count)
+  console.log('空闲补查超时后恢复', elapsed, 'ms，补查次数', observed.data.checks)
   assert.equal(observed.ok, true, '空闲补查首次挂起后应通过超时重试找回正式回复')
-  assert.ok(await read('window.aborted && window.checks >= 2'))
+  assert.ok(observed.data.aborted && observed.data.checks >= 2, `恢复前首次补查须已超时并重试：${JSON.stringify(observed.data)}`)
   assert.ok(elapsed < 2200, `idle fallback recovery took ${elapsed}ms`)
 })
 

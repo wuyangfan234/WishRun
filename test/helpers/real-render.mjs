@@ -391,9 +391,14 @@ function readResident(dir) {
   return { dir, owner, key: info?.hostKey, retire: join(marker, 'retire') }
 }
 
-function requestRetirement(host) {
-  try { writeFileSync(host.retire, '', { flag: 'wx' }) } catch (err) {
-    if (!['ENOENT', 'EEXIST'].includes(err.code)) throw err
+/** Ask an idle host to shut down. Nothing is left to ask when its marker is already gone (ENOENT) or a peer asked
+ *  first (EEXIST). macOS can report EINVAL instead of ENOENT when open(O_CREAT|O_EXCL) races the host's
+ *  rmdir(marker), as in enqueue() below; marker names are never reused, so a missing marker confirms the exit (#328). */
+export function requestRetirement(host, { platform = process.platform, write = writeFileSync } = {}) {
+  try { write(host.retire, '', { flag: 'wx' }) } catch (err) {
+    if (['ENOENT', 'EEXIST'].includes(err.code)) return
+    if (platform === 'darwin' && err.code === 'EINVAL' && !existsSync(dirname(host.retire))) return
+    throw err
   }
 }
 

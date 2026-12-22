@@ -146,6 +146,8 @@ const digest = row => createHash('sha1').update(`${RULES}\0${row.title}\0${row.c
 const joined = text => [...relevanceTokens(text)]
 const squash = sql => String(sql || '').replace(/\s+/g, ' ').trim()
 
+const hasModule = db => Boolean(db.prepare("SELECT 1 AS hit FROM pragma_module_list WHERE name = 'fts5'").get())
+
 // Require the exact table definitions, FTS5 storage layout and a tracked docid for every posting.
 function inspect(db) {
   const names = [...INDEX_TABLES, `${FTS_TABLE}_content`]
@@ -160,15 +162,20 @@ function inspect(db) {
   if (wrong.length || extra.length) {
     return conflict(`missing or different: ${[...wrong.map(([name]) => name), ...extra.map(row => row.name)].join(', ')}`)
   }
+  // A build without FTS5 (Node 22.13) can open a database another build indexed. It cannot read the virtual table
+  // and lists the storage tables as ordinary ones, but the declaration, their layout and the row ids in `_docsize`
+  // are still there to check.
+  const readable = hasModule(db)
   const derived = new Set(db.prepare("SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'shadow'").all().map(r => r.name))
   for (const [suffix, columns] of Object.entries(shadows)) {
     const name = `${FTS_TABLE}_${suffix}`
-    if (!derived.has(name) || db.prepare(`PRAGMA main.table_info(${name})`).all().map(c => c.name).join(',') !== columns) {
+    if ((readable && !derived.has(name)) || db.prepare(`PRAGMA main.table_info(${name})`).all().map(c => c.name).join(',') !== columns) {
       return conflict(`missing or different: ${name}`)
     }
   }
+  const postings = readable ? `SELECT rowid AS docid FROM main.${FTS_TABLE}` : `SELECT id AS docid FROM main.${FTS_TABLE}_docsize`
   const { untracked } = db.prepare(`
-    SELECT EXISTS(SELECT 1 FROM main.${FTS_TABLE} WHERE rowid NOT IN (SELECT docid FROM main.${DOCS_TABLE})) AS untracked
+    SELECT EXISTS(SELECT 1 FROM (${postings}) WHERE docid NOT IN (SELECT docid FROM main.${DOCS_TABLE})) AS untracked
   `).get()
   return untracked ? conflict('it holds rows this index did not write') : { owned: true, conflict: '' }
 }
@@ -213,6 +220,7 @@ export function createMemoryFts(db, { log } = {}) {
     try {
       const found = inspect(db)
       if (found.conflict) throw new IndexConflict(found.conflict)
+      if (found.owned && !hasModule(db)) throw new Error('no such module: fts5')
       if (!found.owned) {
         if (!create) return false
         atomically(() => db.exec(`${FTS_DDL}; ${DOCS_DDL}`))

@@ -540,7 +540,9 @@ export async function runCrossWorktreeQuotaProbe(t) {
   })
   for (const w of ['a', 'b', 'c']) {
     const wt = makeFakeWt(`wt-${w}`)
-    const localTmp = join(wt, 'tmp')
+    // Beside the worktree, like a gate's own TMPDIR. Linux Chromium puts its singleton dir in TMPDIR and never
+    // deletes it, and the helper refuses to remove anything inside the repository it belongs to (#326).
+    const localTmp = join(root, `tmp-${w}`)
     mkdirSync(localTmp)
     const helperUrl = pathToFileURL(join(wt, 'test/helpers/real-render.mjs')).href
     const files = [1, 2].map(i => {

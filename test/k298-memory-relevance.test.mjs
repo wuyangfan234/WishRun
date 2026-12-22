@@ -15,7 +15,15 @@ import { resolveMemoryHomeBudget } from '../src/shared/memory-budget.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { compareMemoryHome, relevanceGate, select } from '../scripts/recall-memory.mjs'
 import { actors, memories, tasks } from './fixtures/recall-memory.mjs'
+import { hasFts5 } from './helpers/fts5.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
+
+// #326: every test runs on every supported Node. With FTS5 it reads the index itself. Without it (Node 22.13) the
+// same memory operations and expected numbers hold for the in-process path, and no index may exist.
+const FTS5 = hasFts5()
+const NO_FTS5 = { available: false, reason: 'no such module: fts5', documents: 0 }
+const indexStatus = documents => (FTS5 ? { available: true, reason: '', documents } : NO_FTS5)
+const INDEX_TABLES = ['memories_fts', 'memories_fts_config', 'memories_fts_data', 'memories_fts_docs', 'memories_fts_docsize', 'memories_fts_idx']
 
 const off = { [MEMORY_RELEVANCE_ENV]: 'off' }
 const builder = { ...actors.builder, seed: false, env: {} }
@@ -40,7 +48,7 @@ function importRows(sql, rows) {
 const entryIds = text => [...text.matchAll(/^- \[(?!budget\])[^\]]*\]\([^)]*\) (\S+) /gm)].map(m => m[1])
 const taskSection = home => entryIds(home.text.split('\n【任务相关】')[1]?.split('\n【')[0] || '')
 
-// A preview ranks in process and must not write. The real call uses FTS5. Both must agree to the byte.
+// A preview ranks in process and must not write. The real call uses FTS5 when there is one. Both must agree to the byte.
 function agree(db, args) {
   const home = db.selectMemoryHome(args)
   const preview = db.selectMemoryHome({ ...args, preview: true })
@@ -52,15 +60,34 @@ function agree(db, args) {
 
 // Straight from the tables, on the kernel's own connection and without any call that could repair them.
 const indexTables = db => db.listTables().filter(name => name.startsWith('memories_fts'))
-const entries = db => db.db.prepare('SELECT memory_id AS id FROM memories_fts_docs ORDER BY memory_id').all().map(row => row.id)
-const inForce = db => db.db.prepare("SELECT id FROM memories WHERE status = 'approved' AND archived_at = 0 ORDER BY id").all().map(row => row.id)
-const matches = (db, term) => db.db.prepare('SELECT COUNT(*) AS n FROM memories_fts WHERE memories_fts MATCH ?').get(`"${term}"`).n
+const rowsInForce = db => db.db.prepare("SELECT id, title, content FROM memories WHERE status = 'approved' AND archived_at = 0 ORDER BY id").all()
+const inForce = db => rowsInForce(db).map(row => row.id)
+const entries = db => (FTS5 ? db.db.prepare('SELECT memory_id AS id FROM memories_fts_docs ORDER BY memory_id').all().map(row => row.id) : inForce(db))
+// The memories holding a word: by the index and its bookkeeping, or as the fallback counts the rows themselves.
+const holding = (db, term) => (FTS5
+  ? db.db.prepare('SELECT d.memory_id AS id FROM memories_fts_docs d WHERE d.docid IN (SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?)').all(`"${term}"`).map(row => row.id)
+  : tokenizedStats(rowsInForce(db), [term]).filter(row => row.title.tf.size + row.content.tf.size).map(row => row.id))
+// Counted in the index itself, not through its bookkeeping: text left behind by a removal has no entry there.
+const matches = (db, term) => (FTS5
+  ? db.db.prepare('SELECT COUNT(*) AS n FROM memories_fts WHERE memories_fts MATCH ?').get(`"${term}"`).n
+  : holding(db, term).length)
+// How many memories a ranking can draw on, after checking that the kernel reports the index as it is.
+function documents(db) {
+  const status = db.memoryFtsStatus()
+  assert.deepEqual(status, indexStatus(status.documents))
+  return FTS5 ? status.documents : inForce(db).length
+}
 const words = db => JSON.stringify(db.db.prepare(`
   SELECT d.memory_id AS id, t.col, t.term, COUNT(*) AS n FROM temp.memories_fts_terms t JOIN memories_fts_docs d ON d.docid = t.doc
   GROUP BY 1, 2, 3 ORDER BY 1, 2, 3
 `).all())
 // What the index holds right now is what a rebuild from the table holds: same entries, same words.
+// Without FTS5 a rebuild must neither fail nor leave a table behind.
 function inSync(db, label) {
+  if (!FTS5) {
+    assert.deepEqual([db.rebuildMemoryFts(), indexTables(db)], [NO_FTS5, []], label)
+    return
+  }
   assert.deepEqual(entries(db), inForce(db), label)
   const now = words(db)
   db.rebuildMemoryFts()
@@ -79,11 +106,11 @@ test('#298 the index has followed a save, edit, approval, archive, restore, merg
   const flush = { title: '确认 flushOnClose 的行为', body: '' }
   const found = query => taskSection(agree(db, { ...scope, task: query }))
   // Read before any ranked query: nothing but the write itself can have brought the index here.
-  const now = () => [db.memoryFtsStatus().documents, matches(db, 'harbor_render_slots'), matches(db, 'flushonclose')]
+  const now = () => [documents(db), matches(db, 'harbor_render_slots'), matches(db, 'flushonclose')]
 
   // Taken into use when the database opens, with every memory in force. None yet.
-  assert.deepEqual(db.memoryFtsStatus(), { available: true, reason: '', documents: 0 })
-  assert.deepEqual(indexTables(db), ['memories_fts', 'memories_fts_config', 'memories_fts_data', 'memories_fts_docs', 'memories_fts_docsize', 'memories_fts_idx'])
+  assert.deepEqual(db.memoryFtsStatus(), indexStatus(0))
+  assert.deepEqual(indexTables(db), FTS5 ? INDEX_TABLES : [])
   save('mem-lock', '真渲染用例等锁超时', '用 HARBOR_RENDER_SLOTS 调整槽位。')
   save('mem-draft', '渲染锁超时的另一种修法', '把 HARBOR_RENDER_SLOTS 设为 1。', { status: 'pending' })
   save('mem-other', '部署口径', '部署必须人工放行。')
@@ -174,9 +201,10 @@ test('#298 the index has followed a save, edit, approval, archive, restore, merg
   assert.deepEqual(found(lock), ['mem-lock'])
 
   // Rebuild can be repeated and gives the same index.
-  assert.deepEqual(db.rebuildMemoryFts(), { available: true, reason: '', documents: 4 })
-  assert.deepEqual(db.rebuildMemoryFts(), { available: true, reason: '', documents: 4 })
+  assert.deepEqual(db.rebuildMemoryFts(), indexStatus(4))
+  assert.deepEqual(db.rebuildMemoryFts(), indexStatus(4))
   assert.deepEqual(found(lock), ['mem-lock'])
+  if (!FTS5) return // the rest repairs the index's own tables
   const mappings = () => db.db.prepare('SELECT docid, memory_id FROM memories_fts_docs ORDER BY docid').all()
   const stable = mappings()
   db.close()
@@ -194,7 +222,9 @@ test('#298 the last memory of a project leaves the index with it, also when no c
   const scope = { projectId: 'proj-solo', agentId: 'builder', seed: false, env: {} }
   const query = { title: '核对 HARBOR_RENDER_SLOTS', body: '' }
   const save = () => db.saveMemory({ id: 'mem-solo', scope: 'project', scopeId: 'proj-solo', category: 'pitfall', title: '渲染锁', content: '用 HARBOR_RENDER_SLOTS 调整槽位。' })
-  const now = () => [db.memoryFtsStatus().documents, matches(db, 'harbor_render_slots'), entries(db).length]
+  const now = () => [documents(db), matches(db, 'harbor_render_slots'), entries(db).length]
+  // An index entry outlives a removal by another connection until the next ranking. Rows read in process do not.
+  const untold = FTS5 ? [1, 1, 1] : [0, 0, 0]
   const candidates = () => agree(db, { ...scope, task: query }).stats.total
 
   save()
@@ -214,9 +244,9 @@ test('#298 the last memory of a project leaves the index with it, also when no c
   save()
   const other = new DatabaseSync(join(state.root, DB_FILENAME))
   other.prepare('UPDATE memories SET archived_at = 9 WHERE id = ?').run('mem-solo')
-  assert.deepEqual(now(), [1, 1, 1])
+  assert.deepEqual(now(), untold)
   assert.equal(db.selectMemoryHome({ ...scope, task: query, preview: true }).stats.total, 0)
-  assert.deepEqual(now(), [1, 1, 1], 'a read-only preview cannot run the cleanup')
+  assert.deepEqual(now(), untold, 'a read-only preview cannot run the cleanup')
   assert.equal(candidates(), 0)
   assert.deepEqual(now(), [0, 0, 0])
 
@@ -229,7 +259,7 @@ test('#298 the last memory of a project leaves the index with it, also when no c
   other.close()
   state.db = db = openCoreDb({ dataDir: state.root })
   assert.deepEqual([matches(db, 'harbor_render_slots'), entries(db).length], [0, 0])
-  assert.deepEqual(db.memoryFtsStatus(), { available: true, reason: '', documents: 0 })
+  assert.deepEqual(db.memoryFtsStatus(), indexStatus(0))
 })
 
 test('#298 a database or build without usable FTS5 opens and ranks the same in process', t => {
@@ -248,15 +278,15 @@ test('#298 a database or build without usable FTS5 opens and ranks the same in p
   }, { log: { warn: (...args) => warnings.push(args) } })
   assert.deepEqual(missing.rank(rows, query), expected)
   assert.deepEqual(missing.rank(rows, query), expected)
-  assert.deepEqual(missing.status(), { available: false, reason: 'no such module: fts5', documents: 0 })
-  assert.deepEqual(missing.rebuild(), { available: false, reason: 'no such module: fts5', documents: 0 })
+  assert.deepEqual(missing.status(), NO_FTS5)
+  assert.deepEqual(missing.rebuild(), NO_FTS5)
   assert.equal(warnings.length, 2) // once for the first query, once for the explicit rebuild
 
-  // The index is usable, then a write fails. The query still answers, and keeps answering.
+  // The index is usable (or this build has none), then a write fails. The query still answers, and keeps answering.
   const { db } = open(t, 'ic-k298-readonly-')
   importRows(db.db, memories)
   const before = agree(db, { ...builder, task: query })
-  assert.equal(db.memoryFtsStatus().available, true)
+  assert.equal(db.memoryFtsStatus().available, FTS5)
   assert.equal(taskSection(before)[0], 'mem-p01')
   // A different connection has no TEMP triggers. Force a repair on the now read-only kernel connection.
   const importer = new DatabaseSync(db.dbPath)
@@ -271,9 +301,9 @@ test('#298 a database or build without usable FTS5 opens and ranks the same in p
 
   // A rebuild takes the index back into use without a restart, with the same answer.
   const inForce = memories.filter(m => m.status === 'approved' && !m.archivedAt).length
-  assert.deepEqual(db.rebuildMemoryFts(), { available: true, reason: '', documents: inForce })
+  assert.deepEqual(db.rebuildMemoryFts(), indexStatus(inForce))
   assert.equal(agree(db, { ...builder, task: query }).text, during.text)
-  assert.equal(db.memoryFtsStatus().available, true)
+  assert.equal(db.memoryFtsStatus().available, FTS5)
 })
 
 test('#298 a failing derived write does not block the memory or expose the SQLite message', t => {
@@ -281,16 +311,19 @@ test('#298 a failing derived write does not block the memory or expose the SQLit
   const warnings = []
   const db = openCoreDb({ dataDir: root, log: { warn: (...args) => warnings.push(args) } })
   defer(() => db.close())
-  db.db.exec(`CREATE TEMP TRIGGER stop_index_insert BEFORE INSERT ON memories_fts_docs
-    BEGIN SELECT RAISE(ABORT, 'private-row-detail'); END`)
+  // Without FTS5 the index already failed when the database opened: that one warning is all a write may cause.
+  if (FTS5) {
+    db.db.exec(`CREATE TEMP TRIGGER stop_index_insert BEFORE INSERT ON memories_fts_docs
+      BEGIN SELECT RAISE(ABORT, 'private-row-detail'); END`)
+  }
   const saved = db.saveMemory({ id: 'mem-one', title: '入口', content: 'runExclusive', category: 'general', scope: 'global' })
   assert.equal(db.getMemory(saved.id).content, 'runExclusive')
-  assert.deepEqual(db.memoryFtsStatus(), { available: false, reason: 'index_unavailable', documents: 0 })
+  assert.deepEqual(db.memoryFtsStatus(), { ...NO_FTS5, reason: FTS5 ? 'index_unavailable' : NO_FTS5.reason })
   assert.deepEqual(taskSection(agree(db, { ...builder, task: { title: 'runExclusive' } })), [saved.id])
   assert.equal(warnings.length, 1)
   assert.doesNotMatch(JSON.stringify(warnings), /private-row-detail|mem-one|runExclusive/)
-  db.db.exec('DROP TRIGGER stop_index_insert')
-  assert.deepEqual(db.rebuildMemoryFts(), { available: true, reason: '', documents: 1 })
+  if (FTS5) db.db.exec('DROP TRIGGER stop_index_insert')
+  assert.deepEqual(db.rebuildMemoryFts(), indexStatus(1))
   assert.equal(matches(db, 'runexclusive'), 1)
 })
 
@@ -315,12 +348,14 @@ test('#298 tables under the index names that are not this index are never writte
   const foreign = {
     // Someone's own contentless FTS5 table, declared exactly like this index, holding one row.
     'the same FTS5 declaration without the bookkeeping table': {
+      fts5: true,
       prepare: sql => sql.exec(`CREATE VIRTUAL TABLE memories_fts USING ${ours}; INSERT INTO memories_fts (rowid, title, content) VALUES (7, 'external', 'see att-k298-foreign');`),
       reason: reason('missing or different: memories_fts_docs'),
       kept: sql => [sql.prepare('SELECT COUNT(*) AS n FROM memories_fts').get().n, sql.prepare(`SELECT rowid FROM memories_fts WHERE memories_fts MATCH 'external'`).all().map(r => r.rowid)],
       expected: [1, [7]],
     },
     'another FTS5 declaration': {
+      fts5: true,
       prepare: sql => sql.exec(`CREATE VIRTUAL TABLE memories_fts USING fts5(title, content, content = ''); INSERT INTO memories_fts (rowid, title, content) VALUES (7, 'external', 'note');`),
       reason: reason('missing or different: memories_fts, memories_fts_docs'),
       kept: sql => [sql.prepare('SELECT COUNT(*) AS n FROM memories_fts').get().n, sql.prepare(`SELECT rowid FROM memories_fts WHERE memories_fts MATCH 'external'`).all().map(r => r.rowid)],
@@ -328,6 +363,7 @@ test('#298 tables under the index names that are not this index are never writte
     },
     // Even matching columns and rowids cannot establish ownership without the marker.
     'matching declarations without ownership': {
+      fts5: true,
       prepare: sql => sql.exec(`CREATE VIRTUAL TABLE memories_fts USING ${ours}; ${docs};
         INSERT INTO memories_fts (rowid, title, content) VALUES (7, 'external', 'note');
         INSERT INTO memories_fts_docs VALUES (7, 'other', 'att-k298-foreign', 1, 1);`),
@@ -338,6 +374,7 @@ test('#298 tables under the index names that are not this index are never writte
     },
     // Both tables look right, but a row is in the index that its bookkeeping never recorded.
     'both declarations with a row the bookkeeping does not know': {
+      fts5: true,
       prepare: sql => sql.exec(`CREATE VIRTUAL TABLE memories_fts USING ${ours}; ${ownedDocs}; INSERT INTO memories_fts (rowid, title, content) VALUES (7, 'external', 'note');`),
       reason: reason('it holds rows this index did not write'),
       kept: sql => [sql.prepare('SELECT COUNT(*) AS n FROM memories_fts').get().n, sql.prepare('SELECT COUNT(*) AS n FROM memories_fts_docs').get().n],
@@ -365,8 +402,11 @@ test('#298 tables under the index names that are not this index are never writte
       referenced: true,
     },
   }
+  // A build without FTS5 cannot create the FTS5 tables itself; the ordinary ones are refused there all the same.
+  const cases = Object.entries(foreign).filter(([, found]) => FTS5 || !found.fts5)
+  assert.equal(cases.length, FTS5 ? 7 : 3)
   let reference
-  for (const [name, found] of Object.entries(foreign)) {
+  for (const [name, found] of cases) {
     const { db } = openAfter(t, 'ic-k298-foreign-', found.prepare) // opening is not blocked
     const tables = indexTables(db)
     const unavailable = { available: false, reason: found.reason, documents: 0 }
@@ -398,8 +438,7 @@ test('#298 tables under the index names that are not this index are never writte
   importRows(db.db, memories)
   db.saveMemory({ id: 'mem-shot', scope: 'project', scopeId: builder.projectId, category: 'pitfall', title: '截图', content: '见 att-k298-memory。' })
   db.db.exec(`CREATE TABLE memories_fts_notes (body TEXT); INSERT INTO memories_fts_notes VALUES ('唯一引用 att-k298-note');`)
-  const own = ['memories_fts', 'memories_fts_config', 'memories_fts_data', 'memories_fts_docs', 'memories_fts_docsize', 'memories_fts_idx']
-  assert.deepEqual(indexTables(db), [...own, 'memories_fts_notes'].sort())
+  assert.deepEqual(indexTables(db), [...(FTS5 ? INDEX_TABLES : []), 'memories_fts_notes'].sort())
   const scanned = db.listAttachmentReferenceColumns()
   assert.deepEqual(scanned.filter(target => target.table.startsWith('memories_fts')), [{ table: 'memories_fts_notes', columns: ['body'] }])
   assert.ok(scanned.some(target => target.table === 'memories'))
@@ -410,9 +449,10 @@ test('#298 tables under the index names that are not this index are never writte
   assert.equal(matches(db, 'att-k298-memory'), 1) // the index does repeat the id: skipping it loses nothing
   db.db.exec('DELETE FROM memories_fts_notes')
   assert.equal(db.isAttachmentReferenced('att-k298-note'), false)
+  if (!FTS5) return
   // Once the tables stop being this index (a row appears that it never wrote), nothing is skipped or cleared any more.
   db.db.exec(`INSERT INTO memories_fts (rowid, title, content) VALUES (900001, 'external', 'note')`)
-  assert.deepEqual(db.listAttachmentReferenceColumns().filter(target => own.includes(target.table)).map(target => target.table),
+  assert.deepEqual(db.listAttachmentReferenceColumns().filter(target => INDEX_TABLES.includes(target.table)).map(target => target.table),
     ['memories_fts', 'memories_fts_config', 'memories_fts_docs', 'memories_fts_idx']) // every one of them with a text column
   const before = db.db.prepare('SELECT COUNT(*) AS n FROM memories_fts').get().n
   assert.deepEqual(db.rebuildMemoryFts(), { available: false, reason: reason('it holds rows this index did not write'), documents: 0 })
@@ -423,14 +463,15 @@ test('#298 tables under the index names that are not this index are never writte
 test('#298 replacing the index while open cannot redirect a later memory write to a foreign table', t => {
   const { db } = open(t, 'ic-k298-swap-')
   db.saveMemory({ id: 'mem-keep', scope: 'global', title: '入口', content: 'runExclusive' })
-  db.db.exec(`DROP TABLE memories_fts;
-    CREATE VIRTUAL TABLE memories_fts USING fts5(title, content, content='', contentless_delete=1);
+  db.db.exec(`${FTS5 ? "DROP TABLE memories_fts; CREATE VIRTUAL TABLE memories_fts USING fts5(title, content, content='', contentless_delete=1)"
+    : 'CREATE TABLE memories_fts (title TEXT, content TEXT)'};
     INSERT INTO memories_fts (rowid, title, content) VALUES (1, 'external', 'note')`)
+  const foreign = () => db.db.prepare(`SELECT rowid AS id, (SELECT COUNT(*) FROM memories_fts) AS n FROM memories_fts WHERE ${FTS5 ? "memories_fts MATCH 'external'" : "title = 'external'"}`).all().map(row => ({ ...row }))
   db.setMemoryArchived('mem-keep')
   assert.equal(db.memoryFtsStatus().available, false)
-  assert.equal(matches(db, 'external'), 1)
+  assert.deepEqual(foreign(), [{ id: 1, n: 1 }])
   assert.equal(db.rebuildMemoryFts().available, false)
-  assert.equal(matches(db, 'external'), 1)
+  assert.deepEqual(foreign(), [{ id: 1, n: 1 }])
   assert.deepEqual(db.listInjectableMemories(), [])
 })
 
@@ -708,7 +749,7 @@ test('#298 no task, no match and the switch give the previous output byte for by
   same({ task: task('guard-3') }, 'no_match')
   same({ task: task('zh-1'), env: off }, 'disabled')
   const all = memories.filter(m => m.status === 'approved' && !m.archivedAt).map(m => m.id).sort()
-  assert.deepEqual(db.memoryFtsStatus(), { available: true, reason: '', documents: 87 })
+  assert.deepEqual(db.memoryFtsStatus(), indexStatus(87))
   assert.deepEqual(entries(db), all)
 
   // Switched off before the kernel starts, no index is created, by opening or by a query.
@@ -727,19 +768,20 @@ test('#298 no task, no match and the switch give the previous output byte for by
   delete process.env[MEMORY_RELEVANCE_ENV]
   state.db = openCoreDb({ dataDir: state.root })
   importRows(state.db.db, memories)
-  assert.equal(state.db.memoryFtsStatus().documents, 87)
+  assert.equal(documents(state.db), 87)
   state.db.close()
   process.env[MEMORY_RELEVANCE_ENV] = 'off'
   state.db = openCoreDb({ dataDir: state.root })
   assert.equal(matches(state.db, 'harbor_render_slots') > 0, true)
-  for (const { id } of state.db.db.prepare("SELECT d.memory_id AS id FROM memories_fts_docs d WHERE d.docid IN (SELECT rowid FROM memories_fts WHERE memories_fts MATCH '\"harbor_render_slots\"')").all()) state.db.deleteMemory(id)
+  for (const id of holding(state.db, 'harbor_render_slots')) state.db.deleteMemory(id)
   assert.equal(matches(state.db, 'harbor_render_slots'), 0)
-  assert.deepEqual(entries(state.db), inForce(state.db))
+  if (FTS5) assert.deepEqual(entries(state.db), inForce(state.db))
+  else assert.deepEqual(indexTables(state.db), [])
   assert.equal(state.db.selectMemoryHome({ ...builder, env: process.env, task: task('zh-1') }).stats.ordering, 'disabled')
   // Back on: the same database ranks again.
   delete process.env[MEMORY_RELEVANCE_ENV]
   assert.notEqual(fresh.db.selectMemoryHome({ ...builder, task: task('zh-1') }).text, previous.text)
-  assert.equal(fresh.db.memoryFtsStatus().documents, 87)
+  assert.equal(documents(fresh.db), 87)
 })
 
 test('#298 rows outside the caller scope change nothing: order, counts, text and ranking statistics', t => {
@@ -780,11 +822,11 @@ test('#298 rows outside the caller scope change nothing: order, counts, text and
   assert.deepEqual(order([...mine, ...theirs]), ['mem-export', 'mem-limit'], 'the control must show the reversal')
   const { db } = open(t, 'ic-k298-stats-')
   importRows(db.db, [...mine, ...theirs])
-  assert.equal(db.memoryFtsStatus().documents, 42) // every row of the other project is in the index
+  assert.equal(documents(db), 42) // every row of the other project is in the index
   assert.equal(matches(db, '限流'), 41)
   assert.deepEqual(taskSection(agree(db, { projectId: 'p', seed: false, env: {}, task: query })), ['mem-limit', 'mem-export'])
   db.rebuildMemoryFts()
-  assert.equal(db.memoryFtsStatus().documents, 42)
+  assert.equal(documents(db), 42)
   assert.deepEqual(taskSection(agree(db, { projectId: 'p', seed: false, env: {}, task: query })), ['mem-limit', 'mem-export'])
 })
 
@@ -795,7 +837,7 @@ test('#298 no index query made while ranking returns a row, an id or a count fro
   }))
   const { root, db } = open(t, 'ic-k298-scope-')
   importRows(db.db, [...memories, ...crowd])
-  assert.equal(db.rebuildMemoryFts().documents, 147) // every project is in the index
+  assert.deepEqual(db.rebuildMemoryFts(), indexStatus(147)) // every project is in the index
   db.close()
 
   // The index as the kernel uses it, on a connection that records what every statement hands back.
@@ -814,7 +856,22 @@ test('#298 no index query made while ranking returns a row, an id or a count fro
       }
     },
   })
-  assert.equal(fts.start(), true)
+  assert.equal(fts.start(), FTS5)
+  if (!FTS5) {
+    // Ranked from the rows handed in alone: not one statement is run, so nothing else can come back.
+    for (const [name, actor] of Object.entries(actors)) {
+      const rows = memories.filter(m => actor.inject.includes(m.id))
+      for (const q of tasks) {
+        const query = memoryTaskContext({ todo: q })
+        const terms = taskTerms(query)
+        seen.length = 0
+        assert.deepEqual(fts.rank(rows, query), scoreMemories(tokenizedStats(rows, terms), terms), `${name} ${q.id}`)
+        assert.deepEqual(seen, [], `${name} ${q.id}`)
+      }
+    }
+    assert.deepEqual(fts.status(), NO_FTS5)
+    return
+  }
   const docids = new Map(sql.prepare('SELECT memory_id AS id, docid FROM memories_fts_docs').all().map(row => [row.id, row.docid]))
   const original = new Set(memories.map(m => docids.get(m.id)))
   let ranked = 0
@@ -929,15 +986,15 @@ test('#298 a cold card turn receives the task order; diagnostics explain it with
   assert.deepEqual(expected.stats.injectedIds, ['mem-rule', 'mem-lock', 'mem-newer'])
   assert.deepEqual(db.selectMemoryHome({ ...args, preview: true }).stats.injectedIds, ['mem-rule', 'mem-newer', 'mem-lock'])
   // Every memory in force is indexed since it was saved, the other project's included.
-  assert.deepEqual(db.memoryFtsStatus(), { available: true, reason: '', documents: 4 })
+  assert.deepEqual(db.memoryFtsStatus(), indexStatus(4))
 
   await runtime.run(sid, 'go', { wait: true })
   assert.equal(prompts[0], [expected.text, 'go'].join('\n\n'))
-  assert.deepEqual(db.memoryFtsStatus(), { available: true, reason: '', documents: 4 })
+  assert.deepEqual(db.memoryFtsStatus(), indexStatus(4))
 
   // The kernel diagnostics report the switch and the index. The rebuild RPC refills it with every memory in force.
-  assert.deepEqual((await core.dispatchRpc('get-diagnostics')).memoryRelevance, { enabled: true, index: { available: true, reason: '', documents: 4 } })
-  assert.deepEqual(await core.dispatchRpc('rebuild-memory-index'), { index: { available: true, reason: '', documents: 4 } })
+  assert.deepEqual((await core.dispatchRpc('get-diagnostics')).memoryRelevance, { enabled: true, index: indexStatus(4) })
+  assert.deepEqual(await core.dispatchRpc('rebuild-memory-index'), { index: indexStatus(4) })
   // Leave a foreign posting stale. A preview must not try to repair it, even on a read-only connection.
   const importer = new DatabaseSync(db.dbPath)
   importer.prepare('UPDATE memories SET archived_at = 1 WHERE id = ?').run('mem-secret')
@@ -955,7 +1012,7 @@ test('#298 a cold card turn receives the task order; diagnostics explain it with
     for (const sql of connections) sql.exec('PRAGMA query_only=OFF')
   }
   assert.deepEqual(changes(), before)
-  assert.deepEqual(db.memoryFtsStatus(), { available: true, reason: '', documents: 4 })
+  assert.deepEqual(db.memoryFtsStatus(), indexStatus(4))
   for (const report of Object.values(reports)) {
     assert.deepEqual(report.memory.ordering, { mode: 'task', conventions: 1, guardrails: 0, taskMatched: 1, taskSelected: 1, taskWithheld: 0 })
     assert.equal(report.memory.chars, expected.text.length)

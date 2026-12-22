@@ -943,7 +943,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(closingProbes.commandPalette?.animationName, 'ic-modal-exit')
 
     // 6e. TodoDetailDrawer (Moon dark) closing transition: verify .ic-drawer itself drives ic-drawer-exit (180ms)
-    // 抽屉外框先挂载，详情和 Escape 监听稍后就绪。等真实内容与入场稳定，再发一次按键。
+    // 抽屉外框先挂载，详情稍后加载。等真实内容与入场稳定，再截图并发一次按键。
     const openBuildDrawer = async shotName => {
       await evaluate(`document.querySelector('[data-testid="todo-card-${buildCardId}"]').click()`)
       await waitCssSettled(evaluate, '.ic-drawer', {
@@ -960,6 +960,26 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(closingProbes.drawer?.presence, 'closing')
     assert.equal(closingProbes.drawer?.animationName, 'ic-drawer-exit')
     assert.equal(closingProbes.drawer?.inert, true)
+
+    // 6e2. #328 App re-renders on its own (a toast expiring, a new snapshot). When that lands between two window
+    // keydown listeners, the drawer must still get this Esc. The listener below is registered before the drawer opens,
+    // so it runs first; collapsing the sidebar is App state, and React commits it in the microtask that follows.
+    await evaluate(`(() => {
+      window.__midEsc = null
+      window.addEventListener('keydown', e => {
+        const rail = () => document.querySelector('.ic-sidebar').dataset.rail
+        const before = rail()
+        document.querySelector('.ic-sb-toggle').click()
+        queueMicrotask(() => { window.__midEsc = { key: e.key, dispatching: e.eventPhase !== Event.NONE, before, after: rail() } })
+      }, { once: true })
+    })()`)
+    await openBuildDrawer('09b-drawer-open-before-mid-render-esc')
+    await key('Escape')
+    assert.deepEqual(await evaluate('window.__midEsc'), { key: 'Escape', dispatching: true, before: 'false', after: 'true' },
+      'App must re-render while the Esc is still being dispatched')
+    await wait("!document.querySelector('.ic-drawer')")
+    await evaluate("document.querySelector('.ic-sb-toggle').click()")
+    await waitCssSettled(evaluate, '.ic-sidebar', { extraExpr: "el.dataset.rail === 'false'", label: 'sidebar expanded again', signal })
 
     // 6f. ProjectModal + DirectoryPickerModal (nested Esc + rapid reopen/close) + Esc dirty-confirm guard
     await evaluate("document.querySelector('[data-testid=sidebar-new-btn]').click()")

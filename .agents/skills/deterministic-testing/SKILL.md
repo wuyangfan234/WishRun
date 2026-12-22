@@ -32,3 +32,7 @@ description: 编写或排查 WishRun 异步、子进程、ACP 假代理或 Chrom
 4. **切视口先判已导航**：`about:blank` 在移动模拟下无 `<meta name="viewport">`，默认 `innerWidth=980`；仅在 `http:/https:` 加载后再等 `innerWidth === width`。
 5. **macOS 首次执行扫描开销**：新写入的 `chmod +x` 临时脚本在 macOS 上首次 `execve` 存在 ~400–500ms 系统扫描延迟，任何 100–400ms 墙钟窗口在并行负载下都会双边失配，必须改文件握手门。
 6. **负向收紧防掩盖**：检查后台立即停表（如 `runningTimers === 0`）时，先 `waitFor(document.hidden === true)` 再立刻断言，勿把 `runningTimers === 0` 放进 `waitFor` 轮询以免等到定时器自然过期才变 0 而掩盖失效。
+7. **闸门按内容认请求，不按次序**（#326）：`++count === 1` 会挂住恰好先到的无关请求。工作台在全局流关闭后 180ms 内仍可能发出一次防抖 `get-state`，它没有截止信号，会占掉闸门，让真正的补查一次成功。应按应答内容挂住目标请求（如「首个能带回正式回复的补查」），并在关流的同一段脚本里静音无关来源。
+8. **探针的 `TMPDIR` 放在假工作树旁边，不放里面**（#326）：Linux Chromium 把单例目录建在 `$TMPDIR` 且从不自删，而 `safeRemove` 拒删仓库内路径（`protected-inside`），放在里面必然残留。macOS 的单例目录在 `DARWIN_USER_TEMP_DIR`，本机跑不出这个问题。
+9. **SQLite 可选模块先探测**：`dbstat` 用 `test/helpers/dbstat.mjs`，FTS5 用 `test/helpers/fts5.mjs`。Node 22.13 两者都没有。缺失时断言回退行为，不要整条跳过；`node --import ./test/helpers/no-fts5.mjs <脚本>` 可在新版 Node 上模拟缺 FTS5。
+10. **按键偶发无反应，先查监听是否在派发途中被重挂**（#328）：真实按键在两个 `window` 监听之间会跑微任务，React 可能就在此时提交重渲染。若监听的 effect 依赖了父组件的内联回调，旧监听被摘掉，新监听又不在本次派发名单里，这次按键就丢了。产品侧用 ref 存最新回调，让 effect 只依赖开关状态。测试侧用 CDP 发真实按键，并在目标监听之前注册一个会触发 App 重渲染的监听；脚本里 `dispatchEvent` 的合成事件不会在监听之间跑微任务，复现不了。
