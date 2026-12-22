@@ -225,7 +225,7 @@ export async function listTeamSkills(repoPath, branch = 'main', { useCache = tru
  * Worktree-level skills found on disk at `<worktreePath>/.agents/skills/<dir>/SKILL.md`.
  * Only frontmatter (first 4 KB) is read, sorted by dir. Symlinks are explicitly rejected via lstatSync.
  */
-export function listWorktreeSkills(worktreePath) {
+export function listWorktreeSkills(worktreePath, { includeClipping = false } = {}) {
   if (!worktreePath) return { skills: [], error: '' }
   const root = join(worktreePath, SKILLS_ROOT)
   if (!existsSync(root)) return { skills: [], error: '' }
@@ -257,10 +257,12 @@ export function listWorktreeSkills(worktreePath) {
       if (fileStat.isSymbolicLink() || !fileStat.isFile()) continue
       const head = readFileHeadUtf8(filePath, SKILL_HEAD_BYTES)
       const fields = parseSkillFrontmatter(head)
+      const description = String(fields.description || '')
       skills.push({
         dir,
         name: fields.name && !unsafeSkillDir(fields.name) ? fields.name : dir,
-        description: String(fields.description || '').slice(0, SKILL_DESCRIPTION_MAX),
+        description: description.slice(0, SKILL_DESCRIPTION_MAX),
+        ...(includeClipping ? { descriptionClipped: description.length > SKILL_DESCRIPTION_MAX } : {}),
       })
     } catch {
       continue
@@ -269,15 +271,24 @@ export function listWorktreeSkills(worktreePath) {
   return { skills, error: '' }
 }
 
+// Repository skills shadow global names even if the repository index itself runs out of space.
+export function unshadowedGlobalSkills(skills, globalSkills) {
+  const repoNames = new Set((Array.isArray(skills) ? skills : []).map(s => s?.name).filter(Boolean))
+  return (Array.isArray(globalSkills) ? globalSkills : []).filter(s => s && !repoNames.has(s.name))
+}
+
 /** Format a budgeted skill index block for worker prompts (name + description + path only). */
-export function formatSkillIndex(skills = [], maxChars = SKILL_INDEX_MAX_CHARS) {
+export function formatSkillIndex(skills = [], maxChars = SKILL_INDEX_MAX_CHARS, onEntry) {
   const list = (Array.isArray(skills) ? skills : []).filter(s => s && s.dir && s.name)
   if (!list.length) return ''
   const oneLine = v => String(v || '').replace(/\s+/g, ' ').trim()
   const intro = '使用任意技能前请先用文件工具读取对应 SKILL.md 正文。'
+  const clips = onEntry ? [] : null
   const lines = list.map(s => {
     const desc = oneLine(s.description)
-    const clipped = desc.length > SKILL_DESCRIPTION_MAX_CHARS ? `${desc.slice(0, SKILL_DESCRIPTION_MAX_CHARS)}…` : desc
+    const tooLong = desc.length > SKILL_DESCRIPTION_MAX_CHARS
+    clips?.push(s.descriptionClipped || tooLong)
+    const clipped = tooLong ? `${desc.slice(0, SKILL_DESCRIPTION_MAX_CHARS)}…` : desc
     return `- ${oneLine(s.name)}: ${clipped || '(no description)'} (.agents/skills/${s.dir}/SKILL.md)`
   })
   const note = n => `…（另有 ${n} 个技能因索引上限 ${maxChars} 字未列出，请检查 .agents/skills）`
@@ -289,6 +300,7 @@ export function formatSkillIndex(skills = [], maxChars = SKILL_INDEX_MAX_CHARS) 
     if (next.length + (rest ? note(rest).length + 1 : 0) > maxChars) break
     out = next
     shown += 1
+    onEntry?.(list[i].dir, `\n${lines[i]}`, clips[i] ? ['description_limit'] : [])
   }
   if (shown < lines.length) out = `${out}\n${note(lines.length - shown)}`
   return out.length > maxChars ? out.slice(0, maxChars) : out

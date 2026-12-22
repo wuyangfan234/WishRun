@@ -9,10 +9,13 @@
 | `./.agents/tools/mutate` | 通用隔离变异验证工具（`scripts/mutate-runner.mjs`）：按清单在隔离副本并行执行单点/多点变异、首尾基线、进程组超时定位卡住用例并输出结构化摘要 | `./.agents/tools/mutate <manifest.json> --lint` / `./.agents/tools/mutate <manifest.json>` |
 | `./.agents/tools/run-with-temp` | 受管临时目录执行器（`scripts/run-with-temp.mjs`）：分配带卡号前缀且已登记的 `TMPDIR`，退出自删，替代裸 `TMPDIR=$(mktemp -d)` | `./.agents/tools/run-with-temp -- npm test` |
 | `./.agents/tools/acp-permission-replay` | 只读回放 ACP 录帧，按工具与原因汇总权限应答 | `./.agents/tools/acp-permission-replay <frames.jsonl>` |
+| `./.agents/tools/closure-deps` | 拆分工厂闭包（如 `createOrchestrator`）时列出待搬行区间引用的外层标识符（注入清单，标出定义行以判断是否需延迟查找），并核对新模块是否漏注入宿主作用域名、是否直接调用全局定时器（setTimeout/setImmediate/clear*/setInterval）或时钟（Date.now/performance.now）；启发式词法扫描，结论以测试为准 | `./.agents/tools/closure-deps scan src/core/orchestrator.mjs 100 200` / `./.agents/tools/closure-deps check src/core/<module>.mjs src/core/orchestrator.mjs` |
 | `./.agents/tools/board-sync-bench` | 生产规模合成库下测量看板状态同步与渲染性能 | `./.agents/tools/board-sync-bench --seconds 20` |
 | `./.agents/tools/core-bench` | 生产规模合成库下测量内核读写、调度与迁移耗时 | `./.agents/tools/core-bench --iters 300` |
-| `./.agents/tools/render-lock-stress` | 多克隆并发跑 `npm test` 压测渲染锁命名空间隔离与超时 | `./.agents/tools/render-lock-stress 3` |
-| `./.agents/tools/render-lock-trace` | 汇总 `IC_RENDER_TRACE=lock|1` 门禁日志的锁与浏览器清理统计 | `./.agents/tools/render-lock-trace run*.log` |
+| `./.agents/tools/memory-fts-bench` | 临时内核库里合成 300 和 3000 条记忆，测量[记忆首页任务相关性](../../docs/recall-baseline.md#记忆首页任务相关性298)的查询耗时、冷开库回填耗时、同步写入耗时与含自动索引的体积 | `./.agents/tools/memory-fts-bench --sizes 300,3000` |
+| `./.agents/tools/recall-bench` | [只读召回基线、同卡双报告压缩对照、显式检索与记忆首页任务相关性对照](../../docs/recall-baseline.md) | `./.agents/tools/recall-bench --details`、`./.agents/tools/recall-bench --memory` |
+| `./.agents/tools/render-lock-stress` | 多克隆并发跑 `npm test` 压测渲染锁命名空间隔离、机器级配额与超时 | `./.agents/tools/render-lock-stress 3` |
+| `./.agents/tools/render-lock-trace` | 汇总 `IC_RENDER_TRACE=lock|1` 门禁日志的锁、机器级配额与浏览器清理统计 | `./.agents/tools/render-lock-trace run*.log` |
 | `./.agents/tools/verify-webhook` | 临时内核与本地接收器端到端验证外部通知与证据脱敏 | `./.agents/tools/verify-webhook` |
 
 > 仅限开发仓内部使用的专用工具随其对应源码一并排除在公开导出树之外，不在此表列举。

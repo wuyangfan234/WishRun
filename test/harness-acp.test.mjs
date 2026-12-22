@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
-import { createFileGate } from './helpers/deterministic.mjs'
+import { createFileGate, waitUntil } from './helpers/deterministic.mjs'
 import {
   IGNORED_SESSION_UPDATES, MAPPED_SESSION_UPDATES, SESSION_UPDATE_KINDS, TOOL_CALL_STATUSES, mapSessionUpdate,
 } from '../src/harness/acp/map-update.mjs'
@@ -31,15 +31,7 @@ const quiet = () => {
   const push = level => (message, data) => lines.push({ level, message: String(message), data })
   return { lines, info: push('info'), warn: push('warn'), error: push('error') }
 }
-const waitFor = async (fn, { timeoutMs = 8000, label = 'condition' } = {}) => {
-  const started = Date.now()
-  for (;;) {
-    const v = await fn()
-    if (v) return v
-    if (Date.now() - started > timeoutMs) throw new Error(`timed out waiting for ${label}`)
-    await new Promise(r => setTimeout(r, 20))
-  }
-}
+const waitFor = (fn, options) => waitUntil(fn, { timeoutMs: 8000, ...options })
 const readLog = file => (existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)) : [])
 
 function manifest(over = {}) {
@@ -314,7 +306,7 @@ test('G13 (L5): kill -9 during a run → that run fails exactly once, the orphan
     assert.deepEqual(terminalsOf(hung.run_id).map(e => e.type), [PLUGIN_EVENTS.failed], 'exactly one terminal, failed')
     assert.match(terminalsOf(hung.run_id)[0].error, /ACP process exited/)
     assert.deepEqual(terminalsOf(queued.run_id).map(e => e.type), [PLUGIN_EVENTS.completed])
-    await new Promise(r => setTimeout(r, 100))
+    await rt.runtime.shutdown() // Drain outstanding runs and cancellations with listeners still attached.
     assert.equal(terminalsOf(hung.run_id).length, 1, 'no late duplicate')
     // The backend still held the dead turn: the new process cancels it, waits out `session_busy`, then resumes.
     const pid1 = readLog(agentLog).find(f => f.method === 'initialize').pid
@@ -497,12 +489,11 @@ test('#130 Hermes: an unanswered cancel holds the session; acknowledgement is re
     assert.equal(rt.runtime.pendingCancellation(sid), null)
     assert.equal(adapter.pid, pid, 'the original process answered')
     assert.deepEqual(rt.runtime.acknowledgeStop(sid), { ok: true, acknowledged: 0 })
-    await new Promise(r => setTimeout(r, 50))
-    assert.deepEqual(terminalsOf(rt, hung.run_id).map(e => e.type), [PLUGIN_EVENTS.stopped], 'no second terminal')
     const next = await rt.runtime.run(sid, 'next', { wait: true })
     assert.equal(next.status, 'completed')
     await rt.runtime.stop(other.id)
     await waitFor(() => terminalsOf(rt, busy.run_id).length, { label: 'busy turn ended' })
+    assert.deepEqual(terminalsOf(rt, hung.run_id).map(e => e.type), [PLUGIN_EVENTS.stopped], 'no second terminal')
   } finally { await rt.cleanup(); rmSync(dir, { recursive: true, force: true }) }
 })
 

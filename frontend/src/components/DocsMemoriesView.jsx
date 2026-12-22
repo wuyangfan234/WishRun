@@ -19,7 +19,6 @@ import {
   KB_SORTS,
   MEMORY_CATEGORY_LABEL,
   MEMORY_SCOPE_FILTERS,
-  filterDocuments,
   sortByUpdated,
   filterMemories,
   memoryCategoryOptions,
@@ -47,7 +46,8 @@ import {
   NoMemoriesIllustration,
   NoSearchIllustration,
 } from './BrandIllustrations.jsx'
-import KbPager from './KbPager.jsx'
+import KbPager, { pageRange } from './KbPager.jsx'
+import { checkDocumentVersions, resetDocumentCache } from '../lib/doc-ref.js'
 import RichContent from './RichContent.jsx'
 import FilePreviewDrawer from './FilePreviewDrawer.jsx'
 import { buildLocalFileUrl, classifyLocalFile } from '../../../src/shared/local-file-kinds.mjs'
@@ -166,7 +166,10 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
   const [tab, setTab] = useState(initialTab)
   const [memories, setMemories] = useState([])
   const [homeBudget, setHomeBudget] = useState(resolveMemoryHomeBudget)
-  const [documents, setDocuments] = useState([])
+  const [docPaged, setDocPaged] = useState({ items: [], total: 0, documentCount: 0 })
+  const [docLoading, setDocLoading] = useState(true)
+  const [docRevision, setDocRevision] = useState(0)
+  const [detailDoc, setDetailDoc] = useState(null)
   const [artifacts, setArtifacts] = useState([])
   const showArtifacts = tab === 'artifacts'
   const [memFilterStatus, setMemFilterStatus] = useState('')
@@ -257,14 +260,12 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
   const loadData = useCallback(async () => {
     setLoading(true)
     try {
-      const [mRes, dRes, aRes] = await Promise.all([
+      const [mRes, aRes] = await Promise.all([
         rpc('list-memories', { archived: 'include' }),
-        rpc('list-documents', { includeContent: true }),
         showArtifacts ? rpc('list-artifacts') : null,
       ])
       setMemories(mRes.memories || [])
       if (mRes.homeBudget) setHomeBudget(mRes.homeBudget)
-      setDocuments(dRes.documents || [])
       if (aRes) setArtifacts(aRes.groups)
     } catch (err) {
       notify?.(String(err?.message || err), 'error')
@@ -276,6 +277,50 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
   useEffect(() => {
     loadData()
   }, [loadData])
+
+  // Prefetch a single page for the tab count. Typing in memories or artifacts never scans documents.
+  const docQuery = tab === 'documents' ? query.trim() : ''
+  useEffect(() => {
+    const controller = new AbortController()
+    const { signal } = controller
+    setDocLoading(true)
+    rpc('list-documents', {
+      page: docPage, limit: pageSize, query: docQuery, sort: sortOrder, ranking: 'literal', matchKind: true,
+    }, { signal }).then(({ documents, total, documentCount, offset, limit }) => {
+      if (signal.aborted) return
+      checkDocumentVersions(documents)
+      const page = 1 + offset / limit
+      setDocPaged({
+        items: documents, page, total, documentCount, pageSize: limit, pageCount: Math.max(1, Math.ceil(total / limit)),
+        from: total ? offset + 1 : 0, to: offset + documents.length,
+      })
+      if (page !== docPage) setDocPage(page)
+    }).catch(err => {
+      if (!signal.aborted) notify?.(String(err?.message || err), 'error')
+    }).finally(() => {
+      if (!signal.aborted) setDocLoading(false)
+    })
+    return () => controller.abort()
+  }, [docPage, pageSize, docQuery, sortOrder, docRevision, notify])
+
+  // Deep links and artifact documents may be absent from the current page. Re-open by ID every time.
+  useEffect(() => {
+    setDetailDoc(null)
+    if (selected?.type !== 'document') return
+    const controller = new AbortController()
+    const { signal } = controller
+    rpc('get-document', { id: selected.id }, { signal }).then(({ document }) => {
+      if (signal.aborted) return
+      if (!document) throw new Error(translate('knowledge.deleted', { id: selected.id }))
+      setDetailDoc(document)
+    }).catch(err => {
+      if (!signal.aborted) {
+        setSelected(null)
+        notify?.(String(err?.message || err), 'error')
+      }
+    })
+    return () => controller.abort()
+  }, [selected, notify])
 
   useEffect(() => {
     if (initialTab) setTab(initialTab)
@@ -293,6 +338,11 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
   const closeDetail = () => {
     setSelected(null)
     setConfirmDelete(false)
+  }
+
+  const switchTab = next => {
+    closeDetail()
+    setTab(next)
   }
 
   useEffect(() => {
@@ -562,11 +612,11 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
       })
       notify?.(translate('knowledge.documentSaved'), 'success')
       setDocModal(false)
-      if (res?.document?.id) {
-        setDocuments(list => [res.document, ...list.filter(x => x.id !== res.document.id)])
-        if (editing) setSelected({ type: 'document', id: res.document.id })
-      }
-      await loadData()
+      resetDocumentCache(res.document.id)
+      if (editing) setDetailDoc(res.document)
+      else setDocPage(1)
+      setDocRevision(v => v + 1)
+      if (showArtifacts) await loadData()
     } catch (err) {
       notify?.(String(err?.message || err), 'error')
     }
@@ -576,9 +626,10 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
     try {
       await rpc('delete-document', { id })
       notify?.(translate('knowledge.documentDeleted'), 'success')
-      setDocuments(list => list.filter(x => x.id !== id))
+      resetDocumentCache(id)
       closeDetail()
-      await loadData()
+      setDocRevision(v => v + 1)
+      if (showArtifacts) await loadData()
     } catch (err) {
       notify?.(String(err?.message || err), 'error')
     }
@@ -601,12 +652,10 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
     query,
     sort: sortOrder,
   }).filter(m => !memFilterOwner || memoryOwnerKey(m) === memFilterOwner)
-  const visibleDocuments = filterDocuments(documents, { query, sort: sortOrder })
   const categoryOptions = useMemo(() => memoryCategoryOptions(memories), [localeTag(), memories])
   const ownerOptions = useMemo(() => memoryOwnerOptions(memories, projects, agents), [localeTag(), memories, projects, agents])
   const extraFilters = Boolean(memFilterCategory || memFilterScope || memFilterOwner)
   const memPaged = paginate(visibleMemories, memPage, pageSize)
-  const docPaged = paginate(visibleDocuments, docPage, pageSize)
   const ownerOf = m => resolveMemoryOwner(m, projects, agents)
   const pickedList = memories.filter(m => picked.has(m.id))
   const pickedArchivable = pickedList.filter(m => m.status !== 'pending' && !isArchived(m)).length
@@ -614,13 +663,12 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
 
   // Any filter / search / sort change starts from page 1; paginate() also clamps when the list shrinks.
   useEffect(() => { setMemPage(1) }, [query, memFilterStatus, memFilterCategory, memFilterScope, memFilterOwner, sortOrder])
-  useEffect(() => { setDocPage(1) }, [query, sortOrder])
   // Selection never survives a tab switch (a hidden pick would be acted on by the batch bar).
   useEffect(() => { setPicked(new Set()) }, [tab, memFilterStatus])
 
-  const selectedItem = selected
-    ? (selected.type === 'memory' ? memories : documents).find(x => x.id === selected.id) || null
-    : null
+  const selectedItem = selected?.type === 'document'
+    ? (detailDoc?.id === selected.id ? detailDoc : null)
+    : selected && memories.find(m => m.id === selected.id)
   const detailPresence = usePresence(Boolean(selectedItem), 170, 'ic-drawer-exit')
   const retainedDetail = useRetainedValue({ selected, item: selectedItem }, Boolean(selectedItem))
   const detailItem = retainedDetail?.item || null
@@ -712,8 +760,8 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
               <button
                 type="button"
                 className="ic-btn icon ic-kb-refresh-btn"
-                onClick={loadData}
-                disabled={loading}
+                onClick={() => { setDocRevision(v => v + 1); loadData() }}
+                disabled={loading || docLoading}
                 title={translate('agents.refresh')}
                 aria-label={translate('agents.refresh')}
                 data-testid="kb-btn-refresh"
@@ -734,7 +782,7 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
               role="tab"
               aria-selected={tab === 'memories'}
               className={`ic-tab-btn ${tab === 'memories' ? 'active' : ''}`}
-              onClick={() => setTab('memories')}
+              onClick={() => switchTab('memories')}
               data-testid="kb-tab-memories"
             >
               <OrbitSparkIcon size={14} />
@@ -746,19 +794,19 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
               role="tab"
               aria-selected={tab === 'documents'}
               className={`ic-tab-btn ${tab === 'documents' ? 'active' : ''}`}
-              onClick={() => setTab('documents')}
+              onClick={() => switchTab('documents')}
               data-testid="kb-tab-documents"
             >
               <BookOpen size={14} />
               <span className="ic-kb-tab-label">{translate('diagnostics.documents')}</span>
-              <span className="ic-kb-count ic-kb-tab-count" data-testid="kb-count-documents">{documents.length}</span>
+              <span className="ic-kb-count ic-kb-tab-count" data-testid="kb-count-documents">{docPaged.documentCount}</span>
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={showArtifacts}
               className={`ic-tab-btn ${showArtifacts ? 'active' : ''}`}
-              onClick={() => setTab('artifacts')}
+              onClick={() => switchTab('artifacts')}
               data-testid="kb-artifacts"
             >
               <FolderOpen size={14} />
@@ -842,7 +890,7 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
             <input
               type="search"
               value={query}
-              onChange={e => setQuery(e.target.value)}
+              onChange={e => { setQuery(e.target.value); setDocPage(1) }}
               placeholder={showArtifacts ? translate('knowledge.searchArtifacts') : tab === 'memories' ? translate('knowledge.searchMemoryTitlesOrContent') : translate('knowledge.searchDocumentTitlesOrContent')}
               aria-label={translate('knowledge.searchKnowledge')}
               {...imeGuardProps()}
@@ -867,6 +915,11 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
             </div>
           )}
           <div className="ic-kb-filters" data-testid="kb-filters">
+            {tab === 'documents' && docPaged.total > 0 && (
+              <span className="ic-hint" role="status" aria-busy={docLoading}>
+                {pageRange(docPaged, translate('knowledge.docs'))}
+              </span>
+            )}
             {tab === 'memories' && (
               <>
                 <select
@@ -901,7 +954,7 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
             <select
               className="ic-select sm ic-kb-filter"
               value={sortOrder}
-              onChange={e => setSortOrder(e.target.value)}
+              onChange={e => { setSortOrder(e.target.value); setDocPage(1) }}
               aria-label={translate('knowledge.sort')}
               data-testid="kb-sort"
             >
@@ -1028,20 +1081,21 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
           <ArtifactCenter groups={artifacts} query={query} sortOrder={sortOrder} openDetail={openDetail} notify={notify} />
         )}
         {tab === 'documents' && (
-          visibleDocuments.length === 0 ? (
-            documents.length === 0
+          docPaged.items.length === 0 ? (
+            docLoading ? <div className="ic-muted" role="status">{translate('common.loading')}</div>
+            : docPaged.documentCount === 0
               ? renderEmpty(translate('knowledge.noDocumentsYet'), '', openNewDoc, translate('knowledge.newDocument'), true, 'documents')
               : renderEmpty(translate('knowledge.noMatchingDocuments'), translate('knowledge.tryAnotherKeyword'), null, '', false, 'search')
           ) : (
             <>
-            <div className="ic-kb-list" data-testid="kb-document-list">
+            <div className="ic-kb-list" data-testid="kb-document-list" aria-busy={docLoading}>
               {docPaged.items.map(doc => (
                 <button key={doc.id} type="button" className="ic-kb-row" onClick={() => openDetail('document', doc.id)}>
                   <span className="ic-kb-row-head">
                     <span className="ic-kb-row-title">{doc.title}</span>
                     <span className="ic-badge">{DOC_KIND_LABEL[doc.kind] || doc.kind || translate('knowledge.document')}</span>
                   </span>
-                  <span className="ic-kb-row-summary">{summarize(doc.content, 200, { title: doc.title }) || translate('knowledge.emptyDocument')}</span>
+                  <span className="ic-kb-row-summary">{doc.snippet || summarize(doc.summary, 200, { title: doc.title }) || translate('knowledge.emptyDocument')}</span>
                   <span className="ic-kb-row-meta">
                     <span>{projectName(doc.projectId) || translate('knowledge.workspaceWide')}</span>
                     <span className="ic-kb-row-time">{formatShanghaiTime(doc.updatedAt)}</span>

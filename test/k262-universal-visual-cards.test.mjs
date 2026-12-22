@@ -25,10 +25,12 @@ import {
   createCoreEngine,
   gitExec,
   mergeAutoVisualEvidence,
+  normalizeCardInput,
 } from '../src/core/index.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
-import { waitUntil } from './helpers/deterministic.mjs'
+import { createDeferredGate, waitUntil } from './helpers/deterministic.mjs'
+import { createRuntimeEventForwarder } from './helpers/runtime-event-forwarder.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
 import {
   collectCardEvidence,
@@ -487,6 +489,263 @@ test('#262-2 显式开启项目级 opt-in requireUiConfirm：非 UI 带图卡仍
   await waitUntil(() => engine.db.getTodo(uiReworkTodo.id)?.phase === 'done', { label: 're-confirmed UI card auto-merges' })
   assert.ok(engine.db.getTodo(uiReworkTodo.id).mergeCommitSha)
 })
+
+// #300: real Git worktree, kernel, MCP identity, RPC, gate and review. Park the worker on
+// each side of the decision so the test controls exactly which files the user saw.
+async function uiDecisionBuild(t, { backend = false, images = 'pair', testCommand = 'node check.mjs', manual = false, shiftBase = false } = {}) {
+  const { root, defer } = tempDir(t, 'ic-k300-ui-')
+  const dataDir = join(root, 'data')
+  const repoPath = await initTempGitRepo(root)
+  const asking = createDeferredGate()
+  const resumed = createDeferredGate()
+  let reviews = 0
+  let engine
+  const forward = createRuntimeEventForwarder(() => engine)
+  const adapter = createScriptedAdapter(async ({ meta }) => {
+    if (meta.title.startsWith('Review #')) {
+      reviews++
+      return '独立核验通过。\nVERDICT: APPROVED'
+    }
+    if (meta.title.startsWith('Build #')) {
+      await (asking.isOpen ? resumed : asking).enter()
+    }
+    return '已完成构建。'
+  }, () => runtime)
+  const runtime = createSessionRuntime({ dataDir, adapter, log: quiet, emitPluginEvent: forward.emit })
+  engine = createCoreEngine({ dataDir, workspaceDir: root, runtime, log: quiet })
+  defer(() => runtime.close())
+  defer(() => engine.dispose())
+  defer(async () => {
+    asking.release()
+    resumed.release()
+    await forward.drain()
+    assert.deepEqual(forward.failures, [])
+  })
+  const { project } = await engine.dispatchRpc('add-project', {
+    name: 'ui-decision', repoPath, testCommand, requireUiConfirm: true,
+    autoMergeAfterReview: !manual, ownerAgentId: 'agent-builder', reviewerAgentId: 'agent-reviewer',
+  })
+  const { todo } = await engine.orchestrator.createTodo({ projectId: project.id, title: '核对界面' })
+  const todoId = todo.id
+  const read = () => engine.db.getTodo(todoId)
+  await engine.orchestrator.startBuild({ todoId })
+  await asking.waitEntered()
+  const { sessionId, worktreePath: cwd } = read()
+  const component = join(cwd, 'frontend/src/components/DeskCard.jsx')
+  if (shiftBase) {
+    writeFileSync(component, 'export default "intermediate"\n')
+    await gitExec(['commit', '-am', 'intermediate UI'], { cwd })
+  }
+  writeFileSync(backend ? join(cwd, 'src/service.mjs') : component, 'export default "v2"\n')
+  const dir = `evidence/k${todo.number}-visual`
+  const after = join(cwd, dir, 'after-main.png')
+  mkdirSync(join(cwd, dir), { recursive: true })
+  if (images === 'ignored') writeFileSync(join(cwd, '.gitignore'), 'evidence/\n')
+  if (images !== 'none') {
+    writeFileSync(after, images === 'invalid' ? 'not a png' : makeTinyPng(20, 148, 130))
+    if (images !== 'after') writeFileSync(join(cwd, dir, 'before-main.png'), makeTinyPng(190, 190, 190))
+  }
+  await gitExec(['add', '-A'], { cwd })
+  await gitExec(['commit', '-m', 'ready for UI confirmation'], { cwd })
+  const head = (await gitExec(['rev-parse', 'HEAD'], { cwd })).stdout.trim()
+  const tool = engine.tools.get('ask_user')
+  const ask = async (extra = {}) => {
+    const result = await tool.execute({
+      todo_id: todoId, title: '请看图选择', why: '核对布局', recommendation: '保留',
+      options: [
+        { id: 'keep', label: '保留布局', confirm_ui: true, recommended: true, default: true },
+        { id: 'edit', label: '调整' }, { id: 'reject', label: '拒绝' },
+      ],
+      ...extra,
+    }, { identity: { sessionId } })
+    assert.equal(result.ok, true, result.error)
+    asking.release()
+    await waitUntil(() => !runtime.isRunning(sessionId), { label: 'asking turn ended' })
+    await forward.drain()
+    return result.data.card
+  }
+  const answer = async (card, payload = { optionId: 'keep' }, legacy = false) => {
+    const submission = { offerId: card.offerId, ...payload }
+    if (legacy) await engine.dispatchRpc('todo-action', { todoId, action: 'answer_question', ...submission })
+    else await engine.dispatchRpc('resolve-card', { cardId: card.id, ...submission })
+    await resumed.waitEntered()
+  }
+  const finish = async () => {
+    resumed.release()
+    await waitUntil(() => !runtime.isRunning(sessionId), { label: 'resumed build ended' })
+    await forward.drain({ isIdle: () => !runtime.isRunning(read().reviewSessionId) })
+    return read()
+  }
+  const deliveries = () => engine.db.listCards({ todoId, kind: 'delivery', includeClosed: true }).cards
+  return { engine, dataDir, todoId, cwd, component, after, dir, head, tool, ask, answer, finish, read, deliveries, reviews: () => reviews }
+}
+
+test('#300 confirm_ui 是单题单选决策的唯一布尔标记', () => {
+  const option = { id: 'keep', label: '采用', confirm_ui: true }
+  const question = { prompt: '选择布局', options: [option] }
+  for (const input of [
+    { options: [{ ...option, confirm_ui: 'true' }] },
+    { options: [option, { ...option, id: 'other' }] },
+    { questions: [{ ...question, multi_select: true }] },
+    { questions: [question, { prompt: '其他', options: ['否'] }] },
+  ]) assert.throws(() => normalizeCardInput({ title: '布局', ...input }), /confirm_ui/)
+})
+
+test('#300 用户明确确认一次，门禁通过后绑定同一提交并自动独立审查，无第二张确认卡', async t => {
+  const run = await uiDecisionBuild(t)
+  await assert.rejects(run.engine.orchestrator.askUser({
+    todoId: run.todoId, caller: 'chief', title: '界面', options: [{ label: '采用', confirm_ui: true }],
+  }), { code: 'CARD_FORBIDDEN' })
+  const card = await run.ask({ evidence: [{
+    kind: 'before_after', before: { path: `${run.dir}/before-main.png` }, after: { path: `${run.dir}/after-main.png` },
+  }] })
+  assert.equal(card.questions[0].options[0].confirmUi, true)
+  assert.match(card.questions[0].options[0].label, /确认 UI/)
+  assert.equal(run.tool.inputSchema.properties.options.items.properties.confirm_ui.type, 'boolean')
+  assert.match(run.tool.description, /confirm_ui/)
+  const request = { cardId: card.id, offerId: card.offerId }
+  await assert.rejects(run.engine.dispatchRpc('resolve-card', request), /必须选择/)
+  await assert.rejects(run.engine.orchestrator.resolveCard({ ...request, caller: 'chief', optionId: 'keep' }), { code: 'CARD_FORBIDDEN' })
+  await run.answer(card, { answers: [{ questionId: 'q-1', optionId: 'keep' }] })
+  const answered = run.read()
+  assert.equal(answered.uiConfirmedAt, 0)
+  assert.equal(run.reviews(), 0)
+  const pending = answered.question.pendingUiConfirmation
+  assert.equal(pending.actor, 'user')
+  assert.equal(pending.headSha, run.head)
+  assert.equal(pending.todoId, run.todoId)
+  assert.equal(pending.offerId, card.offerId)
+  assert.ok(pending.evidenceDigest)
+  const done = await run.finish()
+  assert.equal(done.testGate.executed, true)
+  assert.equal(done.testGate.exitCode, 0)
+  assert.equal(done.testGate.headSha, run.head)
+  assert.equal(done.uiConfirmedAt, answered.question.answeredAt)
+  assert.equal(done.uiConfirmedSha, run.head)
+  assert.ok(!done.question?.pendingUiConfirmation)
+  assert.ok(done.timeline.some(row => /复用.*ask_user/.test(row.event)))
+  assert.equal(run.reviews(), 1)
+  assert.equal(done.reviewSha, run.head)
+  assert.equal(done.review.verdict, 'APPROVED')
+  assert.equal(done.phase, 'done')
+  assert.deepEqual(run.deliveries(), [])
+})
+
+test('#300 缺独立审查官时唤醒总管，不能由主程自审或跳过审查', async t => {
+  const run = await uiDecisionBuild(t)
+  const { db } = run.engine
+  const topic = db.createTopic({ projectId: run.read().projectId, autopilot: false })
+  db.updateTodo(run.todoId, { topicId: topic.id, reviewerAgentId: run.read().agentId })
+  await run.answer(await run.ask())
+  const ready = await run.finish()
+  assert.equal(ready.phase, 'review')
+  assert.equal(ready.uiConfirmedSha, run.head)
+  assert.equal(run.reviews(), 0)
+  assert.deepEqual(run.deliveries(), [])
+  const wakes = db.listWakeLog(10, { todoId: run.todoId }).filter(w => w.trigger === 'ui_confirmed')
+  assert.equal(wakes.length, 1)
+  assert.match(wakes[0].summary, /run_review/)
+})
+
+test('#300 拒绝整个决策卡不恢复构建或复用推荐项', async t => {
+  const run = await uiDecisionBuild(t)
+  const card = await run.ask()
+  assert.ok(run.read().question.uiConfirmOffer)
+  await run.engine.dispatchRpc('decline-card', { cardId: card.id, offerId: card.offerId })
+  const declined = run.read()
+  assert.equal(declined.question.declined, true)
+  assert.ok(!declined.question.uiConfirmOffer && !declined.question.pendingUiConfirmation)
+  assert.equal(declined.uiConfirmedAt, 0)
+  assert.equal(run.reviews(), 0)
+})
+
+test('#300 返工时用附件看图确认，选项 ID review 不能误走旧的接管分支', async t => {
+  const run = await uiDecisionBuild(t, { images: 'none' })
+  const { db } = run.engine
+  db.updateTodo(run.todoId, { review: { verdict: 'CHANGES_REQUESTED', summary: '请调整界面' } })
+  const before = seedImageAttachment(db, run.dataDir, 'att-pre300', 'before-main.png', makeTinyPng(190, 190, 190))
+  const after = seedImageAttachment(db, run.dataDir, 'att-post300', 'after-main.png', makeTinyPng(20, 148, 130))
+  await run.engine.dispatchRpc('save-document', {
+    projectId: run.read().projectId, todoId: run.todoId, kind: 'report', title: '界面核验',
+    content: `![改前](/api/attachments/${before.id}) ![改后](/api/attachments/${after.id})`,
+  })
+  const card = await run.ask({
+    options: [{ id: 'review', label: '采用布局', confirm_ui: true }],
+    evidence: [{ kind: 'before_after', before: { attachmentId: before.id }, after: { attachmentId: after.id } }],
+  })
+  await run.answer(card, { optionId: 'review' })
+  const done = await run.finish()
+  assert.equal(done.testGate.headSha, run.head)
+  assert.equal(done.uiConfirmedSha, run.head)
+  assert.equal(run.reviews(), 1)
+  assert.equal(done.phase, 'done')
+})
+
+test('#300 answer_question 同样校验 offerId，复用后仍须单独拍板手动合入', async t => {
+  const run = await uiDecisionBuild(t, { manual: true })
+  const first = await run.ask()
+  const card = await run.ask({ questions: [{ id: 'layout', prompt: '核对界面', options: [{ id: 'yes', label: '采用', confirm_ui: true }] }] })
+  await assert.rejects(run.engine.orchestrator.answerQuestion({ todoId: run.todoId, optionId: 'yes', offerId: first.offerId }), { code: 'CARD_STALE_OFFER' })
+  await run.answer(card, { optionId: 'yes' }, true)
+  const ready = await run.finish()
+  assert.equal(ready.phase, 'review')
+  assert.equal(ready.uiConfirmedSha, run.head)
+  assert.equal(run.reviews(), 1)
+  const [delivery] = run.deliveries()
+  assert.equal(run.deliveries().length, 1)
+  assert.equal(delivery.facts.deliveryState.uiConfirmPending, false)
+  assert.deepEqual(delivery.actions.map(a => a.id), ['approve_merge', 'request_changes'])
+  await run.engine.dispatchRpc('resolve-card', { cardId: delivery.id, offerId: delivery.offerId, action: 'approve_merge' })
+  assert.equal(run.read().phase, 'done')
+})
+
+for (const [name, config] of [
+  ['用户选调整', { optionId: 'edit' }],
+  ['用户选拒绝', { optionId: 'reject' }],
+  ['只手写确认', { customText: '确认 UI' }],
+  ['普通决策同名选项', { ordinary: true }],
+  ['无截图', { images: 'none' }],
+  ['只有改后图', { images: 'after' }],
+  ['图片内容无效', { images: 'invalid' }],
+  ['非 UI 改动', { backend: true }],
+  ['确认前工作树变脏', { dirtyBefore: true }],
+  ['确认后 HEAD 不变但截图被替换', { images: 'ignored' }],
+  ['确认后 HEAD 不变但 UI 对比基准改变', { shiftBase: true }],
+  ['确认后 HEAD 前进但 UI 未变', { advance: true }],
+  ['确认后修改 UI 并由内核自动提交', { change: true }],
+  ['跳过门禁', { testCommand: '' }],
+  ['门禁失败', { testCommand: 'node -e "process.exit(3)"', failed: true }],
+]) {
+  test(`#300 ${name}不复用确认、不自动送审`, async t => {
+    const run = await uiDecisionBuild(t, config)
+    const card = await run.ask(config.ordinary ? { options: [{ id: 'keep', label: '确认 UI', recommended: true, default: true }] } : {})
+    if (config.dirtyBefore) writeFileSync(run.component, 'export default "dirty"\n')
+    const answer = config.customText ? { customText: config.customText } : { optionId: config.optionId || 'keep' }
+    await run.answer(card, answer)
+    const pending = run.read().question.pendingUiConfirmation
+    if (config.advance || config.change || config.shiftBase || config.images === 'ignored' || config.testCommand !== undefined) {
+      assert.equal(pending.headSha, run.head)
+    } else assert.ok(!pending)
+    if (config.dirtyBefore) writeFileSync(run.component, 'export default "v2"\n')
+    if (config.images === 'ignored') writeFileSync(run.after, makeTinyPng(160, 80, 20))
+    if (config.shiftBase) {
+      const baseSha = (await gitExec(['rev-parse', 'HEAD^'], { cwd: run.cwd })).stdout.trim()
+      run.engine.db.updateTodo(run.todoId, { baseSha })
+    }
+    if (config.advance) await gitExec(['commit', '--allow-empty', '-m', 'new head'], { cwd: run.cwd })
+    if (config.change) writeFileSync(run.component, 'export default "v3"\n')
+    const ready = await run.finish()
+    if (config.shiftBase || config.images === 'ignored' || config.dirtyBefore) assert.equal(ready.testGate.headSha, run.head)
+    assert.equal(ready.phase, config.failed ? 'failed' : 'review')
+    assert.equal(ready.uiConfirmedAt, 0)
+    assert.equal(ready.uiConfirmedSha, '')
+    assert.ok(!ready.question?.pendingUiConfirmation)
+    assert.equal(run.reviews(), 0)
+    const cards = run.deliveries()
+    assert.equal(cards.length, config.failed || config.backend ? 0 : 1)
+    if (cards.length) assert.deepEqual(cards[0].actions.map(a => a.id), ['confirm_ui', 'request_changes'])
+  })
+}
 
 test('#262-3 视觉化通用化：plan 卡、todo/topic decision 卡（ask_user/create_card）、deploy 红线、手动/未审合入均通用挂载与配对图形证据', async t => {
   const { root } = tempDir(t, 'ic-k262-universal-cards-')

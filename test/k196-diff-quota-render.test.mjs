@@ -29,6 +29,8 @@ import {
   stop,
   waitFor,
 } from './helpers/real-render.mjs'
+import { openWithPreferences } from './helpers/render-matrix.mjs'
+import { waitCssSettled } from './helpers/deterministic.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -180,22 +182,15 @@ renderTest('#196 真渲染（PR #19 + PR #20）：差异页行号/+−列/折叠
     }
     const openUrl = async ({ url, width, height, mobile, locale, theme, wrapPref }) => {
       await setViewport(width, height, mobile)
-      await send('Page.navigate', { url: `${kernel.base}/?theme=${theme}&welcome=0` })
-      await wait('Boolean(document.querySelector(".ic-topbar"))', 'topbar bootstrap')
-      await evaluate(`(() => {
-        localStorage.setItem('infinite-code:locale', ${JSON.stringify(locale)})
-        if (${JSON.stringify(wrapPref)} === null) localStorage.removeItem('infinite-code:diff-wrap')
-        else if (${JSON.stringify(wrapPref)} !== undefined) localStorage.setItem('infinite-code:diff-wrap', ${JSON.stringify(wrapPref)})
-        return true
-      })()`)
-      await send('Page.navigate', { url })
+      await openWithPreferences(page, url, { locale, 'diff-wrap': wrapPref }, signal)
       await wait(`document.documentElement.dataset.theme === '${theme}' && document.documentElement.lang.startsWith('${locale}')`, 'theme+locale')
     }
     const openDiffTab = async () => {
       await wait('document.querySelectorAll(".ic-drawer .ic-tab-btn").length >= 3', 'drawer tabs')
       await evaluate('document.querySelectorAll(".ic-drawer .ic-tab-btn")[2].click(); true')
       await wait('document.querySelectorAll("[data-testid=diff-body]").length === 2 && Boolean(document.querySelector("[data-testid=btn-diff-wrap]"))', 'diff tab ready')
-      await new Promise(r => setTimeout(r, 150))
+      await waitCssSettled(evaluate, '.ic-drawer', { signal })
+      await waitCssSettled(evaluate, '.ic-drawer-tab-body', { signal })
     }
 
     const report = {
@@ -340,7 +335,7 @@ renderTest('#196 真渲染（PR #19 + PR #20）：差异页行号/+−列/折叠
       // Toggle wrap OFF and verify horizontal scroll + full-width row background span at far right edge
       await evaluate('document.querySelector("[data-testid=btn-diff-wrap]").click(); true')
       await wait('document.querySelector("[data-testid=diff-body]").getAttribute("data-wrap") === "0"', 'wrap off')
-      await new Promise(r => setTimeout(r, 80))
+      await waitCssSettled(evaluate, '[data-testid=diff-body] .ic-diff-rows', { signal })
 
       const wrapOff = await evaluate(`(() => {
         const btn = document.querySelector('[data-testid="btn-diff-wrap"]')
@@ -458,7 +453,7 @@ renderTest('#196 真渲染（PR #19 + PR #20）：差异页行号/+−列/折叠
       await evaluate('document.querySelector(\'.ic-sb-foot [data-brand-icon="quota"]\').closest("button").click(); true')
       await wait('Boolean(document.querySelector("[data-testid=quota-provider-qp-ahead]")) && Boolean(document.querySelector("[data-testid=quota-provider-qp-err]"))', 'quota cards')
       await evaluate('document.querySelector("[data-testid=quota-provider-qp-ahead]").scrollIntoView({ block: "nearest" }); true')
-      await new Promise(r => setTimeout(r, 150))
+      await waitCssSettled(evaluate, '[data-testid=quota-provider-qp-ahead]', { signal })
 
       const qm = await evaluate(`(() => {
         const ids = ['qp-ahead', 'qp-steady', 'qp-low', 'qp-err']

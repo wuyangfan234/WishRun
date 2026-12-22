@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url'
 import { openCoreDb } from '../src/core/db.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import { fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, startKernel, stop, waitFor } from './helpers/real-render.mjs'
+import { openWithPreferences } from './helpers/render-matrix.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const repo = fileURLToPath(new URL('../', import.meta.url))
@@ -508,12 +509,8 @@ renderTest('k165 真渲染：运行页长命令/无空格路径不遮挡耗时�
 
     for (const [locale, theme] of COMBOS) {
       await viewport(390, 844)
-      await send('Page.navigate', { url: `${kernel.base}/?theme=${theme}&welcome=0` })
-      await waitFor(() => evaluate('!!document.body && !!window.k165MeasureDrawer'), 'page ' + locale)
-      await evaluate(`localStorage.setItem('infinite-code:locale', '${locale}'); true`)
-
       // Card A: main run-log + overview + diffs + timeline
-      await send('Page.navigate', { url: `${kernel.base}/?theme=${theme}&welcome=0&todo=${mainId}` })
+      await openWithPreferences(page, `${kernel.base}/?theme=${theme}&welcome=0&todo=${mainId}`, { locale }, signal)
       await waitFor(() => evaluate(`document.documentElement.dataset.theme === '${theme}' && document.documentElement.lang.startsWith('${locale}')`), `${locale}-${theme}`)
       await waitFor(() => evaluate('!!document.querySelector("[data-testid=\\"drawer-tab-run\\"]")'), 'drawer ready')
 
@@ -604,10 +601,7 @@ renderTest('k165 真渲染：运行页长命令/无空格路径不遮挡耗时�
 
     // Real <DocsMemoriesView /> document list: long project name must not push .ic-kb-row-time out of .ic-kb-row-meta.
     await viewport(1440, 900)
-    await send('Page.navigate', { url: `${kernel.base}/?theme=light&welcome=0` })
-    await waitFor(() => evaluate('!!document.querySelector(".ic-rail-btn")'), 'sidebar nav')
-    await evaluate('localStorage.setItem("infinite-code:locale", "zh"); true')
-    await send('Page.navigate', { url: `${kernel.base}/?theme=light&welcome=0` })
+    await openWithPreferences(page, `${kernel.base}/?theme=light&welcome=0`, { locale: 'zh' }, signal)
     await waitFor(() => evaluate('!!document.querySelector(".ic-rail-btn[aria-label=\\"知识库\\"]")'), 'knowledge nav')
     await evaluate('document.querySelector(".ic-rail-btn[aria-label=\\"知识库\\"]").click(); true')
     await waitFor(() => evaluate('[...document.querySelectorAll(".ic-tab-btn")].some(b => b.textContent.includes("文档"))'), 'kb tabs')

@@ -1,0 +1,5 @@
+#!/bin/sh
+# 只读重放合成召回基线和双报告压缩实验，--train 排除留出题，--details 附逐题结果；--memory 比较记忆首页的旧顺序与任务相关性。
+set -eu
+cd "$(dirname "$0")/../.."
+exec node --permission --allow-fs-read=. --no-experimental-sqlite scripts/recall-bench.mjs "$@"

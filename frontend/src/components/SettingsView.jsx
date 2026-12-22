@@ -284,6 +284,7 @@ function StorageSection({ notify }) {
   const loadInfo = data?.load
   const rows = storageRows(storage)
   const maint = loadInfo?.maintenance
+  const deleted = maint?.retention?.documentsDeleted
   return (
     <div className="ic-set-list" data-testid="settings-storage">
       {loadError && (
@@ -372,7 +373,14 @@ function StorageSection({ notify }) {
       <Row
         title={translate('settings.dailyMaintenance')}
         desc={maint
-          ? translate('settings.lastRunMsTopicsArchived', { first: formatShanghaiTime(maint.at), ms: maint.ms ?? 0, archived: maint.topicArchive?.archived ?? 0, documentsDeleted: maint.retention?.documentsDeleted ?? 0 })
+          ? translate('settings.lastRunMsTopicsArchived', {
+              first: maint.at ? formatShanghaiTime(maint.at) : '—',
+              ms: maint.ms ?? '—',
+              archived: maint.topicArchive?.archived ?? '—',
+              documents: deleted == null
+                ? translate('settings.maintenanceDocsMissing')
+                : translate('settings.maintenanceDocsCleared', { count: deleted }),
+            })
           : translate('settings.topicArchivingAndLogRotationRun')}
       >
         <span className="ic-row ic-storage-actions">
@@ -1985,7 +1993,7 @@ export default function SettingsView({
               <Row
                 title={translate('settings.dataRetention')}
                 desc={retentionInfo
-                  ? translate('settings.wakeLogsAttachments', { wakeLogCount: retentionInfo.wakeLogCount ?? 0, documentCount: retentionInfo.documentCount ?? 0, attachmentCount: retentionInfo.attachmentCount ?? 0 })
+                  ? translate('settings.wakeLogsAttachments', { wakeLogCount: retentionInfo.wakeLogCount ?? '—', documentCount: retentionInfo.documentCount ?? '—', attachmentCount: retentionInfo.attachmentCount ?? '—' })
                   : translate('settings.archiveCompletedCardsAndRemoveExpired')}
               >
                 <div className="ic-notify-control">
@@ -1996,6 +2004,7 @@ export default function SettingsView({
                   </button>
                 </div>
               </Row>
+              {retentionInfo && <DailyDocumentRetention report={retentionInfo.lastDailyRetention} />}
               <Row
                 title={translate('settings.archiveIdleTopics')}
                 desc={translate('settings.archivedTopicsKeepTheirDataRestore')}
@@ -2194,6 +2203,64 @@ export default function SettingsView({
         onSelect={p => setDraft('defaultCloneRoot', p)}
         onClose={() => setPickerOpen(false)}
       />
+    </div>
+  )
+}
+
+const retentionReasonLabels = {
+  meta_unreadable: 'settings.retentionUnreadable',
+  pinned: 'settings.retentionPinned',
+  manual_note: 'settings.retentionNote',
+  active_todo: 'settings.retentionTask',
+  active_topic: 'settings.retentionTopic',
+  referenced: 'settings.retentionReferenced',
+}
+
+function DailyDocumentRetention({ report }) {
+  const title = translate('settings.retentionLastRun')
+  if (!report) return <Row title={title} desc={translate('settings.retentionEmpty')} testId="last-daily-retention" />
+
+  const noRecord = translate('settings.maintenanceNoRecord')
+  const time = ms => formatShanghaiTime(ms, { year: 'always' })
+  const count = n => n == null ? noRecord : n.toLocaleString(localeTag())
+  const { documentsBytesFreed: bytes, documentsSkipped: skipped, documentsSkippedReasons: reasons } = report
+  const recorded = Object.keys(retentionReasonLabels).filter(key => reasons?.[key] != null)
+  const incomplete = skipped > recorded.reduce((sum, key) => sum + reasons[key], 0)
+  return (
+    <div className="ic-set-row is-stacked ic-retention" data-testid="last-daily-retention">
+      <div>
+        <div className="ic-retention-head">
+          <span className="ic-set-row-title">{title}</span>
+          <span>{report.at == null ? translate('settings.retentionNoTime') : translate('settings.retentionTime', { time: time(report.at) })}</span>
+        </div>
+        <div className="ic-set-row-desc">
+          {report.cutoff == null
+            ? translate('settings.retentionNoCutoff')
+            : translate('settings.retentionScope', { cutoff: time(report.cutoff) })}
+        </div>
+      </div>
+      <dl className="ic-retention-summary">
+        <div><dt>{translate('settings.retentionDeleted')}</dt><dd>{count(report.documentsDeleted)}</dd></div>
+        <div>
+          <dt>{translate('settings.retentionFreed')}</dt>
+          <dd>
+            {bytes == null ? noRecord : formatBytes(bytes)}
+            {bytes != null && <FieldHint label={translate('settings.retentionFreed')} text={translate('settings.retentionBytes', { bytes: count(bytes) })} />}
+          </dd>
+        </div>
+        <div><dt>{translate('settings.retentionSkipped')}</dt><dd>{count(skipped)}</dd></div>
+      </dl>
+      {recorded.length > 0 ? (
+        <>
+          <div>{translate('settings.retentionReasons')}</div>
+          <dl className="ic-retention-reasons">
+            {recorded.map(key => (
+              <div key={key}><dt>{translate(retentionReasonLabels[key])}</dt><dd>{count(reasons[key])}</dd></div>
+            ))}
+          </dl>
+          {incomplete && <div>{translate('settings.retentionPartial')}</div>}
+        </>
+      ) : skipped !== 0 && <div>{translate('settings.retentionReasonsUnknown')}</div>}
     </div>
   )
 }

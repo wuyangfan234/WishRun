@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url'
 import { openCoreDb } from '../src/core/db.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import { fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, rpc, startKernel, stop, waitFor } from './helpers/real-render.mjs'
+import { openWithPreferences } from './helpers/render-matrix.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const repo = fileURLToPath(new URL('../', import.meta.url))
@@ -281,13 +282,9 @@ renderTest('k159 真渲染：任务卡详情待确认长选项 360/390/430 手�
     const optionCentre = i => evaluate(`(() => { const b = [...document.querySelectorAll('.ic-drawer .ic-modal-body button')].find(x => x.textContent.trim() === ${JSON.stringify(LABELS[i])}); return b ? k159Centre(b) : null })()`)
 
     for (const [locale, theme] of COMBOS) {
-      await viewport(390, 844)
-      await send('Page.navigate', { url: `${kernel.base}/?theme=${theme}&welcome=0` })
-      await waitFor(() => evaluate('!!document.body && !!window.k159Measure'), 'page ' + locale)
-      await evaluate(`localStorage.setItem('infinite-code:locale', '${locale}'); true`)
       for (const [key] of CARDS) {
         await viewport(...WIDTHS[0])
-        await send('Page.navigate', { url: `${kernel.base}/?theme=${theme}&welcome=0&todo=${ids[key]}` })
+        await openWithPreferences(page, `${kernel.base}/?theme=${theme}&welcome=0&todo=${ids[key]}`, { locale }, signal)
         await waitFor(() => evaluate(`document.documentElement.dataset.theme === '${theme}' && document.documentElement.lang.startsWith('${locale}')`), `theme/locale ${locale} ${theme}`)
         await waitFor(() => evaluate(`!!document.querySelector('.ic-drawer .ic-modal-body > .ic-card')${key === 'question' ? ' && !!k159Measure(' + JSON.stringify(LABELS) + ')?.question' : ''}`), `${key} card`)
         for (const [width, height] of WIDTHS) {

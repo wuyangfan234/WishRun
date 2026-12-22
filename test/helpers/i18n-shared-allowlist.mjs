@@ -81,8 +81,8 @@ export const allowedSharedKeys = {
   'board.review': ['components/KanbanBoard.jsx', 'components/TodoDetailDrawer.jsx'],
   // 均为执行审查所选的模型
   'board.reviewModel': ['components/KanbanBoard.jsx', 'components/TodoDetailDrawer.jsx'],
-  // 侧栏和看板范围均限定到本项目
-  'board.scope.project': ['components/KanbanBoard.jsx', 'components/Sidebar.jsx', 'components/WorkbenchView.jsx'],
+  // 看板范围切换与看板空态均限定到本项目（#309 起侧栏话题筛选改用 sidebar.scopeProject 短标签）
+  'board.scope.project': ['components/KanbanBoard.jsx', 'components/WorkbenchView.jsx'],
   // 筛选器和导出字段同为任务阶段
   'board.stage': ['components/KanbanBoard.jsx', 'lib/markdown-export.js'],
   // 任务、调度与导出均是类型字段

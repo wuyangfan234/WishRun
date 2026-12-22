@@ -1,5 +1,5 @@
 #!/bin/sh
-# 在本工作树与 N-1 个同提交临时克隆里并发跑真实 IC_RENDER_TRACE=lock npm test，汇总各自渲染锁命名空间、锁超时与系统临时目录新增项，跑完删除克隆。
+# 在本工作树与 N-1 个同提交临时克隆里并发跑真实 IC_RENDER_TRACE=lock npm test，汇总各自渲染锁命名空间、锁超时、机器级配额（#318）跨日志同时持有数与系统临时目录新增项，跑完删除克隆。
 # usage: .agents/tools/render-lock-stress [N=3] [out-dir]   (exit 0 = every run rc=0 with no render lock timeout)
 #        IC_RENDER_TRACE=1 .agents/tools/render-lock-stress 3   also traces browser cleanup (grep 'cleanup SIGKILL' in run*.log)
 set -eu
@@ -63,7 +63,9 @@ node -e '
   const s = require(process.argv[1])
   for (const r of s.runs) console.log(`${r.log}: pass=${r.pass} fail=${r.fail} skipped=${r.skipped} lockTimeouts=${r.lockTimeouts} acquisitions=${r.acquisitions} slots=${r.slotsObserved}(used:${r.slotsUsed.join(",")}) peakConc=${r.maxSameNamespaceConcurrency} slotOverlaps=${r.sameSlotOverlaps} nsParallel=${r.sameNamespaceParallelHoldS}s waitMax=${r.waitedS.max}s heldSum=${r.heldS.sum}s browserSpawns=${r.browserSpawns} sharedSpawns=${r.sharedBrowserSpawns} sharedReuses=${r.sharedBrowserReuses} cleanupSigkills=${r.cleanupSigkills} ns=${r.namespaces.join(",")}`)
   console.log("parallel hold seconds:", JSON.stringify(s.crossOverlapS))
+  for (const r of s.runs) console.log(`${r.log}: quota tokens=${r.quota.tokens} acquisitions=${r.quota.acquisitions} waitMax=${r.quota.waitedS.max}s waitMedian=${r.quota.waitedS.median}s timeouts=${r.quota.timeouts} peakInLog=${r.quota.maxConcurrency}`)
+  console.log("machine-wide quota across logs:", JSON.stringify(s.quotaAcrossLogs))
 ' "$OUT/summary.json"
 echo "new temp entries: $(wc -l < "$OUT/tmp-new.txt" | tr -d ' ') total, $(grep -cE '/(com\.google\.chrome\.for\.testing|org\.chromium\.Chromium)\.' "$OUT/tmp-new.txt" || true) chromium, $(grep -c '/infinite-code-render-' "$OUT/tmp-new.txt" || true) render-lock (list: $OUT/tmp-new.txt)"
 echo "logs and summary: $OUT"
-! grep -qv ' rc=0 ' "$OUT"/run*.rc && node -e 'process.exit(require(process.argv[1]).runs.every(r => r.lockTimeouts === 0 && r.sameSlotOverlaps === 0 && r.maxSameNamespaceConcurrency <= r.slotsObserved) ? 0 : 1)' "$OUT/summary.json"
+! grep -qv ' rc=0 ' "$OUT"/run*.rc && node -e 'const s = require(process.argv[1]); process.exit(s.runs.every(r => r.lockTimeouts === 0 && r.sameSlotOverlaps === 0 && r.maxSameNamespaceConcurrency <= r.slotsObserved) && (!s.quotaAcrossLogs.tokens || s.quotaAcrossLogs.maxConcurrency <= s.quotaAcrossLogs.tokens) ? 0 : 1)' "$OUT/summary.json"

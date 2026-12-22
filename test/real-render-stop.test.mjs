@@ -2,20 +2,23 @@ import assert from 'node:assert/strict'
 import { rmSync, readFileSync, existsSync, mkdirSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { test } from 'node:test'
+import { waitUntil } from './helpers/deterministic.mjs'
 import { killOnAbort, stop } from './helpers/real-render.mjs'
 import {
   runLaunchChromiumHookProbe, runLaunchChromiumMuteAudioProbe, runSignalAndExitCleanupProbe,
 } from './helpers/real-render-chromium-probe.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
-const fixture = (script, { browserLike = false } = {}) => {
+const fixture = (script, { browserLike = false, ipc = false } = {}) => {
   const root = makeTempRoot('ic-render-stop-')
   const resource = join(root, 'resource')
   mkdirSync(resource)
   const marker = join(root, 'signals')
   const ready = join(root, 'ready')
-  const child = spawn(process.execPath, ['-e', script, root, resource, marker, ready], { detached: true, stdio: 'ignore' })
+  const stdio = ipc ? ['ignore', 'ignore', 'ignore', 'ipc'] : 'ignore'
+  const child = spawn(process.execPath, ['-e', script, root, resource, marker, ready], { detached: true, stdio })
   child.killTree = signal => process.kill(-child.pid, signal)
   // Same flags launchChromium sets: 1500ms grace, whole-group polling and SIGKILL fallback.
   if (browserLike) Object.assign(child, { gracefulStop: true, processGroup: process.platform !== 'win32' })
@@ -23,22 +26,42 @@ const fixture = (script, { browserLike = false } = {}) => {
 }
 
 const waitExit = async (child, ms) => {
-  const until = Date.now() + ms
-  while (child.exitCode === null && child.signalCode === null && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 5))
+  if (child.exitCode === null && child.signalCode === null) await once(child, 'exit', { signal: AbortSignal.timeout(ms) })
 }
 
 const killGroup = child => { try { process.kill(-child.pid, 'SIGKILL') } catch {} }
 
 const waitReady = async f => {
-  const until = Date.now() + 2000
-  while (!existsSync(f.ready) && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 5))
+  await waitUntil(() => existsSync(f.ready), { timeoutMs: 2000, label: 'child signal handlers installed' })
   assert.equal(existsSync(f.ready), true, 'child installed signal handlers')
 }
 
 const childArgs = `const fs=require('node:fs');const [root,resource,p,r]=process.argv.slice(1);`
 
-// Like Chromium: the first SIGTERM starts a 300ms cleanup, a second SIGTERM exits at once and skips it.
-const shutdownChild = `${childArgs}let n=0;process.on('SIGTERM',()=>{fs.appendFileSync(p,'SIGTERM\\n');if(++n>1)process.exit(1);setTimeout(()=>{fs.rmSync(resource,{recursive:true,force:true});process.exit(0)},300)});fs.writeFileSync(r,'ready');setInterval(()=>{},1000)`
+// Like Chromium: the first SIGTERM starts cleanup. A second one skips it and exits in error.
+const shutdownChild = `${childArgs}
+  let n = 0
+  process.on('SIGTERM', () => {
+    fs.appendFileSync(p, 'SIGTERM\\n')
+    if (++n > 1) process.exit(1)
+    process.once('message', () => { fs.rmSync(resource, { recursive: true, force: true }); process.exit(0) })
+    process.send('cleaning')
+  })
+  fs.writeFileSync(r, 'ready')
+  process.channel.ref()
+`
+
+async function finishShutdown(f, pending) {
+  const [phase] = await Promise.race([
+    once(f.child, 'message', { signal: AbortSignal.timeout(2000) }),
+    pending.then(() => ['stopped']),
+  ])
+  assert.equal(phase, 'cleaning', 'stop must wait for the pending cleanup')
+  assert.ok(existsSync(f.resource))
+  f.child.send('finish')
+  await pending
+  await waitExit(f.child, 2000)
+}
 
 test('stop sends SIGTERM and child removes its temporary resource before exit', async () => {
   const f = fixture(`${childArgs}process.on('SIGTERM',()=>{fs.rmSync(resource,{recursive:true,force:true});fs.writeFileSync(p,'SIGTERM');process.exit(0)});fs.writeFileSync(r,'ready');setInterval(()=>{},1000)`)
@@ -82,8 +105,7 @@ test('abort cleanup alone sends SIGTERM and waits for child cleanup and exit', a
     await waitReady(f)
     killOnAbort(controller.signal, () => [f.child])
     controller.abort()
-    const until = Date.now() + 2000
-    while (f.child.exitCode === null && f.child.signalCode === null && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 5))
+    await waitExit(f.child, 2000)
     assert.equal(f.child.signalCode, null)
     assert.equal(f.child.exitCode, 0)
     assert.equal(existsSync(f.resource), false)
@@ -93,17 +115,16 @@ test('abort cleanup alone sends SIGTERM and waits for child cleanup and exit', a
 })
 
 test('abort cleanup followed by finally stop shares one stop and sends a single SIGTERM', async () => {
-  const f = fixture(shutdownChild, { browserLike: true })
+  const f = fixture(shutdownChild, { browserLike: true, ipc: true })
   const controller = new AbortController()
   try {
     await waitReady(f)
     killOnAbort(controller.signal, () => [f.child])
     controller.abort()
     const pending = stop(f.child)
-    await pending
+    await finishShutdown(f, pending)
     assert.equal(stop(f.child), pending, 'later calls reuse the finished stop')
     await stop(f.child, 'SIGKILL')
-    await waitExit(f.child, 2000)
     assert.equal(readFileSync(f.marker, 'utf8'), 'SIGTERM\n')
     assert.equal(f.child.signalCode, null)
     assert.equal(f.child.exitCode, 0)
@@ -112,11 +133,10 @@ test('abort cleanup followed by finally stop shares one stop and sends a single 
 })
 
 test('concurrent stop calls send a single SIGTERM and wait for graceful cleanup', async () => {
-  const f = fixture(shutdownChild, { browserLike: true })
+  const f = fixture(shutdownChild, { browserLike: true, ipc: true })
   try {
     await waitReady(f)
-    await Promise.all([stop(f.child), stop(f.child)])
-    await waitExit(f.child, 2000)
+    await finishShutdown(f, Promise.all([stop(f.child), stop(f.child)]))
     assert.equal(readFileSync(f.marker, 'utf8'), 'SIGTERM\n')
     assert.equal(f.child.signalCode, null)
     assert.equal(f.child.exitCode, 0)
@@ -148,9 +168,8 @@ test('stop waits for a detached child process group after its parent exits', asy
   const parentCode = `const {spawn}=require('node:child_process');process.on('SIGTERM',()=>process.exit(0));spawn(process.execPath,['-e',${JSON.stringify(childCode)},process.argv[1]],{stdio:'ignore'});setInterval(()=>{},1000)`
   const parent = spawn(process.execPath, ['-e', parentCode, pidFile], { detached: true, stdio: 'ignore' })
   parent.processGroup = true
-  const readyUntil = Date.now() + 5000
   try {
-    while (!existsSync(pidFile) && Date.now() < readyUntil) await new Promise(resolve => setTimeout(resolve, 5))
+    await waitUntil(() => existsSync(pidFile), { timeoutMs: 5000, label: 'grandchild PID published' })
     assert.equal(existsSync(pidFile), true)
     const grandchildPid = Number(readFileSync(pidFile, 'utf8'))
     const started = Date.now()
@@ -161,8 +180,7 @@ test('stop waits for a detached child process group after its parent exits', asy
     // successful kill(…, 0) after a bounded wait means something survived.
     const probe = target => { try { process.kill(target, 0); return 'alive' } catch (err) { return err.code } }
     for (const [target, what] of [[-parent.pid, 'process group'], [grandchildPid, 'grandchild']]) {
-      const goneUntil = Date.now() + 2000
-      while (probe(target) === 'alive' && Date.now() < goneUntil) await new Promise(resolve => setTimeout(resolve, 10))
+      await waitUntil(() => probe(target) !== 'alive', { timeoutMs: 2000, label: `${what} exited` })
       assert.ok(['ESRCH', 'EPERM'].includes(probe(target)), `${what} ${Math.abs(target)} survived: ${probe(target)}`)
     }
   } finally {

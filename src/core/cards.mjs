@@ -252,6 +252,10 @@ export function normalizeCardOption(rawOpt, idx = 0, { where = `options[${idx}]`
   }
   assertDeclarativePayload(rawOpt, where)
   assertNoPreselection(rawOpt, where)
+  if (rawOpt.confirm_ui !== undefined && typeof rawOpt.confirm_ui !== 'boolean') {
+    throw cardSchemaError(`${where}.confirm_ui 必须是布尔值`)
+  }
+  const confirmUi = rawOpt.confirm_ui === true
   const label = clampText(String(rawOpt.label ?? rawOpt.title ?? rawOpt.id ?? '').trim(), MAX_CARD_OPTION_LABEL_CHARS)
   if (!label) return null
   let id = clampText(String(rawOpt.id ?? `opt-${idx + 1}`).trim() || `opt-${idx + 1}`, MAX_OPTION_ID_CHARS)
@@ -268,7 +272,9 @@ export function normalizeCardOption(rawOpt, idx = 0, { where = `options[${idx}]`
   const asBuilt = Boolean(rawOpt.asBuilt ?? rawOpt.as_built)
   return {
     id,
-    label,
+    // The user must see the effect of the choice even if the caller supplied a vague label.
+    label: confirmUi ? clampText(`【确认 UI】${label}`, MAX_CARD_OPTION_LABEL_CHARS) : label,
+    ...(confirmUi ? { confirmUi: true } : {}),
     ...(description ? { description } : {}),
     ...(pro ? { pro } : {}),
     ...(con ? { con } : {}),
@@ -703,6 +709,10 @@ export function normalizeCardInput(raw = {}, {
     options: raw.options,
     kind,
   })
+  const uiOptions = questions.flatMap(q => q.options.filter(o => o.confirmUi))
+  if (uiOptions.length && (kind !== 'decision' || questions.length !== 1 || questions[0].multiSelect || uiOptions.length !== 1)) {
+    throw cardSchemaError('confirm_ui 仅允许标记单题单选决策中的一个确认选项')
+  }
   const evidence = normalizeCardEvidence(raw.evidence, {
     defaultProjectId: raw.projectId || defaultProjectId,
     defaultTodoId: String(raw.todoId ?? raw.todo_id ?? defaultTodoId ?? '').trim(),
@@ -744,7 +754,7 @@ export function isExtendedDecisionCard(card) {
     if (q.multiSelect) return true
     if (q.id && q.id !== 'q-1') return true
     if (String(q.customPlaceholder || '').trim()) return true
-    if (Array.isArray(q.options) && q.options.some(o => Boolean(o?.pro || o?.con || o?.description || o?.default || o?.asBuilt))) {
+    if (Array.isArray(q.options) && q.options.some(o => Boolean(o?.pro || o?.con || o?.description || o?.default || o?.asBuilt || o?.confirmUi))) {
       return true
     }
   }
@@ -940,6 +950,7 @@ export function buildCompatQuestionFromCard(card, { askedAt = Date.now(), legacy
     : (firstQ?.options || []).map(o => ({
         id: o.id,
         label: o.label,
+        ...(o.confirmUi ? { confirmUi: true } : {}),
         ...(o.recommended ? { recommended: true } : {}),
         ...(o.default ? { default: true } : {}),
         ...(o.asBuilt ? { asBuilt: true } : {}),

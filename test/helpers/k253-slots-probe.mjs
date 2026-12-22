@@ -5,13 +5,13 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import {
-  copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync,
+  copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync,
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createFileGate, waitUntil } from './deterministic.mjs'
 import { listSharedLeftovers } from './k249-shared-probe.mjs'
-import { findChromium, renderLockDir, slotLockDir } from './real-render.mjs'
+import { findChromium, renderLockDir, renderQuotaDir, reserveProbeQuota, slotLockDir } from './real-render.mjs'
 import { makeTempRoot, removeTempRoot } from './temp-dir.mjs'
 import { processGroupAlive, readTempRegistry } from '../../src/shared/temp-registry.mjs'
 
@@ -35,11 +35,16 @@ function cleanChildEnv(tmp, extra = {}) {
       || k === 'IC_RENDER_ISOLATED_BROWSER'
       || k === 'IC_RENDER_SLOTS'
       || k === 'IC_RENDER_TRACE'
+      || k === 'IC_RENDER_GLOBAL_SLOTS'
+      || k === 'IC_RENDER_GLOBAL_DIR'
     ) continue
     env[k] = v
   }
   env.TMPDIR = tmp
   if (process.platform === 'win32') env.TEMP = env.TMP = tmp
+  // #318: the probe's machine-wide quota lives in its own TMPDIR, so leftovers there are checked too and the probe
+  // never queues behind (or holds tokens from) the real render tests of the running gate.
+  env.IC_RENDER_GLOBAL_DIR = tmp
   return { ...env, ...extra }
 }
 
@@ -61,12 +66,14 @@ function writeBarrierRenderFile(path, {
   readyFile = '',
   waitFile = '',
   secondTest = false,
+  waitMs = 10_000,
 }) {
   const body = `
 import assert from 'node:assert/strict'
 import { appendFileSync, existsSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { findChromium, freePorts, launchChromium, openPage, renderLockDir, renderTest, stop } from ${JSON.stringify(helperUrl)}
+import { waitUntil } from ${JSON.stringify(new URL('./deterministic.mjs', import.meta.url).href)}
 
 const binary = findChromium()
 const record = entry => appendFileSync(${JSON.stringify(recordPath)}, JSON.stringify(entry) + '\\n')
@@ -75,13 +82,7 @@ const atomicTouch = (file, content) => {
   writeFileSync(tmp, String(content))
   renameSync(tmp, file)
 }
-const waitFileExists = async (file, timeoutMs = 10_000) => {
-  const until = Date.now() + timeoutMs
-  while (!existsSync(file)) {
-    if (Date.now() >= until) throw new Error('timed out waiting for ' + file)
-    await new Promise(r => setTimeout(r, 15))
-  }
-}
+const waitFileExists = file => waitUntil(() => existsSync(file), { timeoutMs: ${waitMs}, label: 'barrier ' + file })
 
 async function runCase(tag, ready, wait) {
   const [debugPort] = await freePorts(1)
@@ -95,7 +96,7 @@ async function runCase(tag, ready, wait) {
     await page.evaluate("localStorage.setItem('ic_k253_slot_val', " + JSON.stringify(tag) + "); document.cookie = 'ic_k253_ck=' + " + JSON.stringify(tag) + " + '; path=/'")
     const slot = browser.slot ?? 0
     const metaPath = slot === 0 ? renderLockDir() + '.browser.json' : renderLockDir() + '.slot-' + slot + '.browser.json'
-    if (ready) atomicTouch(ready, JSON.stringify({ tag, slot, browserPid: browser.proc.pid, debugPort: browser.debugPort, metaPath }))
+    if (ready) atomicTouch(ready, JSON.stringify({ tag, slot, workerPid: process.pid, browserPid: browser.proc.pid, debugPort: browser.debugPort, metaPath }))
     if (wait) await waitFileExists(wait)
     const afterStorage = await page.evaluate("localStorage.getItem('ic_k253_slot_val')")
     const afterCookie = await page.evaluate('document.cookie')
@@ -152,6 +153,7 @@ async function startHtmlServer(t) {
 export async function runMultiSlotConcurrentProbe(t) {
   const binary = findChromium()
   if (!binary) return { skipped: true }
+  t.after(await reserveProbeQuota(2, { label: t.name, signal: t.signal }))
   const originUrl = await startHtmlServer(t)
   const root = realpathSync(makeTempRoot('ic-k253-conc-'))
   const tmp = join(root, 'tmp')
@@ -173,7 +175,8 @@ export async function runMultiSlotConcurrentProbe(t) {
 
   const run = spawnCollect(process.execPath, [RUN_TESTS_PATH, '--test-reporter=tap', '--test-concurrency=4', f1, f2, f3, f4], {
     cwd: REPO_ROOT,
-    env: cleanChildEnv(tmp, { IC_RENDER_LOCK_KEY: 'k253-conc-only', IC_RENDER_SLOTS: '2', IC_RENDER_TRACE: 'lock' }),
+    // #318: the barrier needs both slots at once, so the probe's private quota allows exactly 2.
+    env: cleanChildEnv(tmp, { IC_RENDER_LOCK_KEY: 'k253-conc-only', IC_RENDER_SLOTS: '2', IC_RENDER_GLOBAL_SLOTS: '2', IC_RENDER_TRACE: 'lock' }),
   })
   const res = await run.exit
   assert.equal(res.code, 0, `multi-slot run-tests failed:\n${run.stdout()}\n${run.stderr()}`)
@@ -215,6 +218,11 @@ export async function runMultiSlotConcurrentProbe(t) {
   assert.equal(r.sameSlotOverlaps, 0, 'per-slot mutual exclusion invariant')
   assert.equal(r.maxSameNamespaceConcurrency, 2, 'observed peak concurrency of 2 slots')
   assert.ok(r.acquisitions >= 6, `acquisitions=${r.acquisitions}`)
+  // #318: every renderTest also took a machine-wide token; the two barrier tests held both at once.
+  assert.equal(r.quota.tokens, 2)
+  assert.equal(r.quota.acquisitions, r.acquisitions)
+  assert.equal(r.quota.timeouts, 0)
+  assert.equal(r.quota.maxConcurrency, 2)
   return { records, summary: r }
 }
 
@@ -223,6 +231,7 @@ export async function runMultiSlotConcurrentProbe(t) {
 export async function runPerSlotCrashIsolationProbe(t) {
   const binary = findChromium()
   if (!binary) return { skipped: true }
+  t.after(await reserveProbeQuota(2, { label: t.name, signal: t.signal }))
   const originUrl = await startHtmlServer(t)
   const root = realpathSync(makeTempRoot('ic-k253-crash-'))
   const tmp = join(root, 'tmp')
@@ -307,7 +316,7 @@ renderTest('recover-2', { timeout: 60_000 }, async () => {
   const lockName = 'k253-crash-iso'
   const run = spawnCollect(process.execPath, [RUN_TESTS_PATH, '--test-concurrency=2', f0, f1], {
     cwd: REPO_ROOT,
-    env: cleanChildEnv(tmp, { IC_RENDER_LOCK_KEY: lockName, IC_RENDER_SLOTS: '2' }),
+    env: cleanChildEnv(tmp, { IC_RENDER_LOCK_KEY: lockName, IC_RENDER_SLOTS: '2', IC_RENDER_GLOBAL_SLOTS: '2' }),
   })
   toKill.push(run.proc.pid)
 
@@ -368,6 +377,7 @@ renderTest('recover-2', { timeout: 60_000 }, async () => {
 export async function runMultiSlotSigtermProbe(t) {
   const binary = findChromium()
   if (!binary || process.platform === 'win32') return { skipped: true }
+  t.after(await reserveProbeQuota(2, { label: t.name, signal: t.signal }))
   const originUrl = await startHtmlServer(t)
   const root = realpathSync(makeTempRoot('ic-k253-sigterm-'))
   const tmp = join(root, 'tmp')
@@ -392,7 +402,7 @@ export async function runMultiSlotSigtermProbe(t) {
 
   const runner = spawnCollect(process.execPath, [RUN_TESTS_PATH, '--test-concurrency=2', f0, f1], {
     cwd: REPO_ROOT,
-    env: cleanChildEnv(tmp, { IC_RENDER_LOCK_KEY: 'k253-sigterm-2slots', IC_RENDER_SLOTS: '2' }),
+    env: cleanChildEnv(tmp, { IC_RENDER_LOCK_KEY: 'k253-sigterm-2slots', IC_RENDER_SLOTS: '2', IC_RENDER_GLOBAL_SLOTS: '2' }),
   })
   toKill.push(runner.proc.pid)
 
@@ -429,6 +439,7 @@ export async function runMultiSlotSigtermProbe(t) {
 export async function runMultiWorktreeMultiSlotProbe(t) {
   const binary = findChromium()
   if (!binary) return { skipped: true }
+  t.after(await reserveProbeQuota(4, { label: t.name, signal: t.signal }))
   const originUrl = await startHtmlServer(t)
   const root = realpathSync(makeTempRoot('ic-k253-mwt-'))
   const tmp = join(root, 'tmp')
@@ -473,7 +484,8 @@ export async function runMultiWorktreeMultiSlotProbe(t) {
   writeBarrierRenderFile(fb1, { helperUrl: helperB, recordPath: recB, label: 'wtB1', originUrl, readyFile: gb1.readyPath, waitFile: gb2.readyPath })
   writeBarrierRenderFile(fb2, { helperUrl: helperB, recordPath: recB, label: 'wtB2', originUrl, readyFile: gb2.readyPath, waitFile: ga1.readyPath })
 
-  const env = cleanChildEnv(tmp, { IC_RENDER_SLOTS: '2' })
+  // #318: the 4-cycle needs 4 Chromium at once across both worktrees; the probe's private quota allows exactly 4.
+  const env = cleanChildEnv(tmp, { IC_RENDER_SLOTS: '2', IC_RENDER_GLOBAL_SLOTS: '4' })
   const runA = spawnCollect(process.execPath, [join(wtA, 'scripts/run-tests.mjs'), '--test-concurrency=2', fa1, fa2], { cwd: wtA, env })
   const runB = spawnCollect(process.execPath, [join(wtB, 'scripts/run-tests.mjs'), '--test-concurrency=2', fb1, fb2], { cwd: wtB, env })
   const [resA, resB] = await Promise.all([runA.exit, runB.exit])
@@ -491,6 +503,133 @@ export async function runMultiWorktreeMultiSlotProbe(t) {
   for (const pid of allPids) assert.equal(pidGone(pid), true)
   assert.deepEqual(listSharedLeftovers(tmp), [], 'zero leftovers after multi-worktree multi-slot runs')
   assert.deepEqual(readTempRegistry(tmp), [], 'zero temp-registry entries after multi-worktree multi-slot runs')
+}
+
+/** #318 probe: three fake worktrees, each IC_RENDER_SLOTS=2 with two files that want a real Chromium at the same
+ *  time (6 in total), share a machine-wide quota of 3. Exactly 3 render while the other 3 hold their worktree slot and
+ *  queue for a token, without having started a browser; every freed token goes to the head of the machine-wide FIFO;
+ *  render-lock-trace sees at most 3 tokens held across the three logs; nothing is left behind. */
+export async function runCrossWorktreeQuotaProbe(t) {
+  const binary = findChromium()
+  if (!binary) return { skipped: true }
+  const QUOTA = 3
+  t.after(await reserveProbeQuota(QUOTA, { label: t.name, signal: t.signal }))
+  const originUrl = await startHtmlServer(t)
+  const root = realpathSync(makeTempRoot('ic-k318-quota-'))
+  const tmp = join(root, 'tmp')
+  mkdirSync(tmp)
+  const quotaDir = renderQuotaDir({ root: tmp })
+  const makeFakeWt = name => {
+    const wt = join(root, name)
+    for (const rel of ['test/helpers/real-render.mjs', 'scripts/run-tests.mjs', 'src/harness/cli-process.mjs',
+      'src/shared/temp-registry.mjs', 'src/shared/safe-remove.mjs', 'src/lock.mjs']) {
+      mkdirSync(dirname(join(wt, rel)), { recursive: true })
+      copyFileSync(join(REPO_ROOT, rel), join(wt, rel))
+    }
+    return wt
+  }
+  const labels = ['a1', 'a2', 'b1', 'b2', 'c1', 'c2']
+  const gates = Object.fromEntries(labels.map(label => [label, createFileGate(root, label)]))
+  const runs = []
+  t.after(async () => {
+    // Let each runner tear down its own detached brokers, including on a failed assertion.
+    for (const gate of Object.values(gates)) if (!gate.isReleased()) gate.release('cleanup')
+    for (const { run } of runs) if (run.proc.exitCode === null && !run.proc.signalCode) run.proc.kill('SIGTERM')
+    await Promise.all(runs.map(({ run }) => run.exit))
+    removeTempRoot(root)
+  })
+  for (const w of ['a', 'b', 'c']) {
+    const wt = makeFakeWt(`wt-${w}`)
+    const localTmp = join(wt, 'tmp')
+    mkdirSync(localTmp)
+    const helperUrl = pathToFileURL(join(wt, 'test/helpers/real-render.mjs')).href
+    const files = [1, 2].map(i => {
+      const label = `${w}${i}`
+      const file = join(wt, `${label}.test.mjs`)
+      writeBarrierRenderFile(file, {
+        helperUrl, recordPath: join(root, 'records.jsonl'), label, originUrl,
+        readyFile: gates[label].readyPath, waitFile: gates[label].releasePath, waitMs: 60_000,
+      })
+      return file
+    })
+    const env = cleanChildEnv(localTmp, {
+      IC_RENDER_SLOTS: '2', IC_RENDER_GLOBAL_DIR: tmp, IC_RENDER_GLOBAL_SLOTS: String(QUOTA), IC_RENDER_TRACE: 'lock',
+    })
+    const run = spawnCollect(process.execPath, [join(wt, 'scripts/run-tests.mjs'), '--test-reporter=tap', '--test-concurrency=2', ...files], { cwd: wt, env })
+    runs.push({ wt: `wt-${w}`, run, localTmp })
+  }
+
+  const quotaTickets = () => {
+    try { return readdirSync(`${quotaDir}.queue`).sort() } catch (err) { if (err.code !== 'ENOENT') throw err; return [] }
+  }
+  const tokensHeld = () => readdirSync(tmp).filter(n => /-global\.lock(?:\.slot-\d+)?$/.test(n)).length
+  const ready = () => labels.filter(label => gates[label].isReady())
+  // PID history survives metadata removal and includes browsers left warm by a runner with another live file.
+  const liveHosts = () => [...new Set(ready().map(l => JSON.parse(gates[l].readReady()).browserPid))]
+    .filter(pid => !pidGone(pid) || processGroupAlive(pid))
+  const samples = []
+  const sample = phase => {
+    const s = { phase, rendering: ready().filter(l => !gates[l].isReleased()).length, tokensHeld: tokensHeld(), queued: quotaTickets().length, liveChromium: liveHosts().length }
+    samples.push(s)
+    return s
+  }
+
+  await waitUntil(() => ready().length > QUOTA || (ready().length === QUOTA && quotaTickets().length === labels.length - QUOTA), {
+    timeoutMs: 45_000, label: '3 rendering and 3 queued for a machine-wide token',
+  })
+  const peak = sample('saturated')
+  assert.deepEqual(peak, { phase: 'saturated', rendering: 3, tokensHeld: 3, queued: 3, liveChromium: 3 },
+    'the quota caps rendering Chromium at 3; the 3 waiters have not started a browser')
+
+  const handoffs = []
+  const released = []
+  while (released.length < labels.length) {
+    const queue = quotaTickets()
+    const before = ready()
+    const victim = before.find(l => !released.includes(l))
+    gates[victim].release('go')
+    released.push(victim)
+    if (queue.length === 0) continue
+    const headPid = Number(queue[0].split('-')[1])
+    await waitUntil(() => ready().length === before.length + 1, { timeoutMs: 30_000, label: `token freed by ${victim} handed over` })
+    const next = ready().find(l => !before.includes(l))
+    const info = JSON.parse(gates[next].readReady())
+    handoffs.push({ freedBy: victim, next, headPid, workerPid: info.workerPid })
+    assert.equal(info.workerPid, headPid, `${next} is the head of the machine-wide FIFO when ${victim} frees its token`)
+    const s = sample(`after ${victim}`)
+    assert.ok(s.rendering <= QUOTA && s.tokensHeld <= QUOTA && s.liveChromium <= QUOTA, JSON.stringify(s))
+  }
+  const results = await Promise.all(runs.map(r => r.run.exit))
+  results.forEach((res, i) => assert.equal(res.code, 0, `${runs[i].wt} failed:\n${runs[i].run.stdout()}\n${runs[i].run.stderr()}`))
+
+  const records = readFileSync(join(root, 'records.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  assert.equal(records.length, labels.length)
+  const browserPids = new Set(records.map(r => r.browserPid))
+  for (const pid of browserPids) {
+    assert.equal(pidGone(pid), true, `Chromium ${pid} exited`)
+    assert.equal(processGroupAlive(pid), false)
+  }
+  for (const dir of [tmp, ...runs.map(r => r.localTmp)]) {
+    assert.deepEqual(listSharedLeftovers(dir), [], 'no worktree lock, quota token, queue or shared Chromium leftovers')
+    assert.deepEqual(readTempRegistry(dir), [], 'zero temp-registry entries')
+  }
+
+  const logs = runs.map(({ wt, run }) => {
+    const log = join(root, `${wt}.log`)
+    writeFileSync(log, run.stdout() + '\n' + run.stderr())
+    return log
+  })
+  const traced = spawnCollect(TRACE_TOOL_PATH, logs, { cwd: REPO_ROOT })
+  assert.equal((await traced.exit).code, 0, traced.stderr())
+  const summary = JSON.parse(traced.stdout())
+  assert.equal(summary.quotaAcrossLogs.tokens, QUOTA)
+  assert.equal(summary.quotaAcrossLogs.maxConcurrency, QUOTA, 'across the 3 worktrees at most 3 tokens were ever held at once')
+  for (const r of summary.runs) {
+    assert.equal(r.lockTimeouts, 0)
+    assert.equal(r.quota.acquisitions, 2)
+    assert.equal(r.sameSlotOverlaps, 0)
+  }
+  return { samples, handoffs, distinctChromium: browserPids.size, quotaAcrossLogs: summary.quotaAcrossLogs, runs: summary.runs }
 }
 
 export { renderLockDir, slotLockDir }

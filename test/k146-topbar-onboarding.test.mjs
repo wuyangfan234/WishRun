@@ -8,9 +8,10 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, rpc, sleep, startKernel, stop, waitFor } from './helpers/real-render.mjs'
+import { fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, rpc, startKernel, stop, waitFor } from './helpers/real-render.mjs'
 import zh from '../frontend/src/lib/i18n/zh.js'
 import en from '../frontend/src/lib/i18n/en.js'
+import { settleFrames } from './helpers/deterministic.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
@@ -186,23 +187,180 @@ function pageHelpers({ send, evaluate }) {
   return { clickAt, click, exists, setLocale, viewport, shot }
 }
 
-renderTest('#146 phone top bar: one row, centred with the menu / logo / status dot, tray holds language / theme / sign-out', {
+// Counts every save-settings call the page makes, with its payload.
+function settingsWriteSpy() {
+  window.__settingsWrites = []
+  const fetch0 = window.fetch
+  window.fetch = (...args) => {
+    if (String(args[0]) === '/api/rpc/save-settings') {
+      try { window.__settingsWrites.push(JSON.parse(args[1]?.body || '{}').input) } catch { window.__settingsWrites.push(null) }
+    }
+    return fetch0(...args)
+  }
+}
+
+renderTest('#146 首启与设置引导、完成后的手机顶栏与工具托盘', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 120000,
-}, async signal => {
+}, async (signal, t) => {
   const [port, mcpPort, debugPort] = await freePorts(3)
-  const root = tempRoot('ic-k146-bar-')
+  const root = tempRoot('ic-k320-topbar-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
   try {
     kernel = startKernel({ repo, root, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
-    await rpc(kernel.base, 'save-settings', { onboardingCompleted: true })
-    await rpc(kernel.base, 'create-topic', { title: 'Topbar fixture topic' })
+    await rpc(kernel.base, 'create-topic', { title: 'Guide fixture topic' })
     browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
     page = await openPage(debugPort)
     const { send, evaluate } = page
-    const h = pageHelpers(page)
     await send('Page.enable')
+    // 引导从空库开始。完成后沿用同一话题和页面，拥挤顶栏的拦截器仅在带 counts 的文档启用。
+    const spy = await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + settingsWriteSpy + ')()' })
+    await t.test('首启自动引导、跳过、设置中重新打开、关闭与完成', checkGuide)
+    await send('Page.removeScriptToEvaluateOnNewDocument', spy)
+    await evaluate('localStorage.clear(); sessionStorage.clear()')
+    await t.test('手机顶栏单行居中、语言与主题切换、登录状态及宽字体', checkTopbar)
+  } finally {
+    unwatch()
+    page?.close()
+    await stop(browser?.proc)
+    await stop(kernel?.proc)
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  }
+
+  async function checkGuide() {
+    const { send, evaluate } = page
+    const h = pageHelpers(page)
+    const completed = async () => (await rpc(kernel.base, 'get-state', {})).result.settings.onboardingCompleted
+    assert.equal(await completed(), false, 'a fresh data dir starts with the guide')
+    const writes = () => evaluate('window.__settingsWrites')
+    const guide = mode => `[data-testid="onboarding-guide"]${mode ? `[data-guide-mode="${mode}"]` : ''}`
+    let navSeq = 0
+    const open = async (theme = 'light') => {
+      const mark = ++navSeq
+      await evaluate(`window.__k146NavMark = ${mark}`).catch(() => {})
+      await send('Page.navigate', { url: `${kernel.base}/?theme=${theme}` })
+      await waitFor(() => evaluate(`window.__k146NavMark !== ${mark} &&
+        !!document.querySelector('.ic-shell[data-ic-ready="true"] .ic-topbar') &&
+        document.documentElement.dataset.theme === '${theme}'`), 'ready ' + theme)
+    }
+    const report = { browser: (await send('Browser.getVersion')).product, steps: [] }
+    const step = (name, data = {}) => report.steps.push({ name, ...data })
+
+    // 1. Incomplete: the guide opens by itself on desktop and on a phone, with 「跳过引导」.
+    await h.viewport(1280)
+    await open()
+    await h.setLocale('zh')
+    await waitFor(() => h.exists(guide('auto')), 'auto guide (desktop)')
+    assert.equal(await evaluate(`document.querySelector('[data-testid="guide-skip"]').textContent.trim()`), zh['guide.skipSetup'])
+    assert.equal(await evaluate(`!!document.querySelector('.ic-topbar .lucide-compass')`), false)
+    await h.shot('guide-auto-1280-zh-light.png')
+    await h.viewport(390)
+    assert.equal(await h.exists(guide('auto')), true, 'auto guide (phone)')
+    step('incomplete: auto guide on 1280 and 390')
+
+    // 2. Skipping writes onboardingCompleted: true once (unchanged behaviour).
+    await h.click('[data-testid="guide-skip"]')
+    await waitFor(async () => !(await h.exists(guide())), 'guide closed after skip')
+    assert.deepEqual(await writes(), [{ onboardingCompleted: true }])
+    assert.equal(await completed(), true)
+    step('skip writes onboardingCompleted=true once')
+
+    // 3. Complete: nothing opens by itself on desktop or phone, light or dark, and there is no top-bar entry.
+    for (const [width, theme] of [[1280, 'light'], [1280, 'dark'], [390, 'light'], [390, 'dark']]) {
+      await h.viewport(width)
+      await open(theme)
+      // data-ic-ready 与自动引导由同一份设置快照渲染。
+      await settleFrames(evaluate)
+      assert.equal(await h.exists(guide()), false, `no guide at ${width} ${theme}`)
+      assert.equal(await evaluate(`!!document.querySelector('.ic-topbar .lucide-compass')`), false)
+      assert.deepEqual(await writes(), [])
+    }
+    step('complete: guide hidden on 1280/390 in both themes, no compass')
+
+    // 4. 设置 → 通用 → 打开引导 (desktop, zh): manual mode, 「关闭引导」 closes it; opening and closing write nothing.
+    await h.viewport(1280)
+    await open('light')
+    await evaluate(`document.querySelector('.ic-rail-btn[aria-label="${zh['nav.settings']}"]').click()`)
+    await waitFor(() => h.exists('[data-testid="settings-onboarding-row"]'), 'settings row (desktop)')
+    assert.equal(await evaluate(`document.querySelector('[data-testid="settings-onboarding-section"] .ic-set-section-title').textContent`), zh['settings.onboardingSection'])
+    assert.equal(await evaluate(`document.querySelector('[data-testid="settings-reopen-onboarding"]').textContent.trim()`), zh['settings.openOnboarding'])
+    await h.click('[data-testid="settings-reopen-onboarding"]')
+    await waitFor(() => h.exists(guide('manual')), 'manual guide (desktop)')
+    assert.equal(await evaluate(`document.querySelector('[data-testid="guide-skip"]').textContent.trim()`), zh['guide.closeGuide'])
+    await h.shot('guide-manual-1280-zh-light.png')
+    await h.click('[data-testid="guide-skip"]')
+    await waitFor(async () => !(await h.exists(guide())), 'manual guide closed (desktop)')
+    assert.deepEqual(await writes(), [], 'opening and closing from settings never saves settings')
+    assert.equal(await completed(), true)
+    step('desktop: settings reopen → manual guide → close, no settings write')
+
+    // 5. Same on a phone in English / dark: the row fits the settings page and the overlay closes.
+    await open('dark')
+    await h.setLocale('en')
+    await evaluate(`document.querySelector('.ic-rail-btn[aria-label="${en['nav.settings']}"]').click()`)
+    await waitFor(() => h.exists('[data-testid="settings-onboarding-row"]'), 'settings row (en)')
+    for (const width of [360, 390, 430]) {
+      await h.viewport(width)
+      const row = await evaluate(`(async () => {
+        // Wait for #160 view-enter (ic-panel-fade translateY) and sidebar transitions to finish so
+        // compositor float32 transform rounding cannot shave 2^-15 px off a 40px button's rect.
+        await Promise.allSettled([...document.querySelectorAll('.ic-view-panel, .ic-sidebar')].flatMap(el => el.getAnimations()).map(a => a.finished))
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+        const row = document.querySelector('[data-testid="settings-onboarding-row"]')
+        row.scrollIntoView({ block: 'center' })
+        const b = row.getBoundingClientRect()
+        const btn = document.querySelector('[data-testid="settings-reopen-onboarding"]').getBoundingClientRect()
+        const scroll = document.querySelector('.ic-page-scroll')
+        const text = row.querySelector('.ic-set-row-text')
+        return { width: innerWidth, rowLeft: b.left, rowRight: b.right, btnW: btn.width, btnH: btn.height, btnLeft: btn.left, btnRight: btn.right,
+          pageOverflow: scroll.scrollWidth > scroll.clientWidth || document.documentElement.scrollWidth > document.documentElement.clientWidth,
+          textClipped: text.scrollWidth > text.clientWidth + 1 || row.scrollWidth > row.clientWidth + 1,
+          scrolledX: [...document.querySelectorAll('*')].filter(el => el.scrollLeft > 0).map(el => String(el.className).slice(0, 40)) }
+      })()`)
+      const where = JSON.stringify(row)
+      assert.ok(row.rowLeft >= 0 && row.rowRight <= width && row.btnLeft >= 0 && row.btnRight <= width, where)
+      assert.ok(row.btnH >= 40 && row.btnW >= 40, where)
+      assert.equal(row.pageOverflow || row.textClipped, false, where)
+      assert.deepEqual(row.scrolledX, [], where)
+      step('phone settings row', row)
+      if (width === 390) await h.shot(`settings-row-${width}-en-dark.png`)
+    }
+    await h.viewport(390)
+    await h.click('[data-testid="settings-reopen-onboarding"]')
+    await waitFor(() => h.exists(guide('manual')), 'manual guide (phone)')
+    const card = await evaluate(`(() => { const r = document.querySelector('.ic-guide-card').getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, w: innerWidth, h: innerHeight } })()`)
+    assert.ok(card.left >= 0 && card.right <= card.w && card.top >= 0 && card.bottom <= card.h, JSON.stringify(card))
+    assert.equal(await evaluate(`document.querySelector('[data-testid="guide-skip"]').textContent.trim()`), en['guide.closeGuide'])
+    await h.shot('guide-manual-390-en-dark.png')
+    await h.click('[data-testid="guide-skip"]')
+    await waitFor(async () => !(await h.exists(guide())), 'manual guide closed (phone)')
+    assert.deepEqual(await writes(), [])
+    assert.equal(await completed(), true)
+    step('phone: settings reopen → overlay inside viewport → close, no settings write')
+
+    // 6. Finishing a reopened guide is not a "manual close": it still saves onboardingCompleted: true (exactly once,
+    //    nothing else through save-settings) and closes the card.
+    await h.viewport(1280)
+    await h.click('[data-testid="settings-reopen-onboarding"]')
+    await waitFor(() => h.exists(guide('manual')), 'manual guide before finish')
+    // Step 1 grows when get-diagnostics answers (engine list, install commands) and pushes the later step heads
+    // down; click only once the check has settled, or the pointer lands on whatever moved under it.
+    await waitFor(() => evaluate(`(() => { const b = document.querySelector('[data-testid="guide-recheck"]'); return Boolean(b && !b.disabled) })()`), 'diagnostics settled')
+    await h.click('[data-testid="guide-step-head-3"]')
+    await waitFor(() => h.exists('[data-testid="guide-finish"]'), 'finish button')
+    await h.click('[data-testid="guide-finish"]')
+    await waitFor(async () => !(await h.exists(guide())), 'guide closed after finish')
+    assert.deepEqual(await writes(), [{ onboardingCompleted: true }], 'finishing still saves onboardingCompleted: true')
+    assert.equal(await completed(), true)
+    step('manual guide: finish saves onboardingCompleted=true once and closes the card')
+
+    if (evidence) writeFileSync(join(evidence, 'guide-report.json'), JSON.stringify(report, null, 2) + '\n')
+  }
+
+  async function checkTopbar() {
+    const { send, evaluate } = page
+    const h = pageHelpers(page)
     await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + crowdedFixture + ')()' })
     const report = { browser: (await send('Browser.getVersion')).product, deviceScaleFactor: 2,
       fixture: 'main.mjs --no-engine. In the browser only /api/auth/state (signed in) and get-state (activeBuilds / activeReviews / waiting topics) are padded to crowd the action group. Units are CSS px.',
@@ -219,10 +377,11 @@ renderTest('#146 phone top bar: one row, centred with the menu / logo / status d
         await waitFor(() => evaluate(`!!document.querySelector('.ic-shell[data-ic-ready="true"] .ic-topbar') &&
           document.documentElement.dataset.theme === '${theme}'`), 'ready ' + s.name + ' ' + theme)
         if (s.signedIn) await waitFor(() => h.exists('[data-testid="topbar-logout"]'), 'signed-in fixture')
-        for (const locale of ['zh', 'en']) {
-          await h.setLocale(locale)
-          for (const width of widths) {
-            await h.viewport(width)
+        // 每种宽度只调整一次视口，原地切换中英文。
+        for (const width of widths) {
+          await h.viewport(width)
+          for (const locale of ['zh', 'en']) {
+            await h.setLocale(locale)
             const row = await evaluate('(' + measureTopbar + ')()')
             const where = JSON.stringify({ scenario: s.name, ...row })
             const phone = width <= 860
@@ -360,173 +519,5 @@ renderTest('#146 phone top bar: one row, centred with the menu / logo / status d
       report.checks.push({ scenario: 'crowded-wide-metric', wideCal, ...row })
     }
     if (evidence) writeFileSync(join(evidence, 'topbar-report.json'), JSON.stringify(report, null, 2) + '\n')
-  } finally {
-    unwatch()
-    page?.close()
-    await stop(browser?.proc)
-    await stop(kernel?.proc)
-    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
-  }
-})
-
-// Counts every save-settings call the page makes, with its payload.
-function settingsWriteSpy() {
-  window.__settingsWrites = []
-  const fetch0 = window.fetch
-  window.fetch = (...args) => {
-    if (String(args[0]) === '/api/rpc/save-settings') {
-      try { window.__settingsWrites.push(JSON.parse(args[1]?.body || '{}').input) } catch { window.__settingsWrites.push(null) }
-    }
-    return fetch0(...args)
-  }
-}
-
-renderTest('#146 setup guide: auto only while incomplete, hidden on desktop and phone once complete, reopened and closed from settings', {
-  skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 120000,
-}, async signal => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
-  const root = tempRoot('ic-k146-guide-')
-  let kernel, browser, page
-  const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
-  try {
-    kernel = startKernel({ repo, root, port, mcpPort })
-    await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
-    const completed = async () => (await rpc(kernel.base, 'get-state', {})).result.settings.onboardingCompleted
-    assert.equal(await completed(), false, 'a fresh data dir starts with the guide')
-    await rpc(kernel.base, 'create-topic', { title: 'Guide fixture topic' })
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
-    const { send, evaluate } = page
-    const h = pageHelpers(page)
-    await send('Page.enable')
-    await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + settingsWriteSpy + ')()' })
-    const writes = () => evaluate('window.__settingsWrites')
-    const guide = mode => `[data-testid="onboarding-guide"]${mode ? `[data-guide-mode="${mode}"]` : ''}`
-    let navSeq = 0
-    const open = async (theme = 'light') => {
-      const mark = ++navSeq
-      await evaluate(`window.__k146NavMark = ${mark}`).catch(() => {})
-      await send('Page.navigate', { url: `${kernel.base}/?theme=${theme}` })
-      await waitFor(() => evaluate(`window.__k146NavMark !== ${mark} &&
-        !!document.querySelector('.ic-shell[data-ic-ready="true"] .ic-topbar') &&
-        document.documentElement.dataset.theme === '${theme}'`), 'ready ' + theme)
-    }
-    const report = { browser: (await send('Browser.getVersion')).product, steps: [] }
-    const step = (name, data = {}) => report.steps.push({ name, ...data })
-
-    // 1. Incomplete: the guide opens by itself on desktop and on a phone, with 「跳过引导」.
-    await h.viewport(1280)
-    await open()
-    await h.setLocale('zh')
-    await waitFor(() => h.exists(guide('auto')), 'auto guide (desktop)')
-    assert.equal(await evaluate(`document.querySelector('[data-testid="guide-skip"]').textContent.trim()`), zh['guide.skipSetup'])
-    assert.equal(await evaluate(`!!document.querySelector('.ic-topbar .lucide-compass')`), false)
-    await h.shot('guide-auto-1280-zh-light.png')
-    await h.viewport(390)
-    assert.equal(await h.exists(guide('auto')), true, 'auto guide (phone)')
-    step('incomplete: auto guide on 1280 and 390')
-
-    // 2. Skipping writes onboardingCompleted: true once (unchanged behaviour).
-    await h.click('[data-testid="guide-skip"]')
-    await waitFor(async () => !(await h.exists(guide())), 'guide closed after skip')
-    assert.deepEqual(await writes(), [{ onboardingCompleted: true }])
-    assert.equal(await completed(), true)
-    step('skip writes onboardingCompleted=true once')
-
-    // 3. Complete: nothing opens by itself on desktop or phone, light or dark, and there is no top-bar entry.
-    for (const [width, theme] of [[1280, 'light'], [1280, 'dark'], [390, 'light'], [390, 'dark']]) {
-      await h.viewport(width)
-      await open(theme)
-      await sleep(400)
-      assert.equal(await h.exists(guide()), false, `no guide at ${width} ${theme}`)
-      assert.equal(await evaluate(`!!document.querySelector('.ic-topbar .lucide-compass')`), false)
-      assert.deepEqual(await writes(), [])
-    }
-    step('complete: guide hidden on 1280/390 in both themes, no compass')
-
-    // 4. 设置 → 通用 → 打开引导 (desktop, zh): manual mode, 「关闭引导」 closes it; opening and closing write nothing.
-    await h.viewport(1280)
-    await open('light')
-    await evaluate(`document.querySelector('.ic-rail-btn[aria-label="${zh['nav.settings']}"]').click()`)
-    await waitFor(() => h.exists('[data-testid="settings-onboarding-row"]'), 'settings row (desktop)')
-    assert.equal(await evaluate(`document.querySelector('[data-testid="settings-onboarding-section"] .ic-set-section-title').textContent`), zh['settings.onboardingSection'])
-    assert.equal(await evaluate(`document.querySelector('[data-testid="settings-reopen-onboarding"]').textContent.trim()`), zh['settings.openOnboarding'])
-    await h.click('[data-testid="settings-reopen-onboarding"]')
-    await waitFor(() => h.exists(guide('manual')), 'manual guide (desktop)')
-    assert.equal(await evaluate(`document.querySelector('[data-testid="guide-skip"]').textContent.trim()`), zh['guide.closeGuide'])
-    await h.shot('guide-manual-1280-zh-light.png')
-    await h.click('[data-testid="guide-skip"]')
-    await waitFor(async () => !(await h.exists(guide())), 'manual guide closed (desktop)')
-    assert.deepEqual(await writes(), [], 'opening and closing from settings never saves settings')
-    assert.equal(await completed(), true)
-    step('desktop: settings reopen → manual guide → close, no settings write')
-
-    // 5. Same on a phone in English / dark: the row fits the settings page and the overlay closes.
-    await open('dark')
-    await h.setLocale('en')
-    await evaluate(`document.querySelector('.ic-rail-btn[aria-label="${en['nav.settings']}"]').click()`)
-    await waitFor(() => h.exists('[data-testid="settings-onboarding-row"]'), 'settings row (en)')
-    for (const width of [360, 390, 430]) {
-      await h.viewport(width)
-      const row = await evaluate(`(async () => {
-        // Wait for #160 view-enter (ic-panel-fade translateY) and sidebar transitions to finish so
-        // compositor float32 transform rounding cannot shave 2^-15 px off a 40px button's rect.
-        await Promise.allSettled([...document.querySelectorAll('.ic-view-panel, .ic-sidebar')].flatMap(el => el.getAnimations()).map(a => a.finished))
-        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
-        const row = document.querySelector('[data-testid="settings-onboarding-row"]')
-        row.scrollIntoView({ block: 'center' })
-        const b = row.getBoundingClientRect()
-        const btn = document.querySelector('[data-testid="settings-reopen-onboarding"]').getBoundingClientRect()
-        const scroll = document.querySelector('.ic-page-scroll')
-        const text = row.querySelector('.ic-set-row-text')
-        return { width: innerWidth, rowLeft: b.left, rowRight: b.right, btnW: btn.width, btnH: btn.height, btnLeft: btn.left, btnRight: btn.right,
-          pageOverflow: scroll.scrollWidth > scroll.clientWidth || document.documentElement.scrollWidth > document.documentElement.clientWidth,
-          textClipped: text.scrollWidth > text.clientWidth + 1 || row.scrollWidth > row.clientWidth + 1,
-          scrolledX: [...document.querySelectorAll('*')].filter(el => el.scrollLeft > 0).map(el => String(el.className).slice(0, 40)) }
-      })()`)
-      const where = JSON.stringify(row)
-      assert.ok(row.rowLeft >= 0 && row.rowRight <= width && row.btnLeft >= 0 && row.btnRight <= width, where)
-      assert.ok(row.btnH >= 40 && row.btnW >= 40, where)
-      assert.equal(row.pageOverflow || row.textClipped, false, where)
-      assert.deepEqual(row.scrolledX, [], where)
-      step('phone settings row', row)
-      if (width === 390) await h.shot(`settings-row-${width}-en-dark.png`)
-    }
-    await h.viewport(390)
-    await h.click('[data-testid="settings-reopen-onboarding"]')
-    await waitFor(() => h.exists(guide('manual')), 'manual guide (phone)')
-    const card = await evaluate(`(() => { const r = document.querySelector('.ic-guide-card').getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, w: innerWidth, h: innerHeight } })()`)
-    assert.ok(card.left >= 0 && card.right <= card.w && card.top >= 0 && card.bottom <= card.h, JSON.stringify(card))
-    assert.equal(await evaluate(`document.querySelector('[data-testid="guide-skip"]').textContent.trim()`), en['guide.closeGuide'])
-    await h.shot('guide-manual-390-en-dark.png')
-    await h.click('[data-testid="guide-skip"]')
-    await waitFor(async () => !(await h.exists(guide())), 'manual guide closed (phone)')
-    assert.deepEqual(await writes(), [])
-    assert.equal(await completed(), true)
-    step('phone: settings reopen → overlay inside viewport → close, no settings write')
-
-    // 6. Finishing a reopened guide is not a "manual close": it still saves onboardingCompleted: true (exactly once,
-    //    nothing else through save-settings) and closes the card.
-    await h.viewport(1280)
-    await h.click('[data-testid="settings-reopen-onboarding"]')
-    await waitFor(() => h.exists(guide('manual')), 'manual guide before finish')
-    // Step 1 grows when get-diagnostics answers (engine list, install commands) and pushes the later step heads
-    // down; click only once the check has settled, or the pointer lands on whatever moved under it.
-    await waitFor(() => evaluate(`(() => { const b = document.querySelector('[data-testid="guide-recheck"]'); return Boolean(b && !b.disabled) })()`), 'diagnostics settled')
-    await h.click('[data-testid="guide-step-head-3"]')
-    await waitFor(() => h.exists('[data-testid="guide-finish"]'), 'finish button')
-    await h.click('[data-testid="guide-finish"]')
-    await waitFor(async () => !(await h.exists(guide())), 'guide closed after finish')
-    assert.deepEqual(await writes(), [{ onboardingCompleted: true }], 'finishing still saves onboardingCompleted: true')
-    assert.equal(await completed(), true)
-    step('manual guide: finish saves onboardingCompleted=true once and closes the card')
-
-    if (evidence) writeFileSync(join(evidence, 'guide-report.json'), JSON.stringify(report, null, 2) + '\n')
-  } finally {
-    unwatch()
-    page?.close()
-    await stop(browser?.proc)
-    await stop(kernel?.proc)
-    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   }
 })

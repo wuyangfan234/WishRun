@@ -225,7 +225,12 @@ test('#152 export: site/ leaves the tree, links to it become text, counts balanc
     'docs/ARCHITECTURE.md': '# A\n\n![官网](../site/assets/logo.svg) [技能目录](../.agents/skills/site-assets/)\n',
     'site/index.html': '<!doctype html>\n',
     'site/assets/logo.svg': '<svg/>\n',
+    'site/app.js': '/* offline demo */\n',
+    'site/styles.css': '.player { display: grid }\n',
+    'evidence/k289-visual/after-390x844-light.png': 'local only',
+    'evidence/k289-site/perf-before.json': '{}\n',
     'test/site.test.mjs': "const site = new URL('../site/', import.meta.url)\n",
+    'test/site-render.test.mjs': "const site = new URL('../site/', import.meta.url)\n",
     'scripts/site-assets.mjs': '// pipeline\n',
     'scripts/site-assets.json': '{}\n',
     '.agents/skills/site-assets/SKILL.md': '---\nname: site-assets\n---\n',
@@ -238,14 +243,14 @@ test('#152 export: site/ leaves the tree, links to it become text, counts balanc
     const result = buildExport(repo)
     writeExport(target, result)
     const m = result.manifest
-    assert.deepEqual(m.counts, { sourceBlobs: 11, exportedBlobs: 4, excludedBlobs: 7, transformedFiles: 2 })
+    assert.deepEqual(m.counts, { sourceBlobs: 16, exportedBlobs: 4, excludedBlobs: 12, transformedFiles: 2 })
     assert.deepEqual(m.files.map(f => f.path), ['README.md', 'docs/ARCHITECTURE.md', 'scripts/readme-shots.mjs', 'src/x.mjs'])
     assert.equal(m.excluded.site.reason, SITE_REASON)
-    assert.equal(m.excluded.site.count, 2)
+    assert.equal(m.excluded.site.count, 4)
+    assert.equal(m.excluded.evidence.count, 2)
+    assert.equal(m.excluded.evidence.paths, undefined)
     assert.equal(m.excluded.site.paths, undefined, 'site paths are counted, not listed')
-    assert.deepEqual(m.excluded['site-tooling'].paths, [
-      '.agents/skills/site-assets/SKILL.md', '.agents/tools/site-perf-probe', 'scripts/site-assets.json', 'scripts/site-assets.mjs', 'test/site.test.mjs',
-    ])
+    assert.deepEqual(m.excluded['site-tooling'].paths, SITE_TOOLING_NOW)
     assert.deepEqual(m.transforms.map(t => [t.path, t.rules, t.droppedLines, t.unlinked]), [
       ['README.md', ['drop-table-rows-linking-excluded', 'unlink-excluded-targets'], [4, 5], 1],
       ['docs/ARCHITECTURE.md', ['unlink-excluded-targets'], undefined, 2],
@@ -255,7 +260,7 @@ test('#152 export: site/ leaves the tree, links to it become text, counts balanc
     assert.deepEqual(m.mentionsOfExcludedFiles, { 'scripts/site-assets.mjs': ['scripts/readme-shots.mjs'] })
     assert.equal(readFileSync(join(target, 'README.md'), 'utf8'), '| 文档 | 用途 |\n| --- | --- |\n| [架构](docs/ARCHITECTURE.md) | 保留 |\n\n官网见 首页。\n')
     assert.equal(readFileSync(join(target, 'docs/ARCHITECTURE.md'), 'utf8'), '# A\n\n官网 技能目录\n')
-    for (const p of ['site', 'test/site.test.mjs', 'scripts/site-assets.mjs', 'scripts/site-assets.json', '.agents']) assert.ok(!existsSync(join(target, p)), p)
+    for (const p of ['site', 'evidence', '.agents', ...SITE_TOOLING_NOW]) assert.ok(!existsSync(join(target, p)), p)
 
     gitIn(target, 'init', '-q')
     gitIn(target, 'add', '-A')

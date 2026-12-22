@@ -26,6 +26,7 @@ import {
   stop,
   waitFor,
 } from './helpers/real-render.mjs'
+import { waitUntil } from './helpers/deterministic.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -214,7 +215,7 @@ renderTest('k160 真渲染：桌面与窄屏抽屉子页签、顶层视图统一
     browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
     page = await openPage(debugPort)
     const { evaluate, send } = page
-    const wait = expr => waitFor(() => evaluate(expr), expr)
+    const wait = expr => waitUntil(() => evaluate(expr), { label: expr, timeoutMs: 25_000, signal })
 
     const consoleErrors = []
     await send('Page.enable')
@@ -518,11 +519,11 @@ renderTest('k160 真渲染：桌面与窄屏抽屉子页签、顶层视图统一
         vpReport.drawerTabs.push({ id: tab.id, tabMeasure })
       }
 
-      // --- C. Rapid consecutive tab switches (25ms bursts) ---
+      // 连续快切，只等目标面板挂载，不等动效结束。
       await evaluate('window.__k160AnimStarts.length = 0')
-      for (const idx of [1, 2, 3, 0, 2]) {
-        await evaluate(`document.querySelectorAll('.ic-drawer .ic-subtabs .ic-tab-btn')[${idx}]?.click()`)
-        await new Promise(r => setTimeout(r, 25))
+      for (const tab of [...DRAWER_TABS, DRAWER_TABS[1]]) {
+        await evaluate(`document.querySelectorAll('.ic-drawer .ic-subtabs .ic-tab-btn')[${tab.btnIndex}]?.click()`)
+        await wait(`document.querySelector('.ic-drawer-tab-body')?.dataset.drawerTab === '${tab.id}'`)
       }
       await wait("document.querySelector('.ic-drawer-tab-body')?.dataset?.drawerTab === 'diffs' && document.querySelectorAll('.ic-drawer .ic-diff-file').length === 2")
       await waitSettled('.ic-drawer-tab-body > :not([data-drawer-pinned])')

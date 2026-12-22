@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { once } from 'node:events'
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
@@ -693,6 +694,7 @@ for (const shutdown of [false, true]) {
     const { root, defer } = tempDir(t, 'ic-acp-deadline-')
     const frameLog = join(root, 'frames.jsonl')
     const cancelGate = createFileGate(root, 'cancel-deadline')
+    const cancelMs = 4000
     const fixture = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url))
     const adapter = createAcpAdapter({
       log, cwd: root, frameLog,
@@ -701,7 +703,7 @@ for (const shutdown of [false, true]) {
         id: 'fake-acp', launch: { command: process.execPath, args: [fixture] },
         _meta: { 'infinite-code': {
           engine: 'hermes', permission: 'allow', mcp: { transport: 'http' },
-          timeouts: { compactMs: 350, sessionNewMs: 350, cancelMs: 4000 },
+          timeouts: { compactMs: 350, sessionNewMs: 350, cancelMs },
         } },
       },
     })
@@ -710,18 +712,34 @@ for (const shutdown of [false, true]) {
     const ids = ['compact', 'slash', 'model', 'idle']
     for (const sessionId of ids) await adapter.createSession({ sessionId })
     const pid = adapter.pid
-    let settledEarly = false
+    // Only advance the client's deadlines. The child, stdio and its cancellation gate stay real.
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    let settled = 0
     const results = Promise.allSettled([
       adapter.compact('compact'), adapter.prompt('slash', '/compact'), adapter.setModel('model', { model: 'hang' }),
-    ]).then(r => { settledEarly = true; return r })
-    await waitUntil(() => readFrames().filter(f => f.method === 'session/prompt').length === 3, { timeoutMs: 8000, label: '3 prompts admitted on stdio' })
-    const cancelTask = shutdown ? adapter.cancelActivePrompts() : Promise.all(ids.slice(0, 3).map(id => adapter.cancel(id)))
-    await waitUntil(() => readFrames().filter(f => f.method === 'session/cancel').length === 3, { timeoutMs: 8000, label: '3 cancels sent on stdio' })
-    // Hold past the original compactMs (350ms) so an un-rearmed RPC timeout would reject before release.
-    await new Promise(resolve => setTimeout(resolve, 460))
-    assert.equal(settledEarly, false, 'cancel grace must supersede original compactMs timeout')
-    cancelGate.release()
-    await cancelTask
+    ].map(p => p.finally(() => { settled++ })))
+    try {
+      // The client logs each outbound frame synchronously when writing it to the established session.
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(readFrames().filter(f => f.method === 'session/prompt').length, 3)
+      const cancelTask = shutdown ? adapter.cancelActivePrompts() : Promise.all(ids.slice(0, 3).map(id => adapter.cancel(id)))
+      assert.equal(readFrames().filter(f => f.method === 'session/cancel').length, 3)
+      t.mock.timers.tick(460) // Past both original 350ms deadlines, inside the 4000ms cancel grace.
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(settled, 0, 'cancel grace must supersede original compactMs timeout')
+      cancelGate.release()
+      // The external process still needs a real upper bound while the client's clock is frozen.
+      const replied = await Promise.race([
+        Promise.all([results, cancelTask]).then(() => true),
+        once(AbortSignal.timeout(cancelMs), 'abort').then(() => false),
+      ])
+      assert.ok(replied, 'the original process must answer all three cancellations')
+    } finally {
+      if (!cancelGate.isReleased()) cancelGate.release()
+      // dispose() joins the pending shutdown. Let its deadline run even on assertion failure.
+      t.mock.timers.tick(cancelMs)
+      t.mock.timers.reset()
+    }
     const [compact, slash, model] = await results
     assert.equal(compact.value?.stopReason, 'cancelled', compact.reason?.message)
     assert.equal(slash.value?.stopReason, 'cancelled', slash.reason?.message)
@@ -2042,7 +2060,11 @@ test('#130 第七轮 连接检测取消超过宽限后原回合迟到应答：�
 
 // The outcome of a call that must be refused at once. A probe let through would instead wait on the gateway or on a
 // test gate, so a missing guard fails here quickly rather than by the test's timeout.
-const outcomeSoon = (call, ms = 1500) => Promise.race([call.then(() => 'resolved', err => err), new Promise(r => setTimeout(r, ms, 'pending'))])
+async function outcomeSoon(call) {
+  let outcome
+  call.then(() => { outcome = 'resolved' }, err => { outcome = err })
+  return waitUntil(() => outcome, { timeoutMs: 1500, label: 'immediate probe or confirmation refusal' })
+}
 
 // #130 round 9: the first probe's prompt is in flight. No stop exists yet (pendingCancellation is empty), but the turn
 // runs in the gateway; only the adapter's in-flight record shows it. Neither a second probe nor a confirmation may

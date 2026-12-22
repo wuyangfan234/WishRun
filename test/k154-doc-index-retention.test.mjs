@@ -29,6 +29,7 @@ import { evidenceOut } from './helpers/evidence-out.mjs'
 import {
   fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, startKernel, stop, waitFor,
 } from './helpers/real-render.mjs'
+import { openWithPreferences } from './helpers/render-matrix.mjs'
 import { makeTempRoot, removeTempRoot, tempDir } from './helpers/temp-dir.mjs'
 
 const repo = fileURLToPath(new URL('../', import.meta.url))
@@ -656,10 +657,7 @@ renderTest('#154 真渲染：知识库新提示文案、设置页文档计数与
 
     for (const c of combos) {
       await viewport(c.width, c.height)
-      await send('Page.navigate', { url: `${kernel.base}/?theme=${c.theme}&welcome=0` })
-      await waitFor(() => evaluate('!!document.body && !!document.querySelector(".ic-topbar")'), 10000, 'shell')
-      await evaluate(`localStorage.setItem('infinite-code:locale', '${c.locale}'); true`)
-      await send('Page.navigate', { url: `${kernel.base}/?theme=${c.theme}&welcome=0` })
+      await openWithPreferences(page, `${kernel.base}/?theme=${c.theme}&welcome=0`, { locale: c.locale }, signal)
       await waitFor(() => evaluate(`document.documentElement.dataset.theme === '${c.theme}' && document.documentElement.lang.startsWith('${c.locale}')`), 10000, 'theme/locale')
 
       const openNav = async label => {

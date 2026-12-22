@@ -1,17 +1,17 @@
 import assert from 'node:assert/strict'
-import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createOrchestrator } from '../src/core/index.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { waitFor } from './contracts/helpers.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor as waitUi } from './helpers/real-render.mjs'
-import { makeTempRoot } from './helpers/temp-dir.mjs'
-import { armInPageObserver, createDeferredGate, settleFrames } from './helpers/deterministic.mjs'
+import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop } from './helpers/real-render.mjs'
+import { closePageServer } from './helpers/render-matrix.mjs'
+import { tempDir } from './helpers/temp-dir.mjs'
+import { armInPageObserver, createDeferredGate, settleFrames, waitUntil } from './helpers/deterministic.mjs'
 
 // Only the adapter is held. Both SQLite stores, terminal dispatch, SSE and snapshots are real.
 function fixture(t, options = {}) {
-  const root = makeTempRoot('ic-chief-session-')
+  const { root, defer } = tempDir(t, 'ic-k320-chief-session-')
   const handlers = new Set()
   let turnCount = 0
   let turn, web
@@ -36,11 +36,8 @@ function fixture(t, options = {}) {
       web?.broadcast({ type, data })
     },
   })
-  t.after(() => {
-    core.dispose()
-    runtime.close()
-    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
-  })
+  defer(() => runtime.close())
+  defer(() => core.dispose())
   core.db.updateSettings({ onboardingCompleted: true })
   const topicId = core.db.createTopic({ title: '总管会话' }).id
   const topic = () => core.db.getTopic(topicId)
@@ -60,34 +57,20 @@ function fixture(t, options = {}) {
 }
 
 const binary = findChromium()
-function browserTest(name, body) {
-  renderTest(name, {
+// 每组一次锁、一个页面。每个子用例使用新内核、独立 HTTP 源和新文档，
+// 上一轮替换的 fetch、流与滚动状态均不进入下一轮。
+function browserGroup(title) {
+  const scenarios = []
+  renderTest(title, {
     skip: binary ? false : 'Chromium unavailable', timeout: 60_000,
   }, async (signal, t) => {
-    const probe = Promise.withResolvers()
-    const diagnosing = Promise.withResolvers()
-    const f = fixture(t, { quotaExhaustionProbe: () => {
-      diagnosing.resolve()
-      return probe.promise
-    } })
-    for (let i = 0; i < 42; i++) f.core.db.appendTopicMessage(f.topicId, { role: 'assistant', content: '历史消息 ' + i })
-    const web = f.listen()
-    let streamSocket
-    web.server.on('request', req => {
-      if (req.url.endsWith('/stream')) streamSocket = req.socket
-    })
+    const { root } = tempDir(t, 'ic-k320-chief-page-')
+    const [debugPort] = await freePorts(1)
     let browser, page
     const unwatch = killOnAbort(signal, () => [browser?.proc])
     try {
-      const { port } = await web.listen(0)
-      const [debugPort] = await freePorts(1)
-      browser = await launchChromium({ binary, debugPort, userDataDir: join(f.root, 'browser') })
+      browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'browser') })
       page = await openPage(debugPort)
-      const read = expr => page.evaluate(expr)
-      const wait = (expr, timeout = 5000) => waitUi(() => read(expr), timeout, expr).catch(async err => {
-        console.log('滚动区', await read("[chat()?.scrollTop, gap(), !!byId('jump-to-bottom'), !!byId('live-run-block')]"))
-        throw err
-      })
       await page.send('Page.enable')
       await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
       await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `
@@ -121,41 +104,72 @@ function browserTest(name, body) {
           input.dispatchEvent(new Event('input', { bubbles: true }))
         }
       ` })
-      await page.send('Page.navigate', { url: 'http://127.0.0.1:' + port })
-      await wait("byId('assistant-msg') && gap() <= 1")
-      const start = async () => {
-        await read("chat().scrollTop = 0")
-        await wait("!!byId('jump-to-bottom')")
-        await read("draft('会话检查')")
-        await read("byId('btn-send-chat').click()")
-        await f.ready()
-        await wait("!!byId('live-run-block') && streams.some(s => s.url.endsWith('/stream') && s.readyState === 1)")
-        await wait("gap() <= 1 && !byId('jump-to-bottom')")
+      for (const { name, body } of scenarios) {
+        signal.throwIfAborted()
+        await t.test(name, child => runScenario(child, signal, page, body))
       }
-      const disconnect = async () => {
-        // Silently lose both SSE channels while the server is still running.
-        await read(`
-          streams.forEach(s => s.close())
-          window.probes = 0
-          const originalFetch = window.fetch
-          window.fetch = (...args) => {
-            if (String(args[0]).startsWith('/api/sessions/')) window.probes++
-            return originalFetch(...args)
-          }
-        `)
-      }
-      await body({ f, page, probe, diagnosing, read, wait, start, disconnect, breakStream: () => streamSocket.destroy() })
     } finally {
-      probe.resolve({ exhausted: false })
       unwatch()
       page?.close()
       await stop(browser?.proc)
-      await web.close()
     }
   })
+  return (name, body) => scenarios.push({ name, body })
 }
 
-browserTest('#62 撤回放回输入框末尾，编辑后连同附件和引用重发，在途轮次不变', async ({ f, start, read, wait }) => {
+async function runScenario(t, signal, page, body) {
+  const probe = Promise.withResolvers()
+  const diagnosing = Promise.withResolvers()
+  const f = fixture(t, { quotaExhaustionProbe: () => {
+    diagnosing.resolve()
+    return probe.promise
+  } })
+  for (let i = 0; i < 42; i++) f.core.db.appendTopicMessage(f.topicId, { role: 'assistant', content: '历史消息 ' + i })
+  const web = f.listen()
+  let streamSocket
+  web.server.on('request', req => {
+    if (req.url.endsWith('/stream')) streamSocket = req.socket
+  })
+  try {
+    const { port } = await web.listen(0)
+    const read = expr => page.evaluate(expr)
+    const wait = (expr, timeout = 5000) => waitUntil(() => read(expr), { timeoutMs: timeout, label: expr, signal }).catch(async err => {
+      console.log('滚动区', await read("[chat()?.scrollTop, gap(), !!byId('jump-to-bottom'), !!byId('live-run-block')]"))
+      throw err
+    })
+    await page.send('Page.navigate', { url: 'http://127.0.0.1:' + port })
+    await wait(`location.port === '${port}' && !!byId('assistant-msg') && gap() <= 1`)
+    const start = async () => {
+      await read("chat().scrollTop = 0")
+      await wait("!!byId('jump-to-bottom')")
+      await read("draft('会话检查')")
+      await read("byId('btn-send-chat').click()")
+      await f.ready()
+      await wait("!!byId('live-run-block') && streams.some(s => s.url.endsWith('/stream') && s.readyState === 1)")
+      await wait("gap() <= 1 && !byId('jump-to-bottom')")
+    }
+    const disconnect = async () => {
+      // Silently lose both SSE channels while the server is still running.
+      await read(`
+        streams.forEach(s => s.close())
+        window.probes = 0
+        const originalFetch = window.fetch
+        window.fetch = (...args) => {
+          if (String(args[0]).startsWith('/api/sessions/')) window.probes++
+          return originalFetch(...args)
+        }
+      `)
+    }
+    await body({ f, page, probe, diagnosing, read, wait, start, disconnect, breakStream: () => streamSocket.destroy() })
+  } finally {
+    probe.resolve({ exhausted: false })
+    await closePageServer(web, [page], signal)
+  }
+}
+
+const composerCase = browserGroup('总管会话 · 撤回、跟随与终态')
+
+composerCase('#62 撤回放回输入框末尾，编辑后连同附件和引用重发，在途轮次不变', async ({ f, start, read, wait }) => {
   await start()
   const queue = () => f.core.db.listTopicQueue(f.topicId)
   const text = '第一行\n第二行\n第三行\n第四行\n改错字'
@@ -195,7 +209,7 @@ browserTest('#62 撤回放回输入框末尾，编辑后连同附件和引用重
   await waitFor(() => !f.topic().running)
 })
 
-browserTest('#62 连续撤回按点击顺序追加到最新草稿，即使第二次响应先到', async ({ f, start, read, wait }) => {
+composerCase('#62 连续撤回按点击顺序追加到最新草稿，即使第二次响应先到', async ({ f, start, read, wait }) => {
   await start()
   await f.send('甲')
   await f.send('乙')
@@ -226,7 +240,7 @@ browserTest('#62 连续撤回按点击顺序追加到最新草稿，即使第二
   await waitFor(() => !f.topic().running)
 })
 
-browserTest('发送恢复贴底，内容异步变高仍跟随，翻历史不抢位置', async ({ f, start, read, wait }) => {
+composerCase('发送恢复贴底，内容异步变高仍跟随，翻历史不抢位置', async ({ f, start, read, wait }) => {
   await start()
   await read('chat().scrollTop -= 40')
   await wait('Math.abs(gap() - 40) <= 1')
@@ -246,13 +260,17 @@ browserTest('发送恢复贴底，内容异步变高仍跟随，翻历史不抢�
   await waitFor(() => !f.topic().running)
 })
 
-browserTest('双流丢失结束事件后快照解锁，跳转清除未读，刷新保持空闲', async ({ f, page, start, disconnect, read, wait }) => {
+composerCase('双流丢失结束事件后快照解锁，跳转清除未读，刷新保持空闲', async ({ f, page, start, disconnect, read, wait }) => {
   await start()
   await read("chat().scrollTop = 0")
   await wait("!!byId('jump-to-bottom')")
   f.write('末尾内容')
   await wait("chat().textContent.includes('末尾内容')")
   await disconnect()
+  // 断流时看板可能还有一次防抖中的刷新。先观察到运行中的会话补查，
+  // 再开始计时并只计后续请求，避免把在途的全局快照当成断流恢复。
+  await wait('window.probes > 0')
+  await read('window.probes = 0')
   assert.equal(f.topic().running, true)
   const obs = await armInPageObserver(read, {
     key: '__icDualLoss',
@@ -307,7 +325,7 @@ async function clickStopAndObserve(page) {
 }
 
 for (const outcome of ['完成', '失败', '中断']) {
-  browserTest('总管' + outcome + '后两秒内恢复发送', async ({ f, page, start, read, wait }) => {
+  composerCase('总管' + outcome + '后两秒内恢复发送', async ({ f, page, start, read, wait }) => {
     const setupAt = performance.now()
     let started, observed
     try {
@@ -352,7 +370,7 @@ for (const outcome of ['完成', '失败', '中断']) {
   })
 }
 
-browserTest('连续上滑 20 次每次 1px 越过阈值后，下一帧不拉回', async ({ f, start, read, wait }) => {
+composerCase('连续上滑 20 次每次 1px 越过阈值后，下一帧不拉回', async ({ f, start, read, wait }) => {
   await start()
   await read('chat().scrollTop -= 30')
   await wait('Math.abs(gap() - 30) <= 1')
@@ -371,7 +389,9 @@ browserTest('连续上滑 20 次每次 1px 越过阈值后，下一帧不拉回'
   await waitFor(() => !f.topic().running)
 })
 
-browserTest('断流跨越失败诊断和队列交接，第二轮输出和最终回复可见', async ({ f, start, disconnect, probe, diagnosing, wait }) => {
+const streamCase = browserGroup('总管会话 · 断流与迟到快照')
+
+streamCase('断流跨越失败诊断和队列交接，第二轮输出和最终回复可见', async ({ f, start, disconnect, probe, diagnosing, wait }) => {
   await start()
   await disconnect()
   assert.equal((await f.send('队列第二轮')).queued, true)
@@ -389,7 +409,7 @@ browserTest('断流跨越失败诊断和队列交接，第二轮输出和最终�
   await wait("!byId('live-run-block') && !!byId('btn-send-chat') && chat().textContent.includes('第二轮流式输出已完成')", 2000)
 })
 
-browserTest('会话请求失败且全局刷新挂起三秒仍能在两秒内恢复', async ({ f, start, disconnect, read, wait }) => {
+streamCase('会话请求失败且全局刷新挂起三秒仍能在两秒内恢复', async ({ f, start, disconnect, read, wait }) => {
   await start()
   await disconnect()
   // Let the debounced refresh scheduled by run.started finish before fault injection.
@@ -433,7 +453,7 @@ browserTest('会话请求失败且全局刷新挂起三秒仍能在两秒内恢�
   assert.ok(await read('window.aborted && window.attempts >= 2'))
 })
 
-browserTest('空闲快照之后迟到的真实增量不会复活同一轮，新一轮正常', async ({ f, start, disconnect, read, wait }) => {
+streamCase('空闲快照之后迟到的真实增量不会复活同一轮，新一轮正常', async ({ f, start, disconnect, read, wait }) => {
   await start()
   await read(`(() => {
     const source = streams.find(s => s.url.endsWith('/stream') && s.readyState === 1)
@@ -468,7 +488,7 @@ async function idleSession({ f, start, wait }) {
   await wait("!byId('live-run-block') && !!byId('btn-send-chat') && chat().textContent.includes('首轮完成')")
 }
 
-browserTest('#60 断流后只有连续空闲的全局快照，未见本轮运行也须解锁', async ctx => {
+streamCase('#60 断流后只有连续空闲的全局快照，未见本轮运行也须解锁', async ctx => {
   const { f, read, wait } = ctx
   await idleSession(ctx)
   // An external turn starts and streams while both snapshot endpoints are unavailable.
@@ -509,7 +529,7 @@ browserTest('#60 断流后只有连续空闲的全局快照，未见本轮运行
   assert.deepEqual(status, [false, false, true])
 })
 
-browserTest('#60 迟到的重连空闲首帧不能结束其后启动的新轮次', async ctx => {
+streamCase('#60 迟到的重连空闲首帧不能结束其后启动的新轮次', async ctx => {
   const { f, breakStream, read, wait } = ctx
   await idleSession(ctx)
   // Hold the real reconnected stream in order. The global snapshot wins the race.
@@ -544,9 +564,11 @@ browserTest('#60 迟到的重连空闲首帧不能结束其后启动的新轮次
   await waitFor(() => !f.topic().running)
 })
 
+const anchorCase = browserGroup('总管会话 · 回填、积压与队列交接')
+
 for (const extra of [0, 80]) {
   const action = extra ? '回填前继续上翻 80px' : '保持阅读位置'
-  browserTest('#60 长回复上翻 345px 后结束，延迟 300ms 回填，' + action, async ({ f, start, read, wait }) => {
+  anchorCase('#60 长回复上翻 345px 后结束，延迟 300ms 回填，' + action, async ({ f, start, read, wait }) => {
     await start()
     f.write('长回复开头\n' + '正在阅读的内容\n'.repeat(100) + '长回复末尾')
     await wait("byId('live-run-block')?.textContent.includes('长回复末尾') && gap() <= 1")
@@ -597,7 +619,7 @@ for (const extra of [0, 80]) {
 
 for (const [offline, reversed] of [[false, false], [true, false], [true, true]]) {
   const order = reversed ? '请求逆序，先发全局请求，重连先到服务端' : '后续快照' + (offline ? '不可用' : '可用')
-  browserTest('#60 复审 积压的 A 启停不能覆盖快照确认的 B，' + order, async ctx => {
+  anchorCase('#60 复审 积压的 A 启停不能覆盖快照确认的 B，' + order, async ctx => {
     const { f, breakStream, read, wait } = ctx
     await idleSession(ctx)
     const connect = f.runtime.connect
@@ -672,7 +694,7 @@ for (const [offline, reversed] of [[false, false], [true, false], [true, true]])
 }
 
 for (const path of ['收到终态', '会话快照直接切换', '全局快照直接切换']) {
-  browserTest('#60 复审 队列续发时保留 A 的阅读锚点，300ms 后回填仍展开 / ' + path, async ({ f, start, read, wait, disconnect }) => {
+  anchorCase('#60 复审 队列续发时保留 A 的阅读锚点，300ms 后回填仍展开 / ' + path, async ({ f, start, read, wait, disconnect }) => {
     await start()
     f.write('队列长回复\n' + '上翻阅读\n'.repeat(100) + '第一轮末尾')
     assert.equal((await f.send('排队的下一轮')).queued, true)
@@ -736,7 +758,7 @@ async function startQueuedReply({ f, start, read, wait }) {
   await read("trackReply('第一轮末尾')")
 }
 
-browserTest('#60 队列续发，上翻与 A 终态同帧时仍在 B 挂载前采集位置', async ctx => {
+anchorCase('#60 队列续发，上翻与 A 终态同帧时仍在 B 挂载前采集位置', async ctx => {
   const { f, read, wait } = ctx
   await startQueuedReply(ctx)
   // Move immediately before delivering the real terminal, so onScroll has
@@ -774,7 +796,7 @@ browserTest('#60 队列续发，上翻与 A 终态同帧时仍在 B 挂载前采
   await waitFor(() => !f.topic().running)
 })
 
-browserTest('#60 队列回填后，滚动事件派发前的同帧输入不能撤销手动回底', async ctx => {
+anchorCase('#60 队列回填后，滚动事件派发前的同帧输入不能撤销手动回底', async ctx => {
   const { f, read, wait } = ctx
   await startQueuedReply(ctx)
   await read('chat().scrollTop -= 345')
@@ -797,13 +819,25 @@ browserTest('#60 队列回填后，滚动事件派发前的同帧输入不能撤
   await waitFor(() => !f.topic().running)
 })
 
-browserTest('#60 复审 会话已空闲且首次全局补查超时，仍在两秒内找回正式回复', async ctx => {
+const recoveryCase = browserGroup('总管会话 · 补查、会话切换与阅读锚点')
+
+// Flush the workbench's pending SSE batch before disconnecting or intercepting
+// get-state. Only a snapshot taken after this change can render the new title.
+async function syncIdleTopic({ f, wait }) {
+  await wait("streams.some(s => s.url.endsWith('/api/messages') && s.readyState === EventSource.OPEN)")
+  const title = '空闲同步完成'
+  await f.core.dispatchRpc('update-topic', { topicId: f.topicId, title })
+  await wait(`byId('topic-row-${f.topicId}')?.textContent.includes('${title}') && !!byId('btn-send-chat') && !byId('live-run-block')`)
+}
+
+recoveryCase('#60 复审 会话已空闲且首次全局补查超时，仍在两秒内找回正式回复', async ctx => {
   const { f, read, wait } = ctx
   await idleSession(ctx)
+  await syncIdleTopic(ctx)
   // Keep the topic idle in the browser throughout this external turn. Only
   // the session stream sees it start, and only a session GET observes its end.
   await read("streams.filter(s => !s.url.endsWith('/stream')).forEach(s => s.close())")
-  await read('new Promise(resolve => setTimeout(resolve, 300))')
+  await wait("streams.every(s => s.url.endsWith('/stream') || s.readyState === EventSource.CLOSED) && streams.some(s => s.url.endsWith('/stream') && s.readyState === EventSource.OPEN)")
   await f.send('只有会话流看到本轮')
   await f.ready(2)
   f.write('流式开头')
@@ -850,7 +884,7 @@ browserTest('#60 复审 会话已空闲且首次全局补查超时，仍在两�
 })
 
 for (const switchEngine of [false, true]) {
-  browserTest('#60 锚定可见消息，B 长输出不能挤走 A / ' + (switchEngine ? '换引擎且丢终态' : '同会话排队'), async ({ f, start, read, wait }) => {
+  recoveryCase('#60 锚定可见消息，B 长输出不能挤走 A / ' + (switchEngine ? '换引擎且丢终态' : '同会话排队'), async ({ f, start, read, wait }) => {
     await start()
     const original = f.topic().sessionId
     f.write('正在阅读 A\n' + '长回复段落\n'.repeat(100) + 'A 的结尾')
@@ -909,9 +943,10 @@ for (const switchEngine of [false, true]) {
   })
 }
 
-browserTest('#60 首发送全局流断开且 get-state 延迟 980ms，500ms 内会话流和正文可见', async ({ f, read, wait }) => {
+recoveryCase('#60 首发送全局流断开且 get-state 延迟 980ms，500ms 内会话流和正文可见', async ({ f, read, wait }) => {
+  await syncIdleTopic({ f, wait })
   await read("streams.forEach(s => s.close())")
-  await read('new Promise(resolve => setTimeout(resolve, 300))')
+  await wait("streams.every(s => s.readyState === EventSource.CLOSED)")
   const rpc = f.core.dispatchRpc
   let checks = 0
   const firstGetStateGate = createDeferredGate()
@@ -939,7 +974,7 @@ browserTest('#60 首发送全局流断开且 get-state 延迟 980ms，500ms 内�
       f.ready().then(() => f.write('首发送即时正文')),
       obs.wait().then(r => { observed = r }),
     ])
-    await waitFor(() => checks > 0, { timeoutMs: 2000, label: 'delayed get-state started' })
+    await firstGetStateGate.waitEntered(1, { timeoutMs: 2000, label: 'delayed get-state started' })
     const elapsed = Math.round(observed.elapsedMs)
     console.log('首发送至会话建连且正文可见', elapsed, 'ms，延迟的全局请求数', checks)
     assert.equal(observed.ok && observed.data.visible, true, '首发送后会话流建连且正文与停止按钮可见')
@@ -956,7 +991,7 @@ browserTest('#60 首发送全局流断开且 get-state 延迟 980ms，500ms 内�
   await waitFor(() => !f.topic().running)
 })
 
-browserTest('#60 正式回复先到，已结束轮次的 run.started 和增量不能复活气泡', async ctx => {
+recoveryCase('#60 正式回复先到，已结束轮次的 run.started 和增量不能复活气泡', async ctx => {
   const { f, read, wait } = ctx
   await idleSession(ctx)
   // Hold the actual SSE delivery until a single idle snapshot carries the saved reply.
@@ -990,7 +1025,7 @@ browserTest('#60 正式回复先到，已结束轮次的 run.started 和增量�
   }
 })
 
-browserTest('#60 展开工具详情与思考后上翻 345px，交接占位等高且回填后距底不变', async ({ f, start, read, wait }) => {
+recoveryCase('#60 展开工具详情与思考后上翻 345px，交接占位等高且回填后距底不变', async ({ f, start, read, wait }) => {
   await start()
   f.update({ type: 'reasoning.delta', text: '分析步骤\n'.repeat(20) })
   f.update({ type: 'tool.started', callId: 'read', name: 'read', input: { path: 'README.md' } })
@@ -1025,10 +1060,10 @@ browserTest('#60 展开工具详情与思考后上翻 345px，交接占位等高
   assert.deepEqual(after, [345, true])
 })
 
-browserTest('#60 首次补查失败后，终态前发出的旧空闲快照不能取消重试', async ctx => {
+recoveryCase('#60 首次补查失败后，终态前发出的旧空闲快照不能取消重试', async ctx => {
   const { f, read, wait } = ctx
   await idleSession(ctx)
-  await read('new Promise(resolve => setTimeout(resolve, 450))')
+  await syncIdleTopic(ctx)
   await read(`(() => {
     const normal = window.fetch
     window.checks = 0
@@ -1061,7 +1096,7 @@ browserTest('#60 首次补查失败后，终态前发出的旧空闲快照不能
 })
 
 for (const send of [true, false]) {
-  browserTest('#60 回复交接期间恢复跟随 / ' + (send ? '发送自己的消息' : '手动滚到底部'), async ({ f, start, read, wait, page }) => {
+  recoveryCase('#60 回复交接期间恢复跟随 / ' + (send ? '发送自己的消息' : '手动滚到底部'), async ({ f, start, read, wait, page }) => {
     await start()
     f.write('第一轮长回复\n' + '正文\n'.repeat(100) + '第一轮尾部')
     await wait("byId('live-run-block')?.textContent.includes('第一轮尾部') && gap() <= 1")

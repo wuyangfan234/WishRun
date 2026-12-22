@@ -2,8 +2,10 @@
 // Each tool entry follows `{ name, description, inputSchema, readOnly, execute(args, run) }`.
 import { isDeployKind, normalizeTodoKind } from './text-deliverable.mjs'
 import { CARD_KINDS, CARD_STATUSES } from './cards.mjs'
-import { documentIndexHash, documentInInjectionScope, documentInReadScope, summarizeDocumentContent } from './document-index.mjs'
+import { documentIndexHash, documentInInjectionScope, documentInReadScope } from './document-index.mjs'
 import { memoryContentHash } from './memory-ops.mjs'
+import { knowledgeReadScopes, memoryInScope } from './knowledge-scope.mjs'
+import { DEFAULT_QUERY_RANKING, QUERY_RANKINGS, queryKnowledge } from './knowledge-search.mjs'
 import {
   BRIEF_SOFT_LIMITS,
   MAX_DOCUMENT_CONTENT_CHARS,
@@ -19,6 +21,10 @@ import {
 import { countReplyChars, documentReference, documentUrl } from '../shared/reply-length.mjs'
 
 const COMPLETION_REPORT_SUFFIX = '（交付报告）'
+const knowledgeQuery = {
+  query: { type: 'string', description: '混合检索中文、代码标识符、路径、精确 ID 或 #卡号。空白沿用原顺序，无匹配返回空。' },
+  ranking: { type: 'string', enum: QUERY_RANKINGS, default: DEFAULT_QUERY_RANKING, description: 'bm25 或 lexical 按相关性排序并返回 snippet、matchedFields、source，literal 恢复字面子串过滤。' },
+}
 const PROGRESS_TOOL_ARG_KEYS = Object.freeze(new Set(['progress', 'todo_id']))
 const ASK_USER_ARG_KEYS = Object.freeze(new Set([
   'todo_id', 'topic_id', 'card_id', 'lifecycle_id',
@@ -496,7 +502,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   // 12. ask_user (#248 backward-compatible extension: multi-question, pro/con, recommended/default markers only, inline custom fallback, evidence, optional 7-dim risk)
   register({
     name: 'ask_user',
-    description: '向用户发起声明式决策提问（支持单题旧契约或 questions[] 多题表单、选项 pro/con 取舍、recommended/default 仅标记不预选、每题行内手写兜底、evidence 对比图/流程图/状态图/对照图/文档引用与可选 7 维 risk 自评；任何需人类拍板的事项均应附图形化 evidence 以图为主、文字做结论与图注，严禁 HTML/JS/iframe 或伪造 facts）。传 todo_id 会把该任务卡挂起至 confirm；若仅在话题层面请用户拍板请只传 topic_id（勿传无关 todo_id）。审查/执行/已退役会话禁止调用。',
+    description: '向用户发起声明式决策提问（支持单题旧契约或 questions[] 多题表单、选项 pro/con 取舍、recommended/default 仅标记不预选、每题行内手写兜底、evidence 对比图/流程图/状态图/对照图/文档引用与可选 7 维 risk 自评；任何需人类拍板的事项均应附图形化 evidence 以图为主、文字做结论与图注，严禁 HTML/JS/iframe 或伪造 facts）。传 todo_id 会把该任务卡挂起至 confirm；若仅在话题层面请用户拍板请只传 topic_id（勿传无关 todo_id）。审查/执行/已退役会话禁止调用。开启 requireUiConfirm 的仓库代码卡由主程先提交，再于门禁前附 before_after 真渲染截图，仅在单题单选的确认项设置 confirm_ui: true。用户亲选后，提交和截图未变且门禁通过即自动送独立审查。',
     workerAllowed: true,
     inputSchema: {
       type: 'object',
@@ -525,6 +531,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
               recommended: { type: 'boolean', description: '推荐标记（仅标记不预选）' },
               default: { type: 'boolean', description: '默认/可跳过标记（仅标记不预选）' },
               as_built: { type: 'boolean', description: '现状标记（仅标记不预选）' },
+              confirm_ui: { type: 'boolean', description: '仅在确认当前 UI 的唯一选项设为 true，用户亲选后才可复用' },
             },
           },
         },
@@ -556,6 +563,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
                     recommended: { type: 'boolean' },
                     default: { type: 'boolean' },
                     as_built: { type: 'boolean' },
+                    confirm_ui: { type: 'boolean', description: '仅限单题单选的唯一 UI 确认项' },
                   },
                 },
               },
@@ -992,6 +1000,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         auto_fallback: { type: 'boolean' },
         model_cooldown_minutes: { type: 'number' },
         quota_cooldown_minutes: { type: 'number' },
+        cross_family_review: { type: 'boolean', description: '仅审查官（role=reviewer）生效，默认开启：构建与首选审查模型同家族时优先用备选链中的异家族模型；关闭后按配置顺序用首选。显式指定的模型不受影响。' },
       },
     },
     execute: async args => {
@@ -1017,6 +1026,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         autoFallback: args.auto_fallback,
         modelCooldownMinutes: args.model_cooldown_minutes,
         quotaCooldownMinutes: args.quota_cooldown_minutes,
+        crossFamilyReview: args.cross_family_review,
       })
       return ok({ agent })
     },
@@ -1180,27 +1190,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
     return null
   }
 
-  // The scope rule of prompt injection: global, the bound project, the bound agent.
-  const memoryInScope = (mem, { projectId = '', agentId = '' } = {}) => mem.scope === 'global'
-    || (mem.scope === 'project' && Boolean(projectId) && mem.scopeId === projectId)
-    || (mem.scope === 'agent' && Boolean(agentId) && mem.scopeId === agentId)
-
-  // Whose memories the calling session may read: null = everything (a chief session), otherwise the project and
-  // agent the session is bound to. `readOnly` means "does not write", it grants nothing: a session that is not
-  // provably a chief reads what injection would give it, and an unbound or unidentified one reads global only.
-  function memoryReadScope(run) {
-    const sid = callerSessionId(run)
-    const card = callerTodoOf(run)
-    if (card) {
-      const review = card.reviewSessionId === sid
-      return { projectId: card.projectId || '', agentId: (review ? card.reviewerAgentId : card.agentId) || '' }
-    }
-    const ctx = sid ? orchestrator.sessionContext?.(sid) : null
-    const role = String(ctx?.role || '')
-    if (role && role !== 'chief') return { projectId: ctx.projectId || '', agentId: ctx.agentId || '' }
-    if (role === 'chief' || (sid && orchestrator.db.getTopicBySessionId(sid))) return null
-    return { projectId: '', agentId: '' }
-  }
+  const readScopes = run => knowledgeReadScopes(orchestrator, callerSessionId(run))
 
   // Acknowledge only this chief's own edits. Other topics and unrelated changes
   // still receive their usual deltas. Keep an uninitialized index cold.
@@ -1232,7 +1222,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   // 30. list_memories
   register({
     name: 'list_memories',
-    description: '列出全局、项目或 Agent 维度的记忆条目。总管可读全部；任务卡与执行会话只返回全局、本项目和本 Agent 的记忆，其它 scope/scope_id 返回空。',
+    description: '列出全局、项目或 Agent 维度的记忆条目。总管可读全部；任务卡与执行会话只返回全局、本项目和本 Agent 的记忆，其它 scope/scope_id 返回空。query 仅在可读范围内检索，相关性排序附命中片段 snippet、匹配字段 matchedFields 和来源 source。',
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -1241,7 +1231,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         scope_id: { type: 'string' },
         category: { type: 'string' },
         status: { type: 'string', enum: ['approved', 'active', 'pending', 'rejected', 'archived'] },
-        query: { type: 'string' },
+        ...knowledgeQuery,
       },
     },
     execute: async (args, run) => {
@@ -1251,11 +1241,14 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         category: args.category || '',
         status: args.status === 'archived' ? '' : args.status || '',
         archived: args.status === 'archived' ? 'only' : 'exclude',
-        query: args.query || '',
+        query: '',
       })
       // The caller's filters only narrow the result. They never widen the read scope.
-      const readScope = memoryReadScope(run)
-      return ok({ memories: readScope ? memories.filter(mem => memoryInScope(mem, readScope)) : memories })
+      const { rows } = queryKnowledge(memories, {
+        type: 'memory', query: args.query, ranking: args.ranking,
+        readScope: readScopes(run).memoryReadScope, getTodoNumber: orchestrator.db.getTodoNumber,
+      })
+      return ok({ memories: rows })
     },
   })
 
@@ -1271,7 +1264,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
     },
     execute: async (args, run) => {
       const mem = orchestrator.db.getMemory(args.memory_id)
-      const readScope = memoryReadScope(run)
+      const readScope = readScopes(run).memoryReadScope
       // Out of scope answers exactly like a missing id, so ids cannot be probed.
       return mem && (!readScope || memoryInScope(mem, readScope))
         ? ok({ memory: mem })
@@ -1796,31 +1789,6 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
     },
   })
 
-  // Whose documents the calling session may read (#154, mirrors #140 memoryReadScope).
-  // `readOnly` grants no visibility: retired, unbound, or unidentified callers fail closed (see nothing).
-  function documentReadScope(run) {
-    if (isRetiredWorker(run)) return { role: 'none' }
-    const sid = callerSessionId(run)
-    const card = callerTodoOf(run)
-    if (card) {
-      return { role: 'card', projectId: card.projectId || '', todoId: card.id, topicId: card.topicId || '' }
-    }
-    const ctx = sid ? orchestrator.sessionContext?.(sid) : null
-    const role = String(ctx?.role || '')
-    if (role === 'executor') {
-      const execTopic = sid ? orchestrator.db.getExecutorTopic(sid) : null
-      return { role: 'executor', topicId: execTopic?.id || '' }
-    }
-    if (role === 'builder' || role === 'reviewer') return { role: 'none' }
-    if (role && role !== 'chief') {
-      return ctx.projectId
-        ? { role: 'project', projectId: ctx.projectId }
-        : { role: 'none' }
-    }
-    if (role === 'chief' || (sid && orchestrator.db.getTopicBySessionId(sid))) return null
-    return { role: 'none' }
-  }
-
   // Acknowledge only this chief's own save_document writes to avoid redundant self-echo deltas.
   function syncCallerKnownDocuments(topicId, docs = []) {
     if (!topicId) return
@@ -1841,7 +1809,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   // 40. list_documents (#154): scoped read-only catalog of knowledge-base documents (summaries only, no full body).
   register({
     name: 'list_documents',
-    description: '列出知识库文档目录摘要（不含全文），可按 project_id、topic_id、todo_id、kind、query 过滤。总管可读全部；任务卡构建/审查会话仅返回本卡所属项目与本卡关联的文档，执行会话仅返回本话题产物，未绑定或未识别会话返回空。过滤参数只能缩小范围、不能跨项目读取。读取全文请调用 get_document。',
+    description: '列出知识库文档目录摘要（不含全文），可按 project_id、topic_id、todo_id、kind、query 过滤。总管可读全部；任务卡构建/审查会话仅返回本卡所属项目与本卡关联的文档，执行会话仅返回本话题产物，未绑定或未识别会话返回空。过滤参数只能缩小范围、不能跨项目读取。query 在可读范围内检索，相关性排序附命中片段 snippet、匹配字段 matchedFields 和来源 source。读取全文请调用 get_document。',
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -1850,7 +1818,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         topic_id: { type: 'string' },
         todo_id: { type: 'string' },
         kind: { type: 'string', description: '可选，如 report / plan / artifact / note' },
-        query: { type: 'string', description: '可选，按标题或正文子串过滤' },
+        ...knowledgeQuery,
         limit: { type: 'integer', minimum: 1, maximum: MAX_TODO_LIST_LIMIT, default: DEFAULT_TODO_LIST_LIMIT },
       },
     },
@@ -1859,20 +1827,17 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
       if (!Number.isInteger(limit) || limit < 1 || limit > MAX_TODO_LIST_LIMIT) {
         return fail(`limit 必须是 1 至 ${MAX_TODO_LIST_LIMIT} 的整数`)
       }
-      const readScope = documentReadScope(run)
+      const readScope = readScopes(run).documentReadScope
       if (readScope?.role === 'none') {
         return ok({ documents: [], total: 0, truncated: false })
       }
-      const rows = orchestrator.db.listDocuments({
+      const { documents: visible, total } = orchestrator.db.listDocumentsPage({
         projectId: String(args.project_id || '').trim(),
         topicId: String(args.topic_id || '').trim(),
         todoId: String(args.todo_id || '').trim(),
         kind: String(args.kind || '').trim(),
-        query: String(args.query || '').trim(),
-        includeContent: true,
-      })
-      // Caller filters only narrow results; they never widen the caller's read scope.
-      const visible = readScope ? rows.filter(doc => documentInReadScope(doc, readScope)) : rows
+        query: args.query, ranking: args.ranking, limit,
+      }, readScope)
       const mapped = visible.map(doc => ({
         id: doc.id,
         title: doc.title,
@@ -1881,16 +1846,17 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         topicId: doc.topicId,
         todoId: doc.todoId,
         url: documentUrl(doc.id),
-        charCount: countReplyChars(doc.content),
-        summary: summarizeDocumentContent(doc.content),
+        charCount: doc.charCount,
+        summary: doc.summary,
+        ...(doc.matchedFields && { snippet: doc.snippet, matchedFields: doc.matchedFields, source: doc.source }),
         tags: Array.isArray(doc.meta?.tags) ? doc.meta.tags : [],
         createdAt: doc.createdAt,
         updatedAt: doc.updatedAt,
       }))
-      let take = Math.min(limit, mapped.length)
+      let take = mapped.length
       for (;;) {
         const page = mapped.slice(0, take)
-        const data = { documents: page, total: mapped.length, truncated: page.length < mapped.length }
+        const data = { documents: page, total, truncated: page.length < total }
         const content = JSON.stringify(data)
         if (Buffer.byteLength(content) <= SNAPSHOT_BUDGET || take <= 1) return ok(data, content)
         take = Math.floor(take / 2)
@@ -1913,10 +1879,10 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
     execute: async (args, run) => {
       const id = String(args.document_id || '').trim()
       if (!id) return fail('get_document 需要非空 document_id')
-      const doc = orchestrator.db.getDocument(id)
-      const readScope = documentReadScope(run)
+      const readScope = readScopes(run).documentReadScope
+      const doc = orchestrator.db.getDocument(id, readScope)
       // Out of scope answers identically to a missing id so document ids cannot be probed across projects.
-      if (!doc || (readScope && !documentInReadScope(doc, readScope))) {
+      if (!doc || (readScope && !documentInReadScope(doc, readScope, { adhocProjectId: orchestrator.db.getAdhocProject?.()?.id }))) {
         return fail(`Document not found: ${id}`)
       }
       return ok({

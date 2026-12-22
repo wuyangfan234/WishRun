@@ -54,16 +54,6 @@ export default function LoginView({ onLoggedIn }) {
             <div className="ic-hint">{WORKBENCH_SLOGAN}</div>
           </div>
         </div>
-        <div className="ic-login-pitch" data-testid="login-pitch">
-          <p className="ic-login-tagline">{translate('brand.tagline')}</p>
-          <p className="ic-login-pitch-text">{translate('brand.pitch')}</p>
-          <ul className="ic-login-personas">
-            <li>{translate('brand.personaFounder')}</li>
-            <li>{translate('brand.personaDev')}</li>
-            <li>{translate('brand.personaMaintainer')}</li>
-          </ul>
-        </div>
-        <p className="ic-login-desc">{translate('login.signInWithTheCredentialsConfigured')}</p>
 
         <label className="ic-field">
           <span className="ic-label">{translate('login.username')}</span>

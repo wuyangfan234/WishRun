@@ -4,6 +4,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import {
   createSessionRuntime,
   CONNECT_EVENTS,
@@ -15,6 +16,7 @@ import { createAcpAdapter } from '../src/harness/acp/adapter.mjs'
 import { createAgentProvider, createHarnessAdapters, createHarnessRegistry } from '../src/harness/registry.mjs'
 import { HERMES_ACP_MANIFEST } from '../src/adapters/hermes-acp.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
+import { waitUntil } from './helpers/deterministic.mjs'
 
 const tempDir = () => makeTempRoot('ic-k63-')
 const silentLog = () => {
@@ -22,14 +24,18 @@ const silentLog = () => {
   const rec = level => (message, data) => lines.push({ level, message, data })
   return { lines, info: rec('info'), warn: rec('warn'), error: rec('error') }
 }
-const waitFor = async (fn, { timeoutMs = 5000, label = 'condition' } = {}) => {
-  const started = Date.now()
-  for (;;) {
-    const v = await fn()
-    if (v) return v
-    if (Date.now() - started > timeoutMs) throw new Error(`timed out waiting for ${label}`)
-    await new Promise(r => setTimeout(r, 15))
-  }
+const waitFor = (fn, options) => waitUntil(fn, { timeoutMs: 5000, ...options })
+
+// run(wait) settles in the terminal commit. Flush the pump and any delayed duplicate
+// in the original observation window before counting both streams.
+async function missingEngineRun(t, rt, id, input) {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const out = await rt.run(id, input, { wait: true })
+  await nextTurn()
+  t.mock.timers.tick(40)
+  await nextTurn()
+  assert.equal(rt.getSession(id).is_running, false)
+  return out
 }
 
 /** Lazy fake adapter: records starts, sessions, prompts, cancels, and lets the test control turn completion. */
@@ -159,7 +165,7 @@ test('K6-3 routing: two adapters, two concurrent sessions → routed separately,
   }
 })
 
-test('K6-3 routing: unregistered engine fails with HARNESS_NOT_INSTALLED and emits run.failed exactly once', async () => {
+test('K6-3 routing: unregistered engine fails with HARNESS_NOT_INSTALLED and emits run.failed exactly once', async t => {
   const dir = tempDir()
   const aHermes = makeLazyFakeAdapter('hermes-acp')
   const pluginEvents = []
@@ -175,12 +181,10 @@ test('K6-3 routing: unregistered engine fails with HARNESS_NOT_INSTALLED and emi
     const frames = []
     rt.connect(s.id, e => frames.push(e))
 
-    const out = await rt.run(s.id, 'hello', { wait: true })
+    const out = await missingEngineRun(t, rt, s.id, 'hello')
     assert.equal(out.status, 'failed')
     assert.match(out.error, /HARNESS_NOT_INSTALLED/)
 
-    // Wait a tick to ensure no duplicate terminal arrives
-    await new Promise(r => setTimeout(r, 40))
     const connectTerminals = frames.filter(e => e.run_id === out.run_id && TERMINAL_CONNECT_EVENTS.includes(e.event))
     const pluginTerminals = pluginEvents.filter(e => e.run_id === out.run_id && TERMINAL_PLUGIN_EVENTS.includes(e.type))
     assert.deepEqual(connectTerminals.map(e => e.event), [CONNECT_EVENTS.failed])
@@ -287,7 +291,7 @@ test('K6-3 routing: omitting agent uses defaultAgent through host.sessions.creat
   }
 })
 
-test('K6-3 routing: createHarnessAdapters isolates build errors (e.g. distribution.binary-only manifest) so kernel starts and missing engine fails with HARNESS_NOT_INSTALLED once', async () => {
+test('K6-3 routing: createHarnessAdapters isolates build errors (e.g. distribution.binary-only manifest) so kernel starts and missing engine fails with HARNESS_NOT_INSTALLED once', async t => {
   const dir = tempDir()
   const regDir = tempDir()
   try {
@@ -377,11 +381,10 @@ test('K6-3 routing: createHarnessAdapters isolates build errors (e.g. distributi
     const { id } = rt.createSession({ title: 'binary codex', agent: 'codex' })
     const frames = []
     const handle = rt.connect(id, e => frames.push(e))
-    const out = await rt.run(id, 'hello codex', { wait: true })
+    const out = await missingEngineRun(t, rt, id, 'hello codex')
     assert.equal(out.status, 'failed')
     assert.match(out.error, /HARNESS_NOT_INSTALLED/)
 
-    await new Promise(r => setTimeout(r, 40))
     const connectTerminals = frames.filter(e => e.run_id === out.run_id && TERMINAL_CONNECT_EVENTS.includes(e.event))
     const pluginTerminals = pluginEvents.filter(e => e.data?.run_id === out.run_id && TERMINAL_PLUGIN_EVENTS.includes(e.type))
     assert.deepEqual(connectTerminals.map(e => e.event), [CONNECT_EVENTS.failed])

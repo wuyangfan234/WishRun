@@ -12,6 +12,7 @@ import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
+import { createFileGate, waitUntil as waitFor } from './helpers/deterministic.mjs'
 import { createCoreEngine, MCP_SERVER_NAME } from '../src/core/index.mjs'
 import { createMcpBridge } from '../src/mcp-bridge.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
@@ -55,24 +56,7 @@ function localStore() {
   return { getItem: k => data.get(k), setItem: (k, v) => data.set(k, v) }
 }
 
-function waitFor(fn, timeoutMs = 15000, label = 'condition') {
-  const deadline = Date.now() + timeoutMs
-  return new Promise((resolve, reject) => {
-    const tick = async () => {
-      try {
-        const res = await fn()
-        if (res) { resolve(res); return }
-      } catch (err) {
-        if (Date.now() >= deadline) { reject(err); return }
-      }
-      if (Date.now() >= deadline) { reject(new Error(`Timed out waiting for ${label}`)); return }
-      setTimeout(tick, 40)
-    }
-    tick()
-  })
-}
-
-function writeFakeKimi(binDir, { version = '1.0.0', nextVersion = '2.0.0', broken = false, nextBroken = false, updateDelayMs = 0, failUpdate = false, hangUpdate = false, leakSecret = '', wireLog = '' } = {}) {
+function writeFakeKimi(binDir, { version = '1.0.0', nextVersion = '2.0.0', broken = false, nextBroken = false, updateGate, failUpdate = false, leakSecret = '', wireLog = '' } = {}) {
   const target = join(binDir, 'kimi')
   const marker = join(binDir, '.kimi-state.json')
   writeFileSync(marker, JSON.stringify({ version, broken }), 'utf8')
@@ -83,8 +67,7 @@ if [ "$1" = "--version" ]; then
   exit 0
 fi
 if [ "$1" = "upgrade" ]; then
-  ${updateDelayMs > 0 ? `"${process.execPath}" -e "setTimeout(() => {}, ${updateDelayMs})"` : ''}
-  ${hangUpdate ? `"${process.execPath}" -e "setTimeout(() => {}, 30000)"` : ''}
+  ${updateGate ? updateGate.shWait(`test -f "${updateGate.releasePath}" || exit 1`) : ''}
   ${leakSecret ? `echo "registry auth ${leakSecret}" >&2` : ''}
   ${failUpdate ? 'echo "upgrade failed: simulated error" >&2; exit 2' : `
   cat > "${target}.next" <<'INNER_EOF'
@@ -118,7 +101,7 @@ exec "${process.execPath}" "${FAKE_AGENT}" "$@"
   return target
 }
 
-function writeFakeNpmPackage(rootDir, binDir, { pkgName, binName, version, nextVersion = '', updateDelayMs = 0 } = {}) {
+function writeFakeNpmPackage(rootDir, binDir, { pkgName, binName, version, nextVersion = '' } = {}) {
   const prefix = join(rootDir, 'npm-prefix')
   const pkgDir = join(prefix, 'lib', 'node_modules', ...pkgName.split('/'))
   const prefixBin = join(prefix, 'bin')
@@ -142,7 +125,6 @@ exec "${process.execPath}" "${FAKE_AGENT}" "$@"
   const npmBin = join(binDir, 'npm')
   const targetVer = nextVersion || version
   writeFileSync(npmBin, `#!/bin/sh
-${updateDelayMs > 0 ? `"${process.execPath}" -e "setTimeout(() => {}, ${updateDelayMs})"` : ''}
 prefix=""
 pkg=""
 while [ $# -gt 0 ]; do
@@ -736,8 +718,10 @@ test('k242 e2e: real orchestrator + fake CLI update lifecycle, concurrency lock,
   symlinkSync(process.execPath, join(bin, 'node'))
 
   const wireLog = join(root, 'wire.jsonl')
-  writeFakeKimi(bin, { version: '1.0.0', nextVersion: '2.0.0', updateDelayMs: 600, wireLog })
-  writeFakeNpmPackage(root, bin, { pkgName: '@qwen-code/qwen-code', binName: 'qwen', version: '0.29.8', nextVersion: '0.30.0', updateDelayMs: 400 })
+  const turnGate = createFileGate(root, 'busy-turn')
+  const updateGate = createFileGate(root, 'kimi-update')
+  writeFakeKimi(bin, { version: '1.0.0', nextVersion: '2.0.0', updateGate, wireLog })
+  writeFakeNpmPackage(root, bin, { pkgName: '@qwen-code/qwen-code', binName: 'qwen', version: '0.29.8', nextVersion: '0.30.0' })
 
   const envBackup = { PATH: process.env.PATH, HOME: process.env.HOME, INFINITE_CODE_FOLLOW_LOCAL: process.env.INFINITE_CODE_FOLLOW_LOCAL }
   process.env.PATH = `${bin}:/usr/bin:/bin`
@@ -790,21 +774,22 @@ test('k242 e2e: real orchestrator + fake CLI update lifecycle, concurrency lock,
     })
     assert.equal('harnesses' in deltaQuiet, false, '#188 delta must omit harnesses when status.update has not changed')
 
-    // A) In-flight busy guard: start a slow turn on kimi, attempt update -> 409 HARNESS_UPDATE_BUSY, turn finishes cleanly!
-    await rpc('send-topic-message', { topicId: topic.id, content: 'slow1500 busy-check' })
-    await waitFor(async () => (await rpc('get-state', {})).topics.find(t => t.id === topic.id)?.running, 10_000, 'slow turn running')
+    // A) Keep the actual ACP prompt in flight through the busy rejection.
+    await rpc('send-topic-message', { topicId: topic.id, content: `busy-check ${turnGate.promptTokens}` })
+    await turnGate.waitReady()
+    assert.ok((await rpc('get-state', {})).topics.find(t => t.id === topic.id)?.running)
     await assert.rejects(
       () => rpc('update-harness', { id: 'kimi-acp' }),
       err => err.code === 'HARNESS_UPDATE_BUSY' && err.status === 409,
     )
-    // Slow turn MUST finish undisturbed on 1.0.0!
+    turnGate.release()
     await waitFor(async () => {
       const { messages } = await rpc('list-topic-messages', { topicId: topic.id, limit: 20 })
       return messages.some(m => m.role === 'assistant' && /v=1\.0\.0/.test(String(m.content || '')) && String(m.content).includes('busy-check'))
     }, 20_000, 'busy turn finished undisturbed')
     await waitFor(async () => !(await rpc('get-state', {})).topics.find(t => t.id === topic.id)?.running, 10_000, 'topic idle')
 
-    // B) Idle session does NOT block update! Start update on kimi (600ms) + verify:
+    // B) Hold the upgrade command until the parallel Qwen update completes.
     //    - same-engine second update -> 409 HARNESS_UPDATE_IN_PROGRESS
     //    - probe-harness on same engine -> 409 HARNESS_UPDATE_IN_PROGRESS
     //    - send-topic-message on same engine -> 409 HARNESS_UPDATE_IN_PROGRESS
@@ -813,6 +798,7 @@ test('k242 e2e: real orchestrator + fake CLI update lifecycle, concurrency lock,
     const started = await rpc('update-harness', { id: 'kimi-acp', wait: false })
     assert.equal(started.started, true)
     assert.equal(started.update.state, 'updating')
+    await updateGate.waitReady()
 
     // Disk file check while updating: must not persist 'updating'.
     const diskRaw = readFileSync(join(dataDir, 'harness-update-state.json'), 'utf8')
@@ -837,6 +823,8 @@ test('k242 e2e: real orchestrator + fake CLI update lifecycle, concurrency lock,
     assert.equal(qwenUpd.status.update.fromVersion, '0.29.8')
     assert.equal(qwenUpd.status.update.toVersion, '0.30.0')
     assert.equal(qwenUpd.status.update.preflightState, 'ok')
+    assert.equal((await rpc('get-state', {})).harnesses.find(h => h.id === 'kimi-acp').status.update.state, 'updating')
+    updateGate.release()
 
     // Wait for kimi update + #229 follow switch + preflight to finish.
     await waitFor(async () => {
@@ -885,6 +873,8 @@ test('k242 e2e: real orchestrator + fake CLI update lifecycle, concurrency lock,
     assert.ok(!failedCmd.status.update.error.includes(leaked), 'error must redact secret')
     assert.ok(failedCmd.status.update.outputTail.includes('<redacted>'))
   } finally {
+    if (!turnGate.isReleased()) turnGate.release()
+    if (!updateGate.isReleased()) updateGate.release()
     if (k) await k.close()
     process.env.PATH = envBackup.PATH
     process.env.HOME = envBackup.HOME
@@ -905,7 +895,8 @@ test('k242 timeout & follow-off: hanging command times out cleanly; INFINITE_COD
   mkdirSync(dataDir, { recursive: true })
   mkdirSync(ws, { recursive: true })
   symlinkSync(process.execPath, join(bin, 'node'))
-  writeFakeKimi(bin, { version: '1.0.0', hangUpdate: true })
+  const timeoutGate = createFileGate(root, 'command-timeout')
+  writeFakeKimi(bin, { version: '1.0.0', updateGate: timeoutGate })
 
   const envBackup = { PATH: process.env.PATH, HOME: process.env.HOME, INFINITE_CODE_FOLLOW_LOCAL: process.env.INFINITE_CODE_FOLLOW_LOCAL }
   process.env.PATH = `${bin}:/usr/bin:/bin`
@@ -939,6 +930,7 @@ test('k242 timeout & follow-off: hanging command times out cleanly; INFINITE_COD
       err => err.code === 'HARNESS_UPDATE_MANUAL_ONLY' && err.status === 409,
     )
   } finally {
+    timeoutGate.release()
     if (k) await k.close()
     if (kOff) await kOff.close()
     process.env.PATH = envBackup.PATH
@@ -962,7 +954,8 @@ test('k242 no-engine & queue pause: --no-engine rejects with HARNESS_UPDATE_UNAV
   mkdirSync(dataQ, { recursive: true })
   mkdirSync(ws, { recursive: true })
   symlinkSync(process.execPath, join(bin, 'node'))
-  writeFakeKimi(bin, { version: '1.0.0', nextVersion: '2.0.0', updateDelayMs: 700 })
+  const updateGate = createFileGate(root, 'queued-update')
+  writeFakeKimi(bin, { version: '1.0.0', nextVersion: '2.0.0', updateGate })
 
   const envBackup = { PATH: process.env.PATH, HOME: process.env.HOME, INFINITE_CODE_FOLLOW_LOCAL: process.env.INFINITE_CODE_FOLLOW_LOCAL }
   process.env.PATH = `${bin}:/usr/bin:/bin`
@@ -1004,9 +997,10 @@ test('k242 no-engine & queue pause: --no-engine rejects with HARNESS_UPDATE_UNAV
     mkdirSync(projDir, { recursive: true })
     const { project } = await k.rpc('add-project', { name: 'K242 Queue Test', mode: 'workspace', repoPath: projDir, autoDispatch: true })
 
-    // Start updating kimi (700ms).
+    // The CLI holds the lock throughout a real queue drain.
     const upd = await k.rpc('update-harness', { id: 'kimi-acp', wait: false })
     assert.equal(upd.update.state, 'updating')
+    await updateGate.waitReady()
 
     // Enqueue a card on kimi while the lock is held.
     const { todo } = await k.rpc('create-todo', {
@@ -1019,9 +1013,11 @@ test('k242 no-engine & queue pause: --no-engine rejects with HARNESS_UPDATE_UNAV
     // Place card in queued state while update holds the lock; verify drain skips it until the lock releases.
     k.core.db.updateTodo(todo.id, { phase: 'queued' })
     k.core.db.enqueueTodoBuild({ todoId: todo.id, projectId: project.id, configId: bPrimary.id })
-    await new Promise(r => setTimeout(r, 200))
+    assert.deepEqual(await k.core.orchestrator.drainTodoQueue(), [])
     const during = (await k.rpc('get-state', {})).todos.find(t => t.id === todo.id)
     assert.equal(during.phase, 'queued', 'queued card must stay queued while engine update holds lock')
+    assert.ok(k.core.db.listTodoQueue().some(row => row.todoId === todo.id))
+    updateGate.release()
 
     // Once kimi update completes & releases lock, onLockReleased drains the queue automatically!
     await waitFor(async () => {
@@ -1031,6 +1027,7 @@ test('k242 no-engine & queue pause: --no-engine rejects with HARNESS_UPDATE_UNAV
       return u?.state === 'succeeded' && card && card.phase !== 'queued'
     }, 20_000, 'queued card auto-dispatched after update lock released')
   } finally {
+    if (!updateGate.isReleased()) updateGate.release()
     if (coreNoEng) await coreNoEng.dispose()
     if (k) await k.close()
     process.env.PATH = envBackup.PATH

@@ -55,7 +55,7 @@ export function resolveDocumentIndexBudget(overrides = null, env = {}) {
  * (triple backticks / tildes), newlines, and accidental secrets so untrusted document text stays
  * on a single data line inside a fenced block and cannot inject instructions or break fences.
  */
-export function sanitizeDocumentText(text, maxChars = DOC_INDEX_SUMMARY_CHARS) {
+export function sanitizeDocumentText(text, maxChars = DOC_INDEX_SUMMARY_CHARS, onClip) {
   const { body } = redactMemoryFields({ body: String(text ?? '') })
   const cleaned = body
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
@@ -65,11 +65,12 @@ export function sanitizeDocumentText(text, maxChars = DOC_INDEX_SUMMARY_CHARS) {
     .replace(/\r?\n+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
+  if (cleaned.length > Math.max(1, maxChars)) onClip?.()
   return clampText(cleaned, Math.max(1, maxChars))
 }
 
 /** Extract a compact plain-text preview from Markdown content (never exceeding `maxChars`). */
-export function summarizeDocumentContent(content, maxChars = DOC_INDEX_SUMMARY_CHARS) {
+export function summarizeDocumentContent(content, maxChars = DOC_INDEX_SUMMARY_CHARS, onClip) {
   const raw = String(content ?? '')
   if (!raw.trim()) return ''
   // Take only the leading slice before stripping Markdown syntax so 200k docs stay O(1).
@@ -84,6 +85,8 @@ export function summarizeDocumentContent(content, maxChars = DOC_INDEX_SUMMARY_C
     .replace(/^[ \t]*[-*+][ \t]+/gm, '')
     .replace(/[*~`]+/g, '')
     .replace(/(^|[^\w])_+|_+(?=[^\w]|$)/g, '$1')
+  if (raw.length <= head.length) return sanitizeDocumentText(stripped, maxChars, onClip)
+  onClip?.() // the source window already cut the document, count this summary only once
   return sanitizeDocumentText(stripped, maxChars)
 }
 
@@ -189,7 +192,7 @@ export function sortDocumentsForIndex(rows = [], scope = {}) {
   ))
 }
 
-function formatIndexLine(doc, scope, summaryChars = DOC_INDEX_SUMMARY_CHARS) {
+function formatIndexLine(doc, scope, summaryChars = DOC_INDEX_SUMMARY_CHARS, clips) {
   const kind = sanitizeDocumentText(doc.kind || 'note', 24) || 'note'
   const rel = relationLabel(doc, scope)
   const id = sanitizeDocumentText(doc.id, 80)
@@ -198,8 +201,10 @@ function formatIndexLine(doc, scope, summaryChars = DOC_INDEX_SUMMARY_CHARS) {
   const charCount = Number.isFinite(Number(doc.charCount))
     ? Math.max(0, Math.floor(Number(doc.charCount)))
     : countReplyChars(doc.content || '')
-  const title = sanitizeDocumentText(doc.title || '未命名文档', DOC_INDEX_TITLE_CHARS) || '未命名文档'
-  const summary = summaryChars > 0 ? summarizeDocumentContent(doc.content || '', summaryChars) : ''
+  const title = sanitizeDocumentText(doc.title || '未命名文档', DOC_INDEX_TITLE_CHARS,
+    clips && (() => clips.push('title_limit'))) || '未命名文档'
+  const summary = summaryChars > 0 ? summarizeDocumentContent(doc.content || '', summaryChars,
+    clips && (() => clips.push('summary_limit'))) : ''
   const head = `- [${kind}|${rel}] ${id} (${refUrl}) | ${updated} | ${charCount}字 | ${title}`
   return summary ? `${head}: ${summary}` : head
 }
@@ -217,6 +222,7 @@ export function buildDocumentIndex(rows = [], {
   executor = false,
   budget = null,
   env = process.env,
+  onEntry,
 } = {}) {
   const scope = { projectId, topicId, todoId, chief, executor }
   const limits = resolveDocumentIndexBudget(budget, env)
@@ -250,7 +256,9 @@ export function buildDocumentIndex(rows = [], {
     ? `\n- [budget] 另有 ${total - n} 篇文档因预算未注入，已注入 ${n} / 总 ${total}。用 list_documents 或 get_document 读取全文`
     : '\n用 list_documents 或 get_document 读取全文')
 
-  const fullLines = ordered.map(doc => formatIndexLine(doc, scope, DOC_INDEX_SUMMARY_CHARS))
+  // Only the selectable prefix needs diagnostics. A literal trailing ellipsis is not a clipping signal.
+  const clips = onEntry ? Array.from({ length: Math.min(total, limits.maxItems) }, () => []) : null
+  const fullLines = ordered.map((doc, i) => formatIndexLine(doc, scope, DOC_INDEX_SUMMARY_CHARS, clips?.[i]))
   const totalChars = fullLines.reduce((acc, line) => acc + line.length + 1, header.length + footer.length + notice(total).length)
 
   let used = header.length + footer.length
@@ -266,10 +274,12 @@ export function buildDocumentIndex(rows = [], {
       const compactLine = formatIndexLine(doc, scope, DOC_INDEX_MIN_SUMMARY_CHARS)
       if (used + 1 + compactLine.length + nextNoticeLen <= limits.maxChars) {
         line = compactLine
+        clips?.[i].push('summary_budget')
       } else {
         const bareLine = formatIndexLine(doc, scope, 0)
         if (used + 1 + bareLine.length + nextNoticeLen <= limits.maxChars) {
           line = bareLine
+          clips?.[i].push('summary_omitted')
         } else {
           break
         }
@@ -278,6 +288,7 @@ export function buildDocumentIndex(rows = [], {
     used += 1 + line.length
     selected.push(doc)
     renderedLines.push(line)
+    onEntry?.(doc.id, `\n${line}`, clips[i])
   }
 
   let body = `${header}${renderedLines.length ? `\n${renderedLines.join('\n')}` : ''}${notice(selected.length)}${footer}`

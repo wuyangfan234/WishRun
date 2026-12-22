@@ -294,7 +294,7 @@ test('wiring: App owns the read state, the sidebar draws dot / filter / rail (wi
   assert.ok(slot > css.indexOf('.ic-topic-row:not(.is-running):has(.ic-topic-tail > .ic-badge.warn) .ic-sb-icon {'))
   assert.ok(slot > css.indexOf('.ic-topic-row:not(.is-running):not(.is-archived) .ic-sb-icon {'))
   has(block, /\.ic-sidebar \.ic-topic-row\.is-unread:not\(\.is-running\):not\(\.is-archived\) \.ic-sb-icon \{\s*display: inline-flex;\s*width: 10px;/)
-  has(block, /@media \(min-width: 861px\) \{\s*\.ic-sidebar \.ic-section-head\.ic-topic-section-head \{\s*flex-wrap: wrap;\s*flex-shrink: 0;/)
+  has(block, /@media \(min-width: 861px\) \{\s*\.ic-sidebar \.ic-section-head\.ic-topic-section-head \{\s*flex-wrap: nowrap;\s*flex-shrink: 0;/)
   hasNot(block, /\.ic-topic-row[^{]*\{[^}]*\b(min-)?height:/, 'row heights untouched (44px phone rows)')
   hasNot(block, /#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(/, 'token colours only')
   has(read('web/dist/app.css'), /\.ic-unread-dot\b/, 'shipped in web/dist/app.css')
@@ -323,7 +323,7 @@ function seed(db) {
   // Keep project order deterministic even when Date.now() ticks between the two inserts:
   // listProjects() sorts by updated_at DESC, created_at DESC and the workbench defaults to projects[0].
   db.db.prepare("UPDATE projects SET created_at = ?, updated_at = ? WHERE id = 'proj-other'").run(projUnread.createdAt - 60000, projUnread.updatedAt - 60000)
-  // Three-digit counts: the 252px head has to fit (or wrap) four segments, and the list is full.
+  // Three-digit counts: the 252px head has to fit the title and four segments on one row, and the list is full.
   for (let i = 1; i <= 100; i++) db.createTopic({ title: `Filler topic ${i}`, projectId: i % 2 ? 'proj-unread' : '' })
   db.db.prepare("UPDATE topics SET updated_at = updated_at - 600000 WHERE title LIKE 'Filler topic %'").run()
   const ids = {}
@@ -658,31 +658,31 @@ renderTest('real page: dot on new replies, filter, read only on a visible workbe
       'dark zh page',
     )
     await waitFor(() => exists(dot(ids.quiet)), 'dark dot visible')
-    report.checks.zhDarkHead252 = await head('zh dark 252 head')
+    report.checks.zhDarkHead252 = await head('zh dark 252 head', { oneLine: true })
     await snap('06-desktop-1440-dark-zh-unread', { viewport: '1440x900', theme: 'dark', locale: 'zh' })
     await evaluate("localStorage.setItem('infinite-code:sidebar-width', '196'); true")
     await reloadAndWait(
       () => evaluate(`(${ready}) && Math.round(document.querySelector('.ic-sidebar')?.getBoundingClientRect().width || 0) === 196`),
       '196px sidebar',
     )
-    report.checks.zhHead196 = await head('zh 196 narrow sidebar head')
+    report.checks.zhHead196 = await head('zh 196 narrow sidebar head', { oneLine: true })
     await evaluate("localStorage.removeItem('infinite-code:sidebar-width'); true")
 
-    // English 252px head (light + dark): the switch wraps under the title, stays clickable and inside the column.
+    // English 252px head (light + dark): #309 title and switch share one row, clickable and inside the column.
     await evaluate("localStorage.setItem('infinite-code:locale', 'en'); true")
     await navigateAndWait(
       `${base}/?theme=light&welcome=0&topic=${ids.away}`,
       () => evaluate(`(${ready}) && document.documentElement.lang.startsWith('en') && document.documentElement.dataset.theme === 'light'`),
       'English light page',
     )
-    report.checks.enHead252Light = await head('en 252 light head')
+    report.checks.enHead252Light = await head('en 252 light head', { oneLine: true })
     await snap('07-desktop-1440-light-en-252', { viewport: '1440x900', theme: 'light', locale: 'en' })
     await navigateAndWait(
       `${base}/?theme=dark&welcome=0&topic=${ids.away}`,
       () => evaluate(`(${ready}) && document.documentElement.lang.startsWith('en') && document.documentElement.dataset.theme === 'dark'`),
       'English dark page',
     )
-    report.checks.enHead252Dark = await head('en 252 dark head')
+    report.checks.enHead252Dark = await head('en 252 dark head', { oneLine: true })
     await snap('08-desktop-1440-dark-en-252', { viewport: '1440x900', theme: 'dark', locale: 'en' })
 
     // Live-page 500-cursor store settlement: fill storage with 500 newer cursors (including the currently open topic

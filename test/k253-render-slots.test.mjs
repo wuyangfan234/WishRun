@@ -10,6 +10,7 @@ import { basename, join } from 'node:path'
 import { test } from 'node:test'
 import { createFileGate, waitUntil } from './helpers/deterministic.mjs'
 import {
+  runCrossWorktreeQuotaProbe,
   runMultiSlotConcurrentProbe,
   runMultiSlotSigtermProbe,
   runMultiWorktreeMultiSlotProbe,
@@ -388,4 +389,12 @@ test('#253 multi-worktree x multi-slot isolation: 2 concurrent worktrees with IC
   timeout: 90_000,
 }, async t => {
   await runMultiWorktreeMultiSlotProbe(t)
+})
+
+test('#318 machine-wide quota with real Chromium: 3 worktrees x 2 slots render at most 3 at once, hand tokens over in FIFO order and leave 0 leftovers', {
+  skip: binary ? false : 'Chromium unavailable',
+  timeout: 150_000,
+}, async t => {
+  const result = await runCrossWorktreeQuotaProbe(t)
+  if (result?.samples) t.diagnostic(JSON.stringify({ samples: result.samples, handoffs: result.handoffs, distinctChromium: result.distinctChromium }))
 })

@@ -37,6 +37,7 @@ import {
   stop,
   waitFor,
 } from './helpers/real-render.mjs'
+import { openWithPreferences } from './helpers/render-matrix.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -329,10 +330,7 @@ renderTest('k166 真渲染：桌面 1440 与手机 390/360（中英 × 明暗）
     for (const c of combos) {
       await setReducedMotion(false)
       await setViewport(c.width, c.height)
-      await send('Page.navigate', { url: `${kernel.base}/?theme=${c.theme}&welcome=0` })
-      await waitFor(() => evaluate('!!document.querySelector(".ic-topbar")'), 10_000, 'shell')
-      await evaluate(`localStorage.setItem('infinite-code:locale', '${c.locale}'); true`)
-      await send('Page.navigate', { url: `${kernel.base}/?theme=${c.theme}&welcome=0` })
+      await openWithPreferences(page, `${kernel.base}/?theme=${c.theme}&welcome=0`, { locale: c.locale }, signal)
       await waitFor(() => evaluate(`document.documentElement.dataset.theme === '${c.theme}' && document.documentElement.lang.startsWith('${c.locale}')`), 10_000, 'theme/locale')
 
       const navLabel = c.locale === 'zh' ? '设置' : 'Settings'
@@ -567,10 +565,7 @@ renderTest('k166 真渲染：桌面 1440 与手机 390/360（中英 × 明暗）
     // 2. Doctor toggle, skills search, savebar on threshold edit, Esc back to settings
     // 3. prefers-reduced-motion: reduce zeroes transition-duration on disclosure chevron & nav link
     await setViewport(1440, 900)
-    await send('Page.navigate', { url: `${kernel.base}/?theme=light&welcome=0` })
-    await waitFor(() => evaluate('!!document.querySelector(".ic-topbar")'), 10_000, 'interact shell')
-    await evaluate("localStorage.setItem('infinite-code:locale', 'zh'); true")
-    await send('Page.navigate', { url: `${kernel.base}/?theme=light&welcome=0` })
+    await openWithPreferences(page, `${kernel.base}/?theme=light&welcome=0`, { locale: 'zh' }, signal)
     await waitFor(() => evaluate('document.documentElement.lang.startsWith("zh")'), 10_000, 'interact zh')
     await waitFor(() => evaluate('!!document.querySelector(\'nav.ic-sb-foot button[aria-label="设置"]\')'), 10_000, 'interact nav')
     await evaluate('document.querySelector(\'nav.ic-sb-foot button[aria-label="设置"]\').click(); true')

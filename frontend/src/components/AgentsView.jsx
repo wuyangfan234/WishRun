@@ -117,6 +117,7 @@ function buildDraftFromAgent(agent, defaultHarness) {
       approvalPolicy: 'on-request',
       systemPrompt: '',
       autoFallback: true,
+      crossFamilyReview: true,
       modelCooldownMinutes: 60,
       quotaCooldownMinutes: 360,
       quotaCooldownDays: 0.25,
@@ -150,6 +151,7 @@ function buildDraftFromAgent(agent, defaultHarness) {
     approvalPolicy: agent.approvalPolicy || 'on-request',
     systemPrompt: agent.systemPrompt || '',
     autoFallback: agent.autoFallback !== false,
+    crossFamilyReview: agent.crossFamilyReview !== false,
     modelCooldownMinutes: Number(agent.modelCooldownMinutes ?? 60),
     quotaCooldownMinutes: quotaMins,
     quotaCooldownDays: Number((quotaMins / 1440).toFixed(2)),
@@ -466,6 +468,8 @@ export default function AgentsView({ state, catalogRevision = 0, onStateUpdated,
         systemPrompt: draft.systemPrompt,
         modelConfigs: draft.configs,
         autoFallback: Boolean(draft.autoFallback),
+        // #310 Only reviewers use the cross-family switch; other roles keep the default (on).
+        crossFamilyReview: draft.role === 'reviewer' ? draft.crossFamilyReview !== false : true,
         modelCooldownMinutes: Math.max(0, Number(draft.modelCooldownMinutes) || 0),
         quotaCooldownMinutes: computedQuotaMins,
       })
@@ -957,6 +961,24 @@ export default function AgentsView({ state, catalogRevision = 0, onStateUpdated,
                       />
                       <span>{translate('agents.switchToTheNextRouteOn')}</span>
                     </label>
+                    {draft.role === 'reviewer' && (
+                      <div className="ic-agent-cross-family" data-testid="agent-cross-family-review">
+                        <label className="ic-switch">
+                          <input
+                            type="checkbox"
+                            checked={draft.crossFamilyReview !== false}
+                            onChange={e => patchDraft({ crossFamilyReview: e.target.checked })}
+                            aria-describedby="ic-cross-family-hint"
+                            data-testid="toggle-cross-family-review"
+                          />
+                          <span>{translate('agents.crossFamilyReview')}</span>
+                          <span className="ic-badge neutral ic-agent-cross-family-default">{translate('agents.crossFamilyReviewDefault')}</span>
+                        </label>
+                        <p id="ic-cross-family-hint" className="ic-hint ic-agent-cross-family-hint" data-testid="cross-family-review-hint">
+                          {translate('agents.crossFamilyReviewHint')}
+                        </p>
+                      </div>
+                    )}
                     <div className="ic-agent-cooldown-inputs">
                       <div className="ic-field">
                         <label className="ic-label" htmlFor="ic-model-cd">

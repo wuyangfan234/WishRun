@@ -260,6 +260,20 @@ export function mergeTriedConfigIds(prev = [], ...ids) {
   return [...new Set([...(Array.isArray(prev) ? prev : []), ...ids].map(id => String(id || '').trim()).filter(Boolean))]
 }
 
+// #310 The reviewer's cross-family switch (agents.cross_family_review, default on; absent on older rows = on).
+// Off: the build family passed as avoidFamily is ignored and the configured order decides, even when the build
+// and the preferred reviewer model share a family. An explicit pin is honoured either way.
+export function crossFamilyReviewEnabled(agent) {
+  return agent?.crossFamilyReview !== false
+}
+
+// #310 The model a review actually ran on (what the engine reported), with the family read from that model name
+// alone. The routing facts recorded at start describe the plan; the UI shows these first when they are known.
+export function actualReviewModelFacts(model) {
+  const actualModel = String(model || '').trim()
+  return actualModel ? { actualModel, actualFamily: detectModelFamily({ actualModelId: actualModel }) } : {}
+}
+
 export function selectNextFallbackConfig({
   agent,
   failedConfigId,
@@ -293,7 +307,7 @@ export function selectNextFallbackConfig({
   }
   if (!candidates.length) return null
 
-  const normAvoid = normalizeModelFamily(avoidFamily)
+  const normAvoid = crossFamilyReviewEnabled(agent) ? normalizeModelFamily(avoidFamily) : ''
   const hasQuota = Array.isArray(quotaSnapshots) && quotaSnapshots.length > 0
   const isExhausted = c => (hasQuota && evaluateConfigQuota(c, quotaSnapshots, { nowMs, maxAgeMs: quotaMaxAgeMs }).state === 'exhausted')
   const isCross = c => {
@@ -364,9 +378,13 @@ export function pickStartConfig({
   }
 
   // Optional soft preference for cross-family independent review (never overrides explicit pin).
-  const normAvoid = normalizeModelFamily(avoidFamily)
-  const prefFamily = normAvoid ? detectModelFamily(resolved.config) : ''
-  let crossFamily = null
+  // #310: with the reviewer's switch off the build family is only recorded (status 'disabled'), never avoided.
+  const buildFamily = normalizeModelFamily(avoidFamily)
+  const normAvoid = crossFamilyReviewEnabled(agent) ? buildFamily : ''
+  const prefFamily = buildFamily ? detectModelFamily(resolved.config) : ''
+  let crossFamily = buildFamily && !normAvoid
+    ? { status: 'disabled', buildFamily, preferredFamily: prefFamily, selectedFamily: prefFamily }
+    : null
   if (normAvoid) {
     const isCross = cfg => {
       const f = detectModelFamily(cfg)
@@ -441,7 +459,7 @@ export function pickStartConfig({
     if (crossFamily && (crossFamily.status === 'fallback' || crossFamily.status === 'no-candidate')) {
       return { ...base, config: resolved.config, index: resolved.index, reason: 'cross-family-fallback', crossFamily }
     }
-    return { ...base, config: resolved.config, index: resolved.index, reason: '' }
+    return { ...base, config: resolved.config, index: resolved.index, reason: '', ...(crossFamily ? { crossFamily } : {}) }
   }
 
   if (prefCooling) {
@@ -534,7 +552,7 @@ export function describeStartPick(pick, cooldownMs) {
     ? `（同时满足跨家族审查软偏好：构建 ${pick.crossFamily.buildFamily} → 审查 ${pick.crossFamily.selectedFamily}）`
     : ((pick.crossFamily?.status === 'fallback' || pick.crossFamily?.status === 'no-candidate')
         ? `（异家族审查不可用：${pick.crossFamily.fallbackReason}，自动回退）`
-        : '')
+        : (pick.crossFamily?.status === 'disabled' ? '（跨家族审查已关闭，按配置顺序）' : ''))
 
   if (pick.reason === 'skipped') {
     return `${from} 处于${span}，直接从 ${to} 起跑${crossSuffix}`

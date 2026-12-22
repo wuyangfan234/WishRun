@@ -1,0 +1,115 @@
+#!/usr/bin/env node
+// 在临时目录的真实内核库里合成 300 / 3000 条记忆，测记忆首页任务相关性的查询耗时（FTS5 路径与进程内分词路径）、首次建索引耗时与索引体积。
+// usage: .agents/tools/memory-fts-bench [--sizes 300,3000] [--iters 30]
+//   Rows are synthetic (seeded generator, Han bigram words plus identifiers and paths). Two thirds belong to the
+//   queried project or are global, one third to another project and stays invisible to the query. Data lives in a
+//   registered temp dir (makeRegisteredTemp, #150) removed on exit; INFINITE_CODE_* is dropped from the environment.
+//   Output is JSON: per size the median ms of db.selectMemoryHome with a task (index warm), the same call as a
+//   read-only preview (tokenizes every visible row in process), the previous order without a task, a cold open
+//   with backfill, a call after editing 1% of visible rows, and dbstat pages including implicit indexes.
+import { rmSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { performance } from 'node:perf_hooks'
+import { fileURLToPath } from 'node:url'
+import { openCoreDb } from '../../src/core/db.mjs'
+import { MEMORY_RELEVANCE_ENV, memoryFtsTables, memoryTaskContext } from '../../src/core/memory-fts.mjs'
+import { makeRegisteredTemp, unregisterTemp } from '../../src/shared/temp-registry.mjs'
+
+for (const key of Object.keys(process.env)) if (key.startsWith('INFINITE_CODE_')) delete process.env[key]
+const self = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
+const argv = process.argv.slice(2)
+const opt = (name, fallback) => { const i = argv.indexOf(`--${name}`); return i >= 0 ? argv[i + 1] : fallback }
+const sizes = String(opt('sizes', '300,3000')).split(',').map(Number).filter(n => n > 0)
+const iters = Math.max(3, Number(opt('iters', 30)) || 30)
+const median = xs => { const v = [...xs].sort((a, b) => a - b); return v[Math.floor((v.length - 1) / 2)] }
+const ms = value => Number(value.toFixed(2))
+
+function generator(seed) {
+  let state = seed
+  const random = () => (state = (state * 1664525 + 1013904223) >>> 0) / 2 ** 32
+  const han = n => String.fromCharCode(0x4e00 + n)
+  const words = Array.from({ length: 4000 }, (_, i) => han(i * 3 % 5000) + han((i * 7 + 11) % 5000))
+  const names = Array.from({ length: 600 }, (_, i) => [`src/core/mod${i}.mjs`, `IC_FLAG_${i}`, `fn${i}Handler`, `test/k${i}-x.test.mjs`][i % 4])
+  const pick = list => list[Math.min(list.length - 1, Math.floor(list.length * random() ** 2.2))]
+  const text = length => {
+    let out = ''
+    while (out.length < length) out += random() < 0.08 ? ` ${pick(names)} ` : pick(words) + (random() < 0.15 ? '，' : '')
+    return out
+  }
+  return { random, text }
+}
+
+function measure(count) {
+  const root = makeRegisteredTemp('ic-k298-memory-fts-bench-', { worktree: self })
+  let db
+  try {
+    // Simulate opening a populated database from before #298.
+    process.env[MEMORY_RELEVANCE_ENV] = 'off'
+    db = openCoreDb({ dataDir: root })
+    delete process.env[MEMORY_RELEVANCE_ENV]
+    const { random, text } = generator(298)
+    const insert = db.db.prepare(`
+      INSERT INTO memories (id, scope, scope_id, category, title, content, status, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'approved', ?, ?)
+    `)
+    // The first rows of the queried project are conventions (18 at the default sizes). The others compete for the remaining slots.
+    const categories = ['pitfall', 'pitfall', 'decision', 'architecture', 'general']
+    let chars = 0
+    db.db.exec('BEGIN')
+    for (let i = 0; i < count; i++) {
+      const [scope, scopeId] = i % 3 === 1 ? ['project', 'proj-other'] : i % 6 === 0 ? ['global', ''] : ['project', 'proj-bench']
+      const title = text(30)
+      const content = text(300 + Math.floor(random() * 700))
+      chars += title.length + content.length
+      const category = i < 36 && scopeId === 'proj-bench' ? 'convention' : categories[i % categories.length]
+      insert.run('mem-' + i, scope, scopeId, category, title, content, 1_000_000 + i, 1_000_000 + i)
+    }
+    db.db.exec('COMMIT')
+    const task = memoryTaskContext({ todo: { title: text(40), spec: text(1200) } })
+    const scope = { projectId: 'proj-bench', agentId: 'builder', seed: false, env: {} }
+    const time = fn => { const start = performance.now(); const result = fn(); return [performance.now() - start, result] }
+    const repeat = fn => median(Array.from({ length: iters }, () => time(fn)[0]))
+
+    if (db.memoryFtsStatus().available) throw new Error('unexpected index before cold open')
+    db.close()
+    const [coldOpen, opened] = time(() => openCoreDb({ dataDir: root }))
+    db = opened
+    if (db.memoryFtsStatus().documents !== count) throw new Error('incomplete backfill')
+    const [first, home] = time(() => db.selectMemoryHome({ ...scope, task }))
+    const indexed = repeat(() => db.selectMemoryHome({ ...scope, task }))
+    const inProcess = repeat(() => db.selectMemoryHome({ ...scope, task, preview: true }))
+    const previous = repeat(() => db.selectMemoryHome(scope))
+    if (db.selectMemoryHome({ ...scope, task, preview: true }).text !== home.text) throw new Error('the two paths disagree')
+    const edited = Math.max(1, Math.floor(home.stats.total / 100))
+    const [write] = time(() => db.db.prepare(`
+      UPDATE memories SET content = content || ' 修订' WHERE id IN (SELECT id FROM memories WHERE scope_id = 'proj-bench' LIMIT ?)
+    `).run(edited))
+    const [afterEdit] = time(() => db.selectMemoryHome({ ...scope, task }))
+
+    const tables = new Set(memoryFtsTables(db.db))
+    if (!tables.size || !db.memoryFtsStatus().available) throw new Error('index not available')
+    const pages = db.db.prepare(`
+      SELECT s.tbl_name AS owner, s.name, SUM(p.pgsize) AS bytes
+      FROM dbstat p JOIN sqlite_schema s ON s.name = p.name
+      WHERE s.type IN ('table','index') GROUP BY s.tbl_name, s.name ORDER BY s.name
+    `).all()
+    const indexPages = pages.filter(row => tables.has(row.owner))
+    if (!indexPages.some(row => row.name === 'sqlite_autoindex_memories_fts_docs_1')) throw new Error('missing docid mapping pages')
+    const bytes = rows => rows.reduce((n, row) => n + Number(row.bytes), 0)
+    return {
+      memories: count, visible: home.stats.total, textChars: chars, status: db.memoryFtsStatus(),
+      sqlite: db.db.prepare('SELECT sqlite_version() AS v').get().v,
+      home: { injected: home.stats.injected, conventions: home.stats.conventions, taskMatched: home.stats.taskMatched, taskInjected: home.stats.taskInjected },
+      ms: { indexed: ms(indexed), inProcess: ms(inProcess), previousOrder: ms(previous), coldOpenWithBackfill: ms(coldOpen), firstQuery: ms(first),
+        afterEditing: { rows: edited, updateWithIndex: ms(write), ms: ms(afterEdit) } },
+      bytes: { index: bytes(indexPages), indexBreakdown: Object.fromEntries(indexPages.map(row => [row.name, row.bytes])),
+        memoriesTable: bytes(pages.filter(row => row.name === 'memories')), memoriesWithIndexes: bytes(pages.filter(row => row.owner === 'memories')) },
+    }
+  } finally {
+    db?.close()
+    rmSync(root, { recursive: true, force: true })
+    unregisterTemp(root)
+  }
+}
+
+console.log(JSON.stringify({ node: process.version, iters, results: sizes.map(measure) }, null, 2))

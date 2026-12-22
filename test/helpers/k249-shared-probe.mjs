@@ -9,7 +9,9 @@ import {
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { waitUntil } from './deterministic.mjs'
-import { fetchBounded, findChromium, renderLockDir, shutdownSharedBrowser } from './real-render.mjs'
+import {
+  closeInProcessSharedBrowser, fetchBounded, findChromium, renderLockDir, renderQuotaDir, reserveProbeQuota, shutdownSharedBrowser,
+} from './real-render.mjs'
 import { makeTempRoot, removeTempRoot } from './temp-dir.mjs'
 import { CHROME_SINGLETON_NAME, processGroupAlive, readTempRegistry } from '../../src/shared/temp-registry.mjs'
 
@@ -19,6 +21,30 @@ const RUN_TESTS_PATH = fileURLToPath(new URL('../../scripts/run-tests.mjs', impo
 
 const pidGone = pid => {
   try { process.kill(pid, 0); return false } catch (err) { return err?.code === 'ESRCH' }
+}
+
+// The suite deliberately keeps one shared PID alive during three cold launches. Reserve both places
+// in the outer machine queue, then exercise that invariant in an isolated two-place quota like #253.
+export async function startSharedProbeSuite() {
+  const release = await reserveProbeQuota(2, { label: '#249 shared and isolated Chromium' })
+  const root = makeTempRoot('ic-k249-quota-')
+  const overrides = { IC_RENDER_LOCK_KEY: `k249-suite-${process.pid}`, IC_RENDER_GLOBAL_DIR: root, IC_RENDER_GLOBAL_SLOTS: '2' }
+  const prior = new Map(Object.keys(overrides).map(key => [key, process.env[key]]))
+  Object.assign(process.env, overrides)
+  return async () => {
+    try {
+      await closeInProcessSharedBrowser()
+      await shutdownSharedBrowser({ ownerPid: Number(process.env.IC_RENDER_SHARED_OWNER_PID) || 0 })
+      assert.deepEqual(listSharedLeftovers(root), [], 'no shared or isolated browser quota left')
+    } finally {
+      for (const [key, value] of prior) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+      release()
+      removeTempRoot(root)
+    }
+  }
 }
 
 function cleanChildEnv(tmp, extra = {}) {
@@ -31,11 +57,16 @@ function cleanChildEnv(tmp, extra = {}) {
       || k === 'IC_RENDER_SHARED_OWNER_PID'
       || k === 'IC_RENDER_ISOLATED_BROWSER'
       || k === 'IC_RENDER_SLOTS'
+      || k === 'IC_RENDER_GLOBAL_SLOTS'
+      || k === 'IC_RENDER_GLOBAL_DIR'
     ) continue
     env[k] = v
   }
   env.TMPDIR = tmp
   if (process.platform === 'win32') env.TEMP = env.TMP = tmp
+  // #318: the probe's machine-wide quota lives in its own TMPDIR, so leftovers there are checked too and the probe
+  // never queues behind (or holds tokens from) the real render tests of the running gate.
+  env.IC_RENDER_GLOBAL_DIR = tmp
   return { ...env, ...extra }
 }
 
@@ -137,7 +168,7 @@ export async function runCrossProcessSharedProbe(t) {
 
   const run = spawnCollect(process.execPath, [RUN_TESTS_PATH, '--test-concurrency=1', f1, f2], {
     cwd: REPO_ROOT,
-    env: cleanChildEnv(tmp, { IC_RENDER_LOCK_KEY: 'k249-xproc-only' }),
+    env: cleanChildEnv(tmp, { IC_RENDER_LOCK_KEY: 'k249-xproc-only', IC_RENDER_SLOTS: '1', IC_RENDER_GLOBAL_SLOTS: '1' }),
   })
   const res = await run.exit
   assert.equal(res.code, 0, `run-tests failed:\n${run.stdout()}\n${run.stderr()}`)
@@ -257,6 +288,7 @@ export async function runSignalAndOwnerDeathProbe(t) {
   await waitUntil(() => existsSync(ready1), { timeoutMs: 25_000, label: 'sigterm test launched shared browser' })
   const info1 = JSON.parse(readFileSync(ready1, 'utf8'))
   const meta1 = JSON.parse(readFileSync(info1.metaPath, 'utf8'))
+  assert.ok(existsSync(renderQuotaDir({ root: tmp1 }) + '.host'), 'the shared browser occupies a physical quota place')
   toKill.push(meta1.brokerPid, meta1.browserPid)
   assert.ok(!pidGone(meta1.brokerPid) && !pidGone(meta1.browserPid), 'broker and Chromium alive before SIGTERM')
 
@@ -320,6 +352,7 @@ export async function runSignalAndOwnerDeathProbe(t) {
   assert.equal(existsSync(meta2.tempRoot), false, 'broker removed ic-shared-chrome-* tempRoot on owner death')
   worker2.proc.kill('SIGKILL')
   await worker2.exit
+  assert.equal(existsSync(renderQuotaDir({ root: tmp2 }) + '.host'), false, 'watchdog released the Chromium place on owner death')
   return { elapsed1 }
 }
 
@@ -367,7 +400,7 @@ export async function runMultiWorktreeSharedProbe(t) {
     secondTest: true,
   })
 
-  const env = cleanChildEnv(tmp)
+  const env = cleanChildEnv(tmp, { IC_RENDER_GLOBAL_SLOTS: '2' })
   const runA = spawnCollect(process.execPath, [join(wtA, 'scripts/run-tests.mjs'), testA], { cwd: wtA, env })
   const runB = spawnCollect(process.execPath, [join(wtB, 'scripts/run-tests.mjs'), testB], { cwd: wtB, env })
   const [resA, resB] = await Promise.all([runA.exit, runB.exit])

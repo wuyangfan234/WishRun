@@ -3,16 +3,20 @@ import React from 'react'
 import { ChevronLeft, ChevronRight } from 'lucide-react'
 import { PAGE_SIZES, pageWindow } from '../lib/kb-governance.js'
 
+export function pageRange({ from, to, total }, label) {
+  return label
+    ? translate('kbPager.labeledRange', { label, from, to, total })
+    : translate('kbPager.entriesRange', { from, to, total })
+}
+
 // #62 pager for long lists (知识库 memories / documents, 技能账本). `paged` is the result of lib paginate().
 export default function KbPager({ paged, onPage, onPageSize, label, testId = 'kb-pager' }) {
   if (!paged || paged.total === 0) return null
-  const { page, pageCount, pageSize, total, from, to } = paged
+  const { page, pageCount, pageSize } = paged
   return (
     <nav className="ic-kb-pager" aria-label={translate('kbPager.pagination')} data-testid={testId}>
       <span className="ic-kb-pager-range" data-testid={`${testId}-range`}>
-        {label
-          ? translate('kbPager.labeledRange', { label, from, to, total })
-          : translate('kbPager.entriesRange', { from, to, total })}
+        {pageRange(paged, label)}
       </span>
       <span className="ic-kb-pager-pages">
         <button type="button" className="ic-btn icon sm ghost" onClick={() => onPage(page - 1)} disabled={page <= 1} aria-label={translate('kbPager.previous')}>

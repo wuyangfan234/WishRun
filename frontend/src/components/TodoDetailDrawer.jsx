@@ -22,6 +22,7 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
+  Route,
   ShieldCheck,
   Square,
   Terminal,
@@ -54,6 +55,31 @@ import { stopReasonKey } from '../lib/stop-reasons.js'
 import { usePresence } from '../lib/motion.js'
 import DiffLines from './DiffLines.jsx'
 import { readDiffWrap, writeDiffWrap } from '../lib/diff-view.js'
+import {
+  activeReviewRouting,
+  describeReviewRouting,
+  reviewRoutingSentence,
+  reviewTimelineNotices,
+  verdictReviewRouting,
+} from '../lib/review-routing.js'
+
+// #310 One short line saying which model reviews and why (cross-family / configured first choice / pinned / failover).
+// The model box and verdict name the model the engine reported; timeline lines are labelled plan or actual result.
+function ReviewRoutingNote({ notice, testId }) {
+  if (!notice) return null
+  const sentence = reviewRoutingSentence(notice)
+  return (
+    <div className="ic-review-routing" data-kind={notice.kind} data-testid={testId} title={sentence}>
+      <Route size={12} aria-hidden="true" className="ic-review-routing-icon" />
+      <span className="ic-review-routing-text">
+        <span className="ic-sr-only">{translate('card.reviewRouting')} · </span>
+        {notice.stage && <span className="ic-review-routing-stage">{notice.stage} · </span>}
+        {notice.text}
+        {notice.detail && <span className="ic-review-routing-detail"> · {notice.detail}</span>}
+      </span>
+    </div>
+  )
+}
 
 function DiffFileCard({ file, defaultExpanded = true, expandSignal = null, wrap = true, notify }) {
   const [expanded, setExpanded] = useState(defaultExpanded)
@@ -307,6 +333,7 @@ export default function TodoDetailDrawer({
     { modelWindows, warnPercent: contextWarnPercent },
   )
   const activeModelState = isReviewing ? todo?.reviewModelState : todo?.modelState
+  const timelineRoutingNotices = reviewTimelineNotices(todo?.timeline)
   const modelInfo = isReviewing ? reviewModelInfo : buildModelInfo
   const logModelLabel = info => info ? [info.displayName || info.fullModel, info.effortLabel].filter(Boolean).join(' · ') : ''
   const todoContextStatus = modelInfo?.contextStatus || evaluateContextStatus({
@@ -881,6 +908,15 @@ export default function TodoDetailDrawer({
                           {translate('card.buildModel')}{buildModelInfo.fullModel}
                         </span>
                       )}
+                      {isReviewing && (
+                        <ReviewRoutingNote
+                          notice={describeReviewRouting(activeReviewRouting(todo), {
+                            buildModel: buildModelInfo?.fullModel || '',
+                            reviewModel: todo?.reviewModelState?.actualModelId || '',
+                          })}
+                          testId="drawer-review-routing"
+                        />
+                      )}
                       {todoContextStatus.known && todoContextStatus.percent != null && (
                         <div className="ic-context-bar" aria-hidden="true">
                           <div
@@ -1044,6 +1080,13 @@ export default function TodoDetailDrawer({
                         {translate('card.reviewedAt')}{formatShanghaiTime(todo.review.reviewedAt, { includeSeconds: true })}
                         {todo.review.headSha ? translate('card.boundSha', { value: todo.review.headSha.slice(0, 8) }) : ''}
                       </div>
+                      <ReviewRoutingNote
+                        notice={describeReviewRouting(verdictReviewRouting(todo), {
+                          buildModel: buildModelInfo?.fullModel || '',
+                          reviewModel: todo.review.reviewerModel || '',
+                        })}
+                        testId="todo-review-routing"
+                      />
                     </div>
                     )
                   })()}
@@ -1290,6 +1333,10 @@ export default function TodoDetailDrawer({
                               <>
                                 <div style={{ minWidth: 0, flex: 1 }}>
                                   <RichContent content={text} {...markdownProps} />
+                                  <ReviewRoutingNote
+                                    notice={timelineRoutingNotices[idx]}
+                                    testId={item?.kind === 'review.model' ? 'timeline-review-actual' : 'timeline-review-routing'}
+                                  />
                                 </div>
                                 <span className="ic-hint ic-mono" style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>
                                   {formatShanghaiTime(item.at, { includeSeconds: true })}

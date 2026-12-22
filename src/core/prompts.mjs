@@ -10,6 +10,7 @@ import {
   formatGlobalSkillIndex,
   formatSkillIndex,
   formatToolIndex,
+  unshadowedGlobalSkills,
 } from './skill-ledger.mjs'
 import { isCodeKind, isDeployKind, isNoCodeKind, isOpsKind, isTextDeliverableKind } from './text-deliverable.mjs'
 import { normalizeChiefReplyMaxChars } from '../shared/reply-length.mjs'
@@ -176,6 +177,7 @@ export function computeChiefInstructionsKey({ chief = null, settings = {}, proje
     .map(p => project
       ? [p.id, p.displayName || p.name, p.ownerAgentId]
       : [p.id, p.displayName || p.name, p.ownerAgentId, p.reviewerAgentId, p.mode, p.autoMergeAfterReview, p.requireHumanForDeploy, ...(p.requireUiConfirm ? [true] : [])])
+  const uiConfirmationEnabled = project ? project.requireUiConfirm : Array.isArray(projects) && projects.some(p => p?.requireUiConfirm)
   const projectKey = project ? formatProjectBindingLines({ project, agents, settings }) : null
   const autopilotKey = topic ? Boolean(topic.autopilot) : null
   const payload = JSON.stringify([
@@ -190,6 +192,7 @@ export function computeChiefInstructionsKey({ chief = null, settings = {}, proje
     projectKey,
     roster,
     mappings,
+    ...(uiConfirmationEnabled ? [UI_CONFIRM_RULE] : []),
     ...(!project && mappings.length ? [TOPIC_TRIAGE_RULES_TAG] : []),
   ])
   return sha256Hex(payload).slice(0, 24)
@@ -323,11 +326,13 @@ const COMPLETION_REPORT_RULES = [
 ].join('\n')
 
 export const VISUAL_DECISION_RULES_HEADING = '## 待拍板视觉与图形化证据纪律（硬性）'
+const UI_CONFIRM_RULE = '- 开启 `requireUiConfirm` 的仓库代码卡有 UI 改动时，主程在门禁前用 `ask_user` 附真渲染对比图，唯一确认项标记 `confirm_ui: true`。用户亲选一次，提交、UI 差异和截图未变且门禁通过后自动送独立审查。核对 `deliveryState.uiConfirmPending`，仍待确认时等用户操作交付卡，已确认则勿重复提问或重复派审。'
 export const VISUAL_DECISION_RULES = [
   VISUAL_DECISION_RULES_HEADING,
   '- 任何需要人类拍板的事项（方案确认、业务/流程/状态对比、架构/数据流取舍、交付验收、部署放行或显式需要确认的界面变动），均须以图形化表达为主体、文字只做简洁结论与图注，禁止仅用纯文字复述代替图形化解释（通用规则，覆盖全部待拍板卡片类型 `decision` / `plan` / `delivery`，不限于 UI）：',
   '  1. 方案 / 业务逻辑 / 流程 / 状态机 / 架构与数据流取舍：必须用真实渲染或绘图工具生成流程图、状态图、对照图或架构/数据流示意图 PNG 图片，挂载到卡片证据区（不得用纯文字复述替代）。',
   '  2. 界面 / 视觉变动：提供旧/新配对真渲染截图（优先可并排/卷帘对比的 before/after 成对，标注关键差异区域）。',
+  UI_CONFIRM_RULE,
   '- **拍板触发边界（按决策必要性而非代码范围阻断）**：仅修改 UI 文件或附带视觉证据本身不是必须人类拍板与阻塞自动合入的理由；除显式 `ask_user` / `create_card` 待拍板事项、部署红线、项目关闭自动合入、未审合入安全阀或项目显式开启 `requireUiConfirm` 外，常规改动（含带图 UI/非 UI 卡）在门禁通过与独立审查 `APPROVED` 后按项目自动流程推进，视觉证据作为沟通与只读交付摘要材料展示。',
   '- 放行真正需要人类拍板的卡片（`decision` / `plan` / `delivery`）前，必须先核对卡片 `evidence`（或调用 `get_delivery_snapshot` 核对 `evidence.images`）已包含对应流程图/对照图或 `before/after` 对比图；若缺失，先要求执行者补齐，或通过 `save_document` 补存带图文档（正文含 `/api/repo-asset` 等宿主可核验图片引用）并用 `create_card` 修订卡片补齐 `evidence` 后再请用户拍板（严禁伪造 `facts`、严禁预选选项、拍板/暂搁/拒绝仅由人类用户执行）。',
   '- 向用户汇报待拍板事项时，先展示对比图/图示证据，再给简洁结论、图注与待拍板项。',
@@ -636,8 +641,11 @@ function buildWorkerVisualEvidenceRule(todo, { project = null, workspace = false
   return [
     '- 待拍板事项图形化解释纪律（硬性，通用规则不限于 UI，图是主体、文字只做结论与图注，禁止只在文字里重复解释）：',
     '  1. 凡需人类拍板的事项（方案确认、业务逻辑/流程/状态对比、架构/数据流取舍、交付验收、部署放行等）：必须用真实渲染或绘图工具生成流程图、状态图、对照图或架构示意图 PNG 图片并挂载到卡片证据区，不得用纯文字复述代替图示。',
-    '  2. 涉及界面 / 视觉变动时：产出旧/新配对真渲染截图（优先按 `before-*.png` / `after-*.png` 或 `*-before.png` / `*-after.png` 成对命名，标注关键差异区域），供许愿台卡片并排/卷帘对比；仅改 UI 文件本身并不构成必须停卡等待人类拍板的理由，图形证据同时作为总管沟通与交付摘要材料。',
+    '  2. 涉及界面 / 视觉变动时：产出旧/新配对真渲染截图（优先按 `before-*.png` / `after-*.png` 或 `*-before.png` / `*-after.png` 成对命名，标注关键差异区域），供许愿台卡片并排/卷帘对比。未开启 UI 人工确认时，仅改 UI 文件本身并不构成必须停卡等待人类拍板的理由，图形证据同时作为总管沟通与交付摘要材料。',
     `  3. 落盘与登记：${saveWhere}，并在最终回复、方案正文、交付物或通过 \`save_document\` 保存的带图文档中显式登记宿主可核验图片引用（如 \`![方案对照图](/api/repo-asset?projectId=${pid}&path=${cardDir}after-main.png${tid})\`）；发起 \`ask_user\` 拍板时同步把对比图/流程图传入 \`evidence[]\`（严禁 HTML/JS/iframe、严禁预选选项、严禁伪造宿主事实）。`,
+    ...(!workspace && project?.requireUiConfirm && isCodeKind(todo?.kind) ? [
+      '  4. 本项目已开启 `requireUiConfirm`。改动 UI 源码时，先提交代码和截图，保持工作树干净。在内核门禁前用本卡 `ask_user` 请用户看图确认，`evidence[]` 传 `before_after` 真渲染截图，单题单选，仅确认项设 `confirm_ui: true`，另给调整或拒绝选项。用户确认后直接收尾，提交与截图未变且门禁通过后自动送独立审查。确认后再改代码需重新确认，已生效确认后的纯非 UI 返工无需重复询问。',
+    ] : []),
   ].join('\n')
 }
 
@@ -705,9 +713,8 @@ export function buildWorkerPrompt({
   }
   // #66: independent budgets — repository skills (SKILL_INDEX_MAX_CHARS) first, then global skills, then tools.
   // A global skill sharing a name with a repository skill is dropped (the repository one wins).
-  const repoNames = new Set((Array.isArray(skills) ? skills : []).map(s => s?.name).filter(Boolean))
   const globalIndex = formatGlobalSkillIndex(
-    (Array.isArray(globalSkills) ? globalSkills : []).filter(s => s && !repoNames.has(s.name)),
+    unshadowedGlobalSkills(skills, globalSkills),
     GLOBAL_SKILL_INDEX_MAX_CHARS,
   )
   if (globalIndex) {
@@ -937,6 +944,9 @@ export function buildReviewPrompt({
   if (testGate) {
     lines.push('', '## 确定性测试门禁结果', testGate.summary || '（无门禁记录）')
   }
+  if (!workspace && project?.requireUiConfirm && isCodeKind(todo?.kind)) {
+    lines.push('UI 改动请核对 before/after 真渲染截图与当前提交。门禁前 ask_user 的用户确认可在门禁通过后复用，无需重复请用户确认，仍须独立只读审查并给出裁决。')
+  }
   if (diffSummary) {
     const fullSummary = String(diffSummary)
     lines.push('', '## 变更摘要', clampText(fullSummary, REVIEW_DIFF_SUMMARY_CHARS))
@@ -1026,6 +1036,9 @@ function wakeGuidance({ trigger = 'update', todo = null, project = null } = {}) 
       if (workspace) return `请核验 ${workspaceDirectory(todo, project)} 中的交付文件，按需调用 \`run_review\` 审查。不足时请原执行者补全，用户确认通过后再调用 \`complete_todo\` 收口。`
       if (isNoCodeKind(todo?.kind)) {
         return '交付物已进入待验收（review）；请用 `get_todo_detail` / `get_todo_conversation` 核验结果，达标后调用 `complete_todo` 收口，不足则调用 `message_todo` 要求补全。'
+      }
+      if (project?.requireUiConfirm) {
+        return '先用 `get_delivery_snapshot` 查看门禁、`deliveryState.uiConfirmPending` 与 `evidence.images`。UI 待确认时等用户核对截图并拍板。已确认或没有 UI 改动时，核对当前阶段，仅在尚未送审且门禁满足要求时调用 `run_review`。'
       }
       return '构建已完成且测试门禁已通过，卡片已停靠在待处理（review）；常规改动直接核验变更并调用 `run_review` 发起独立只读审查（仅改 UI 或带图本身不阻塞审查与自动合入）。若确有需人类拍板的事项或项目开启了 UI 人工确认，请先调用 `get_delivery_snapshot` 核对 `evidence.images` 已包含对比图或流程图/对照图（缺失时补存带图文档并修订卡片），审查 `APPROVED` 且核验验收清单后再按项目策略自动或调用 `merge_build` 合入主分支。'
     }

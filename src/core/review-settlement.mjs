@@ -1,0 +1,979 @@
+// Independent-review settlement (#304), moved out of the orchestrator unchanged. A verdict binds to the head SHA the
+// review was dispatched for: a moved or dirty worktree invalidates it, INCONCLUSIVE gets one automatic follow-up
+// question, CHANGES_REQUESTED counts against the rework ceiling, and APPROVED returns an auto-merge plan that the
+// caller runs after leaving the per-card settlement chain, serialized per repository.
+import { acpStopFailure } from '../session-runtime.mjs'
+import { MAX_LAST_ERROR_CHARS, clampText } from './diff-budget.mjs'
+import {
+  QUOTA_COOLDOWN_CATEGORY, actualReviewModelFacts, formatConfigLabel, mergeTriedConfigIds, normalizeModelConfigs, selectNextFallbackConfig,
+} from './failover.mjs'
+import { isSqliteLockError } from './outbox-helpers.mjs'
+import { isWorkspaceProject } from './project-setup.mjs'
+import { REVIEW_SUMMARY_CHARS, REWORK_STREAK_THRESHOLD, formatReviewSummaryTruncationNote, parseReviewVerdict } from './prompts.mjs'
+import { isUserAbortedFailure } from './runtime-events.mjs'
+import { canTransition, transitionPhase } from './state-machine.mjs'
+import { isDeployKind } from './text-deliverable.mjs'
+
+export const REVIEW_VERDICT_NUDGE_PROMPT = '你的上一条审查回复未包含必需的结构化裁决行。请勿修改任何文件，直接在最后一行独占输出 `VERDICT: APPROVED` 或 `VERDICT: CHANGES_REQUESTED`（若需返工请附具体文件路径与修复建议）。'
+
+// Run attributes come from the live run table and fall back to the durable outbox payload (replay, restart).
+export function resolveReviewActive({ runId = '', sessionId = '', active = null, payload = {} } = {}) {
+  return {
+    runId,
+    sessionId,
+    agentId: String(active?.agentId || payload.agentId || ''),
+    configId: String(active?.configId || payload.configId || ''),
+    triedConfigIds: Array.isArray(active?.triedConfigIds) && active.triedConfigIds.length
+      ? active.triedConfigIds
+      : (Array.isArray(payload.triedConfigIds) ? payload.triedConfigIds : []),
+    targetHeadSha: String(active?.targetHeadSha || payload.targetHeadSha || ''),
+    dispatchId: String(active?.dispatchId || payload.dispatchId || ''),
+    routing: active?.routing || payload.routing || null,
+    handoff: active?.handoff || payload.handoff || null,
+    verdictNudged: Boolean(active?.verdictNudged ?? payload.verdictNudged ?? false),
+    priorReviewSummary: String(active?.priorReviewSummary || payload.priorReviewSummary || ''),
+    priorReviewFullChars: Number(active?.priorReviewFullChars || payload.priorReviewFullChars || 0),
+    priorReviewTruncated: Boolean(active?.priorReviewTruncated ?? payload.priorReviewTruncated ?? false),
+  }
+}
+
+// Summary stored on the card. A follow-up reply that is little more than the verdict line keeps the first answer's
+// summary in front, and the full length counts both answers even when the first one was already truncated.
+export function reviewSummaryFigures({ summary, reply, displayReply, active }) {
+  let next = summary
+  const displayTrimmed = displayReply.trim()
+  let summaryFullChars = displayTrimmed.length
+  let summaryTruncated = summaryFullChars > REVIEW_SUMMARY_CHARS
+  if (displayReply !== reply) next = clampText(displayTrimmed, REVIEW_SUMMARY_CHARS)
+  const strippedNudgeReply = displayTrimmed.replace(/VERDICT\s*:\s*(APPROVED|CHANGES_REQUESTED)\b/gi, '').trim()
+  if (active.verdictNudged && active.priorReviewSummary && strippedNudgeReply.length < 40) {
+    const combined = `${active.priorReviewSummary}\n\n${displayTrimmed}`.trim()
+    const priorFull = Number(active.priorReviewFullChars) || active.priorReviewSummary.length
+    summaryFullChars = active.priorReviewTruncated
+      ? priorFull + (displayTrimmed ? 2 + displayTrimmed.length : 0)
+      : combined.length
+    summaryTruncated = Boolean(active.priorReviewTruncated) || combined.length > REVIEW_SUMMARY_CHARS
+    next = clampText(combined, REVIEW_SUMMARY_CHARS)
+  }
+  return { summary: next, summaryFullChars, summaryTruncated }
+}
+
+// A review dispatched for a head SHA no longer applies once the worktree moved or holds uncommitted files.
+export function isStaleReviewBinding(todo, targetHeadSha, binding) {
+  return Boolean(
+    todo.worktreePath
+    && targetHeadSha
+    && (!binding.clean || binding.headSha !== targetHeadSha),
+  )
+}
+
+// The review record stored on the card, bound to the reviewed head SHA, with the incremental handoff it was given.
+export function buildReviewRecord({ parsed, active, reviewerModel, headSha, reviewedAt, stale, binding }) {
+  const priorHandoff = active.handoff || null
+  return {
+    verdict: parsed.verdict,
+    explicit: parsed.explicit,
+    summary: parsed.summary,
+    summaryFullChars: parsed.summaryFullChars,
+    summaryTruncated: parsed.summaryTruncated,
+    reviewerAgentId: active.agentId,
+    reviewerModel,
+    headSha,
+    reviewedAt,
+    ...(priorHandoff?.previousHeadSha ? { previousHeadSha: priorHandoff.previousHeadSha } : {}),
+    ...(priorHandoff?.previousChangesRequestedSummary ? {
+      previousChangesRequestedSummary: priorHandoff.previousChangesRequestedSummary,
+      ...(priorHandoff.previousChangesRequestedHeadSha ? { previousChangesRequestedHeadSha: priorHandoff.previousChangesRequestedHeadSha } : {}),
+      ...(priorHandoff.previousChangesRequestedAt ? { previousChangesRequestedAt: priorHandoff.previousChangesRequestedAt } : {}),
+      ...(priorHandoff.previousSummaryFullChars ? { previousSummaryFullChars: priorHandoff.previousSummaryFullChars } : {}),
+      ...(priorHandoff.previousSummaryTruncated ? { previousSummaryTruncated: true } : {}),
+    } : {}),
+    ...(priorHandoff ? {
+      handoff: {
+        status: priorHandoff.status,
+        previousHeadSha: priorHandoff.previousHeadSha,
+        commitCount: priorHandoff.commitCount,
+        rewritten: priorHandoff.rewritten,
+      },
+    } : {}),
+    // #310 routing keeps the plan made at start; on #310 records (primaryConfigId) actualModel / actualFamily add what
+    // this review really ran on. Records from before #310 stay exactly as they were.
+    ...(active.routing && (active.routing.reason || active.routing.crossFamily || active.routing.quota || active.routing.primaryConfigId)
+      ? { routing: active.routing.primaryConfigId ? { ...active.routing, ...actualReviewModelFacts(reviewerModel) } : active.routing }
+      : {}),
+    ...(stale ? { stale: true, dirtyFiles: binding.dirtyFiles || [] } : {}),
+  }
+}
+
+// CHANGES_REQUESTED advances the rework count; beyond the configured ceiling the card goes to the user instead.
+export function nextReworkStep(reworkCount, maxAutoReworks) {
+  const nextReworkCount = Number(reworkCount || 0) + 1
+  return { nextReworkCount, limitReached: nextReworkCount > maxAutoReworks }
+}
+
+export function reworkLimitQuestion({ reworkCount, maxAutoReworks, summary, askedAt }) {
+  return {
+    title: `已连续返工 ${reworkCount || 0} 次（达上限 ${maxAutoReworks}），请拍板是否继续返工或人工介入`,
+    why: clampText(summary || '独立审查再次要求返工', 600),
+    recommendation: '先查看最新审查意见并补充更明确约束，再继续返工或关闭卡片。',
+    options: [
+      { id: 'continue', label: '补充说明并继续返工' },
+      { id: 'review', label: '人工接管评审' },
+    ],
+    askedAt,
+    answeredAt: 0,
+    answeredOptionId: '',
+    answeredText: '',
+  }
+}
+
+// Wake text for an approval that is not merged automatically.
+export function reviewApprovedWake({ deployHumanGate = false, uiHumanGate = false, workspace = false } = {}) {
+  return deployHumanGate
+    ? '独立审查已通过，但本卡受部署人工红线保护，需用户在看板人工放行后再收口'
+    : uiHumanGate
+      ? '独立审查已通过，但本卡含 UI 改动或截图待人工确认，已生成待拍板交付卡等待用户确认后合入'
+      : (workspace ? '独立审查通过，交付文件待验收' : '独立审查通过，可合入主分支')
+}
+
+export function changesRequestedNotice(nextReworkCount) {
+  return nextReworkCount >= 2
+    ? `提示：本卡已连续第 ${nextReworkCount} 次被审查打回，请先核查根因并调整方案/拆卡，勿原样重试。`
+    : '卡片已停靠在待处理（review），请结合审查意见调用 message_todo 或 run_build 安排返工。'
+}
+
+export function createReviewSettlement({
+  db, runtime, clock, emit, log, drainOnStartup, isDisposed, isStopping,
+  git,
+  activeBuilds, activeReviews, settledRuns, settlingRuns, pendingReviewNudges,
+  readRunSettlement, stampSettlement, scheduleOutboxRetry, emitCollectedEvents, serializeTodoSettlement,
+  wakeManagingTopic, drainTodoQueue, runIndependentReview, mergeBuild, enqueueRepoAutoMerge, canonicalRepoKey,
+  readTodoBaseDrift, materializeRunText, readLastAssistantReply,
+  buildHostDeliverySnapshotSync, syncTodoDeliveryCardWithSnapshot, attachUiChangeSinceConfirm,
+  releaseCooldownOnSuccess, countQuotaFailure, quotaFailureKind, syncQuotaPause,
+  resolveEffectiveModelFailure, diagnoseRunFailure, resolveTodoBuildModelInfo,
+  holdBuildForRetry, recordTodoJournal, watchStall, forgetStall, clearLiveActivity,
+}) {
+  const { readReviewBinding } = git
+
+  // Apply one independent review terminal outbox settlement atomically to infinite-code.sqlite with run_id idempotency.
+  // Preserves reviewSha binding, stale-worktree rejection, reworkCount ceiling, and enqueueRepoAutoMerge serialization.
+  async function consumeReviewSettlement({
+    todoId,
+    runId = '',
+    sessionId = '',
+    active = null,
+    outbox = null,
+    liveEvent = null,
+    fromBoot = false,
+  }) {
+    const rid = String(runId || outbox?.runId || active?.runId || '').trim()
+    const source = readRunSettlement(rid, { sessionId, outbox, active, liveEvent })
+    if (source.deferred || source.skipped) return source
+    const { authOutbox, authRun, payload, sid, terminalKind } = source
+
+    if (rid) {
+      const already = db.getAppliedSettlement(rid)
+      if (already) {
+        pendingReviewNudges.delete(rid)
+        try { runtime?.markOutboxApplied?.(rid, already.appliedAt) } catch {}
+        settledRuns.add(rid)
+        return { alreadyApplied: true, existing: already, terminalKind: already.terminalKind || terminalKind, appliedAt: already.appliedAt }
+      }
+    }
+
+    const effectiveActive = resolveReviewActive({ runId: rid, sessionId: sid, active, payload })
+    const isCurrentReview = row => Boolean(
+      row
+      && row.phase === 'reviewing'
+      && (!sid || row.reviewSessionId === sid),
+    )
+
+    const stampApplied = appliedAt => stampSettlement(rid, appliedAt, 'review')
+
+    const todo = db.getTodo(todoId)
+    if (!todo) {
+      if (rid) {
+        try {
+          const at = clock()
+          db.recordAppliedSettlement({
+            runId: rid, sessionId: sid, topicId: '', todoId: String(todoId || ''), terminalKind,
+            result: { stage: 'review', missing: true }, appliedAt: at,
+          })
+          stampApplied(at)
+        } catch (err) {
+          if (isSqliteLockError(err)) { scheduleOutboxRetry(); return { deferred: true, locked: true, terminalKind, error: String(err?.message || err) } }
+          throw err
+        }
+      }
+      return { missing: true, terminalKind }
+    }
+    if (!isCurrentReview(todo)) {
+      if (rid) {
+        try {
+          const at = clock()
+          db.recordAppliedSettlement({
+            runId: rid, sessionId: sid, topicId: todo.topicId || '', todoId: todo.id, terminalKind,
+            result: { stage: 'review', superseded: true, currentPhase: todo.phase }, appliedAt: at,
+          })
+          stampApplied(at)
+        } catch (err) {
+          if (isSqliteLockError(err)) { scheduleOutboxRetry(); return { deferred: true, locked: true, terminalKind, error: String(err?.message || err) } }
+          throw err
+        }
+      }
+      return { superseded: true, terminalKind }
+    }
+    const project = db.getProject(todo.projectId)
+
+    if (terminalKind === 'completed') {
+      const reply = (authOutbox && typeof payload.reply === 'string') ? payload.reply : readLastAssistantReply(sid)
+      const displayReply = materializeRunText(todo, reply)
+      const parsed = parseReviewVerdict(reply)
+      const { summary, summaryFullChars, summaryTruncated } = reviewSummaryFigures({
+        summary: parsed.summary, reply, displayReply, active: effectiveActive,
+      })
+      parsed.summary = summary
+      parsed.summaryFullChars = summaryFullChars
+      parsed.summaryTruncated = summaryTruncated
+
+      let binding = todo.worktreePath
+        ? await readReviewBinding(todo.worktreePath, { repoPath: project?.repoPath })
+        : { headSha: effectiveActive.targetHeadSha, clean: true, dirtyCount: 0, dirtyFiles: [] }
+      if (todo.worktreePath && !isWorkspaceProject(project)) {
+        binding = await attachUiChangeSinceConfirm(todo, project, binding)
+      }
+      const reviewSettleDrift = await readTodoBaseDrift(todo, project)
+      if (isDisposed()) return { skipped: true }
+      const preTxTodo = db.getTodo(todoId)
+      if (!isCurrentReview(preTxTodo)) {
+        if (rid) {
+          try {
+            const at = clock()
+            db.recordAppliedSettlement({
+              runId: rid, sessionId: sid, topicId: preTxTodo?.topicId || '', todoId, terminalKind: 'completed',
+              result: { stage: 'review', superseded: true, currentPhase: preTxTodo?.phase || '' }, appliedAt: at,
+            })
+            stampApplied(at)
+          } catch (err) {
+            if (isSqliteLockError(err)) { scheduleOutboxRetry(); return { deferred: true, locked: true, terminalKind: 'completed', error: String(err?.message || err) } }
+            throw err
+          }
+        }
+        return { superseded: true, terminalKind: 'completed' }
+      }
+
+      const boundSha = effectiveActive.targetHeadSha || binding.headSha || ''
+      const staleWorktree = isStaleReviewBinding(preTxTodo, effectiveActive.targetHeadSha, binding)
+
+      // Turn-1 INCONCLUSIVE auto-nudge (live only): commit Turn-1 chat + ledger and launch Turn-2 with settlement metadata.
+      // Deduplicate by original runId so core DB write-lock retries reuse the already-launched nudgeRunId without re-calling runtime.run().
+      if (!staleWorktree && parsed.verdict === 'INCONCLUSIVE' && !effectiveActive.verdictNudged && !fromBoot && runtime && preTxTodo.reviewSessionId) {
+        const existingNudge = rid ? pendingReviewNudges.get(rid) : null
+        let nudgeRunId = String(existingNudge?.nudgeRunId || '')
+        let nudgeLaunched = Boolean(existingNudge)
+        let nudgeErr = null
+        if (!nudgeLaunched) {
+          const reviewer = effectiveActive.agentId ? db.getAgent(effectiveActive.agentId) : null
+          const revConfigs = reviewer ? normalizeModelConfigs(reviewer.modelConfigs, reviewer) : []
+          const revCfg = revConfigs.find(c => c.id === effectiveActive.configId) || revConfigs[0] || null
+          const nudgePrompt = REVIEW_VERDICT_NUDGE_PROMPT
+          try {
+            const launched = runtime.run(preTxTodo.reviewSessionId, nudgePrompt, {
+              ...(revCfg ? { modelConfig: revCfg } : {}),
+              settlement: {
+                stage: 'review',
+                todoId,
+                agentId: effectiveActive.agentId,
+                configId: effectiveActive.configId,
+                dispatchId: effectiveActive.dispatchId,
+                targetHeadSha: effectiveActive.targetHeadSha,
+                triedConfigIds: effectiveActive.triedConfigIds,
+                routing: effectiveActive.routing,
+                handoff: effectiveActive.handoff,
+                verdictNudged: true,
+                priorReviewSummary: parsed.summary,
+                priorReviewFullChars: summaryFullChars,
+                priorReviewTruncated: summaryTruncated,
+              },
+            })
+            if (launched) {
+              nudgeLaunched = true
+              nudgeRunId = String(launched?.run_id || '')
+              if (rid) {
+                pendingReviewNudges.set(rid, {
+                  todoId,
+                  sessionId: preTxTodo.reviewSessionId,
+                  nudgeRunId,
+                  createdAt: clock(),
+                })
+                if (pendingReviewNudges.size > 200) {
+                  pendingReviewNudges.delete(pendingReviewNudges.keys().next().value)
+                }
+              }
+            }
+          } catch (err) {
+            nudgeErr = err
+          }
+        }
+        if (nudgeLaunched) {
+          const appliedAt = clock()
+          const nudgeEvents = []
+          let nudgeTx
+          try {
+            nudgeTx = db.withTransaction('todo_review_nudge', () => {
+              if (rid) {
+                const existing = db.getAppliedSettlement(rid)
+                if (existing) return { alreadyApplied: true, appliedAt: existing.appliedAt }
+              }
+              const latestTodo = db.getTodo(todoId)
+              if (!isCurrentReview(latestTodo)) {
+                if (rid) {
+                  db.recordAppliedSettlement({
+                    runId: rid, sessionId: sid, topicId: latestTodo?.topicId || '', todoId, terminalKind: 'completed',
+                    result: { stage: 'review', superseded: true, currentPhase: latestTodo?.phase || '' }, appliedAt,
+                  })
+                }
+                return { superseded: true, appliedAt }
+              }
+              releaseCooldownOnSuccess(effectiveActive.agentId, effectiveActive.configId, nudgeEvents)
+              if (reply) db.appendTodoChat(todoId, { role: 'assistant', src: 'review', text: displayReply, runId: rid })
+              db.appendTodoTimeline(todoId, '独立审查回复缺少 VERDICT 裁决行，内核已自动追问一次确认结论', { reviewDispatchId: effectiveActive.dispatchId })
+              if (rid) {
+                db.recordAppliedSettlement({
+                  runId: rid, sessionId: sid, topicId: latestTodo.topicId || '', todoId, terminalKind: 'completed',
+                  result: { stage: 'review', outcome: 'verdict_nudged', nextRunId: nudgeRunId }, appliedAt,
+                })
+              }
+              return { applied: true, appliedAt }
+            })
+          } catch (err) {
+            if (isSqliteLockError(err)) {
+              if (rid) settledRuns.delete(rid)
+              log?.warn?.('[core] todo review nudge settlement deferred (database locked)', {
+                todoId, runId: rid, nudgeRunId, error: String(err?.message || err),
+              })
+              scheduleOutboxRetry()
+              return { deferred: true, locked: true, terminalKind: 'completed', error: String(err?.message || err) }
+            }
+            throw err
+          }
+          stampApplied(nudgeTx?.appliedAt || appliedAt)
+          if (nudgeTx?.applied) {
+            emitCollectedEvents(nudgeEvents)
+            const nudgeAuth = nudgeRunId ? runtime?.getAuthoritativeRunState?.(nudgeRunId) : null
+            const nudgeEnded = Boolean(
+              nudgeAuth && (nudgeAuth.status === 'completed' || nudgeAuth.status === 'failed' || nudgeAuth.status === 'stopped'),
+            )
+            if (!nudgeEnded) {
+              activeReviews.set(todoId, {
+                ...effectiveActive,
+                runId: nudgeRunId,
+                verdictNudged: true,
+                priorReviewSummary: parsed.summary,
+                priorReviewFullChars: summaryFullChars,
+                priorReviewTruncated: summaryTruncated,
+              })
+              watchStall(todoId, preTxTodo.reviewSessionId, 'reviewing')
+            } else {
+              scheduleOutboxRetry(50)
+            }
+            return { applied: true, outcome: 'verdict_nudged', terminalKind: 'completed', skipDrain: true }
+          }
+          return {
+            alreadyApplied: Boolean(nudgeTx?.alreadyApplied),
+            superseded: Boolean(nudgeTx?.superseded),
+            terminalKind: 'completed',
+            skipDrain: true,
+          }
+        }
+        // Auto-nudge failed to launch; fall through to INCONCLUSIVE settlement with note.
+        effectiveActive.nudgeFailedNote = `独立审查自动追问失败（${clampText(String(nudgeErr?.message || nudgeErr), 160)}），将直接退回待验收`
+      }
+
+      const appliedAt = clock()
+      const eventsToEmit = []
+      let txResult
+      try {
+        txResult = db.withTransaction('todo_review_settlement', () => {
+          if (rid) {
+            const existing = db.getAppliedSettlement(rid)
+            if (existing) return { alreadyApplied: true, existing, appliedAt: existing.appliedAt }
+          }
+          const latestTodo = db.getTodo(todoId)
+          if (!isCurrentReview(latestTodo)) {
+            if (rid) {
+              db.recordAppliedSettlement({
+                runId: rid, sessionId: sid, topicId: latestTodo?.topicId || '', todoId, terminalKind: 'completed',
+                result: { stage: 'review', superseded: true, currentPhase: latestTodo?.phase || '' }, appliedAt,
+              })
+            }
+            return { superseded: true, appliedAt }
+          }
+          releaseCooldownOnSuccess(effectiveActive.agentId, effectiveActive.configId, eventsToEmit)
+          if (reply) db.appendTodoChat(todoId, { role: 'assistant', src: 'review', text: displayReply, runId: rid })
+
+          const reviewerModel = String(
+            liveEvent?.model
+            || payload.model
+            || latestTodo.reviewModelState?.actualModelId
+            || latestTodo.reviewModelState?.requestedModel
+            || '',
+          )
+          const reviewObj = buildReviewRecord({
+            parsed, active: effectiveActive, reviewerModel, headSha: boundSha, reviewedAt: appliedAt, stale: staleWorktree, binding,
+          })
+
+          if (staleWorktree) {
+            const dirtyNote = Array.isArray(binding.dirtyFiles) && binding.dirtyFiles.length
+              ? `（未提交文件：${binding.dirtyFiles.slice(0, 6).join(', ')}）`
+              : ''
+            const reason = `审查期间工作树发生变更，审查结论已失效${dirtyNote}`
+            const failedPhase = canTransition(latestTodo.phase, 'BUILD_FAILED') ? transitionPhase(latestTodo.phase, 'BUILD_FAILED') : 'failed'
+            const invalidated = db.updateTodo(todoId, {
+              phase: failedPhase,
+              reviewSha: '',
+              review: { ...reviewObj, staleReason: reason },
+              lastError: reason,
+              timeline: [...(latestTodo.timeline || []), { at: appliedAt, event: reason }],
+            })
+            if (rid) {
+              db.recordAppliedSettlement({
+                runId: rid, sessionId: sid, topicId: invalidated.topicId || '', todoId, terminalKind: 'completed',
+                result: { stage: 'review', outcome: 'stale', phase: failedPhase, headSha: boundSha }, appliedAt,
+              })
+            }
+            eventsToEmit.push({
+              type: 'core.todo.review.stale',
+              payload: { todo: invalidated, review: invalidated.review, expectedHeadSha: effectiveActive.targetHeadSha, observedHeadSha: binding.headSha, clean: binding.clean, dirtyFiles: binding.dirtyFiles || [] },
+            })
+            return { applied: true, outcome: 'stale', todo: invalidated, reason, appliedAt }
+          }
+
+          if (parsed.verdict === 'INCONCLUSIVE') {
+            const reviewPhase = canTransition(latestTodo.phase, 'CANCEL') ? transitionPhase(latestTodo.phase, 'CANCEL') : 'review'
+            const inconclusive = db.updateTodo(todoId, {
+              phase: reviewPhase,
+              reviewSha: '',
+              review: reviewObj,
+              timeline: [
+                ...(latestTodo.timeline || []),
+                ...(effectiveActive.nudgeFailedNote ? [{ at: appliedAt, event: effectiveActive.nudgeFailedNote }] : []),
+                { at: appliedAt, event: '独立审查未输出明确 VERDICT 裁决，退回待验收（未消耗返工次数）' },
+              ],
+            })
+            if (rid) {
+              db.recordAppliedSettlement({
+                runId: rid, sessionId: sid, topicId: inconclusive.topicId || '', todoId, terminalKind: 'completed',
+                result: { stage: 'review', outcome: 'inconclusive', phase: reviewPhase }, appliedAt,
+              })
+            }
+            eventsToEmit.push({ type: 'core.todo.review.inconclusive', payload: { todo: inconclusive, review: reviewObj } })
+            return { applied: true, outcome: 'inconclusive', todo: inconclusive, reviewObj, appliedAt }
+          }
+
+          if (parsed.verdict === 'APPROVED') {
+            const nextPhase = canTransition(latestTodo.phase, 'REVIEW_APPROVED') ? transitionPhase(latestTodo.phase, 'REVIEW_APPROVED') : 'review'
+            const approved = db.updateTodo(todoId, {
+              phase: nextPhase,
+              reviewSha: boundSha,
+              review: reviewObj,
+              timeline: [...(latestTodo.timeline || []), { at: appliedAt, event: `独立审查通过（VERDICT: APPROVED${boundSha ? `, ${boundSha.slice(0, 8)}` : ''}）` }],
+            })
+            eventsToEmit.push({ type: 'core.todo.review.approved', payload: { todo: approved, review: reviewObj } })
+            const deployHumanGate = Boolean(
+              isDeployKind(approved.kind)
+              && project?.requireHumanForDeploy !== false
+              && !approved.deployApprovedAt,
+            )
+            const reviewLiveBinding = approved.worktreePath && !isWorkspaceProject(project)
+              ? {
+                  headSha: boundSha || binding.headSha || '',
+                  clean: Boolean(binding.clean),
+                  dirtyFiles: binding.dirtyFiles || [],
+                  ...(typeof binding.uiChangedSinceConfirm === 'boolean' ? { uiChangedSinceConfirm: binding.uiChangedSinceConfirm } : {}),
+                }
+              : null
+            let approvedSnap = null
+            try {
+              approvedSnap = buildHostDeliverySnapshotSync(approved, { liveBinding: reviewLiveBinding, baseDrift: reviewSettleDrift })
+            } catch (snapErr) {
+              if (isSqliteLockError(snapErr)) throw snapErr
+              log?.warn?.('[core] post-review delivery snapshot failed', { todoId, error: String(snapErr?.message || snapErr) })
+            }
+            const uiHumanGate = Boolean(approvedSnap?.deliveryState?.uiConfirmPending)
+            const canAutoMerge = Boolean(project?.autoMergeAfterReview && !deployHumanGate && !uiHumanGate)
+            if (!canAutoMerge) {
+              try {
+                const trigger = deployHumanGate
+                  ? 'review_approved_deploy_redline'
+                  : (uiHumanGate ? 'review_approved_ui_confirm' : 'review_approved_manual_merge')
+                syncTodoDeliveryCardWithSnapshot(approved, project, approvedSnap, { trigger, liveBinding: reviewLiveBinding, baseDrift: reviewSettleDrift, eventsToEmit })
+              } catch (dlvErr) {
+                if (isSqliteLockError(dlvErr)) throw dlvErr
+                log?.warn?.('[core] review_approved delivery card sync skipped', { todoId, error: String(dlvErr?.message || dlvErr) })
+              }
+            }
+            if (rid) {
+              db.recordAppliedSettlement({
+                runId: rid, sessionId: sid, topicId: approved.topicId || '', todoId, terminalKind: 'completed',
+                result: { stage: 'review', outcome: 'approved', verdict: 'APPROVED', phase: nextPhase, reviewSha: boundSha, canAutoMerge }, appliedAt,
+              })
+            }
+            return {
+              applied: true,
+              outcome: 'approved',
+              todo: approved,
+              reviewObj,
+              deployHumanGate,
+              uiHumanGate,
+              canAutoMerge,
+              reviewLiveBinding,
+              appliedAt,
+            }
+          }
+
+          // CHANGES_REQUESTED
+          const maxAutoReworks = db.getSettings().maxAutoReworks ?? REWORK_STREAK_THRESHOLD
+          const { nextReworkCount, limitReached } = nextReworkStep(latestTodo.reworkCount, maxAutoReworks)
+          if (limitReached) {
+            const question = reworkLimitQuestion({
+              reworkCount: latestTodo.reworkCount, maxAutoReworks, summary: parsed.summary, askedAt: appliedAt,
+            })
+            const confirmPhase = canTransition(latestTodo.phase, 'ASK_QUESTION')
+              ? transitionPhase(latestTodo.phase, 'ASK_QUESTION')
+              : 'confirm'
+            const escalated = db.updateTodo(todoId, {
+              phase: confirmPhase,
+              reviewSha: '',
+              review: reviewObj,
+              reworkCount: nextReworkCount,
+              question,
+              timeline: [...(latestTodo.timeline || []), { at: appliedAt, event: `独立审查第 ${nextReworkCount} 次要求返工，已超过自动返工上限（${maxAutoReworks}），转入待你拍板（confirm）` }],
+            })
+            recordTodoJournal(escalated, {
+              eventKind: 'rework_limit',
+              finalStatus: 'confirm',
+              summary: `自动返工达上限 (${maxAutoReworks})：${parsed.summary || ''}`,
+              actor: effectiveActive.agentId || 'reviewer',
+              idempotencyKey: `${escalated.id}:rework_limit:${nextReworkCount}`,
+            })
+            if (rid) {
+              db.recordAppliedSettlement({
+                runId: rid, sessionId: sid, topicId: escalated.topicId || '', todoId, terminalKind: 'completed',
+                result: { stage: 'review', outcome: 'rework_limit', verdict: 'CHANGES_REQUESTED', phase: confirmPhase, reworkCount: nextReworkCount }, appliedAt,
+              })
+            }
+            eventsToEmit.push({ type: 'core.todo.review.changes_requested', payload: { todo: escalated, review: reviewObj, reworkLimitReached: true } })
+            eventsToEmit.push({ type: 'core.todo.question', payload: { todo: escalated, question } })
+            return { applied: true, outcome: 'rework_limit', todo: escalated, reviewObj, maxAutoReworks, nextReworkCount, appliedAt }
+          }
+
+          const nextPhase = canTransition(latestTodo.phase, 'REVIEW_CHANGES_REQUESTED')
+            ? transitionPhase(latestTodo.phase, 'REVIEW_CHANGES_REQUESTED')
+            : 'review'
+          const parkedReview = db.updateTodo(todoId, {
+            phase: nextPhase,
+            reviewSha: '',
+            review: reviewObj,
+            reworkCount: nextReworkCount,
+            timeline: [
+              ...(latestTodo.timeline || []),
+              {
+                at: appliedAt,
+                event: `独立审查要求返工（VERDICT: CHANGES_REQUESTED，第 ${nextReworkCount}/${maxAutoReworks} 次），已停靠待处理等待总管调度返工`,
+              },
+            ],
+          })
+          if (rid) {
+            db.recordAppliedSettlement({
+              runId: rid, sessionId: sid, topicId: parkedReview.topicId || '', todoId, terminalKind: 'completed',
+              result: { stage: 'review', outcome: 'changes_requested', verdict: 'CHANGES_REQUESTED', phase: nextPhase, reworkCount: nextReworkCount }, appliedAt,
+            })
+          }
+          eventsToEmit.push({ type: 'core.todo.review.changes_requested', payload: { todo: parkedReview, review: reviewObj } })
+          return { applied: true, outcome: 'changes_requested', todo: parkedReview, reviewObj, maxAutoReworks, nextReworkCount, appliedAt }
+        })
+      } catch (err) {
+        if (isSqliteLockError(err)) {
+          if (rid) settledRuns.delete(rid)
+          log?.warn?.('[core] todo review settlement deferred (database locked)', { todoId, runId: rid, error: String(err?.message || err) })
+          scheduleOutboxRetry()
+          return { deferred: true, locked: true, terminalKind: 'completed', error: String(err?.message || err) }
+        }
+        throw err
+      }
+
+      stampApplied(txResult.appliedAt || appliedAt)
+      if (!fromBoot) emitCollectedEvents(eventsToEmit)
+
+      if (txResult.applied) {
+        if (txResult.outcome === 'stale' && !fromBoot) {
+          await wakeManagingTopic(txResult.todo, 'review_stale', txResult.reason, { baseDrift: reviewSettleDrift })
+        } else if (txResult.outcome === 'inconclusive' && !fromBoot) {
+          await wakeManagingTopic(txResult.todo, 'review_inconclusive', '独立审查未输出明确的 VERDICT（APPROVED / CHANGES_REQUESTED），请查看审查输出后决定重审或返工', { baseDrift: reviewSettleDrift })
+        } else if (txResult.outcome === 'approved') {
+          if (txResult.canAutoMerge && (!fromBoot || drainOnStartup)) {
+            return {
+              ...txResult,
+              terminalKind: 'completed',
+              autoMergePlan: {
+                todoId,
+                project,
+                approved: txResult.todo,
+                reviewLiveBinding: txResult.reviewLiveBinding,
+                reviewSettleDrift,
+                fromBoot,
+              },
+            }
+          }
+          if (!fromBoot) {
+            const detail = reviewApprovedWake({ ...txResult, workspace: isWorkspaceProject(project) })
+            await wakeManagingTopic(txResult.todo, 'review_approved', detail, { baseDrift: reviewSettleDrift })
+          }
+        } else if (txResult.outcome === 'rework_limit' && !fromBoot) {
+          const escalatedSummary = [parsed.summary, formatReviewSummaryTruncationNote(txResult.reviewObj, txResult.todo)].filter(Boolean).join('\n')
+          await wakeManagingTopic(txResult.todo, 'rework_limit_reached', `已达自动返工上限（${txResult.maxAutoReworks} 次），请结合以下审查意见决定下一步：\n${escalatedSummary}`, { baseDrift: reviewSettleDrift })
+        } else if (txResult.outcome === 'changes_requested' && !fromBoot) {
+          const pivotNotice = changesRequestedNotice(txResult.nextReworkCount)
+          await wakeManagingTopic(
+            txResult.todo,
+            'review_changes_requested',
+            [pivotNotice, parsed.summary, formatReviewSummaryTruncationNote(txResult.reviewObj, txResult.todo)].filter(Boolean).join('\n'),
+            { baseDrift: reviewSettleDrift },
+          )
+        }
+      }
+      return { ...txResult, terminalKind: 'completed' }
+    }
+
+    const userAborted = terminalKind === 'stopped'
+      || Boolean(payload.userAborted)
+      || (terminalKind === 'failed' && isUserAbortedFailure(liveEvent || payload.failure || {}, liveEvent?.error || payload.error || authRun?.error || ''))
+
+    if (terminalKind === 'failed' && !userAborted) {
+      const errText = String(liveEvent?.error || payload.error || authRun?.error || '审查会话异常结束')
+      const reviewer = effectiveActive.agentId ? db.getAgent(effectiveActive.agentId) : null
+      const stopReason = String(liveEvent?.stop_reason || payload.stopReason || payload.failure?.stopReason || '')
+      const abnormalStop = acpStopFailure(stopReason)
+      let failure = abnormalStop || payload.diagnosedFailure || null
+      if (!failure) {
+        const diagInput = liveEvent || (payload.failure ? { error_code: payload.failure.code, remedy: payload.failure.remedy, matched_rule_id: payload.failure.matchedRuleId, stop_reason: stopReason } : {})
+        failure = (await diagnoseRunFailure(diagInput, errText, reviewer, { todoId })).failure
+        if (rid) runtime?.updateRunSettlementMeta?.(rid, { diagnosing: false, diagnosedFailure: failure })
+      }
+      if (isDisposed() || isStopping()) return { skipped: true }
+      const latestTodo = db.getTodo(todoId)
+      if (!isCurrentReview(latestTodo)) {
+        if (rid) {
+          const at = clock()
+          try {
+            db.recordAppliedSettlement({
+              runId: rid, sessionId: sid, topicId: latestTodo?.topicId || '', todoId, terminalKind: 'failed',
+              result: { stage: 'review', superseded: true, currentPhase: latestTodo?.phase || '' }, appliedAt: at,
+            })
+            stampApplied(at)
+          } catch (err) {
+            if (isSqliteLockError(err)) { scheduleOutboxRetry(); return { deferred: true, locked: true, terminalKind: 'failed', error: String(err?.message || err) } }
+            throw err
+          }
+        }
+        return { superseded: true, terminalKind: 'failed' }
+      }
+      const cls = resolveEffectiveModelFailure(errText, failure)
+      const quotaKind = quotaFailureKind(failure, cls)
+      const quotaLimit = db.getSettings().quotaFailLimit
+      const wouldReachQuotaLimit = Boolean(quotaKind && (Number(latestTodo.quotaFailCount || 0) + 1 >= quotaLimit))
+
+      if (!fromBoot && !abnormalStop && cls.switchable && reviewer?.autoFallback && !wouldReachQuotaLimit) {
+        const tried = mergeTriedConfigIds(effectiveActive.triedConfigIds, effectiveActive.configId)
+        let fallback = null
+        let failoverAt = 0
+        const prepEvents = []
+        try {
+          db.withTransaction('review_failover_prep', () => {
+            if (rid && db.getAppliedSettlement(rid)) return
+            const cur = db.getTodo(todoId)
+            if (!isCurrentReview(cur)) return
+            const candidate = selectNextFallbackConfig({
+              agent: reviewer,
+              failedConfigId: effectiveActive.configId,
+              cooldowns: db.listCooldownsForAgent(reviewer.id),
+              quotaSnapshots: db.listQuotaProviders(),
+              avoidFamily: resolveTodoBuildModelInfo(cur, project)?.family || '',
+              nowMs: clock(),
+              excludeConfigIds: tried,
+            })
+            if (!candidate) return
+            failoverAt = clock()
+            countQuotaFailure(todoId, quotaKind, errText, prepEvents)
+            db.recordConfigCooldown({
+              agentId: reviewer.id,
+              configId: effectiveActive.configId,
+              category: quotaKind === 'quota' ? QUOTA_COOLDOWN_CATEGORY : cls.category,
+              reason: errText,
+            })
+            if (quotaKind === 'quota') syncQuotaPause(reviewer, failoverAt, prepEvents)
+            db.appendTodoTimeline(todoId, `审查故障（${cls.label}），自动切换至 ${formatConfigLabel(candidate.config, candidate.index)} 重审`)
+            if (rid) {
+              db.recordAppliedSettlement({
+                runId: rid, sessionId: sid, topicId: cur.topicId || '', todoId, terminalKind: 'failed',
+                result: { stage: 'review', failover: true, fallbackConfigId: candidate.config.id }, appliedAt: failoverAt,
+              })
+            }
+            fallback = candidate
+          })
+        } catch (err) {
+          if (isSqliteLockError(err)) {
+            if (rid) settledRuns.delete(rid)
+            log?.warn?.('[core] review failover prep deferred (database locked)', { todoId, runId: rid, error: String(err?.message || err) })
+            scheduleOutboxRetry()
+            return { deferred: true, locked: true, terminalKind: 'failed', error: String(err?.message || err) }
+          }
+          throw err
+        }
+        if (fallback) {
+          stampApplied(failoverAt || clock())
+          emitCollectedEvents(prepEvents)
+          await runIndependentReview({
+            todoId,
+            reviewerAgentId: reviewer.id,
+            configId: fallback.config.id,
+            explicitConfig: true,
+            triedConfigIds: tried,
+          })
+          return { applied: true, failover: true, terminalKind: 'failed' }
+        }
+      }
+
+      const reviewFailDrift = await readTodoBaseDrift(latestTodo, project)
+      const appliedAt = clock()
+      const eventsToEmit = []
+      let txResult
+      try {
+        txResult = db.withTransaction('todo_review_settlement', () => {
+          if (rid) {
+            const existing = db.getAppliedSettlement(rid)
+            if (existing) return { alreadyApplied: true, existing, appliedAt: existing.appliedAt }
+          }
+          const freshLatestTodo = db.getTodo(todoId)
+          if (!isCurrentReview(freshLatestTodo)) {
+            if (rid) {
+              db.recordAppliedSettlement({
+                runId: rid, sessionId: sid, topicId: freshLatestTodo?.topicId || '', todoId, terminalKind: 'failed',
+                result: { stage: 'review', superseded: true, currentPhase: freshLatestTodo?.phase || '' }, appliedAt,
+              })
+            }
+            return { superseded: true, appliedAt }
+          }
+          countQuotaFailure(todoId, quotaKind, errText, eventsToEmit)
+          if (quotaKind === 'quota' && reviewer && effectiveActive.configId) {
+            db.recordConfigCooldown({ agentId: reviewer.id, configId: effectiveActive.configId, category: QUOTA_COOLDOWN_CATEGORY, reason: errText })
+            syncQuotaPause(reviewer, appliedAt, eventsToEmit)
+          }
+          const curAfterQuota = db.getTodo(todoId)
+          const failedPhase = canTransition(curAfterQuota.phase, 'BUILD_FAILED') ? transitionPhase(curAfterQuota.phase, 'BUILD_FAILED') : 'failed'
+          const storedError = clampText(errText, MAX_LAST_ERROR_CHARS)
+          const timelineEntry = {
+            at: appliedAt,
+            event: `独立审查失败：${errText}${failure.remedy ? `（建议处置：${failure.remedy}）` : ''}`,
+            kind: 'run.failed',
+            error: storedError,
+            errorCode: failure.code,
+            remedy: failure.remedy,
+            matchedRuleId: failure.matchedRuleId,
+          }
+          if (abnormalStop && db.getTodoQueueItem(todoId)) {
+            holdBuildForRetry(curAfterQuota, effectiveActive)
+            timelineEntry.event += '。已保留未送达的指令，等待明确重试或返工'
+          }
+          const failedTodo = db.updateTodo(todoId, {
+            phase: failedPhase,
+            lastError: storedError,
+            timeline: [...(curAfterQuota.timeline || []), timelineEntry],
+          })
+          recordTodoJournal(failedTodo, {
+            eventKind: 'review_failed',
+            finalStatus: 'failed',
+            summary: `独立审查失败：${errText}`,
+            actor: effectiveActive.agentId || 'reviewer',
+            idempotencyKey: `${failedTodo.id}:review_failed:${rid || failedTodo.updatedAt}`,
+          })
+          if (rid) {
+            db.recordAppliedSettlement({
+              runId: rid, sessionId: sid, topicId: failedTodo.topicId || '', todoId, terminalKind: 'failed',
+              result: { stage: 'review', outcome: 'failed', phase: failedPhase, errorCode: failure.code }, appliedAt,
+            })
+          }
+          eventsToEmit.push({
+            type: 'core.todo.review.failed',
+            payload: {
+              todo: failedTodo,
+              error: errText,
+              errorCode: failure.code,
+              remedy: failure.remedy,
+              matchedRuleId: failure.matchedRuleId,
+            },
+          })
+          return { applied: true, outcome: 'failed', todo: failedTodo, appliedAt }
+        })
+      } catch (err) {
+        if (isSqliteLockError(err)) {
+          if (rid) settledRuns.delete(rid)
+          log?.warn?.('[core] todo review failure settlement deferred (database locked)', { todoId, runId: rid, error: String(err?.message || err) })
+          scheduleOutboxRetry()
+          return { deferred: true, locked: true, terminalKind: 'failed', error: String(err?.message || err) }
+        }
+        throw err
+      }
+
+      stampApplied(txResult.appliedAt || appliedAt)
+      if (!fromBoot) emitCollectedEvents(eventsToEmit)
+      if (txResult.applied && !fromBoot) {
+        await wakeManagingTopic(txResult.todo, 'review_failed', failure.remedy ? `独立审查失败：${errText}\n建议处置：${failure.remedy}` : `独立审查失败：${errText}`, { baseDrift: reviewFailDrift })
+      }
+      return { ...txResult, terminalKind: 'failed' }
+    }
+
+    // Stopped (or user-aborted) review
+    const appliedAt = clock()
+    const eventsToEmit = []
+    let txResult
+    try {
+      txResult = db.withTransaction('todo_review_settlement', () => {
+        if (rid) {
+          const existing = db.getAppliedSettlement(rid)
+          if (existing) return { alreadyApplied: true, existing, appliedAt: existing.appliedAt }
+        }
+        const curStopped = db.getTodo(todoId)
+        if (!isCurrentReview(curStopped)) {
+          if (rid) {
+            db.recordAppliedSettlement({
+              runId: rid, sessionId: sid, topicId: curStopped?.topicId || '', todoId, terminalKind: 'stopped',
+              result: { stage: 'review', superseded: true, currentPhase: curStopped?.phase || '' }, appliedAt,
+            })
+          }
+          return { superseded: true, appliedAt }
+        }
+        const nextPhase = canTransition(curStopped.phase, 'CANCEL') ? transitionPhase(curStopped.phase, 'CANCEL') : 'review'
+        const stopped = db.updateTodo(todoId, {
+          phase: nextPhase,
+          timeline: [...(curStopped.timeline || []), { at: appliedAt, event: '独立审查已中止，退回待验收（review）' }],
+        })
+        if (rid) {
+          db.recordAppliedSettlement({
+            runId: rid, sessionId: sid, topicId: stopped.topicId || '', todoId, terminalKind: 'stopped',
+            result: { stage: 'review', outcome: 'stopped', phase: nextPhase }, appliedAt,
+          })
+        }
+        eventsToEmit.push({ type: 'core.todo.review.stopped', payload: { todo: stopped, sessionId: sid, runId: rid } })
+        return { applied: true, outcome: 'stopped', todo: stopped, appliedAt }
+      })
+    } catch (err) {
+      if (isSqliteLockError(err)) {
+        if (rid) settledRuns.delete(rid)
+        log?.warn?.('[core] todo review stop settlement deferred (database locked)', { todoId, runId: rid, error: String(err?.message || err) })
+        scheduleOutboxRetry()
+        return { deferred: true, locked: true, terminalKind: 'stopped', error: String(err?.message || err) }
+      }
+      throw err
+    }
+
+    stampApplied(txResult.appliedAt || appliedAt)
+    if (!fromBoot) emitCollectedEvents(eventsToEmit)
+    return { ...txResult, terminalKind: 'stopped' }
+  }
+
+  // Execute post-APPROVED autoMergeAfterReview outside todoOutboxInFlight / settlingRuns so repo-serialized mergeBuild never deadlocks.
+  async function executeApprovedAutoMerge({ todoId, project, approved, reviewLiveBinding, reviewSettleDrift, fromBoot = false }) {
+    if (isStopping() || isDisposed()) return null
+    const cur = db.getTodo(todoId)
+    if (!cur || cur.phase !== 'review' || cur.review?.verdict !== 'APPROVED') return null
+    try {
+      const mergeRes = project?.repoPath && !isWorkspaceProject(project)
+        ? await enqueueRepoAutoMerge(canonicalRepoKey(project.repoPath), () => mergeBuild({ todoId, autoMerged: true }))
+        : await mergeBuild({ todoId, autoMerged: true })
+      if (!mergeRes?.merge && !mergeRes?.deferred && !fromBoot) {
+        const doneTodo = mergeRes?.todo || db.getTodo(todoId) || approved
+        const doneDetail = isWorkspaceProject(project)
+          ? '独立审查通过，已完成并关闭验收（文件夹 workspace 项目）'
+          : '独立审查通过，已完成并关闭验收'
+        await wakeManagingTopic(doneTodo, 'completed', doneDetail)
+      }
+      return mergeRes
+    } catch (err) {
+      const errMsg = String(err?.message || err)
+      log?.warn?.('[core] autoMergeAfterReview failed', { todoId, error: errMsg })
+      const afterFail = db.getTodo(todoId) || approved
+      if (afterFail.phase === 'review') {
+        try {
+          const failSnap = buildHostDeliverySnapshotSync(afterFail, { liveBinding: reviewLiveBinding, baseDrift: reviewSettleDrift })
+          syncTodoDeliveryCardWithSnapshot(afterFail, project, failSnap, { trigger: 'auto_merge_failed', liveBinding: reviewLiveBinding, baseDrift: reviewSettleDrift })
+        } catch {}
+        if (!fromBoot) {
+          const action = isWorkspaceProject(project) ? '自动收口' : '自动合入'
+          await wakeManagingTopic(afterFail, 'review_approved', `独立审查通过，但${action}未能完成：${errMsg}`, { baseDrift: reviewSettleDrift })
+        }
+      }
+      if (!fromBoot) await drainTodoQueue().catch(() => {})
+      return null
+    }
+  }
+
+  // A live terminal event of the current review run. Auto-merge runs after the per-card chain is released.
+  async function settleLiveReviewRun({ todoId, active, runId: effectiveRunId, sessionId, liveEvent }) {
+    let reviewDeferred = false
+    let reviewSkipDrain = false
+    let autoMergePlan = null
+    await serializeTodoSettlement(todoId, async () => {
+      if (activeReviews.get(todoId) !== active) return
+      // A real completion/failure may already be queued when rework starts.
+      // Settle it only if the replacement failed to take ownership.
+      if (active.replacing) {
+        await active.replacing
+        if (isStopping() || activeReviews.get(todoId) !== active) return
+      }
+      if (effectiveRunId && (settledRuns.has(effectiveRunId) || db.hasAppliedSettlement(effectiveRunId))) return
+      settlingRuns.add(todoId)
+      activeReviews.delete(todoId)
+      forgetStall(todoId)
+      try {
+        const res = await consumeReviewSettlement({
+          todoId,
+          runId: effectiveRunId,
+          sessionId,
+          active,
+          liveEvent,
+          fromBoot: false,
+        })
+        reviewDeferred = Boolean(res?.deferred)
+        reviewSkipDrain = Boolean(res?.skipDrain)
+        if (res?.autoMergePlan) autoMergePlan = res.autoMergePlan
+      } catch (err) {
+        if (isDisposed()) return
+        const msg = clampText(String(err?.message || err || '审查收尾异常'), MAX_LAST_ERROR_CHARS)
+        log?.warn?.('[core] settleReviewRun threw unexpectedly', { todoId, error: msg })
+        const cur = db.getTodo(todoId)
+        if (cur && cur.phase === 'reviewing' && !activeReviews.has(todoId)) {
+          const failedPhase = canTransition(cur.phase, 'BUILD_FAILED') ? transitionPhase(cur.phase, 'BUILD_FAILED') : 'failed'
+          const failed = db.updateTodo(todoId, {
+            phase: failedPhase,
+            lastError: msg,
+            timeline: [...(cur.timeline || []), { at: clock(), event: `独立审查收尾异常，已自动退回失败：${msg}` }],
+          })
+          emit('core.todo.review.failed', { todo: failed, error: msg })
+          await wakeManagingTopic(failed, 'review_failed', `独立审查收尾异常：${msg}`).catch(() => {})
+        }
+      } finally {
+        if (!activeBuilds.has(todoId) && !activeReviews.has(todoId)) clearLiveActivity(todoId)
+        settlingRuns.delete(todoId)
+      }
+    })
+    if (autoMergePlan && !isStopping()) {
+      await executeApprovedAutoMerge(autoMergePlan)
+    }
+    if (!reviewDeferred && !reviewSkipDrain && !isStopping() && db.listTodoQueue().length > 0) await drainTodoQueue().catch(() => {})
+  }
+
+  return { consumeReviewSettlement, executeApprovedAutoMerge, settleLiveReviewRun }
+}

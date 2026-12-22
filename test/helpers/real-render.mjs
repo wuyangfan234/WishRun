@@ -24,24 +24,48 @@ import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import {
   closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync,
-  rmSync, statSync, unlinkSync, utimesSync, writeFileSync,
+  rmSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync,
 } from 'node:fs'
 import { createServer } from 'node:net'
-import { availableParallelism, homedir, tmpdir } from 'node:os'
+import { availableParallelism, homedir, tmpdir, totalmem } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { inspect } from 'node:util'
 
 const T0 = Date.now()
+// #318: every step also lands in a small in-memory ring. A lock holder publishes it inside its claim marker, so a
+// waiter that times out can name which test, in which worktree, holds the slot and what it was doing last.
+const STEP_LIMIT = 12
+const HOLDER_FLUSH_MS = 200
+const recentSteps = []
+const heldClaims = new Set()
+let holderFlushTimer = null
+
 /** IC_RENDER_TRACE=1 for all steps, or lock for just the inter-process timeline. */
 export function trace(msg) {
+  recordStep(msg)
   const mode = process.env.IC_RENDER_TRACE
   if (!mode || (mode === 'lock' && !msg.startsWith('lock '))) return
   process.stderr.write(`[render ${new Date().toISOString()} +${Date.now() - T0}ms pid=${process.pid} ${basename(process.argv[1] || '')}] ${msg}\n`)
 }
 
-// ---- Render lock (#143, multi-slot semaphore #253) ----------------------------------------------------------
+/** The last steps (trace messages) of this process, oldest first: `{ t: epoch ms, msg }`. Recorded whether or not
+ *  IC_RENDER_TRACE is set. */
+export function recentRenderSteps() {
+  return recentSteps.map(step => ({ ...step }))
+}
+
+function recordStep(msg) {
+  recentSteps.push({ t: Date.now(), msg: String(msg).slice(0, 240) })
+  if (recentSteps.length > STEP_LIMIT) recentSteps.shift()
+  if (heldClaims.size > 0 && !holderFlushTimer) {
+    holderFlushTimer = setTimeout(flushHolderInfo, HOLDER_FLUSH_MS)
+    holderFlushTimer.unref?.()
+  }
+}
+
+// ---- Render lock (#143, multi-slot semaphore #253, machine-wide quota #318) --------------------------------
 // Each worktree owns an independent K-slot FIFO semaphore (default 2-3 locally, 1-2 in CI by CPU count;
 // IC_RENDER_SLOTS overrides, IC_RENDER_SLOTS=1 rolls back to strict single-slot mutex). Each slot owns an
 // exclusive lock dir and its own shared Chromium host (#249), so concurrent renderTests within one worktree
@@ -58,18 +82,45 @@ export function trace(msg) {
 // A ticket whose process is gone, or that stopped being refreshed (stalled process, reused pid), is dropped by
 // whoever sees it; a waiter that finds its own ticket dropped requeues at the tail. Tickets are removed on
 // acquire, cancel, timeout and process exit, and the queue directory is removed once empty.
+//
+// #318 machine-wide quota: after its worktree slot, a renderTest also takes one of K tokens of a second semaphore
+// of exactly the same kind, shared by every worktree and gate of this user (default K = min(4, cores/2, GiB/4);
+// IC_RENDER_GLOBAL_SLOTS overrides, 0/off disables). A gate gives every run its own TMPDIR, so the quota lives in the
+// system temp root with a per-user prefix (renderQuotaRoot(); IC_RENDER_GLOBAL_DIR overrides):
+//
+//   <quota root>/infinite-code-render-<uid>-global.lock[.slot-N]  token N: marker dir <pid>-<since>-<id>
+//   <quota root>/infinite-code-render-<uid>-global.lock.queue     machine-wide FIFO queue of slot holders
+//
+// Worktree slot first, quota second. Both FIFO waits share one budget. A warm Chromium keeps a separate
+// <token>.host marker until its process group exits. The head waiter prefers its own warm slot, then unused
+// capacity. Under pressure it asks one idle host to retire and waits for that host to exit before proceeding.
+// No cross-worktree CDP, reading another gate's profile, or signalling a PID supplied by a quota file.
+// Every claim marker holds a holder.json (pid, worktree, test file and name, recent steps) and every ticket a short
+// JSON of the same, both read only to explain a timeout.
 const STALE_MS = 150_000
-// FIFO wait = hold times queued ahead (#143: max 50s alone, 55s with three worktrees in parallel; old max 118s).
-// The budget keeps the per-test Node timeout (wait + body) well inside the 900s gate. IC_RENDER_LOCK_WAIT_MS overrides.
-const DEFAULT_WAIT_MS = 240_000
+// FIFO wait = hold times queued ahead (#143: max 50s alone, 55s with three worktrees in parallel). #318 cut the
+// default from 240s to 90s, so a wedged holder fails fast with its diagnostics instead of stretching the gate by
+// minutes (#310: 240s of lock wait + 120s of test budget). IC_RENDER_LOCK_WAIT_MS overrides.
+const DEFAULT_WAIT_MS = 90_000
 const TICKET_STALE_MS = 30_000
 const HEARTBEAT_MS = 1_000
 const POLL_MS = 50
 const MAX_RENDER_SLOTS = 16
+const QUOTA_SLOT_CAP = 4
+// A worktree slot held while waiting for a quota token is re-stamped long before a peer may reclaim it as expired.
+const RESTAMP_MS = 30_000
+const HOLDER_FILE = 'holder.json'
 const LOCK_PREFIX = `infinite-code-render-${process.getuid?.() ?? 'local'}-`
+const QUOTA_NAME = `${LOCK_PREFIX}global.lock`
+const QUOTA_HOST = new RegExp(`^${LOCK_PREFIX}global\\.lock(?:\\.slot-[1-9]\\d*)?\\.host(?:-\\w{6})?$`)
 const NAMESPACE_ENTRY = new RegExp(
-  `^${LOCK_PREFIX}[0-9a-f]{12}\\.lock(?:(\\.queue)|(?:\\.slot-[1-9]\\d*)?(\\.browser\\.json(?:\\.[A-Za-z0-9._-]+)?|-\\w{6})?)$`
+  `^${LOCK_PREFIX}(?:[0-9a-f]{12}|global)\\.lock(?:(\\.queue)|(?:\\.slot-[1-9]\\d*)?(\\.browser\\.json(?:\\.[A-Za-z0-9._-]+)?|-\\w{6})?)$`
 )
+// Trace vocabulary per stage. Quota lines avoid slot=/slots=/busy=/ns= so render-lock-trace keeps its per-worktree stats.
+const STAGE_KEYS = {
+  worktree: { tag: 'lock', slot: 'slot', slots: 'slots', busy: 'busy', ns: 'ns' },
+  quota: { tag: 'lock quota', slot: 'token', slots: 'tokens', busy: 'inuse', ns: 'quota' },
+}
 const TICKET = /^(\d{12})-(\d+)-(\d+)-[0-9a-f]+$/
 const HELPER_FILE = fileURLToPath(import.meta.url)
 const REPO_ROOT = resolve(fileURLToPath(new URL('../../', import.meta.url)))
@@ -123,8 +174,59 @@ export function slotLockDir(dir, slot = 0) {
   return slot === 0 ? dir : `${dir}.slot-${slot}`
 }
 
-function lockWaitMs() {
-  const ms = Number(process.env.IC_RENDER_LOCK_WAIT_MS ?? DEFAULT_WAIT_MS)
+/** Default machine-wide cap on Chromium rendering at once across all worktrees (#318) when IC_RENDER_GLOBAL_SLOTS is
+ *  unset: one per 2 cores and per 4 GiB of memory, at most 4 (10 cores / 24 GiB -> 4, 4-core CI runner -> 2). */
+export function defaultGlobalRenderSlots({ cpus = availableParallelism(), memBytes = totalmem() } = {}) {
+  const cores = Number.isInteger(cpus) && cpus > 0 ? cpus : 1
+  const gib = Number.isFinite(memBytes) && memBytes > 0 ? memBytes / 2 ** 30 : 0
+  return Math.max(1, Math.min(QUOTA_SLOT_CAP, Math.floor(cores / 2), Math.floor(gib / 4)))
+}
+
+/** Machine-wide quota tokens: IC_RENDER_GLOBAL_SLOTS (1..16) or the default; 0 / off disables the quota (returns 0). */
+export function resolveGlobalRenderSlots({ env = process.env, cpus, memBytes } = {}) {
+  const raw = env?.IC_RENDER_GLOBAL_SLOTS
+  if (raw === undefined) return defaultGlobalRenderSlots({ cpus, memBytes })
+  const trimmed = String(raw).trim().toLowerCase()
+  if (trimmed === 'off' || trimmed === '0') return 0
+  const n = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN
+  if (!Number.isInteger(n) || n < 1 || n > MAX_RENDER_SLOTS) {
+    throw new RangeError(`IC_RENDER_GLOBAL_SLOTS must be off, 0 or an integer between 1 and ${MAX_RENDER_SLOTS}`)
+  }
+  return n
+}
+
+/** Independent of gate-specific TMPDIR, even on sandboxed macOS where getconf DARWIN_USER_TEMP_DIR
+ *  can mirror TMPDIR. The uid prefixes all POSIX entries. Probes may supply a private root. */
+export function renderQuotaRoot({ env = process.env, platform = process.platform } = {}) {
+  if (env?.IC_RENDER_GLOBAL_DIR) return resolve(String(env.IC_RENDER_GLOBAL_DIR))
+  if (platform !== 'win32') return realpathSync('/tmp')
+  if (env?.LOCALAPPDATA) return resolve(env.LOCALAPPDATA, 'Temp')
+  return tmpdir()
+}
+
+export function renderQuotaDir({ root = renderQuotaRoot() } = {}) {
+  return join(root, QUOTA_NAME)
+}
+
+/** The quota renderTest applies: `{ dir, slots }`, or false when IC_RENDER_GLOBAL_SLOTS disables it. */
+export function renderQuota({ env = process.env, platform = process.platform, cpus, memBytes } = {}) {
+  const slots = resolveGlobalRenderSlots({ env, cpus, memBytes })
+  if (!slots) return false
+  return { dir: renderQuotaDir({ root: renderQuotaRoot({ env, platform }) }), slots }
+}
+
+function normalizeQuota(quota) {
+  if (quota === false || quota === null || quota === undefined) return false
+  if (typeof quota !== 'object' || typeof quota.dir !== 'string' || !quota.dir
+    || !Number.isInteger(quota.slots) || quota.slots < 1 || quota.slots > MAX_RENDER_SLOTS) {
+    throw new RangeError(`render quota must be false or { dir, slots } with slots between 1 and ${MAX_RENDER_SLOTS}`)
+  }
+  return { dir: quota.dir, slots: quota.slots }
+}
+
+/** The FIFO wait budget of renderTest / acquireRenderLock: IC_RENDER_LOCK_WAIT_MS or the 90s default (#318). */
+export function renderLockWaitMs({ env = process.env } = {}) {
+  const ms = Number(env?.IC_RENDER_LOCK_WAIT_MS ?? DEFAULT_WAIT_MS)
   // Node timers overflow above 2^31-1. Leave room for the active test budget.
   const max = 2 ** 31 - 1 - STALE_MS
   if (!Number.isInteger(ms) || ms <= 0 || ms > max) {
@@ -190,11 +292,13 @@ function listDir(dir) {
 
 // Publish a *non-empty* directory in one rename. POSIX refuses to replace another
 // non-empty directory. A crash before publication cannot leave a half-written owner.
-function tryClaim(dir) {
+// #318: the marker carries holder.json, written before publication, so a claim is never visible without it.
+function tryClaim(dir, holder) {
   const staging = mkdtempSync(dir + '-')
   const owner = `${process.pid}-${Date.now()}-${staging.slice(-6)}`
   try {
     mkdirSync(join(staging, owner))
+    writeFileSync(join(staging, owner, HOLDER_FILE), JSON.stringify({ ...holder, owner, steps: recentRenderSteps() }), { mode: 0o600 })
     renameSync(staging, dir)
     return owner
   } catch (err) {
@@ -207,9 +311,14 @@ function tryClaim(dir) {
 // Remove only the observed generation. A competing reaper or a late release
 // can never remove a successor's marker, and rmdir refuses a non-empty lock.
 function dropClaim(dir, owner) {
-  try { rmdirSync(join(dir, owner)) } catch (err) {
+  const marker = join(dir, owner)
+  if (dir.endsWith('.host')) removeFile(join(marker, 'retire'))
+  removeFile(join(marker, HOLDER_FILE))
+  try { rmdirSync(marker) } catch (err) {
     if (err.code === 'ENOENT') return false
-    throw err
+    if (!['ENOTEMPTY', 'EEXIST'].includes(err.code)) throw err
+    // A live holder was refreshing holder.json while an expired claim was reclaimed: drop that generation only.
+    rmSync(marker, { recursive: true, force: true, maxRetries: 3 })
   }
   try { rmdirSync(dir) } catch (err) {
     if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(err.code)) throw err
@@ -217,8 +326,75 @@ function dropClaim(dir, owner) {
   return true
 }
 
+const claimSince = owner => Number(String(owner).split('-')[1])
+
+/** Re-stamp a held claim (rename its marker to a fresh <since>), so a peer cannot reclaim it as expired. */
+function restampClaim(claim) {
+  const [pid, , id] = claim.owner.split('-')
+  const next = `${pid}-${Date.now()}-${id}`
+  if (next === claim.owner) return true
+  try { renameSync(join(claim.dir, claim.owner), join(claim.dir, next)) } catch (err) {
+    if (err.code === 'ENOENT') return false
+    throw err
+  }
+  trace(`${STAGE_KEYS[claim.stage].tag} restamped owner=${next} from=${claim.owner} ${STAGE_KEYS[claim.stage].ns}=${claim.ns}`)
+  claim.owner = next
+  return true
+}
+
+let scriptName
+// The test file of a node --test worker; empty for `node -e` (where argv[1] is just an argument).
+function currentScript() {
+  if (scriptName !== undefined) return scriptName
+  scriptName = ''
+  try { if (process.argv[1] && statSync(process.argv[1]).isFile()) scriptName = basename(process.argv[1]) } catch {}
+  return scriptName
+}
+
+function holderBase(label = '') {
+  return { v: 1, pid: process.pid, worktree: basename(REPO_ROOT), file: currentScript(), test: String(label || '') }
+}
+
+function writeHolderInfo(claim) {
+  const dest = join(claim.dir, claim.owner, HOLDER_FILE)
+  const tmp = `${dest}.${process.pid}.tmp`
+  try {
+    writeFileSync(tmp, JSON.stringify({ ...claim.holder, owner: claim.owner, updatedAt: Date.now(), steps: recentRenderSteps() }), { mode: 0o600 })
+    renameSync(tmp, dest)
+  } catch {
+    try { unlinkSync(tmp) } catch {}
+  }
+}
+
+function flushHolderInfo() {
+  holderFlushTimer = null
+  for (const claim of heldClaims) writeHolderInfo(claim)
+}
+
 function pidGone(pid) {
   try { process.kill(pid, 0); return false } catch (err) { return err.code === 'ESRCH' }
+}
+
+// Browser lifetime can span many tests (and exceed STALE_MS). Only the host releases its own generation,
+// or a peer after confirming that both the spawning process and the Chromium group have disappeared.
+function readResident(dir) {
+  const [owner] = listDir(dir)
+  if (!owner) return
+  const marker = join(dir, owner)
+  const info = readJsonQuiet(join(marker, HOLDER_FILE))
+  const pid = Number(owner.split('-')[0])
+  const chrome = info?.browserPid
+  if (validPid(pid) && pidGone(pid) && (!validPid(chrome) || (pidGone(chrome) && !processGroupAlive(chrome)))) {
+    dropClaim(dir, owner)
+    return
+  }
+  return { dir, owner, key: info?.hostKey, retire: join(marker, 'retire') }
+}
+
+function requestRetirement(host) {
+  try { writeFileSync(host.retire, '', { flag: 'wx' }) } catch (err) {
+    if (!['ENOENT', 'EEXIST'].includes(err.code)) throw err
+  }
 }
 
 function ownerStale(owner) {
@@ -256,15 +432,17 @@ export function shouldRetryEnqueueError(err, { platform = process.platform, atte
 
 /** Take a ticket strictly after every ticket already queued. Arrivals racing for the same number are
  *  ordered by pid/id; neither can overtake a waiter that was queued before both of them looked. */
-function enqueue(queue) {
+function enqueue(queue, holder) {
   for (let attempt = 1; ; attempt++) {
     let seq = 0
     for (const name of listDir(queue)) seq = Math.max(seq, Number(TICKET.exec(name)?.[1] ?? 0))
     const ticket = `${String(seq + 1).padStart(12, '0')}-${process.pid}-${Date.now()}-${randomBytes(3).toString('hex')}`
     // Not recursive: a lock whose parent directory was removed must fail instead of resurrecting the tree.
-    try { mkdirSync(queue) } catch (err) { if (err.code !== 'EEXIST') throw err }
+    try { mkdirSync(queue, { mode: 0o700 }) } catch (err) { if (err.code !== 'EEXIST') throw err }
     try {
-      closeSync(openSync(join(queue, ticket), 'wx'))
+      const fd = openSync(join(queue, ticket), 'wx', 0o600)
+      // #318: who is waiting, for the timeout diagnostics of whoever queues behind this ticket.
+      try { if (holder) writeSync(fd, JSON.stringify(holder)) } catch {} finally { closeSync(fd) }
       return ticket
     } catch (err) {
       if (!shouldRetryEnqueueError(err, { attempt })) throw err
@@ -310,21 +488,35 @@ function touch(path) {
  *  worktree that has since been removed. Drops exactly what those namespaces' own waiters would drop: owners
  *  that are dead or expired, tickets that are dead or stale, empty queues and orphaned claim staging dirs. */
 export function sweepRenderLocks(root = tmpdir()) {
+  sweepLockRoot(root)
+  // run-tests passes this gate's private TMPDIR on signal/exit. A killed worker may also have left a
+  // token or ticket in the system quota root. Explicit fixture roots stay fully isolated.
+  if (root === tmpdir()) {
+    const globalRoot = renderQuotaRoot()
+    if (globalRoot !== root) sweepLockRoot(globalRoot, true)
+  }
+}
+
+function sweepLockRoot(root, quotaOnly = false) {
   for (const name of listDir(root)) {
+    if (quotaOnly && !name.startsWith(QUOTA_NAME)) continue
     const entry = NAMESPACE_ENTRY.exec(name)
-    if (!entry) continue
+    if (!entry && !QUOTA_HOST.test(name)) continue
     const path = join(root, name)
-    const isQueue = entry[1] === '.queue'
-    const suffix = entry[2] || ''
+    const isQueue = entry?.[1] === '.queue'
+    const suffix = entry?.[2] || ''
     try {
-      if (isQueue) tidyQueue(path)
+      if (!entry && name.endsWith('.host')) {
+        readResident(path)
+        removeQueueIfEmpty(path)
+      } else if (isQueue) tidyQueue(path)
       else if (suffix === '.browser.json') sweepSharedBrowserMeta(path)
       else if (suffix.startsWith('.browser.json.')) {
         const tail = suffix.slice('.browser.json.'.length)
         const tmpPid = Number(tail.split(/[.-]/)[0])
         const orphan = (validPid(tmpPid) && pidGone(tmpPid)) || Date.now() - statSync(path).mtimeMs >= STALE_MS
         if (orphan) removeFile(path)
-      } else if (suffix) {
+      } else if (suffix || !entry) {
         const [owner] = listDir(path)
         const orphan = owner ? pidGone(Number(owner.split('-')[0])) : Date.now() - statSync(path).mtimeMs >= STALE_MS
         if (orphan) rmSync(path, { recursive: true, force: true })
@@ -365,36 +557,140 @@ function pause(ms, signal) {
 
 const sweptRoots = new Set()
 
-export async function acquireRenderLock({
-  signal,
-  dir = renderLockDir(),
-  timeoutMs = lockWaitMs(),
-  slots = resolveRenderSlots(),
-} = {}) {
-  signal?.throwIfAborted()
-  const maxSlots = resolveRenderSlots({ slots })
-  const start = performance.now()
+function sweepOnce(root) {
+  if (sweptRoots.has(root)) return
+  sweptRoots.add(root)
+  sweepLockRoot(root)
+}
+
+/** Current owners of a semaphore's slots, lowest slot first. */
+function readOwners(dir, slots) {
+  const owners = []
+  for (let slot = 0; slot < slots; slot++) {
+    try {
+      const [owner] = readdirSync(slotLockDir(dir, slot))
+      if (owner) owners.push({ slot, owner })
+    } catch (err) { if (err.code !== 'ENOENT') throw err }
+  }
+  return owners
+}
+
+const secs = ms => (Number.isFinite(ms) ? `${(Math.max(0, ms) / 1000).toFixed(1)}s` : '?')
+const aliveLabel = pid => (validPid(pid) && !pidGone(pid) ? 'alive' : 'gone')
+
+function fmtWho(info) {
+  if (!info || typeof info !== 'object') return 'holder info unavailable'
+  const parts = []
+  if (info.worktree) parts.push(`worktree=${info.worktree}`)
+  if (info.file) parts.push(`file=${info.file}`)
+  if (info.test) parts.push(`test=${JSON.stringify(info.test)}`)
+  if (Number.isInteger(info.worktreeSlot)) parts.push(`worktreeSlot=${info.worktreeSlot}`)
+  if (validPid(info.browserPid)) parts.push(`browserPid=${info.browserPid}`)
+  return parts.join(' ') || 'holder info unavailable'
+}
+
+function fmtSteps(steps, now, n = 6) {
+  if (!Array.isArray(steps) || steps.length === 0) return 'none recorded'
+  return steps.slice(-n).map(step => `[-${secs(now - step.t)}] ${step.msg}`).join(' | ')
+}
+
+function describeOwner(dir, { slot, owner, resident }, now) {
+  const [pid, since] = String(owner).split('-').map(Number)
+  const info = readJsonQuiet(join(resident || slotLockDir(dir, slot), owner, HOLDER_FILE))
+  return { slot, owner, pid, alive: aliveLabel(pid) === 'alive', heldMs: now - (info?.claimedAt ?? since), info }
+}
+
+function describeTicket(queue, ticket, now) {
+  const m = TICKET.exec(ticket)
+  const pid = Number(m?.[2])
+  return { ticket, pid, alive: aliveLabel(pid) === 'alive', waitingMs: now - Number(m?.[3]), info: readJsonQuiet(join(queue, ticket)) }
+}
+
+// #318: the first line keeps the #143/#253 shape (lock path, owners, tickets queued ahead); the following lines say
+// for every holder its pid, liveness, slot, hold time, worktree / test file / test name and last steps, for every
+// ticket ahead who waits and since when, and the waiter's own last steps.
+function lockTimeoutError({ stage, dir, slots, timeoutMs, start, lastOwners, ahead, queue, holder, holding }) {
+  const k = STAGE_KEYS[stage]
+  const now = Date.now()
+  const current = readOwners(dir, slots)
+  const owners = current.length ? current : lastOwners
+  if (stage === 'quota') {
+    for (let slot = 0; slot < slots; slot++) {
+      if (owners.some(o => o.slot === slot)) continue
+      const host = readResident(slotLockDir(dir, slot) + '.host')
+      if (host) owners.push({ slot, owner: host.owner, resident: host.dir })
+    }
+  }
+  const ownerSummary = stage === 'worktree' && slots === 1
+    ? `owner pid-timestamp-id=${owners[0]?.owner}`
+    : `owners(${k.slots}=${slots})=${owners.map(o => `${k.slot}${o.slot}:${o.owner}`).join(', ') || 'none'}`
+  const scope = stage === 'quota' ? 'machine-wide quota across worktrees; ' : ''
+  const head = `timed out after ${timeoutMs}ms waiting for render lock ${dir} (${scope}${ownerSummary}; `
+    + `${ahead.length} queued ahead${ahead.length ? ': ' + ahead.join(', ') : ''})`
+  const holders = owners.map(o => describeOwner(dir, o, now))
+  const queued = ahead.map(ticket => describeTicket(queue, ticket, now))
+  const steps = recentRenderSteps()
+  const waitedMs = performance.now() - start
+  const lines = [`render lock diagnostics: stage=${stage} ${k.slots}=${slots} waited=${secs(waitedMs)} waiter pid=${process.pid} ${fmtWho(holder)}`]
+  if (holding) {
+    lines.push(`  waiter holds worktree slot${holding.slot}/${holding.slots} of ${holding.ns} for ${secs(now - holding.holder.claimedAt)} while queued for a quota token`)
+  }
+  const bySlot = new Map(holders.map(h => [h.slot, h]))
+  for (let slot = 0; slot < slots; slot++) {
+    const h = bySlot.get(slot)
+    if (!h) { lines.push(`  ${k.slot}${slot} free`); continue }
+    lines.push(`  ${k.slot}${slot} holder owner=${h.owner} pid=${h.pid} ${h.alive ? 'alive' : 'gone'} held=${secs(h.heldMs)}`
+      + ` ${fmtWho(h.info)} steps: ${fmtSteps(h.info?.steps, now)}`)
+  }
+  queued.forEach((q, i) => {
+    lines.push(`  ahead#${i + 1} ticket=${q.ticket} pid=${q.pid} ${q.alive ? 'alive' : 'gone'} waiting=${secs(q.waitingMs)} ${fmtWho(q.info)}`)
+  })
+  lines.push(`  waiter steps: ${fmtSteps(steps, now)}`)
+  const err = new Error(`${head}\n${lines.join('\n')}`)
+  err.renderLock = { stage, dir, slots, timeoutMs, waitedMs: Math.round(waitedMs), holders, queuedAhead: queued, steps }
+  return err
+}
+
+function holdClaim({ dir, owner, slot, slots, ns, queue, stage, holder }) {
+  const k = STAGE_KEYS[stage]
+  const claim = { dir, owner, slot, slots, ns, stage, holder: { ...holder, slot, slots, claimedAt: Date.now() }, acquired: performance.now() }
+  const release = () => {
+    offExit(release)
+    heldClaims.delete(claim)
+    if (dropClaim(claim.dir, claim.owner)) {
+      trace(`${k.tag} released owner=${claim.owner} ${k.slot}=${slot}/${slots} held=${Math.round(performance.now() - claim.acquired)}ms ${k.ns}=${ns}`)
+    }
+    tidyQueue(queue)
+  }
+  claim.release = release
+  onExit(release)
+  heldClaims.add(claim)
+  return claim
+}
+
+/** Wait in one K-slot FIFO semaphore (a worktree namespace, or the machine-wide quota) until a slot is claimed. */
+async function waitForSlot({ dir, slots: maxSlots, timeoutMs, start, signal, stage, holder, holding, onPoll, spare = false, batch }) {
+  const k = STAGE_KEYS[stage]
   const queue = queueOf(dir)
   const ns = basename(dir)
-  if (!sweptRoots.has(dirname(dir))) {
-    sweptRoots.add(dirname(dir))
-    sweepRenderLocks(dirname(dir))
-  }
-  let ticket = enqueue(queue)
+  sweepOnce(dirname(dir))
+  let ticket = enqueue(queue, { ...holder, stage })
   let beat = Date.now()
   const leave = () => {
-    if (ticket && removeFile(join(queue, ticket))) trace(`lock dequeued ticket=${ticket} ns=${ns}`)
+    if (ticket && removeFile(join(queue, ticket))) trace(`${k.tag} dequeued ticket=${ticket} ${k.ns}=${ns}`)
     ticket = undefined
   }
   const quit = () => { leave(); removeQueueIfEmpty(queue) }
   onExit(quit)
-  trace(`lock enqueued ticket=${ticket} slots=${maxSlots} ns=${ns}`)
+  trace(`${k.tag} enqueued ticket=${ticket} ${k.slots}=${maxSlots} ${k.ns}=${ns}`)
   let lastOwnersKey = ''
   let lastOwnersList = []
   let ahead = []
+  const indices = Array.from({ length: maxSlots }, (_, i) => i)
   try {
     for (;;) {
       signal?.throwIfAborted()
+      onPoll?.()
       if (Date.now() - beat >= HEARTBEAT_MS) {
         beat = Date.now()
         touch(join(queue, ticket))
@@ -403,14 +699,28 @@ export async function acquireRenderLock({
       const position = live.indexOf(ticket)
       if (position < 0) {
         // Dropped as stale while this process was stalled: go to the back of the line.
-        ticket = enqueue(queue)
+        if (batch) for (const token of batch.tokens.splice(0)) token.release()
+        if (performance.now() - start >= timeoutMs) break
+        ticket = enqueue(queue, { ...holder, stage })
         beat = Date.now()
-        trace(`lock requeued ticket=${ticket} slots=${maxSlots} ns=${ns}`)
+        trace(`${k.tag} requeued ticket=${ticket} ${k.slots}=${maxSlots} ${k.ns}=${ns}`)
         continue
       }
       ahead = live.slice(0, position)
+      if (performance.now() - start >= timeoutMs) break
       const activeOwners = []
-      for (let slot = 0; slot < maxSlots; slot++) {
+      const quotaHead = stage === 'quota' && position === 0
+      let order = indices
+      if (quotaHead) {
+        const ranks = indices.map(slot => {
+          const host = readResident(slotLockDir(dir, slot) + '.host')
+          if (!host) return 1
+          return host.key && host.key === holder.hostKey ? 0 : 2
+        })
+        order = [...indices].sort((a, b) => ranks[a] - ranks[b])
+      }
+      let needed = batch ? batch.count - batch.tokens.length : 1
+      for (const slot of order) {
         const targetDir = slotLockDir(dir, slot)
         let owner
         let dirExists = false
@@ -422,42 +732,53 @@ export async function acquireRenderLock({
         if (owner && position === 0) {
           const reason = ownerStale(owner)
           if (reason) {
-            trace(`lock reclaim owner=${owner} reason=${reason} slot=${slot}/${maxSlots} ns=${ns}`)
+            trace(`${k.tag} reclaim owner=${owner} reason=${reason} ${k.slot}=${slot}/${maxSlots} ${k.ns}=${ns}`)
             dropClaim(targetDir, owner)
             owner = undefined
             dirExists = false
           }
         }
         if (position === 0 && !owner) {
+          if (quotaHead) {
+            // Re-check after observing the active token free. A worker can finish launching a host and
+            // release its token between the preference scan above and this read.
+            const host = readResident(targetDir + '.host')
+            if (host && (!host.key || host.key !== holder.hostKey || existsSync(host.retire))) {
+              activeOwners.push({ slot, owner: host.owner, resident: host.dir })
+              if (!spare && needed > 0) {
+                requestRetirement(host)
+                needed--
+              }
+              // Never attach to the previous host on another token while its shutdown is in progress.
+              if (host.key && host.key === holder.hostKey) break
+              continue
+            }
+          }
           if (dirExists) removeQueueIfEmpty(targetDir)
-          const mine = tryClaim(targetDir)
+          const mine = tryClaim(targetDir, { ...holder, stage, slot, slots: maxSlots, claimedAt: Date.now() })
           if (mine) {
+            // Register cleanup synchronously. A fixed-size probe keeps this one FIFO ticket until
+            // all its places are ready, so two barriers can't each hold half the available capacity.
+            const claim = holdClaim({ dir: targetDir, owner: mine, slot, slots: maxSlots, ns, queue, stage, holder: { ...holder, stage } })
+            if (batch) {
+              batch.tokens.push(claim)
+              trace(`lock quota acquired owner=${mine} token=${slot}/${maxSlots} waited=${Math.round(performance.now() - start)}ms quota=${ns} reservation=probe`)
+              needed--
+              if (batch.tokens.length < batch.count) continue
+            }
             leave()
             removeQueueIfEmpty(queue)
-            const acquired = performance.now()
-            const release = () => {
-              offExit(release)
-              if (dropClaim(targetDir, mine)) {
-                trace(`lock released owner=${mine} slot=${slot}/${maxSlots} held=${Math.round(performance.now() - acquired)}ms ns=${ns}`)
-              }
-              tidyQueue(queue)
-            }
-            release.slot = slot
-            release.slots = maxSlots
-            release.slotDir = targetDir
-            release.owner = mine
-            onExit(release)
-            trace(`lock acquired owner=${mine} slot=${slot}/${maxSlots} waited=${Math.round(acquired - start)}ms ns=${ns}`)
-            return release
+            return claim
           }
           try { [owner] = readdirSync(targetDir) } catch (err) { if (err.code !== 'ENOENT') throw err }
         }
         if (owner) activeOwners.push({ slot, owner })
       }
+      if (spare) return
       if (activeOwners.length > 0) {
         const ownersKey = activeOwners.map(o => `${o.slot}:${o.owner}`).join(',')
         if (ownersKey !== lastOwnersKey) {
-          trace(`lock queued owner=${activeOwners[0].owner} owners=${ownersKey} busy=${activeOwners.length}/${maxSlots} ahead=${ahead.length} ns=${ns}`)
+          trace(`${k.tag} queued owner=${activeOwners[0].owner} owners=${ownersKey} ${k.busy}=${activeOwners.length}/${maxSlots} ahead=${ahead.length} ${k.ns}=${ns}`)
           lastOwnersKey = ownersKey
           lastOwnersList = activeOwners
         }
@@ -466,17 +787,99 @@ export async function acquireRenderLock({
       if (left <= 0) break
       await pause(Math.min(POLL_MS, left), signal)
     }
-    const ownerSummary = maxSlots === 1
-      ? `owner pid-timestamp-id=${lastOwnersList[0]?.owner}`
-      : `owners(slots=${maxSlots})=${lastOwnersList.map(o => `slot${o.slot}:${o.owner}`).join(', ') || 'none'}`
-    throw new Error(`timed out after ${timeoutMs}ms waiting for render lock ${dir} (${ownerSummary}; `
-      + `${ahead.length} queued ahead${ahead.length ? ': ' + ahead.join(', ') : ''})`)
+    throw lockTimeoutError({ stage, dir, slots: maxSlots, timeoutMs, start, lastOwners: lastOwnersList, ahead, queue, holder, holding })
   } finally {
     offExit(quit)
     if (ticket) {
       leave()
       tidyQueue(queue)
     }
+  }
+}
+
+/** Take a slot of this worktree's render semaphore and then, when a quota applies, a machine-wide token (#318).
+ *  `quota` defaults to the machine-wide quota (renderQuota()) when `dir` is omitted, and to none for an explicit
+ *  `dir` (private locks in tests); pass `{ dir, slots }` or false to choose. Both waits share `timeoutMs`. `label`
+ *  (the test name) is published for the timeout diagnostics of other waiters. Returns release(), which frees both. */
+export async function acquireRenderLock(options = {}) {
+  const {
+    signal,
+    dir = renderLockDir(),
+    timeoutMs = renderLockWaitMs(),
+    slots = resolveRenderSlots(),
+    quota = options.dir === undefined ? renderQuota() : false,
+    label = '',
+    shared = false,
+    restampMs = RESTAMP_MS,
+  } = options
+  signal?.throwIfAborted()
+  const maxSlots = resolveRenderSlots({ slots })
+  const machine = normalizeQuota(quota)
+  const start = performance.now()
+  const holder = { ...holderBase(label), lock: basename(dir) }
+  const slot = await waitForSlot({ dir, slots: maxSlots, timeoutMs, start, signal, stage: 'worktree', holder })
+  let token
+  let hostKey
+  if (machine) {
+    // Gate-local TMPDIR, worktree, slot and runner must all match before a warm browser can be reused.
+    if (shared) hostKey = createHash('sha256').update(`${slot.dir}\0${parseSharedOwnerPid() || process.pid}`).digest('hex')
+    const queuedAt = performance.now()
+    try {
+      const keepSlot = () => {
+        // The worktree slot must outlive the quota wait plus the test body; restamp it before a peer may reclaim it.
+        if (Date.now() - claimSince(slot.owner) >= restampMs && !restampClaim(slot)) throw lostSlotError(slot)
+      }
+      token = await waitForSlot({
+        dir: machine.dir, slots: machine.slots, timeoutMs, start, signal, stage: 'quota',
+        holder: { ...holder, worktreeSlot: slot.slot, hostKey }, holding: slot, onPoll: keepSlot,
+      })
+      // The body's lifetime (< STALE_MS) starts now, not when the worktree slot was taken.
+      if (!restampClaim(slot)) throw lostSlotError(slot)
+    } catch (err) {
+      try { token?.release() } finally { slot.release() }
+      throw err
+    }
+    token.acquired = performance.now()
+    trace(`lock quota acquired owner=${token.owner} token=${token.slot}/${token.slots} waited=${Math.round(token.acquired - queuedAt)}ms `
+      + `quota=${token.ns} wt=${slot.ns}`)
+    writeHolderInfo(slot)
+  }
+  trace(`lock acquired owner=${slot.owner} slot=${slot.slot}/${maxSlots} waited=${Math.round(performance.now() - start)}ms ns=${slot.ns}`)
+  const release = () => {
+    try { token?.release() } finally { slot.release() }
+  }
+  release.slot = slot.slot
+  release.slots = maxSlots
+  release.slotDir = slot.dir
+  release.owner = slot.owner
+  release.quota = token ? { slot: token.slot, slots: token.slots, dir: token.dir, owner: token.owner } : null
+  if (token) release.host = { dir: token.dir + '.host', holder: token.holder, claim: join(token.dir, token.owner) }
+  return release
+}
+
+function lostSlotError(slot) {
+  return new Error(`render lock slot${slot.slot}/${slot.slots} of ${slot.ns} was reclaimed while queued for the machine-wide quota `
+    + `(owner ${slot.owner}, pid=${process.pid}, held=${secs(Date.now() - slot.holder.claimedAt)}); steps: ${fmtSteps(recentRenderSteps(), Date.now())}`)
+}
+
+/** #249/#253 exercise fixed-size barriers in private quota roots. Charge their peak to the real machine too.
+ * A barrier needs a single FIFO position even when it requires more than one browser.
+ * On a smaller machine the probe runs alone, with its explicit fixture capacity (e.g. the 4-way barrier). */
+export async function reserveProbeQuota(count, { signal, label } = {}) {
+  if (!Number.isInteger(count) || count < 1) throw new RangeError('probe quota count must be a positive integer')
+  const quota = renderQuota()
+  if (!quota) return () => {}
+  const tokens = []
+  const release = () => { for (const token of tokens.splice(0)) token.release() }
+  try {
+    await waitForSlot({
+      ...quota, stage: 'quota', holder: holderBase(label), signal, start: performance.now(), timeoutMs: renderLockWaitMs(),
+      batch: { count: Math.min(count, quota.slots), tokens },
+    })
+    return release
+  } catch (err) {
+    release()
+    throw err
   }
 }
 
@@ -492,17 +895,25 @@ function ensureInProcessAfterHook() {
 export function renderTest(name, { timeout = 120_000, isolatedBrowser = false, ...options } = {}, body) {
   if (timeout >= STALE_MS) throw new RangeError('render timeout must be shorter than the lock lifetime')
   ensureInProcessAfterHook()
-  const waitMs = lockWaitMs()
+  const waitMs = renderLockWaitMs()
   const slots = resolveRenderSlots()
+  // #318: renderTest always applies the machine-wide quota (unless IC_RENDER_GLOBAL_SLOTS=off) on top of the
+  // worktree slot; the wait for both shares waitMs, so the Node timeout stays waitMs + timeout.
   return test(name, { ...options, timeout: waitMs + timeout }, async t => {
+    const quota = renderQuota()
     const lockDir = renderLockDir()
-    const release = await acquireRenderLock({ signal: t.signal, dir: lockDir, timeoutMs: waitMs, slots })
+    const release = await acquireRenderLock({
+      signal: t.signal, dir: lockDir, timeoutMs: waitMs, slots, quota, label: name,
+      shared: !isolatedBrowser && process.env.IC_RENDER_ISOLATED_BROWSER !== '1',
+    })
     const leases = new Set()
     try {
       const signal = AbortSignal.any([t.signal, AbortSignal.timeout(timeout)])
       const ctx = {
         signal,
         lockDir,
+        quota,
+        host: release.host,
         slot: release.slot,
         slots: release.slots,
         isolatedBrowser: Boolean(isolatedBrowser),
@@ -831,7 +1242,14 @@ async function afterStop(proc) {
       try { rmSync(root, { recursive: true, force: true, maxRetries: 3 }) } catch {}
       if (!existsSync(root)) unregisterTemp(root)
     }
-    if (!childOrGroupAlive(proc)) untrackChild(proc)
+    if (!childOrGroupAlive(proc)) {
+      if (proc.resident) {
+        clearInterval(proc.resident.watch)
+        dropClaim(proc.resident.dir, proc.resident.owner)
+      }
+      proc.spare?.release()
+      untrackChild(proc)
+    }
   }
 }
 
@@ -1158,6 +1576,7 @@ async function spawnSharedBrowserHost({ binary, extraArgs, lockDir, slot = 0, me
   hostEnv.IC_SHARED_BROWSER_CONFIG = JSON.stringify({
     binary,
     extraArgs,
+    host: renderContext.getStore()?.host,
     lockDir,
     slot,
     metaFile,
@@ -1268,7 +1687,9 @@ async function acquireSharedBrowser({ binary, extraArgs = [], lockDir = renderLo
   const [debugPort] = await freePorts(1)
   let launched
   try {
-    launched = await launchChromiumDirect({ binary, debugPort, userDataDir, extraArgs, tempRoots: systemTempRoots() })
+    launched = await launchChromiumDirect({
+      binary, debugPort, userDataDir, extraArgs, tempRoots: systemTempRoots(), host: renderContext.getStore()?.host,
+    })
     const live = await probeSharedBrowser(debugPort, 5000)
     if (!live) throw new Error('shared Chromium missing browser WebSocket debugger URL')
     launched.proc.sharedTempRoot = tempRoot
@@ -1285,6 +1706,13 @@ async function acquireSharedBrowser({ binary, extraArgs = [], lockDir = renderLo
       userDataDir,
       stderrTail: launched.stderrTail,
     })
+    const resident = launched.proc.resident
+    if (resident) {
+      resident.watch = setInterval(() => {
+        if (existsSync(resident.retire)) void closeInProcessSharedBrowser(slot)
+      }, POLL_MS)
+      resident.watch.unref()
+    }
     if (!inProcessBeforeExitHooked) {
       inProcessBeforeExitHooked = true
       process.on('beforeExit', () => {
@@ -1422,14 +1850,36 @@ async function openSharedLease({ binary, debugPort, extraArgs = [], signal, lock
   }
 }
 
-async function launchChromiumDirect({ binary, debugPort, userDataDir, extraArgs = [], tempRoots = systemTempRoots() }) {
+async function launchChromiumDirect({ binary, debugPort, userDataDir, extraArgs = [], tempRoots = systemTempRoots(), host }) {
   currentRenderSignal()?.throwIfAborted()
-  const proc = spawn(binary, ['--headless=new', `--remote-debugging-port=${debugPort}`, `--user-data-dir=${userDataDir}`,
-    '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-gpu',
-    // --headless=new still plays page audio (e.g. Web Audio notification chimes) through the host's speakers.
-    '--mute-audio',
-    // Without these, macOS Chrome blocks the first HTTP request on a Keychain prompt nobody sees.
-    '--use-mock-keychain', '--password-store=basic', '--hide-scrollbars', ...extraArgs, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'], detached: process.platform !== 'win32' })
+  let resident
+  if (host) {
+    // The prior broker can die after we obtained the token but before the first page opens (#253).
+    readResident(host.dir)
+    const owner = tryClaim(host.dir, { ...host.holder, pid: process.pid, claimedAt: Date.now() })
+    if (!owner) throw new Error(`Chromium quota slot already occupied: ${basename(host.dir)}`)
+    if (!existsSync(host.claim)) {
+      dropClaim(host.dir, owner)
+      throw new Error('Chromium quota claim lost during startup')
+    }
+    resident = { dir: host.dir, owner, retire: join(host.dir, owner, 'retire') }
+  }
+  let proc
+  try {
+    proc = spawn(binary, ['--headless=new', `--remote-debugging-port=${debugPort}`, `--user-data-dir=${userDataDir}`,
+      '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-gpu',
+      // --headless=new still plays page audio (e.g. Web Audio notification chimes) through the host's speakers.
+      '--mute-audio',
+      // Without these, macOS Chrome blocks the first HTTP request on a Keychain prompt nobody sees.
+      '--use-mock-keychain', '--password-store=basic', '--hide-scrollbars', ...extraArgs, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'], detached: process.platform !== 'win32' })
+  } catch (err) {
+    if (resident) dropClaim(resident.dir, resident.owner)
+    throw err
+  }
+  if (resident) {
+    proc.resident = resident
+    writeHolderInfo({ ...resident, holder: { ...host.holder, pid: process.pid, browserPid: proc.pid, claimedAt: Date.now() } })
+  }
   proc.gracefulStop = true
   proc.processGroup = process.platform !== 'win32'
   proc.killTree = signal => killTree(proc, signal)
@@ -1475,13 +1925,37 @@ export async function launchChromium(options = {}) {
       ctx,
     })
   }
-  return launchChromiumDirect({
-    binary,
-    debugPort,
-    userDataDir,
-    extraArgs,
-    tempRoots: hasCustomTempRoots ? tempRoots : systemTempRoots(),
-  })
+  // A dedicated launch can follow a shared context in the same test. Borrow a genuinely free token
+  // without queuing behind another slot holder (which could deadlock). Otherwise vacate our idle host.
+  let spare
+  let host = ctx?.host
+  if (host && readResident(host.dir)) {
+    spare = await waitForSlot({
+      ...ctx.quota, start: performance.now(), signal: ctx.signal, stage: 'quota', spare: true,
+      holder: { ...host.holder, hostKey: undefined },
+    })
+    if (spare) {
+      trace(`lock quota acquired owner=${spare.owner} token=${spare.slot}/${spare.slots} waited=0ms quota=${spare.ns}`)
+      host = { dir: spare.dir + '.host', holder: spare.holder, claim: join(spare.dir, spare.owner) }
+    } else {
+      if ([...ctx.leases].some(l => !l.disposed)) throw new Error('No spare Chromium quota for simultaneous isolated launch')
+      await closeInProcessSharedBrowser(ctx.slot)
+      await shutdownSharedBrowser({ lockDir: ctx.lockDir, slot: ctx.slot, ownerPid: parseSharedOwnerPid() })
+    }
+  }
+  try {
+    // A cold browser never qualifies for shared reuse, including between body completion and a t.after stop.
+    if (host) host = { ...host, holder: { ...host.holder, hostKey: undefined } }
+    const browser = await launchChromiumDirect({
+      binary, debugPort, userDataDir, extraArgs, host,
+      tempRoots: hasCustomTempRoots ? tempRoots : systemTempRoots(),
+    })
+    browser.proc.spare = spare
+    return browser
+  } catch (err) {
+    spare?.release()
+    throw err
+  }
 }
 
 /**
@@ -1555,7 +2029,7 @@ async function runSharedBrowserHost() {
   process.stdout.on('error', () => {})
   process.stderr.on('error', () => {})
   const cfg = JSON.parse(process.env.IC_SHARED_BROWSER_CONFIG || '{}')
-  const { binary, extraArgs = [], lockDir, slot = 0, metaFile, handshakeFile, ownerPid } = cfg
+  const { binary, extraArgs = [], lockDir, slot = 0, metaFile, handshakeFile, ownerPid, host } = cfg
   const writeAtomic = (dest, payload) => {
     const tmp = `${dest}.${process.pid}.tmp`
     writeFileSync(tmp, JSON.stringify(payload) + '\n', { mode: 0o600, flag: 'wx' })
@@ -1614,7 +2088,7 @@ async function runSharedBrowserHost() {
     tempRoot = makeRegisteredTemp('ic-shared-chrome-', { base: tmpdir(), worktree: REPO_ROOT, kind: 'render-root' })
     const userDataDir = join(tempRoot, 'chrome')
     const [debugPort] = await freePorts(1)
-    browser = await launchChromiumDirect({ binary, debugPort, userDataDir, extraArgs, tempRoots: systemTempRoots() })
+    browser = await launchChromiumDirect({ binary, debugPort, userDataDir, extraArgs, tempRoots: systemTempRoots(), host })
     const live = await probeSharedBrowser(debugPort, 5_000)
     if (!live) throw new Error('shared Chromium missing /json/version webSocketDebuggerUrl')
     if (pidGone(ownerPid)) {
@@ -1642,6 +2116,7 @@ async function runSharedBrowserHost() {
     browser.proc.once('exit', () => { void shutdown('browser-exited') })
     watchdog = setInterval(() => {
       if (pidGone(ownerPid)) void shutdown('owner-exited')
+      else if (browser.proc.resident && existsSync(browser.proc.resident.retire)) void shutdown('quota-handoff')
     }, 50)
     reply({ ok: true, meta })
   } catch (err) {

@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
+import { waitUntil } from './helpers/deterministic.mjs'
 
 const MAIN_PATH = fileURLToPath(new URL('../main.mjs', import.meta.url))
 const FIXTURE = new URL('./fixtures/k48-throwing-runtime-event.mjs', import.meta.url).href
@@ -74,8 +75,7 @@ test('#48 real main.mjs: a rejecting handleRuntimeEvent does not kill the kernel
   child.stderr.on('data', c => { out += c })
   const exited = new Promise(resolve => child.once('exit', (code, signal) => { exit = { code, signal }; resolve() }))
   try {
-    const startBy = Date.now() + 15000
-    while (!/listening on http/.test(out) && exit === null && Date.now() < startBy) await new Promise(r => setTimeout(r, 25))
+    await waitUntil(() => exit || /listening on http/.test(out), { timeoutMs: 15_000, label: 'kernel listening or exited' })
     assert.match(out, /listening on http/, `kernel did not start:\n${out}`)
 
     const created = await rpc(port, 'create-topic', { title: 'k48 regression' })
@@ -85,15 +85,12 @@ test('#48 real main.mjs: a rejecting handleRuntimeEvent does not kill the kernel
     assert.notEqual(sent?.ok, false, `send-topic-message failed: ${JSON.stringify(sent).slice(0, 200)}`)
 
     // --no-engine: the run fails at once (HARNESS_NOT_INSTALLED) -> chat.run.started/failed -> both handlers reject.
-    let faults = null
-    const by = Date.now() + 10000
-    while (exit === null && Date.now() < by) {
-      const diag = await rpc(port, 'get-diagnostics').catch(() => null)
-      const d = diag?.result || diag
-      faults = d?.runtimeFaults || null
-      if ((faults?.bySource?.['runtime-event'] || 0) >= 2) break
-      await new Promise(r => setTimeout(r, 50))
-    }
+    const faults = await waitUntil(async () => {
+      if (exit) return exit
+      const diag = await rpc(port, 'get-diagnostics')
+      const snapshot = (diag?.result || diag)?.runtimeFaults
+      return snapshot?.bySource?.['runtime-event'] >= 2 && snapshot
+    }, 'two runtime-event faults or kernel exit')
     assert.equal(exit, null, `kernel process died on a rejected runtime event: exit=${JSON.stringify(exit)}\n${out.slice(-1500)}`)
     assert.ok(faults, 'get-diagnostics must expose runtimeFaults')
     assert.ok(faults.bySource['runtime-event'] >= 2, `expected >=2 runtime-event faults, got ${JSON.stringify(faults.bySource)}`)
@@ -183,8 +180,9 @@ test('#48 process handlers: unhandledRejection is logged with stack + counted an
     const log = { info() {}, warn() {}, error: (m, d) => lines.push({ m, d }) }
     const faults = createFaultLog()
     installProcessFaultHandlers({ log, faults, onFatal: () => { console.log('FATAL'); process.exit(1) } })
+    const observed = new Promise(resolve => process.once('unhandledRejection', resolve))
     Promise.reject(new Error('k48 dropped rejection'))
-    await new Promise(r => setTimeout(r, 50))
+    await observed
     const snap = faults.snapshot()
     console.log(JSON.stringify({ alive: true, total: snap.total, bySource: snap.bySource, stack: snap.recent[0]?.stack, logged: lines.map(l => l.m), loggedStack: lines[0]?.d?.stack }))
   `)
@@ -204,8 +202,8 @@ test('#48 process handlers: uncaughtException is logged with stack + counted and
     const log = { info() {}, warn() {}, error: (m, d) => console.log(JSON.stringify({ m, stack: d.stack })) }
     const faults = createFaultLog()
     installProcessFaultHandlers({ log, faults, onFatal: () => { console.log('FATAL total=' + faults.snapshot().total); process.exit(7) } })
-    setTimeout(() => { throw new Error('k48 sync throw escaped') }, 0)
-    setTimeout(() => console.log('STILL RUNNING'), 500)
+    setImmediate(() => { throw new Error('k48 sync throw escaped') })
+    setImmediate(() => console.log('STILL RUNNING'))
   `)
   assert.equal(res.exitCode, 7, `expected onFatal exit, got ${res.exitCode}: ${res.stdout}${res.stderr}`)
   assert.doesNotMatch(res.stdout, /STILL RUNNING/)

@@ -1,0 +1,103 @@
+#!/usr/bin/env node
+// 合成 300/3000 篇文档，隔离测量列表、提示词目录、显式检索和 MCP 目录的正文读取量、峰值 RSS 与冷暖 P95。输出 JSON。
+// Run from the repository root via run-with-temp. Each measured lane gets a fresh process after seeding.
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { join } from 'node:path'
+import { StatementSync } from 'node:sqlite'
+import { createHash } from 'node:crypto'
+import { makeTempRoot, removeTempRoot } from '../../test/helpers/temp-dir.mjs'
+import { seedDocuments, distribution, tail } from '../../test/helpers/k294-documents.mjs'
+import { openCoreDb } from '../../src/core/db.mjs'
+import { buildKnownDocumentMap } from '../../src/core/document-index.mjs'
+import { registerNativeMcpTools } from '../../src/core/mcp-tools.mjs'
+
+const [lane, dataDir] = process.argv.slice(2)
+const lanes = ['list', 'prompt', 'explicit', 'catalog']
+if (lane) assert.ok(lanes.includes(lane) && dataDir && process.env.IC_BENCH_CHILD === '1')
+const bytes = value => Buffer.byteLength(value || '')
+if (!lane) {
+  const out = { node: process.version, runs: {} }
+  for (const count of [300, 3000]) {
+    const root = makeTempRoot('ic-k294-bench-')
+    try {
+      seedDocuments(root, count)
+      const dir = join(root, 'data')
+      const db = openCoreDb({ dataDir: dir })
+      out.phase = typeof db.listDocumentsPage === 'function' ? 'after' : 'before'
+      const hash = createHash('sha256')
+      for (const row of db.db.prepare('SELECT * FROM documents ORDER BY id').iterate()) hash.update(JSON.stringify(row))
+      const result = out.runs[count] = { corpus: hash.digest('hex') }
+      db.close()
+      for (const key of lanes) {
+        const raw = execFileSync(process.execPath, ['--no-warnings', process.argv[1], key, dir], {
+          env: { ...process.env, IC_BENCH_CHILD: '1' },
+        })
+        const stats = result[key] = JSON.parse(raw)
+        console.error(count, key, stats.resultBytes, stats.db, stats.peakRSSKiB, stats.coldMs.p95, stats.warmMs.p95)
+      }
+    } finally { removeTempRoot(root) }
+  }
+  console.log(JSON.stringify(out, null, 2))
+} else {
+  // Count returned SQLite fields in a separate, untimed pass. Excludes internal page reads and SQL predicates.
+  let measured
+  function record(row) {
+    if (row && 'content' in row) {
+      measured.fullRows++
+      measured.fullBytes += bytes(row.content)
+    }
+    if (row?.head) measured.headBytes += bytes(row.head)
+    return row
+  }
+  function instrument() {
+    const { all, get, iterate } = StatementSync.prototype
+    Object.assign(StatementSync.prototype, {
+      all(...args) { const rows = all.apply(this, args); rows.forEach(record); return rows },
+      get(...args) { return record(get.apply(this, args)) },
+      *iterate(...args) { for (const row of iterate.apply(this, args)) yield record(row) },
+    })
+  }
+  function open() {
+    const db = openCoreDb({ dataDir })
+    const tool = registerNativeMcpTools({ db, sessionContext: () => ({ role: 'chief' }) }).get('list_documents')
+    return {
+      close: db.close,
+      async run() {
+        if (lane === 'prompt') {
+          const selection = db.selectDocumentIndex({ chief: true, projectId: 'atlas', topicId: 'tp-atlas', env: {} })
+          return JSON.stringify({ text: selection.text, known: buildKnownDocumentMap(selection.documents) })
+        }
+        if (lane === 'list') {
+          const result = typeof db.listDocumentsPage !== 'function' ? { documents: db.listDocuments({ includeContent: true }) }
+            : db.listDocumentsPage({ page: 1, limit: 20, sort: 'updated-desc' })
+          return JSON.stringify(result)
+        }
+        const result = await tool.execute({ query: lane === 'explicit' ? tail : '', limit: 20 }, { identity: { sessionId: 'atlas' } })
+        assert.equal(result.data.documents.length, lane === 'explicit' ? 2 : 20)
+        return JSON.stringify(result.data)
+      },
+    }
+  }
+  const cold = [], warm = []
+  async function time(db, samples) {
+    const start = performance.now()
+    await db.run()
+    samples.push(performance.now() - start)
+  }
+  for (let i = 0; i < 10; i++) {
+    const db = open()
+    await time(db, cold)
+    db.close()
+  }
+  const db = open()
+  await db.run()
+  for (let i = 0; i < 20; i++) await time(db, warm)
+  const peakRSSKiB = process.resourceUsage().maxRSS
+  measured = { fullRows: 0, fullBytes: 0, headBytes: 0 }
+  instrument()
+  const output = await db.run()
+  db.close()
+  console.log(JSON.stringify({ resultBytes: bytes(output), digest: createHash('sha256').update(output).digest('hex'),
+    db: measured, peakRSSKiB, coldMs: distribution(cold), warmMs: distribution(warm) }))
+}

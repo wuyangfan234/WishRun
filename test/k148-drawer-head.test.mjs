@@ -10,6 +10,8 @@ import { fileURLToPath } from 'node:url'
 import { openCoreDb } from '../src/core/db.mjs'
 import { fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, startKernel, stop, waitFor } from './helpers/real-render.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
+import { waitUntil } from './helpers/deterministic.mjs'
+import { openWithPreferences } from './helpers/render-matrix.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const repo = fileURLToPath(new URL('../', import.meta.url))
@@ -239,21 +241,17 @@ renderTest('#148 真渲染：手机抽屉标题占满头部、操作按钮独立
     }
 
     for (const [locale, theme] of COMBOS) {
-      await viewport(390, 844)
-      await send('Page.navigate', { url: `${kernel.base}/?theme=${theme}` })
-      await waitFor(() => evaluate('!!document.body && !!window.k148Measure'), 'page ' + locale)
-      await evaluate(`localStorage.setItem('infinite-code:locale', '${locale}'); true`)
       for (const [ci, [key, , title, , , , exportable]] of CARDS.entries()) {
         await viewport(...WIDTHS[0])
-        await send('Page.navigate', { url: `${kernel.base}/?theme=${theme}&todo=${ids[key]}` })
+        await openWithPreferences(page, `${kernel.base}/?theme=${theme}&todo=${ids[key]}`, { locale }, signal)
         await waitFor(() => evaluate(`document.documentElement.dataset.theme === '${theme}' && document.documentElement.lang.startsWith('${locale}')`), `theme/locale ${locale} ${theme}`)
         for (const [width, height] of WIDTHS) {
           const phone = width <= 860
           await viewport(width, height)
-          const m = await waitFor(async () => {
+          const m = await waitUntil(async () => {
             const got = await evaluate('k148Settled()')
             return got && got.vw === width && got.titleText === title && got.drawer.r <= width + 0.5 && got
-          }, `${locale} ${theme} ${key} ${width}`)
+          }, { label: `${locale} ${theme} ${key} ${width}`, timeoutMs: 25_000, signal })
           const issues = judgeHead(m, { phone, exportable, locale })
           const tag = `${key}-${width}-${locale}-${theme}`
           for (const issue of issues) problems.push(`${tag}: ${issue}`)

@@ -12,6 +12,27 @@ export function visibleMessageAnchor(box) {
   return null
 }
 
+// Before a page of earlier messages lands above: every message on screen, in the order to hold on to. The first
+// message of the list comes last, because what precedes it decides its label and its grouping.
+export function readingAnchors(box) {
+  const view = box.getBoundingClientRect()
+  const gap = distanceFromBottom(box)
+  const all = box.querySelectorAll('[data-chat-id]')
+  const first = []
+  const rest = []
+  for (const el of all) {
+    const rect = el.getBoundingClientRect()
+    if (rect.top >= view.bottom) break
+    if (rect.bottom > view.top && rect.height) (el === all[0] ? first : rest).push({ msgId: el.dataset.chatId, top: rect.top - view.top, gap })
+  }
+  return [...rest, ...first]
+}
+
+// The first of those anchors whose message is still in the list (regrouping can take one away).
+export function survivingAnchor(box, anchors) {
+  return anchors.find(entry => box.querySelector(`[data-chat-id="${CSS.escape(entry.msgId)}"]`)) || null
+}
+
 // scrollTop changes synchronously, but the browser delivers scroll later.
 // Only a clamp to a shorter list can move the reader without a new scroll.
 export function hasPendingScroll(box, previousTop) {

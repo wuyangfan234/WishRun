@@ -125,7 +125,7 @@ export function createSkillLibrary({ dataDir } = {}) {
   }
 
   /** One library entry with its effective status, or null when the directory is not a usable skill. */
-  function loadEntry(name) {
+  function loadEntry(name, includeClipping = false) {
     if (!isValidGlobalSkillName(name)) return null
     const dir = join(root, name)
     if (!isRealDir(dir)) return null
@@ -142,9 +142,11 @@ export function createSkillLibrary({ dataDir } = {}) {
     const hash = sha256(body)
     const stored = GLOBAL_SKILL_STATUSES.includes(meta.status) ? meta.status : 'pending'
     const modifiedSinceApproval = stored === 'approved' && meta.approvedSha256 !== hash
+    const description = oneLine(fields.description || meta.description || '')
     return {
       name,
-      description: oneLine(fields.description || meta.description || '').slice(0, GLOBAL_SKILL_DESCRIPTION_MAX_CHARS),
+      description: description.slice(0, GLOBAL_SKILL_DESCRIPTION_MAX_CHARS),
+      ...(includeClipping ? { descriptionClipped: description.length > GLOBAL_SKILL_DESCRIPTION_MAX_CHARS } : {}),
       status: modifiedSinceApproval ? 'pending' : stored,
       modifiedSinceApproval,
       projectId: String(meta.projectId || ''),
@@ -158,7 +160,7 @@ export function createSkillLibrary({ dataDir } = {}) {
     }
   }
 
-  function listGlobalSkills({ status = '' } = {}) {
+  function listGlobalSkills({ status = '', includeClipping = false } = {}) {
     if (status && !GLOBAL_SKILL_STATUSES.includes(status)) throw new Error(`未知技能状态：${status}`)
     if (!isRealDir(root)) return []
     let entries = []
@@ -174,7 +176,7 @@ export function createSkillLibrary({ dataDir } = {}) {
       .slice(0, GLOBAL_SKILL_LIST_MAX)
     const out = []
     for (const n of names) {
-      const entry = loadEntry(n)
+      const entry = loadEntry(n, includeClipping)
       if (entry && (!status || entry.status === status)) out.push(entry)
     }
     return out
@@ -342,13 +344,16 @@ export function createSkillLibrary({ dataDir } = {}) {
 }
 
 /** Budgeted prompt block for approved global skills. Returns '' when there is nothing to show. */
-export function formatGlobalSkillIndex(skills = [], maxChars = GLOBAL_SKILL_INDEX_MAX_CHARS) {
+export function formatGlobalSkillIndex(skills = [], maxChars = GLOBAL_SKILL_INDEX_MAX_CHARS, onEntry) {
   const list = (Array.isArray(skills) ? skills : []).filter(s => s && s.name && s.path)
   if (!list.length) return ''
   const intro = '使用前请先用文件工具读取对应 SKILL.md 全文（绝对路径如下）。'
+  const clips = onEntry ? [] : null
   const lines = list.map(s => {
     const desc = oneLine(s.description)
-    const clipped = desc.length > GLOBAL_SKILL_DESCRIPTION_MAX_CHARS ? `${desc.slice(0, GLOBAL_SKILL_DESCRIPTION_MAX_CHARS)}…` : desc
+    const tooLong = desc.length > GLOBAL_SKILL_DESCRIPTION_MAX_CHARS
+    clips?.push(s.descriptionClipped || tooLong)
+    const clipped = tooLong ? `${desc.slice(0, GLOBAL_SKILL_DESCRIPTION_MAX_CHARS)}…` : desc
     return `- ${s.name}: ${clipped || '(no description)'} (${s.path})`
   })
   const note = n => `…（另有 ${n} 个全局技能因索引上限 ${maxChars} 字未列出）`
@@ -360,6 +365,7 @@ export function formatGlobalSkillIndex(skills = [], maxChars = GLOBAL_SKILL_INDE
     if (next.length + (rest ? note(rest).length + 1 : 0) > maxChars) break
     out = next
     shown += 1
+    onEntry?.(list[i].name, `\n${lines[i]}`, clips[i] ? ['description_limit'] : [])
   }
   if (shown < lines.length) out = `${out}\n${note(lines.length - shown)}`
   return out.length > maxChars ? out.slice(0, maxChars) : out

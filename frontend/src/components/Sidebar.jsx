@@ -675,11 +675,13 @@ export default function Sidebar({
               data-testid="topic-scope-all"
               onClick={() => onChangeTopicScope?.('all')}
             >
-              {translate('common.all')} {liveTotal}
+              <span className="ic-topic-scope-label">{translate('common.all')}</span>{' '}<span className="ic-topic-scope-n">{liveTotal}</span>
             </button>
+            {/* #309 The head stays one row down to 196px: if a wider fallback font still runs out of room, this count
+                drops out whole (it stays in the title); the word itself never truncates. */}
             <button
               type="button"
-              className={`ic-topic-scope-btn ${effectiveScope === 'project' ? 'active' : ''}`}
+              className={`ic-topic-scope-btn ic-topic-scope-fit ${effectiveScope === 'project' ? 'active' : ''}`}
               aria-pressed={effectiveScope === 'project'}
               disabled={!activeProjectId}
               title={activeProjectId
@@ -688,7 +690,7 @@ export default function Sidebar({
               data-testid="topic-scope-project"
               onClick={() => onChangeTopicScope?.('project')}
             >
-              {translate('board.scope.project')} {projectScopeCount}
+              <span className="ic-topic-scope-label">{translate('sidebar.scopeProject')}</span>{' '}<span className="ic-topic-scope-n">{projectScopeCount}</span>
             </button>
             {/* #59 「显示已归档」: third segment of the scope chips (visible without scrolling); count in title / aria. */}
             <button

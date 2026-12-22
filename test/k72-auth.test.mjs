@@ -595,8 +595,12 @@ test('#72 real React SSR: the gate paints booting (no workbench) before auth sta
           "import { renderToString } from 'react-dom/server'",
           "import App from './src/App.jsx'",
           "import LoginView from './src/components/LoginView.jsx'",
+          "import { writeLocale } from './src/lib/i18n/index.js'",
           'export const renderApp = () => renderToString(React.createElement(App))',
-          'export const renderLogin = () => renderToString(React.createElement(LoginView, {}))',
+          'export const renderLogin = locale => {',
+          '  writeLocale(locale)',
+          '  return renderToString(React.createElement(LoginView, {}))',
+          '}',
         ].join('\n'),
         resolveDir: frontendDir,
         loader: 'jsx',
@@ -613,18 +617,21 @@ test('#72 real React SSR: the gate paints booting (no workbench) before auth sta
     const app = mod.renderApp()
     assert.match(app, /data-ic-ready="booting"/)
     assert.equal(/ic-topbar|ic-sidebar|ic-kanban|工作台/.test(app), false, 'first paint contains no workbench')
-    const login = mod.renderLogin()
-    assert.match(login, /data-testid="login-username"/)
-    assert.match(login, /type="password"[^>]*data-testid="login-password"|data-testid="login-password"[^>]*type="password"|type="password"/)
-    assert.match(login, /autoComplete="current-password"|autocomplete="current-password"/i)
-    assert.match(login, /登录工作台/)
-    assert.match(login, /WishRun/)
+    const login = mod.renderLogin('zh').replaceAll('<!-- -->', '')
+    assert.match(login, /<form[^>]*aria-labelledby="ic-login-title"/)
+    assert.match(login, /<svg[^>]*role="img"[^>]*aria-label="WishRun"/)
+    assert.match(login, /<h1[^>]*id="ic-login-title"[^>]*>WishRun<\/h1>/)
     assert.match(login, /念起，即行。/)
-    assert.match(login, /从想法到项目，一个 WishRun 就可以完成。/)
-    assert.match(login, /不会提需求？AI 总管帮你把天马行空的愿望聊透、拆清、做成能上线的代码。/)
-    assert.match(login, /AI 创业者：想做什么直接许愿/)
-    assert.match(login, /个人开发者：许下需求卡片/)
-    assert.match(login, /专业维护者：许愿不等于盲跑/)
+    assert.match(login, />用户名<\/span><input[^>]*autocomplete="username"[^>]*data-testid="login-username"/i)
+    assert.match(login, />密码<\/span><input[^>]*type="password"[^>]*autocomplete="current-password"[^>]*data-testid="login-password"/i)
+    assert.match(login, /<button[^>]*type="submit"[^>]*data-testid="login-submit"[^>]*>.*<span>登录<\/span>/)
+    assert.match(login, /忘记密码：在内核所在电脑运行 <code[^>]*>node main\.mjs --set-password<\/code> 重设。/)
+    assert.doesNotMatch(login, /从想法到项目|许愿式入口|AI 创业者|个人开发者|专业维护者|使用设置中配置的用户名和密码/)
+
+    const english = mod.renderLogin('en').replaceAll('<!-- -->', '')
+    assert.match(english, /Wish it\. Run it\./)
+    assert.match(english, /Forgot your password\? Run <code[^>]*>node main\.mjs --set-password<\/code> on the kernel host to reset it\./)
+    assert.doesNotMatch(english, /From idea to project|Wish-first entry|AI founders|Solo developers|Maintainers:|Sign in with the credentials configured/)
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }

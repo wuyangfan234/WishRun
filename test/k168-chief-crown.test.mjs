@@ -29,6 +29,8 @@ import {
   stop,
   waitFor,
 } from './helpers/real-render.mjs'
+import { openWithPreferences } from './helpers/render-matrix.mjs'
+import { waitUntil } from './helpers/deterministic.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -288,7 +290,7 @@ renderTest('k168 真渲染：桌面1440与手机390/360 × 中英 × 明暗下�
     const setReducedMotion = reduce => send('Emulation.setEmulatedMedia', {
       features: [{ name: 'prefers-reduced-motion', value: reduce ? 'reduce' : 'no-preference' }],
     })
-    const wait = expr => waitFor(() => evaluate(expr), expr)
+    const wait = expr => waitUntil(() => evaluate(expr), { label: expr, timeoutMs: 25_000, signal })
     const click = async (x, y) => {
       for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
         await send('Input.dispatchMouseEvent', { type, x, y, button: type === 'mouseMoved' ? 'none' : 'left', clickCount: type === 'mouseMoved' ? 0 : 1 })
@@ -370,14 +372,9 @@ renderTest('k168 真渲染：桌面1440与手机390/360 × 中英 × 明暗下�
 
     await setReducedMotion(false)
     for (const [locale, theme] of COMBOS) {
-      await setViewport(1440, 900, false)
-      await send('Page.navigate', { url: `${kernel.base}/?theme=${theme}&welcome=0` })
-      await wait('Boolean(document.body)')
-      await evaluate(`localStorage.setItem('infinite-code:locale', '${locale}'); true`)
-
       for (const vp of VIEWPORTS) {
         await setViewport(vp.width, vp.height, vp.mobile)
-        await send('Page.navigate', { url: `${kernel.base}/?theme=${theme}&welcome=0` })
+        await openWithPreferences(page, `${kernel.base}/?theme=${theme}&welcome=0`, { locale }, signal)
         await wait(`document.documentElement.dataset.theme === '${theme}' && document.documentElement.lang.startsWith('${locale}')`)
         await wait("Boolean(document.querySelector('.ic-sb-foot'))")
         await goAgents(vp.mobile)
@@ -409,10 +406,7 @@ renderTest('k168 真渲染：桌面1440与手机390/360 × 中英 × 明暗下�
     // Real interaction: click Chief tile -> detail view has crown + orchestration badge; back -> click Builder -> zero crown
     await setViewport(1440, 900, false)
     for (const [locale, theme] of [['zh', 'light'], ['en', 'dark']]) {
-      await send('Page.navigate', { url: `${kernel.base}/?theme=${theme}&welcome=0` })
-      await wait('Boolean(document.body)')
-      await evaluate(`localStorage.setItem('infinite-code:locale', '${locale}'); true`)
-      await send('Page.navigate', { url: `${kernel.base}/?theme=${theme}&welcome=0` })
+      await openWithPreferences(page, `${kernel.base}/?theme=${theme}&welcome=0`, { locale }, signal)
       await wait(`document.documentElement.dataset.theme === '${theme}' && document.documentElement.lang.startsWith('${locale}')`)
       await goAgents(false)
 
@@ -462,10 +456,7 @@ renderTest('k168 真渲染：桌面1440与手机390/360 × 中英 × 明暗下�
     }
 
     // Palette adaptability check (moon, iris, tide, clay, graphite) in dark & light
-    await send('Page.navigate', { url: `${kernel.base}/?theme=light&welcome=0` })
-    await wait('Boolean(document.body)')
-    await evaluate("localStorage.setItem('infinite-code:locale', 'zh'); true")
-    await send('Page.navigate', { url: `${kernel.base}/?theme=light&welcome=0` })
+    await openWithPreferences(page, `${kernel.base}/?theme=light&welcome=0`, { locale: 'zh' }, signal)
     await goAgents(false)
     for (const pal of ['moon', 'iris', 'tide', 'clay', 'graphite']) {
       await evaluate(`document.documentElement.dataset.palette = '${pal}'; true`)

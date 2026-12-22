@@ -51,7 +51,7 @@ import {
 } from './helpers/real-render.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
-import { armInPageObserver, reopenMidExit, settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
+import { armInPageObserver, reopenMidExit, settleFrames, waitCssSettled, waitUntil } from './helpers/deterministic.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const read = rel => readFileSync(join(ROOT, rel), 'utf8')
@@ -66,39 +66,33 @@ function memoryStorage(initial = {}) {
   }
 }
 
-async function openTargetPage(debugPort, targetId) {
-  const list = await (await fetchBounded(`http://127.0.0.1:${debugPort}/json/list`)).json()
-  const target = list.find(t => t.id === targetId)
-  if (!target?.webSocketDebuggerUrl) throw new Error(`target ${targetId} not found in Chromium`)
-  const ws = new WebSocket(target.webSocketDebuggerUrl)
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('CDP WebSocket open timed out')), 10000)
-    ws.onopen = () => { clearTimeout(timer); resolve() }
-    ws.onerror = () => { clearTimeout(timer); reject(new Error('CDP WebSocket error')) }
-  })
-  let seq = 0
-  const pending = new Map()
-  ws.onmessage = e => {
-    const msg = JSON.parse(e.data)
-    const hit = pending.get(msg.id)
-    if (!hit) return
-    pending.delete(msg.id)
-    clearTimeout(hit.timer)
-    if (msg.error) hit.reject(new Error(`${hit.method}: ${msg.error.message}`))
-    else hit.resolve(msg.result)
+// A separate foreground instance of the same fireworks engine provides the two
+// checkpoints. It never touches either workbench's canvas, stats or storage.
+async function observeFrozenWaves(winner, loser, signal) {
+  const control = `<script type="module">${read('frontend/src/lib/fireworks.js')}
+    launchFireworks({ tier: 'first', reduced: false })
+  </script>`
+  await loser.evaluate(`(() => {
+    const frame = document.createElement('iframe')
+    frame.id = 'wave-control'
+    frame.style.cssText = 'position:fixed;inset:0;width:1px;height:1px;pointer-events:none;border:0'
+    frame.srcdoc = ${JSON.stringify(control)}
+    document.body.append(frame)
+  })()`)
+  try {
+    const snapshots = []
+    for (const wave of [2, 3]) {
+      await waitUntil(() => loser.evaluate(`(() => {
+        const ref = document.getElementById('wave-control').contentWindow
+        const fw = ref.__icFireworks
+        return !ref.document.hidden && fw?.launches === 1 && fw.peak > 0 && fw.pendingWaves <= ${3 - wave}
+      })()`), { label: `foreground fireworks wave ${wave}`, signal })
+      snapshots.push(await winner.evaluate('({ hidden: document.hidden, ...window.__icFireworks })'))
+    }
+    return snapshots
+  } finally {
+    await loser.evaluate("document.getElementById('wave-control').remove()")
   }
-  const send = (method, params = {}) => new Promise((resolve, reject) => {
-    const id = ++seq
-    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`CDP timeout: ${method}`)) }, 15000)
-    pending.set(id, { method, resolve, reject, timer })
-    ws.send(JSON.stringify({ id, method, params }))
-  })
-  const evaluate = async expression => {
-    const { result, exceptionDetails } = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true })
-    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description || exceptionDetails.text)
-    return result.value
-  }
-  return { send, evaluate, close: () => { try { ws.close() } catch {} } }
 }
 
 test('#149 ProgressRing: proportional unfinished-lane segments, empty/all-done states, single-lane solid fill, and paginated done counts', () => {
@@ -556,7 +550,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     })
     page = await openPage(debugPort)
     const { evaluate, send } = page
-    const wait = expr => waitFor(() => evaluate(expr), expr)
+    const wait = expr => waitUntil(() => evaluate(expr), { label: expr, timeoutMs: 25_000, signal })
     sharedEvidenceReport.browser = (await send('Browser.getVersion')).product
 
     const size = (width, height) => send('Emulation.setDeviceMetricsOverride', {
@@ -820,11 +814,27 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
       const r = document.querySelector('.ic-topbar').getBoundingClientRect()
       return { top: r.top, height: r.height, width: r.width }
     })()`)
-    await evaluate("document.querySelector('[data-testid=topbar-theme]').click()")
     if (evidence) {
-      await evaluate('new Promise(r => setTimeout(r, 140))')
-      await snap('06-theme-switch-mid-frame')
-    }
+      // Capture the same 140ms pose, even when CDP falls behind the transition.
+      await evaluate(`new Promise(resolve => {
+        const capture = () => {
+          const anim = document.getAnimations().find(a => a.animationName === 'ic-theme-reveal' && a.effect?.pseudoElement === '::view-transition-new(root)')
+          if (!anim) return requestAnimationFrame(capture)
+          anim.pause()
+          anim.currentTime = 140
+          window.__reveal = anim
+          anim.ready.then(() => resolve(true))
+        }
+        document.querySelector('[data-testid=topbar-theme]').click()
+        requestAnimationFrame(capture)
+      })`)
+      try {
+        await settleFrames(evaluate)
+        await snap('06-theme-switch-mid-frame')
+      } finally {
+        await evaluate('window.__reveal.play(); delete window.__reveal')
+      }
+    } else await evaluate("document.querySelector('[data-testid=topbar-theme]').click()")
     await wait("document.documentElement.dataset.theme === 'dark' && window.__icThemeTransition?.active === false")
     const themeCheck = await evaluate(`(() => {
       const r = document.querySelector('.ic-topbar').getBoundingClientRect()
@@ -933,12 +943,16 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(closingProbes.commandPalette?.animationName, 'ic-modal-exit')
 
     // 6e. TodoDetailDrawer (Moon dark) closing transition: verify .ic-drawer itself drives ic-drawer-exit (180ms)
-    await evaluate(`document.querySelector('[data-testid="todo-card-${buildCardId}"]').click()`)
-    await wait("Boolean(document.querySelector('.ic-drawer'))")
-    if (evidence) {
-      await evaluate('new Promise(r => setTimeout(r, 260))')
-      await snap('09-drawer-open-dark')
+    // 抽屉外框先挂载，详情和 Escape 监听稍后就绪。等真实内容与入场稳定，再发一次按键。
+    const openBuildDrawer = async shotName => {
+      await evaluate(`document.querySelector('[data-testid="todo-card-${buildCardId}"]').click()`)
+      await waitCssSettled(evaluate, '.ic-drawer', {
+        extraExpr: 'el.dataset.presence === "open" && el.querySelector("[data-testid=drawer-tab-run]")',
+        label: shotName, signal,
+      })
+      await snap(shotName)
     }
+    await openBuildDrawer('09-drawer-open-dark')
     await armClosingProbe('.ic-drawer')
     await key('Escape')
     await wait("!document.querySelector('.ic-drawer')")
@@ -1317,12 +1331,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
 
     const tideDarkControls = await measureControlContrast('Tide dark')
     // Tide dark TodoDetailDrawer (shot AFTER switching to Tide!)
-    await evaluate(`document.querySelector('[data-testid="todo-card-${buildCardId}"]').click()`)
-    await wait("Boolean(document.querySelector('.ic-drawer'))")
-    if (evidence) {
-      await evaluate('new Promise(r => setTimeout(r, 240))')
-      await snap('11b-tide-drawer-dark')
-    }
+    await openBuildDrawer('11b-tide-drawer-dark')
     await key('Escape')
     await wait("!document.querySelector('.ic-drawer')")
 
@@ -1374,12 +1383,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.deepEqual(tideLight, { palette: 'tide', theme: 'light', base: '#fffefb', panel: '#f5f4f1', accent: '#00668c', soft: '#d4eaf7', textPrimary: '#1d1c1c' })
     const tideLightControls = await measureControlContrast('Tide light')
     await snap('12-tide-workbench-light')
-    await evaluate(`document.querySelector('[data-testid="todo-card-${buildCardId}"]').click()`)
-    await wait("Boolean(document.querySelector('.ic-drawer'))")
-    if (evidence) {
-      await evaluate('new Promise(r => setTimeout(r, 240))')
-      await snap('12b-tide-drawer-light')
-    }
+    await openBuildDrawer('12b-tide-drawer-light')
     await key('Escape')
     await wait("!document.querySelector('.ic-drawer')")
     await evaluate("document.querySelector('.ic-sb-foot [aria-label=\"设置\"]').click()")
@@ -1555,8 +1559,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await wait("document.querySelector('.ic-topbar-title')?.textContent?.includes('极光观测') && !document.querySelector('[data-testid=todo-card-td-scope-a]')")
 
     // Open Tab 2 fresh directly on default Project A ('atlas') with boardScope='project' (Project B 'td-scope-b' NEVER in initial get-state!)
-    const { targetId } = await send('Target.createTarget', { url: 'about:blank' })
-    page2 = await openTargetPage(debugPort, targetId)
+    page2 = await openPage(debugPort, { newTab: true })
     await page2.send('Page.enable')
     await page2.send('Page.addScriptToEvaluateOnNewDocument', {
       source: '(() => { const ES = window.EventSource; window.__sseOpen = false; window.EventSource = function(...a) { const es = new ES(...a); es.addEventListener("open", () => { window.__sseOpen = true }); return es }; window.EventSource.prototype = ES.prototype })()',
@@ -1660,17 +1663,13 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     const winnerState = state1.shown ? state1 : state2
     assert.equal(winnerState.milestone, 1)
 
-    // Wait across wave 2 (260ms) and wave 3 (560ms) delay checkpoints while hidden -> ZERO new particles or rAF frames!
-    await new Promise(r => setTimeout(r, 340))
-    const fwFrozen1 = await winner.evaluate('({ hidden: document.hidden, ...window.__icFireworks })')
+    const [fwFrozen1, fwFrozen2] = await observeFrozenWaves(winner, loser, signal)
     assert.equal(fwFrozen1.hidden, true)
     assert.equal(fwFrozen1.runningTimers, 0)
     assert.equal(fwFrozen1.liveParticles, fwFrozen0.liveParticles, 'background tab must NOT spawn wave 2 particles')
     assert.equal(fwFrozen1.pendingWaves, fwFrozen0.pendingWaves)
     assert.equal(fwFrozen1.frames, fwFrozen0.frames, 'background tab must NOT tick rAF')
 
-    await new Promise(r => setTimeout(r, 360))
-    const fwFrozen2 = await winner.evaluate('({ hidden: document.hidden, ...window.__icFireworks })')
     assert.equal(fwFrozen2.hidden, true)
     assert.equal(fwFrozen2.runningTimers, 0)
     assert.equal(fwFrozen2.liveParticles, fwFrozen0.liveParticles, 'background tab must NOT spawn wave 3 particles')

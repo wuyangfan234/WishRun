@@ -40,13 +40,24 @@ export function loadDocument(id, rpc, { refresh = false } = {}) {
     .then(() => rpc('get-document', { id: key }))
     .then(res => res?.document || null)
     .catch(err => {
-      cache.delete(key)
+      if (cache.get(key) === p) cache.delete(key)
       throw err
     })
   cache.set(key, p)
   return p
 }
 
-export function resetDocumentCache() {
-  cache.clear()
+export function resetDocumentCache(id) {
+  if (id) cache.delete(String(id))
+  else cache.clear()
+}
+
+// List refreshes can observe a newer save made by another tab or an MCP session.
+export function checkDocumentVersions(documents) {
+  for (const { id, updatedAt } of documents) {
+    const cached = cache.get(id)
+    cached?.then(doc => {
+      if (cache.get(id) === cached && (!doc || doc.updatedAt < updatedAt)) cache.delete(id)
+    }, () => {}) // loadDocument already evicts rejected requests.
+  }
 }

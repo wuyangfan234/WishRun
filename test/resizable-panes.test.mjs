@@ -22,6 +22,8 @@ import { SIDEBAR_WIDTH } from '../frontend/src/lib/sidebar.js'
 import { openCoreDb } from '../src/core/db.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import { fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, rpc, startKernel, stop, waitFor } from './helpers/real-render.mjs'
+import { settleFrames } from './helpers/deterministic.mjs'
+import { openWithPreferences } from './helpers/render-matrix.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const repo = fileURLToPath(new URL('../', import.meta.url))
@@ -249,9 +251,10 @@ test('wiring: sidebar handle outside the keyed view panel, drawer handle on the 
   has(block, /@media \(min-width: 861px\) \{\s*\.ic-drawer\.has-custom-width \{\s*width: var\(--ic-drawer-w\);/)
   has(block, /@media \(prefers-reduced-motion: reduce\) \{\s*\.ic-pane-resize::after \{\s*transition: none;/)
   has(block, /:root\[data-pane-resizing="col"\] \* \{\s*cursor: col-resize !important;/)
-  // A narrow head wraps the scope group under the title, keeps its height under a long list, and keeps all four
-  // scope controls on a single line down to 196px via a desktop container query.
-  has(block, /\.ic-body\.has-sidebar-width \.ic-sidebar \.ic-section-head\.ic-topic-section-head \{\s*flex-wrap: wrap;\s*flex-shrink: 0;/)
+  // #309 A narrow head keeps the title and all four scope controls on ONE row down to 196px (never wrapping the
+  // switch under the title), keeps its height under a long list, and tightens via a desktop container query.
+  has(block, /\.ic-body\.has-sidebar-width \.ic-sidebar \.ic-section-head\.ic-topic-section-head \{\s*flex-wrap: nowrap;\s*flex-shrink: 0;/)
+  hasNot(block, /ic-topic-section-head \{[^}]*flex-wrap: wrap/, 'the topic head never wraps on desktop')
   has(block, /\.ic-body\.has-sidebar-width \.ic-sidebar \.ic-topic-scope \{\s*flex-wrap: nowrap;/)
   has(block, /@container sidebar \(min-width: 120px\) and \(max-width: 244px\)/)
   hasNot(block, /ic-drawer-tab-body|ic-view-panel|position: fixed/)
@@ -270,7 +273,6 @@ test('wiring: sidebar handle outside the keyed view panel, drawer handle on the 
 
 // ── Real Chromium ──
 const binary = findChromium()
-const PANE_KEYS = ['sidebar-width', 'composer-height', 'drawer-width']
 
 function seed(dataDir) {
   const db = openCoreDb({ dataDir })
@@ -324,9 +326,9 @@ function seed(dataDir) {
   }
 }
 
-/** Page helpers shared by both real-page cases; each case owns its kernel and Chromium. */
+/** Both scenarios share the kernel, page and error trap. */
 function pageTools({ send, evaluate }) {
-  const frame = () => evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(1))))')
+  const frame = () => settleFrames(evaluate)
   const box = sel => evaluate(`(() => { const r = document.querySelector(${JSON.stringify(sel)})?.getBoundingClientRect(); return r ? { x: r.x, y: r.y, w: r.width, h: r.height } : null })()`)
   const width = async sel => Math.round((await box(sel))?.w || 0)
   const viewport = (w, h) => send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: w <= 860 ? 2 : 1, mobile: w <= 860 })
@@ -415,7 +417,7 @@ function pageTools({ send, evaluate }) {
       if (sample) await sample(i)
     }
     await mouse('mouseReleased', x + dx, y + dy, { buttons: 0, clickCount: 1 })
-    await evaluate('new Promise(r => setTimeout(() => requestAnimationFrame(() => r(1)), 50))')
+    await frame()
   }
   const realDblClick = async sel => {
     const r = await waitFor(() => stableHandleBox(sel), `stable handle ${sel}`)
@@ -426,7 +428,7 @@ function pageTools({ send, evaluate }) {
       await mouse('mousePressed', x, y, { buttons: 1, clickCount })
       await mouse('mouseReleased', x, y, { buttons: 0, clickCount })
     }
-    await evaluate('new Promise(r => setTimeout(() => requestAnimationFrame(() => r(1)), 50))')
+    await frame()
   }
   const noOverflow = async (what, host = null) => {
     const got = await evaluate(`(() => {
@@ -493,30 +495,43 @@ function pageTools({ send, evaluate }) {
   return { frame, box, width, viewport, stored, mouse, pressKey, installErrorTrap, assertNoPageErrors, snap, drag, realDblClick, noOverflow, scopeReachable }
 }
 
-renderTest('real page: sidebar and composer drag, persist across reloads and view switches, keep the message floor', {
+renderTest('桌面分隔条拖动、键盘、持久化和手机回退', {
   skip: !binary && !evidenceDir && 'Chromium or Chrome not found', timeout: 120000,
-}, async signal => {
+}, async (signal, t) => {
   const [port, mcpPort, debugPort] = await freePorts(3)
-  const root = makeTempRoot('ic-pane-resize-a-')
+  const root = makeTempRoot('ic-k320-panes-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
   try {
-    const { topicId } = seed(join(root, 'data'))
+    const { topicId, todoId } = seed(join(root, 'data'))
     kernel = startKernel({ repo, root, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
     browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
     page = await openPage(debugPort)
-    const { send, evaluate } = page
+    const { send } = page
     await send('Page.enable')
-    const { frame, box, width, viewport, stored, mouse, pressKey, installErrorTrap, assertNoPageErrors, snap, drag, realDblClick, noOverflow, scopeReachable } = pageTools(page)
-    await installErrorTrap()
+    const tools = pageTools(page)
+    await tools.installErrorTrap()
+    await t.test('侧栏和输入框拖动、跨视图与重载保持尺寸、消息区最小高度', () => checkComposer(topicId, tools))
+    await t.test('抽屉拖动、遮罩释放、切页与退出保持宽度、手机忽略尺寸', () => checkDrawer(todoId, tools))
+  } finally {
+    unwatch()
+    page?.close()
+    await stop(browser?.proc)
+    await stop(kernel?.proc)
+    removeTempRoot(root)
+    flushEvidenceReport()
+  }
+
+  async function checkComposer(topicId, tools) {
+    const { send, evaluate } = page
+    const { frame, box, width, viewport, stored, mouse, pressKey, assertNoPageErrors, snap, drag, realDblClick, noOverflow, scopeReachable } = tools
     await viewport(1440, 900)
     const ready = "Boolean(document.querySelector('[data-testid=sidebar-resize-handle]') && document.querySelector('[data-testid=composer-resize-handle]') && document.querySelector('.ic-chat-messages .ic-msg'))"
     // Open the seeded topic by id: rows created in the same millisecond have no stable order.
-    await send('Page.navigate', { url: `${kernel.base}/?theme=light&welcome=0&topic=${topicId}` })
-    await waitFor(() => evaluate(ready), 'workbench')
-    await evaluate(`localStorage.setItem('infinite-code:locale', 'zh'); localStorage.setItem('infinite-code:sidebar-rail', '0'); ${JSON.stringify(PANE_KEYS)}.forEach(k => localStorage.removeItem('infinite-code:' + k)); true`)
-    await send('Page.reload', {})
+    await openWithPreferences(page, `${kernel.base}/?theme=light&welcome=0&topic=${topicId}`, {
+      locale: 'zh', 'sidebar-rail': '0', 'sidebar-width': null, 'drawer-width': null, 'composer-height': null,
+    }, signal)
     await waitFor(() => evaluate(ready), 'workbench after reset')
 
     // Sidebar: outside the keyed view panel, follows the pointer frame by frame, clamps at 196 / 420.
@@ -743,40 +758,16 @@ renderTest('real page: sidebar and composer drag, persist across reloads and vie
       budgetFloors,
       reload720Msgs,
     })
-  } finally {
-    unwatch()
-    page?.close()
-    await stop(browser?.proc)
-    await stop(kernel?.proc)
-    removeTempRoot(root)
-    flushEvidenceReport()
   }
-})
 
-renderTest('real page: drawer drag on the frame, release over the backdrop, tabs and exit keep the width, phones ignore sizes', {
-  skip: !binary && !evidenceDir && 'Chromium or Chrome not found', timeout: 120000,
-}, async signal => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
-  const root = makeTempRoot('ic-pane-resize-b-')
-  let kernel, browser, page
-  const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
-  try {
-    const { todoId } = seed(join(root, 'data'))
-    kernel = startKernel({ repo, root, port, mcpPort })
-    await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+  async function checkDrawer(todoId, tools) {
     const { send, evaluate } = page
-    await send('Page.enable')
-    const { frame, width, viewport, stored, mouse, pressKey, installErrorTrap, assertNoPageErrors, snap, drag, realDblClick, noOverflow, scopeReachable } = pageTools(page)
-    await installErrorTrap()
+    const { frame, width, viewport, stored, mouse, pressKey, assertNoPageErrors, snap, drag, realDblClick, noOverflow, scopeReachable } = tools
     await viewport(1440, 900)
-    await send('Page.navigate', { url: `${kernel.base}/?theme=light&welcome=0` })
-    await waitFor(() => evaluate("Boolean(document.querySelector('.ic-sidebar'))"), 'app')
-    await evaluate(`localStorage.setItem('infinite-code:locale', 'en'); ${JSON.stringify(PANE_KEYS)}.forEach(k => localStorage.removeItem('infinite-code:' + k)); true`)
-    // English, three-digit counts, narrowest sidebar: all four scope controls stay on one line without overflowing or clipping.
-    await evaluate("localStorage.setItem('infinite-code:sidebar-width', '196'); true")
-    await send('Page.reload', {})
+    // 在新文档启动前重置上一组写入的偏好，保留原来的三位数计数和英文窄侧栏。
+    await openWithPreferences(page, `${kernel.base}/?theme=light&welcome=0`, {
+      locale: 'en', 'sidebar-rail': '0', 'sidebar-width': 196, 'drawer-width': null, 'composer-height': null,
+    }, signal)
     await waitFor(async () => (await width('.ic-sidebar')) === 196 && (await evaluate("document.documentElement.lang.startsWith('en')")), 'English sidebar at 196')
     await noOverflow('English sidebar 196', '.ic-sidebar')
     const enScope196 = await scopeReachable('English sidebar 196')
@@ -912,12 +903,5 @@ renderTest('real page: drawer drag on the frame, release over the backdrop, tabs
       desktop861: { sidebarW: 252, drawerW: 797 },
       phoneChecks,
     })
-  } finally {
-    unwatch()
-    page?.close()
-    await stop(browser?.proc)
-    await stop(kernel?.proc)
-    removeTempRoot(root)
-    flushEvidenceReport()
   }
 })

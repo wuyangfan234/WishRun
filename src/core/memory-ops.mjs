@@ -60,25 +60,32 @@ export function normalizeMemoryTitleKey(scope, scopeId, title) {
   return `${s}|${sid}|t:${t}`
 }
 
+// Expose offsets as well as tokens for locating exact identifiers in sanitized search snippets.
+export function memoryIdentifierMatches(lowercaseText) {
+  return lowercaseText.matchAll(/[a-z0-9][a-z0-9._/-]{1,}/g)
+}
+
 /**
  * Bilingual tokenizer (Latin/digit words + CJK bigrams, falling back to single CJK chars for 1-char runs)
  * so Jaccard similarity and user-prompt coverage work cleanly on both Chinese and English memories.
  */
-export function tokenizeMemoryText(text) {
+export function* memoryTextTokens(text) {
   const raw = String(text ?? '').toLowerCase()
-  const out = new Set()
-  for (const m of raw.matchAll(/[a-z0-9][a-z0-9._/-]{1,}/g)) {
-    out.add(m[0])
+  for (const m of memoryIdentifierMatches(raw)) {
+    yield m[0]
   }
   for (const m of raw.matchAll(/[\u4e00-\u9fff\u3400-\u4dbf]+/g)) {
     const seq = m[0]
     if (seq.length === 1) {
-      out.add(seq)
+      yield seq
     } else {
-      for (let i = 0; i < seq.length - 1; i++) out.add(seq.slice(i, i + 2))
+      for (let i = 0; i < seq.length - 1; i++) yield seq.slice(i, i + 2)
     }
   }
-  return out
+}
+
+export function tokenizeMemoryText(text) {
+  return new Set(memoryTextTokens(text))
 }
 
 export function memoryWordSimilarity(a, b) {
@@ -127,6 +134,15 @@ export function redactMemoryFields(fields = {}) {
 
 export function memoryContentHash(memory) {
   return shortHash(`${String(memory?.title || '').trimEnd()}\n${String(memory?.content || '').trimEnd()}`, 8)
+}
+
+/**
+ * A hard constraint by its own wording: an owner decision, 铁律, 硬约束, 严禁, 永不, or a [keep] / [pin] mark.
+ * The same markers keep a memory out of the tidy pass. The memory home never lets a task match take the
+ * place of such a row (#298).
+ */
+export function isGuardrailMemory(memory) {
+  return PROTECTED_DECISION_RE.test(`${memory?.title || ''}\n${memory?.content || ''}`)
 }
 
 export function isProtectedMemoryForTidy(memory) {

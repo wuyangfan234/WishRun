@@ -59,7 +59,7 @@ The workbench is not a SaaS. It offers no cloud multi-user collaboration and bun
 
 During a build, the board shows a short progress update from the Agent. Open task details for the full update and its timestamp. When a decision needs your input, open **Wish Desk** to compare options, trade-offs and evidence. You can request an independent, read-only critique on a plan card. For paired screenshots, view both side by side, drag the divider to compare the same area or toggle between before and after.
 
-When creating or editing a project, you can enable "Require confirmation for frontend UI changes" (`requireUiConfirm`, off by default). With this setting on, detected UI source changes pause auto-merge until you confirm. Attaching an image alone never triggers this check. After a successful auto-merge, Wish Desk keeps a read-only summary card.
+When creating or editing a project, you can enable "Require confirmation for frontend UI changes" (`requireUiConfirm`, off by default). With this setting on, detected UI source changes pause auto-merge until you confirm. Attaching an image alone never triggers this check. In Git projects, you can confirm the before-and-after screenshots during the build. If the worktree stays clean and the commit, UI diff and screenshots are unchanged, the card can proceed to independent review once the gate runs and passes, without a second UI confirmation. After a successful auto-merge, Wish Desk keeps a read-only summary card.
 
 In **Git repository (`repo`) mode**, open a code card's "Overview & checks". The SHA next to the independent review verdict identifies the commit the review covers. If the worktree has uncommitted changes or HEAD has moved, a regular merge cannot reuse the earlier approval.
 
@@ -190,7 +190,7 @@ The project test gate is timed separately: 300 seconds by default, configurable 
 - **Isolation**: every `repo` code card has its own branch and worktree, and cards never share a working directory. A project's dedicated Developer cannot be dispatched to another project.
 - **Auto wake-up**: with AUTO on in a topic, phase changes, questions and failures of its cards wake the Lead to keep going, and each wake-up is recorded in the wake log.
 - **Watchdog and stall self-healing**: stalls are detected from session heartbeats and tool activity. A silent build session is stopped and the card returns to To do with its worktree and branch kept; a silent review returns to awaiting review; a model route that produced no output is also put on cooldown.
-- **Model selection and repeat reviews** — If a recent quota snapshot shows the preferred model is out of quota, the scheduler favors an available fallback before starting. It honors explicitly pinned configurations. For reviews, it prefers a different model family from the one used for the build. After rework, the Reviewer receives the last verdict and a summary of changes and still checks the full diff.
+- **Model selection and repeat reviews** — If a recent quota snapshot shows the preferred model is out of quota, the scheduler favors an available fallback before starting. It honors explicitly pinned configurations. By default, the scheduler prefers a review model from a different family than the build model. You can turn off "Cross-family review" in the Reviewer's settings. After rework, the Reviewer receives the last verdict and a summary of changes and still checks the full diff.
 - **Failover and cooldown**: model failures are classified to decide whether switching helps. If so, the Agent moves to the next configuration in its fallback chain (up to 8 per Agent). A failed route cools down for 60 minutes by default, or 360 minutes when quota is spent.
 - **Quota gate**: quota probes refresh usage periodically. A quota pause stops dispatching and is recorded in the pause history; the queue resumes after recovery.
 - **Schedules**: one-off, hourly, daily or weekly rules fire in Beijing time, and both the web form and the `create_schedule` / `update_schedule` MCP tools target task cards or topics. Quota or rate-limit failures can be retried later according to `retry_after`. The collapsible "Scheduled" section at the top of "To do" shows topic numbers before titles. Search the board for `T-05` to find topic 5 or `#5` to find task card 5.
@@ -203,7 +203,7 @@ The project test gate is timed separately: 300 seconds by default, configurable 
 - **Read-only review**: review sessions on ACP engines answer permission requests with a read-only policy, refuse write operations, and parse engine-specific read-only tool and command shapes by manifest (including `antigravity-cli` read-only commands and the kernel read-only MCP tool allowlist).
 - **Topic identity, ownership and context**: each topic gets a permanent sequential number `T-xx` (never reused on delete, kept quiet in the sidebar until hovered, focused or opened in the context menu, searchable in the command palette with exact-number lookup, fault location and one-click diagnostic copy, omitted from the chat header so the topic title leads, and included in fault events, kernel logs and external notifications) together with a snapshot `lastError` of its latest unresolved run fault. New topics start independent, can be assigned from the sidebar topic context menu with the board following the change, and receive three-state Lead triage guidance when projects exist. When `INFINITE_CODE_AUTO_COMPACT=1` is enabled (off by default), automatic compaction runs in the background after a settled Lead turn if the queue is empty and context reaches the warning threshold, queueing incoming messages and wake-ups while compacting.
 - **Engine version following and connection sync**: all 11 ACP engines follow the locally installed CLI version in real time (checked before each call plus a 20-second background poll; local updates take effect without restarting the kernel, replaced processes exit after draining in-flight turns, startup or auth failures surface without falling back to the old version, and `INFINITE_CODE_FOLLOW_LOCAL=0` disables following). `dsh-acp` additionally checks its resident connection's model options and auth fingerprint against refreshed catalogs, restarts the connection safely when idle, and re-probes, reconnects and retries once on stale model-option rejections.
-- **Memory and knowledge base**: with memory enabled, a new session loads active global, project and Agent memories within a budget. Workers can propose new memories: project-level ones take effect directly, global ones need approval. Long content is saved as knowledge base documents, indexed by project, topic and card, with retention cleanup.
+- **Memory and knowledge base** — With memory enabled, a new session prioritizes active global, project and Agent conventions and key constraints, then uses the remaining budget for memories relevant to the task or topic. Workers can propose new memories. Project-level ones take effect directly, while global ones need approval. Long content is saved as knowledge base documents, indexed by project, topic and card. Under "Settings → Security & data", you can see how many documents the last daily cleanup deleted or skipped and why it kept them.
 - **Skills and scripts**: team skills `.agents/skills/<name>/SKILL.md` and scripts `.agents/tools/<name>` are committed and reviewed with a task card, and after merging into the base branch they appear in the prompt index of later cards.
 - **Repository browser**: the directory tree lists only files tracked at HEAD. Non-Git directories, nested repositories and empty repositories fall back to a file-system walk. Commit diffs show old and new line numbers and share the line wrapping setting with task card diffs.
 
@@ -220,11 +220,11 @@ The workbench is a React 19 single-page app that receives kernel events over SSE
 
 ### Version history
 
-| Common tasks | 0.2.9 (2026-12-18) | 0.2.10 (2026-12-20) |
+| Common tasks | 0.2.10 (2026-12-20) | 0.2.11 (2026-12-22) |
 | --- | --- | --- |
-| Reassign a topic | Use the chat header or sidebar | Choose "Assign…" from the topic's sidebar menu |
-| Update an engine | Update the CLI locally and the workbench follows | For supported installations, update and check the result in Settings |
-| Accept a task | Check the gate, diff and review in task details | You can also handle decisions, plans and deliveries together in Wish Desk |
+| Revisit a conversation with the Lead | The chat shows recent messages | Click "Show earlier messages" at the top to load up to 40 at a time without losing your place |
+| Browse knowledge base documents | The browser loads all documents before paginating them | The list loads summaries one page at a time and fetches the full text when you open a document |
+| Check the review model | See the verdict and model name | Task details also explain the model choice. You can turn off cross-family review for each Reviewer |
 
 See [CHANGELOG.md](CHANGELOG.md) for the full list of changes.
 
@@ -286,6 +286,12 @@ node scripts/redact-evidence.mjs
 ```
 
 `web/dist/` is not committed. The [build check](scripts/ensure-web-dist.mjs) runs before the kernel starts listening and in the `pretest` step of `npm test`. When `index.html`, `app.js` or `app.css` is missing, empty, or older than the frontend sources, the build config, the lockfile or `src/shared/`, the check rebuilds synchronously with the current Node.js and exits on failure. One-off CLI commands do not trigger a build.
+
+`npm test` still runs the full suite. To run by file, use `npm run test:unit` for files without `renderTest(` in their source and `npm run test:render` for files that contain `renderTest(`. Together the two suites cover every file exactly once.
+
+Use `npm run test:affected -- --list` to preview the test files affected by your Git changes and `npm run test:affected` to run them. By default, the comparison starts at the common ancestor of the current commit and `main` and includes untracked files in the worktree. If the impact is unclear, the full suite runs. An empty selection exits with code 2 in execution mode.
+
+Run `npm run test:profile` for a [timing profile](scripts/test-profile.mjs). It lists the 20 slowest files with pass, fail and skip counts and saves the full JSON report in the system temp directory by default. File times include the wait for a render slot and overlap when files run concurrently. Use `npm run test:profile -- --suite render --top 10 --out render.json` to profile just the render suite and choose the report path. You can also specify test files, as in `npm run test:profile -- test/readme.test.mjs`.
 
 ### Reproducing the README screenshots
 

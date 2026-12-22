@@ -267,17 +267,25 @@ test('orchestrator: SOUL/memory hot sync, carry pack, worker memory scope guard,
 
     // 1. New topic gets SOUL_V1_MARKER
     const topic = orch.db.createTopic({ title: '测试话题', projectId: proj.id, autopilot: true })
+    const topicIdle = () => !orch.db.getTopic(topic.id).running && orch.db.listTopicQueue(topic.id).length === 0
+    const drainTurns = reply => waitUntil(() => {
+      if (runQueue.length) {
+        runQueue.shift().finish(reply)
+        return false // Allow settlement to enqueue the next turn before checking idle.
+      }
+      return topicIdle()
+    }, { timeoutMs: 2000, label: `drain queued turns: ${reply}` })
     await orch.sendTopicMessage({ topicId: topic.id, content: '你好总管' })
-    while (runQueue.length < 1) await new Promise(r => setTimeout(r, 10))
+    await waitUntil(() => runQueue.length, 'first SOUL prompt')
     assert.match(runQueue[0].text, /SOUL_V1_MARKER/)
     runQueue.shift().finish('收到，准备就绪。')
-    await new Promise(r => setTimeout(r, 80))
+    await waitUntil(topicIdle, 'first SOUL turn settled')
 
     // 2. Live mid-topic SOUL update + new approved memory hot sync without resetting session
     orch.db.saveAgent({ ...orch.db.getAgent(chief.id), systemPrompt: 'SOUL_V2_HOT_PUSH' })
     const hotMem = orch.db.saveMemory({ scope: 'project', scopeId: proj.id, category: 'pitfall', title: '热推送记忆', content: '新踩坑规则 XYZ' })
     await orch.sendTopicMessage({ topicId: topic.id, content: '第二轮对话' })
-    while (runQueue.length < 1) await new Promise(r => setTimeout(r, 10))
+    await waitUntil(() => runQueue.length, 'hot sync prompt')
     assert.match(runQueue[0].text, /灵魂与规则热更新[\s\S]*SOUL_V2_HOT_PUSH/)
     assert.match(runQueue[0].text, /长期记忆增量同步[\s\S]*热推送记忆/)
 
@@ -298,13 +306,7 @@ test('orchestrator: SOUL/memory hot sync, carry pack, worker memory scope guard,
     const wd = await orch.tickWatchdog(fakeNow)
     assert.ok(wd.topicsHealed.includes(topic.id))
     assert.equal(events.find(e => e.type === 'core.topic.stall.healed' && e.payload.topicId === topic.id).payload.silentMs, 5000)
-    const drainDeadline = Date.now() + 2000
-    while (Date.now() < drainDeadline) {
-      if (runQueue.length) runQueue.shift().finish('已收到合并唤醒')
-      const curTopic = orch.db.getTopic(topic.id)
-      if (!curTopic.running && orch.db.listTopicQueue(topic.id).length === 0 && runQueue.length === 0) break
-      await new Promise(r => setTimeout(r, 15))
-    }
+    await drainTurns('已收到合并唤醒')
     assert.equal(orch.db.getTopic(topic.id).running, false)
 
     // 5. Cold-start carry pack injected when topic session is cleared (simulating restart/switch)
@@ -366,12 +368,7 @@ test('orchestrator: SOUL/memory hot sync, carry pack, worker memory scope guard,
     assert.equal(orch.db.getTodo(todoRevFail.id).phase, 'failed')
     assert.ok(events.some(e => e.type === 'core.todo.review.failed' && e.payload.todo.id === todoRevFail.id))
     assert.ok(events.some(e => e.type === 'core.wake' && e.payload.todoId === todoRevFail.id && e.payload.trigger === 'review_failed'))
-    const s9Deadline = Date.now() + 2000
-    while (Date.now() < s9Deadline) {
-      if (runQueue.length) runQueue.shift().finish('ok')
-      if (!orch.db.getTopic(topic.id).running && orch.db.listTopicQueue(topic.id).length === 0 && runQueue.length === 0) break
-      await new Promise(r => setTimeout(r, 15))
-    }
+    await drainTurns('ok')
 
     // 10. Topic-level wake (todoId='') is not erroneously dropped by tickWakeLedger
     orch.saveAutonomy({ enabled: true, wakeLedger: true, wakeResendMs: 120_000, wakeMaxAttempts: 3 })
@@ -387,12 +384,7 @@ test('orchestrator: SOUL/memory hot sync, carry pack, worker memory scope guard,
     const wl = await orch.tickAutonomy(fakeNow)
     assert.equal(wl.wakeLedger?.dropped, 0, JSON.stringify(wl))
     assert.equal(wl.wakeLedger?.resent, 1, JSON.stringify({ wl, topicRunning: orch.db.getTopic(topic.id).running, row: orch.db.listWakeLog(5) }))
-    const s10Deadline = Date.now() + 2000
-    while (Date.now() < s10Deadline) {
-      if (runQueue.length) runQueue.shift().finish('已巡检')
-      if (!orch.db.getTopic(topic.id).running && orch.db.listTopicQueue(topic.id).length === 0 && runQueue.length === 0) break
-      await new Promise(r => setTimeout(r, 15))
-    }
+    await drainTurns('已巡检')
     assert.equal(orch.db.getTopic(topic.id).running, false)
 
     // 10b. Cold-resume (same session row in DB, adapter lost live session after restart) re-injects SOUL + carry pack
@@ -429,11 +421,7 @@ test('orchestrator: SOUL/memory hot sync, carry pack, worker memory scope guard,
     assert.ok(!digestJob.text.includes('stale-wake-body'), 'obsolete wake dropped at dequeue')
     assert.ok(digestJob.text.includes('live-wake-1-body') && digestJob.text.includes('live-wake-2-body'), 'live ledgered wakes coalesced into one turn')
     digestJob.finish('批量处理 live1 和 live2')
-    const s10cDeadline = Date.now() + 2000
-    while (Date.now() < s10cDeadline) {
-      if (!orch.db.getTopic(topic.id).running && orch.db.listTopicQueue(topic.id).length === 0) break
-      await new Promise(r => setTimeout(r, 15))
-    }
+    await waitUntil(topicIdle, { timeoutMs: 2000, label: 'digest turn settled' })
     assert.equal(runQueue.length, 0, 'no redundant extra turn fired for coalesced/obsolete wakes')
     const wakeStatuses = Object.fromEntries(orch.db.listWakeLog(20).map(w => [w.id, w.status]))
     assert.equal(wakeStatuses[staleWake.id], 'settled')

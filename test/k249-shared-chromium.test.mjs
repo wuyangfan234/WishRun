@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { basename, join } from 'node:path'
-import { after, test } from 'node:test'
+import { after, before, test } from 'node:test'
 import { buildNodeTestArgs, collectDefaultTestFiles } from '../scripts/run-tests.mjs'
 import {
   listSharedLeftovers,
@@ -18,6 +18,7 @@ import {
   runMultiWorktreeSharedProbe,
   runShutdownOwnerMismatchProbe,
   runSignalAndOwnerDeathProbe,
+  startSharedProbeSuite,
 } from './helpers/k249-shared-probe.mjs'
 import {
   fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderLockDir, renderTest,
@@ -26,6 +27,9 @@ import {
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const binary = findChromium()
+let stopProbeSuite
+before(async () => { if (binary) stopProbeSuite = await startSharedProbeSuite() })
+after(async () => { await stopProbeSuite?.() })
 const deadPid = () => spawnSync(process.execPath, ['-e', '']).pid
 
 async function listBrowserContexts(debugPort) {
@@ -315,7 +319,8 @@ renderTest('#249 shared BrowserContext: subsequent renderTest reuses Chromium PI
   }
 })
 
-renderTest('#249 shared BrowserContext: forgotten lease from prior renderTest is already disposed before next test starts', {
+// 仅读上一个用例的 CDP 上下文列表。直接检查，不能让下一次拿锁或创建租约时的孤儿清扫掩盖泄漏。
+test('#249 shared BrowserContext: forgotten lease from prior renderTest is already disposed before next test starts', {
   skip: binary ? false : 'Chromium unavailable',
   timeout: 60_000,
 }, async () => {

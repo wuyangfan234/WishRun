@@ -5,12 +5,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomBytes } from 'node:crypto'
 import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from 'node:fs'
-import { basename, isAbsolute, join, relative, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { resolveAttachmentFilePath } from '../attachments.mjs'; import { isSensitiveLocalPath, materializeLocalImagesInMarkdown } from '../local-files.mjs'
 import { ERROR_CODES } from '../shared/errors.mjs'
-import { deliverableBaseDir } from '../shared/local-file-kinds.mjs'; import { buildStateDelta, readStateDeltaRequest } from '../shared/state-delta.mjs' // #188
+import { deliverableBaseDir } from '../shared/local-file-kinds.mjs'
 import {
-  collectModelWindowsMap,
   evaluateContextThreshold,
   parseContextUsed,
   parseContextWindow,
@@ -18,38 +17,28 @@ import {
 } from '../shared/context-window.mjs'
 import { classifyHarnessFailure, extractProviderErrorExcerpt } from '../shared/failure-classifier.mjs'
 import { DEFAULT_FIRST_RESPONSE_TIMEOUT_MS, DEFAULT_TEST_GATE_TIMEOUT_SEC, RUN_TIMEOUT_MS, clampTestGateTimeoutSec } from '../shared/limits.mjs'
-import { distillProvisionalTitle, isDefaultTopicTitle } from './title-generator.mjs'
+import { collectMetaWakeIds, createTopicQueue } from './topic-queue.mjs'
 import { buildReplyLengthMeta } from '../shared/reply-length.mjs'; import { createRunLogTap } from './run-log-tap.mjs' // #55
-import { effortFailure, effortValue, formatEffortLabel } from '../shared/reasoning-effort.mjs'
-import { VERSION } from '../shared/version.mjs'; import { BRAND_NAME } from '../shared/brand.mjs'
+import { effortValue, formatEffortLabel } from '../shared/reasoning-effort.mjs'
 import { isReadOnlySession, normalizeModelTarget } from '../harness/acp/adapter.mjs'
 import { harnessStatus, clearHarnessVersionCache } from '../harness/status.mjs'
 import { createHarnessUpdateService } from '../harness/update-service.mjs'
 import { cliCompanionVersionTarget, cliVersionTarget, refreshCliVersions, requestCliVersion } from '../harness/cli-version.mjs'
 import { createHarnessDiscoveryService, dedupeModels, discoveryStrategy, normalizeDiscoveredModel, probeDirectory } from '../harness/model-discovery.mjs'
-import { UNCONFIRMED_STOP_HINT, UNCONFIRMED_TOPIC_STOP_HINT, acpStopFailure, applyModelConfig, unconfirmedStopText } from '../session-runtime.mjs'
+import { UNCONFIRMED_STOP_HINT, applyModelConfig, unconfirmedStopText } from '../session-runtime.mjs'
 import { resolveMemoryHomeBudget } from '../shared/memory-budget.mjs'
-import { isAllowedWorktreeAssetPath } from '../attachments.mjs'
-import { USAGE_SCOPES, extractBillableUsage, prepareUsageCycleState, reconcileRunUsage, resolveUsageScope } from '../shared/usage-accounting.mjs'
 import { openCoreDb } from './db.mjs'
 import {
   CARD_KINDS,
   CARD_STATUSES,
-  appendPlanCritiqueSection,
   buildAutoDeliveryCardSpec,
-  buildAutoMergedSummaryCardSpec,
-  buildAutoPlanCardSpec,
   buildCompatQuestionFromCard,
-  buildDeliverySnapshot,
   buildPlanCritiquePrompt,
-  buildRepoAssetUrl,
   cardAlreadyClosedError,
   cardForbiddenError,
   cardNotFoundError,
   cardSchemaError,
   cardStaleOfferError,
-  discoverWorktreeEvidenceImages,
-  extractUiChangedPaths,
   isExtendedDecisionCard,
   mergeAutoVisualEvidence,
   normalizeCardEvidence,
@@ -62,20 +51,12 @@ import { compactHygieneReport, createHygieneService } from './hygiene.mjs'
 import {
   MAX_CHARTER_CHARS,
   MAX_CLONE_ROOT_CHARS,
-  MAX_DELIVERABLE_TEXT_CHARS,
   MAX_LAST_ERROR_CHARS,
   MAX_TAGS,
-  MAX_TIMELINE_EVENT_CHARS,
   MAX_TODO_PROGRESS_CHARS,
-  MAX_TOPIC_MESSAGES_IN_VIEW,
-  MAX_QUEUED_ITEMS_IN_VIEW,
-  MAX_QUEUED_TEXT_CHARS,
-  MAX_TOPIC_MESSAGE_CHARS,
   assertMaxLength,
   clampTags,
   clampText,
-  fitSnapshotBudget, SNAPSHOT_BUDGET, byteLen,
-  fitTodoDetail,
   todoCardStub,
 } from './diff-budget.mjs'
 import {
@@ -83,6 +64,7 @@ import {
   agentCooldownMs,
   classifyModelFailure,
   createWrappedFailureProber,
+  crossFamilyReviewEnabled,
   describeStartPick,
   detectModelFamily,
   formatConfigLabel,
@@ -105,7 +87,6 @@ import {
   ensureWorktree,
   inspectBaseBranchDrift,
   inspectIncrementalReviewHandoff,
-  inspectProjectRepoReadOnly,
   inspectRepo,
   listProjectBranches,
   listProjectCommits,
@@ -113,7 +94,6 @@ import {
   mergeWorktreeBranch,
   parseGithubRepoInput,
   readBranchTip,
-  readChangedPathsBetweenCommits,
   readProjectCommitDiff,
   readProjectFile,
   readReviewBinding,
@@ -122,9 +102,10 @@ import {
   searchProjectFiles,
 } from './git-engine.mjs'
 import { registerNativeMcpTools } from './mcp-tools.mjs'
+import { injectionDiagnostics } from './injection-diagnostics.mjs'
+import { memoryTaskContext } from './memory-fts.mjs'
+import { knowledgeReadScopes } from './knowledge-scope.mjs'
 import {
-  REVIEW_SUMMARY_CHARS,
-  REWORK_STREAK_THRESHOLD,
   buildAutomatedWakePrompt,
   buildChiefCarryPack,
   buildChiefInstructions,
@@ -136,13 +117,10 @@ import {
   buildReviewPrompt,
   buildWorkerPrompt,
   computeChiefInstructionsKey,
-  formatReviewSummaryTruncationNote,
-  parseReviewVerdict,
 } from './prompts.mjs'
 import {
   buildKnownDocumentMap,
   computeDocumentDelta,
-  documentInReadScope,
 } from './document-index.mjs'
 import {
   buildKnownMemoryMap,
@@ -155,27 +133,21 @@ import {
 } from './memory-ops.mjs'
 import {
   automaticQuotaProviders, DEFAULT_QUOTA_PROVIDERS,
-  quotaCredentialFlags,
   mergeQuotaProbeResult,
   probeAllQuotaProviders,
   probeSingleQuotaProvider,
   summarizeLocalTokenUsage,
 } from './quota-engine.mjs'
-import { assertScheduleTarget, computeNextRunAt, createScheduleRunner, MAX_SCHEDULES, normalizeScheduleInput } from './schedule-engine.mjs'
+import { createScheduleService } from './schedule-service.mjs'
 import {
-  listTeamSkills,
   listWorktreeSkills, collectSelfServeContext, createSkillLibrary,
   skillsChangedBetween,
-  skillsMergedTimelineText,
 } from './skill-ledger.mjs'
-import { canTransition, isTerminalPhase, TODO_PHASES, transitionPhase } from './state-machine.mjs'
+import { canTransition, isTerminalPhase, transitionPhase } from './state-machine.mjs'
 import {
   isCodeKind,
   isDeployKind,
-  isNoCodeKind,
-  isOpsKind,
   isTextDeliverableKind,
-  judgeTextDeliverable,
   normalizeTodoKind,
 } from './text-deliverable.mjs'
 import {
@@ -183,7 +155,6 @@ import {
   captureWorkspaceManifest,
   ensureTopicWorkspace,
   topicWorkspace,
-  describeWorkspaceDelivery,
   detectTestCommand,
   ensureAdhocWorkspace,
   ensureWorkspaceBaseline,
@@ -196,6 +167,17 @@ import {
 import { listGithubRepos } from './github-cli.mjs'
 import { topicLocatorFields } from '../shared/topic-code.mjs'
 import { isInsideStudioPlugins } from '../config.mjs'
+import { createCardViews } from './card-views.mjs'
+import { createCardWriters } from './card-writers.mjs'
+import { createStateViews } from './state-views.mjs'
+import { createSystemViews } from './system-views.mjs'
+import { createOutboxHelpers, isSqliteLockError } from './outbox-helpers.mjs'
+import { createMergeSettlement, mergedDetail, mergeReplayWake } from './merge-settlement.mjs'
+import { createBuildSettlement } from './build-settlement.mjs'
+import { createReviewSettlement } from './review-settlement.mjs'
+import { createRuntimeEventHandlers, findRunBySession, liveTerminalEvent, withProviderTail } from './runtime-events.mjs'
+import { MAINTENANCE_KV, createAutonomyLoops, createDailyMaintenance } from './entry-loops.mjs'
+import { createStartupRecovery } from './startup-recovery.mjs'
 
 export { applyModelConfig }
 export const MCP_SERVER_NAME = 'infinite-code'
@@ -313,7 +295,7 @@ export function createOrchestrator({
   autoCompactCooldownMs = AUTO_COMPACT_COOLDOWN_MS,
 } = {}) {
   if (!dataDir) throw new Error('createOrchestrator: dataDir is required')
-  const db = openCoreDb({ dataDir, workspaceDir, defaultHarness })
+  const db = openCoreDb({ dataDir, workspaceDir, defaultHarness, log })
   if (db.runLogMigration.error) log?.warn?.('[core] run-log rows not moved to todo_run_log, retried at the next start', db.runLogMigration)
   else if (db.runLogMigration.cards) log?.info?.('[core] run-log rows moved to todo_run_log', db.runLogMigration)
   const notifications = createWebhookNotifier({ db, clock, sleep: notificationSleep, log })
@@ -331,6 +313,7 @@ export function createOrchestrator({
         projectId: resolvedProjectId,
         agentId: cardAgent || topic?.chiefAgentId || agentId,
         chief: role === 'chief',
+        task: memoryTaskContext({ todo, topic: topic || execTopic }),
       }).text
       if (memText) parts.push(memText)
     }
@@ -636,19 +619,6 @@ export function createOrchestrator({
   // Why a topic's engine sessions cannot be removed yet: an unconfirmed stop, or a manual compaction (a Hermes turn on
   // record as in flight until its reply). Checked before any row goes, so a refused runtime.remove() is never swallowed
   // after the topic and its way back are gone.
-  function topicOwnsSession(topic, sessionId) {
-    const sid = String(sessionId || '').trim()
-    if (!topic || !sid) return false
-    if (topic.sessionId === sid) return true
-    const execSessions = topic.executorSessions && typeof topic.executorSessions === 'object' ? topic.executorSessions : {}
-    return Object.values(execSessions).includes(sid)
-  }
-
-  function isSqliteLockError(err) {
-    const msg = String(err?.message || err || '')
-    return /database is locked|database table is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(msg)
-  }
-
   function topicRemovalBlock(topic) {
     if (topicStopPending(topic)) return '的上一回合尚未确认停止，请先在话题中「确认已停止」'
     if (topicSessionIds(topic).some(sid => compactingSessions.has(sid))) return '正在压缩上下文，请等压缩结束'
@@ -691,22 +661,6 @@ export function createOrchestrator({
     return next
   }
 
-  function extractToolCommand(data) {
-    if (!data || typeof data !== 'object') return ''
-    const input = data.input && typeof data.input === 'object' ? data.input : (data.args && typeof data.args === 'object' ? data.args : null)
-    const raw = data.command
-      || input?.command
-      || input?.cmd
-      || input?.path
-      || input?.file_path
-      || input?.filePath
-      || input?.query
-      || input?.pattern
-      || data.title
-      || ''
-    return clampText(String(raw || '').replace(/\s+/g, ' ').trim(), 120)
-  }
-
   function initLiveActivity(todoId, sessionId, stage) {
     if (!todoId || !sessionId) return
     const now = clock()
@@ -732,21 +686,6 @@ export function createOrchestrator({
     if (!key) return
     if (sessionActivity.delete(key)) {
       emit('core.todo.activity', { todoId: key, liveActivity: null })
-    }
-  }
-
-  function liveActivityView(todoId) {
-    const a = sessionActivity.get(String(todoId || ''))
-    if (!a) return null
-    return {
-      stage: a.stage,
-      startedAt: a.startedAt,
-      updatedAt: a.updatedAt,
-      toolCalls: a.toolCalls,
-      activeTool: a.activeTool,
-      lastTool: a.lastTool || '',
-      currentCommand: a.currentCommand,
-      thinking: Boolean(a.thinking),
     }
   }
 
@@ -892,17 +831,6 @@ export function createOrchestrator({
     }
   }
 
-  function serializeSessionEvent(key, fn) {
-    const k = String(key || '__global__')
-    const prev = sessionEventChains.get(k) || Promise.resolve()
-    const next = prev.catch(() => {}).then(fn)
-    const tracked = next.then(() => {}, () => {}).finally(() => {
-      if (sessionEventChains.get(k) === tracked) sessionEventChains.delete(k)
-    })
-    sessionEventChains.set(k, tracked)
-    return next
-  }
-
   function recordTodoJournal(todo, { eventKind = 'terminal', finalStatus = '', summary = '', actor = 'system', idempotencyKey = '' } = {}) {
     if (!todo?.id) return null
     try {
@@ -926,43 +854,10 @@ export function createOrchestrator({
     }
   }
 
-  function syncWorkJournal(todoId = '', retry = true) {
-    let pending = 0
-    for (const entry of db.listPendingWorkJournal(todoId)) {
-      try {
-        // The original key survives a crash between the insert and acknowledgement.
-        if (!db.appendWorkJournal(entry)) throw new Error('未找到写入的完工流水')
-        db.acknowledgeWorkJournal(entry.idempotencyKey)
-      } catch (err) {
-        pending++
-        log?.warn?.('[core] work_journal pending', { todoId: entry.todoId, error: String(err?.message || err) })
-        continue
-      }
-      if (retry && entry.todoId) db.appendTodoTimeline(entry.todoId, '完工流水已补写')
-    }
-    return pending
-  }
-
   function finishTodo(id, patch, journal) {
     const finished = db.finishTodoWithPendingJournal(id, patch, journal)
     if (!syncWorkJournal(id, false)) return finished
     return { ...db.appendTodoTimeline(id, '完工流水待同步，可使用 retry_merge 补写'), journalPending: true }
-  }
-
-  function unlockDependentTodos(completedTodo, eventsToEmit = null) {
-    if (!completedTodo?.id || completedTodo.phase !== 'done') return []
-    const unlocked = []
-    for (const dep of db.listDependentTodos(completedTodo.id)) {
-      if (isTerminalPhase(dep.phase)) continue
-      const remaining = db.getUnmetDependencies(dep)
-      if (remaining.length > 0) continue
-      const updated = db.appendTodoTimeline(dep.id, `前置任务 #${completedTodo.number} 已完成，全部依赖已解锁`)
-      const evPayload = { todo: updated || dep, unlockedBy: completedTodo.id }
-      if (eventsToEmit) eventsToEmit.push({ type: 'core.todo.unblocked', payload: evPayload })
-      else emit('core.todo.unblocked', evPayload)
-      unlocked.push(updated || dep)
-    }
-    return unlocked
   }
 
   function assertCanCloseTodo(todo, { force = false, ownsFinalization = false } = {}) {
@@ -981,33 +876,6 @@ export function createOrchestrator({
         { code: 'ITEM_HAS_OPEN_WORK', status: 409 },
       )
     }
-  }
-
-  function queuePositionMap() {
-    const map = new Map()
-    const rows = db.listTodoQueue()
-    for (let i = 0; i < rows.length; i += 1) {
-      map.set(rows[i].todoId, i + 1)
-    }
-    return map
-  }
-
-  function annotateTodosForListing(todos = []) {
-    const qMap = queuePositionMap()
-    const maxReworks = db.getSettings().maxAutoReworks ?? REWORK_STREAK_THRESHOLD
-    const now = clock()
-    return (Array.isArray(todos) ? todos : []).map(t => {
-      const st = stallWatch.get(t.id)
-      const stallSeconds = st ? Math.max(0, Math.floor((now - st.lastActivityAt) / 1000)) : 0
-      const blockedBy = db.getUnmetDependencies(t)
-      return {
-        ...t,
-        queuePosition: qMap.get(t.id) || 0,
-        stallSeconds,
-        blockedBy,
-        reworkLimit: maxReworks,
-      }
-    })
   }
 
   function buildTopicActiveWork(todos, projectId, agents, projects) {
@@ -1054,11 +922,6 @@ export function createOrchestrator({
     return textCls
   }
 
-  function isUserAbortedFailure(data, errText) {
-    const code = String(data?.error_code || data?.errorCode || data?.reason || '').toLowerCase()
-    if (code === 'stopped' || code === 'abandoned' || code === 'user_stopped' || code === 'cancelled') return true
-    return /^\s*(?:aborted by user|cancelled by user|runtime restarted)\b/i.test(String(errText || ''))
-  }
   // #52: cards that legitimately sit in a running phase with no entry in the maps above, so the watchdog's DB
   // orphan scan must leave them alone.
   //   settlingRuns — terminal event received, active entry already dropped, the handler is still settling the card
@@ -1218,62 +1081,6 @@ export function createOrchestrator({
     }
   }
 
-  function collectKnownModelWindows() {
-    const merged = { ...db.getModelWindows() }
-    const adapterList = adapters instanceof Map
-      ? [...adapters.values()]
-      : (adapters && typeof adapters === 'object' ? Object.values(adapters) : [])
-    for (const a of adapterList) {
-      if (!Array.isArray(a?.models)) continue
-      const fromAdapter = collectModelWindowsMap(a.models)
-      for (const [id, win] of Object.entries(fromAdapter)) {
-        merged[id] = win
-      }
-    }
-    return merged
-  }
-
-  function enrichModelStateWithContext(modelState, { warnPercent, modelWindows, fallbackModelId = '' } = {}) {
-    if (!modelState || typeof modelState !== 'object') return null
-    const candidateModelId = modelState.actualModelId || modelState.requestedModel || fallbackModelId || ''
-    const contextWindow = parseContextWindow(modelState.contextWindow)
-      ?? (candidateModelId && !modelState.unsupported ? resolveModelContextWindow(modelWindows, candidateModelId) : undefined)
-      ?? null
-    const contextUsed = parseContextUsed(modelState.contextUsed)
-    const contextAlert = evaluateContextThreshold({ contextUsed, contextWindow, warnPercent })
-    const { contextUsed: _prevUsed, ...rest } = modelState
-    return {
-      ...rest,
-      contextWindow,
-      ...(contextUsed !== null ? { contextUsed } : {}),
-      contextAlert,
-    }
-  }
-
-  function mergeAppliedModelState(prevModelState, normalizedMs, sessionId = '') {
-    const prev = prevModelState && typeof prevModelState === 'object' ? prevModelState : {}
-    const prevActual = String(prev.actualModelId || '').trim()
-    const nextActual = String(normalizedMs?.actualModelId || '').trim()
-    const prevSid = String(prev.sessionId || '').trim()
-    const nextSid = String(sessionId || normalizedMs?.sessionId || '').trim()
-    const prevCfg = String(prev.configId || '').trim()
-    const nextCfg = String(normalizedMs?.configId || '').trim()
-    const modelChanged = Boolean(prevActual && nextActual && prevActual !== nextActual)
-    const sessionChanged = Boolean(prevSid && nextSid && prevSid !== nextSid)
-    const configChanged = Boolean(prevCfg && nextCfg && prevCfg !== nextCfg)
-    const base = (modelChanged || sessionChanged || configChanged)
-      ? (({ contextUsed: _u, contextUsedSource: _s, contextUpdatedAt: _t, ...rest }) => rest)(prev)
-      : prev
-    const incoming = (modelChanged || sessionChanged || configChanged)
-      ? (({ contextUsed: _u, contextUsedSource: _s, contextUpdatedAt: _t, ...rest }) => rest)(normalizedMs)
-      : normalizedMs
-    return {
-      ...base,
-      ...incoming,
-      ...(nextSid ? { sessionId: nextSid } : {}),
-    }
-  }
-
   function resetModelStateForTurn(todo, config = null) {
     if (config && typeof config === 'object') {
       return initialModelState(config)
@@ -1293,25 +1100,6 @@ export function createOrchestrator({
       effortReason: '',
       effortStatus: prev.requestedEffort ? 'pending' : 'skipped',
     }
-  }
-
-  function formatModelStateTimeline(ms) {
-    if (!ms || typeof ms !== 'object') return ''
-    const parts = []
-    if (ms.unsupported && ms.requestedModel) {
-      parts.push(`模型切换未生效（引擎不支持）：${ms.reason || ms.requestedModel}`)
-      if (ms.actualModelId) parts.push(`当前模型：${ms.actualModelId}`)
-    } else if (ms.actualModelId) {
-      parts.push(`本轮实际模型：${ms.actualModelId}`)
-    } else if (ms.requestedModel) {
-      parts.push(`配置模型：${ms.requestedModel}`)
-    }
-    if (ms.effortStatus === 'unsupported' || ms.effortStatus === 'failed') {
-      parts.push(effortFailure(ms.requestedEffort, ms.effortReason || (ms.effortStatus === 'unsupported' ? '引擎不支持' : '设置失败')))
-    } else if (ms.effortStatus === 'applied' || ms.effortStatus === 'skipped') {
-      parts.push(`effort ${formatEffortLabel(ms.requestedEffort && (ms.currentEffort || ms.requestedEffort))}`)
-    }
-    return parts.join('；')
   }
 
   function initialModelState(config) {
@@ -1358,18 +1146,6 @@ export function createOrchestrator({
   function forgetStall(todoId) {
     stallWatch.delete(String(todoId))
     clearLiveActivity(todoId)
-  }
-
-  function stallView(todoId) {
-    const e = stallWatch.get(String(todoId))
-    if (!e) return null
-    return {
-      silentMs: Math.max(0, clock() - e.lastActivityAt),
-      suspicious: Boolean(e.suspicious),
-      since: e.lastActivityAt,
-      openTools: e.openTools,
-      activeTools: [...(e.activeTools || [])],
-    }
   }
 
   function readLastTurnToolCalls(sessionId) {
@@ -1602,14 +1378,6 @@ export function createOrchestrator({
     return n
   }
 
-  function getAgentLoadStats(agentId) {
-    let inFlightBuilds = 0
-    let inFlightReviews = 0
-    for (const b of activeBuilds.values()) if (b.agentId === agentId) inFlightBuilds += 1
-    for (const r of activeReviews.values()) if (r.agentId === agentId) inFlightReviews += 1
-    return { inFlightBuilds, inFlightReviews }
-  }
-
   function buildOwnedProjectsByAgent() {
     const map = new Map()
     for (const p of db.listProjects()) {
@@ -1835,9 +1603,10 @@ export function createOrchestrator({
     return scored[0].agent
   }
 
-  function collectRelevantMemories({ projectId = '', agentId = '', purpose = '', todoId = '', topicId = '', budget = null } = {}) {
+  // #298: `task` is the card's own title and specification. Only counts reach the log, never the text.
+  function collectRelevantMemories({ projectId = '', agentId = '', purpose = '', todoId = '', topicId = '', budget = null, task = null } = {}) {
     if (!db.getSettings().memoryEnabled) return ''
-    const { text, stats } = db.selectMemoryHome({ projectId, agentId, budget })
+    const { text, stats } = db.selectMemoryHome({ projectId, agentId, budget, task })
     const diag = { purpose, todoId, topicId, ...stats, injectedIds: undefined, omittedIds: undefined }
     log?.info?.(`[core] memory injection 已注入 ${stats.injected} / 总 ${stats.total}`, diag)
     emit('core.memory.injection', diag) // diagnostics: 已注入 N / 总 M
@@ -2118,7 +1887,7 @@ export function createOrchestrator({
       && !rt.hasLiveSession(sessionId),
     )
     const memSelection = settings.memoryEnabled
-      ? db.selectMemoryHome({ projectId: project?.id, agentId: chief?.id, chief: true, seed: isNewSession || isColdResume })
+      ? db.selectMemoryHome({ projectId: project?.id, agentId: chief?.id, chief: true, seed: isNewSession || isColdResume, task: memoryTaskContext({ topic }) })
       : { memories: [], stats: { total: 0, injected: 0, omitted: 0, injectedIds: [], omittedIds: [] } }
     const docSelection = db.selectDocumentIndex({ projectId: project?.id, topicId: topic.id, chief: true })
     const nextInstructionsKey = computeChiefInstructionsKey({ chief, settings, project, projects: allProjects, agents: allAgents, topic })
@@ -2300,321 +2069,30 @@ export function createOrchestrator({
     return { topic: db.getTopic(topic.id), sessionId, runId, configId: pick.config.id }
   }
 
-  function collectMetaWakeIds(meta) {
-    if (!meta || typeof meta !== 'object') return []
-    const out = []
-    if (meta.wakeId) out.push(String(meta.wakeId))
-    if (Array.isArray(meta.wakeIds)) {
-      for (const id of meta.wakeIds) if (id) out.push(String(id))
-    }
-    return [...new Set(out)]
-  }
-
-  function isObsoleteWakeEntry(entry, topicId) {
-    // A restart can leave a coalesced copy behind after the ledger redelivers one member.
-    if (entry?.wakeId && ['settled', 'dropped'].includes(db.getWakeLog(entry.wakeId)?.status)) return true
-    if (!entry?.todoId) return false
-    const curTodo = db.getTodo(entry.todoId)
-    if (!curTodo) return true
-    if (entry.expectedPhase && curTodo.phase !== entry.expectedPhase) return true
-    if (entry.trigger === 'merged' && entry.originRunId && entry.originRunId === lastCompletedTopicRunId.get(topicId)) {
-      return true
-    }
-    return false
-  }
-
-  const MAX_COALESCED_WAKE_CHARS = MAX_QUEUED_TEXT_CHARS
   const stoppingTopics = new Map() // topicId -> user stop intent for exactly one dispatch
+  const isStopping = () => shuttingDown
+  const isDisposed = () => disposed
+  const {
+    serializeSessionEvent, serializeTodoSettlement, readDurableOutbox, readRunSettlement, hasTopicStopIntent,
+    acknowledgeAppliedOutbox, pendingOutboxStop, retryAfterStop, withSettlementTransaction, stampSettlement,
+    emitCollectedEvents, recordSupersededCardRun, recordOutboxConflict, recordSupersededOutbox,
+    hasPendingTopicOutbox, hasPendingTodoOutbox,
+    resolveTopicOutboxOwner, resolveTodoOutboxOwner, getTopicRunStatus, getTodoRunStatus,
+  } = createOutboxHelpers({
+    db, runtime, clock, emit, log, scheduleOutboxRetry,
+    activeTopicRuns, stoppingTopics, sessionEventChains, settledRuns, outboxConflicts, outboxHeldByStop,
+    pendingBuildGateCache, pendingReviewNudges,
+  })
 
-  function extractWakeEntries(item) {
-    const meta = item?.meta || {}
-    if (Array.isArray(meta.entries) && meta.entries.length) {
-      return meta.entries.map(e => ({
-        text: String(e?.text || ''),
-        todoId: String(e?.todoId || ''),
-        expectedPhase: String(e?.expectedPhase || ''),
-        trigger: String(e?.trigger || ''),
-        originRunId: String(e?.originRunId || ''),
-        wakeId: String(e?.wakeId || ''),
-        wakeKey: String(e?.wakeKey || ''),
-      }))
-    }
-    return [{
-      text: String(item?.text || ''),
-      todoId: String(meta.todoId || ''),
-      expectedPhase: String(meta.expectedPhase || ''),
-      trigger: String(meta.trigger || ''),
-      originRunId: String(meta.originRunId || ''),
-      wakeId: String(meta.wakeId || ''),
-      wakeKey: String(meta.wakeKey || ''),
-    }]
-  }
-
-  function filterLiveWakeItem(item, topicId) {
-    const meta = item?.meta
-    if (!meta?.automatedWake) return item
-    if (Array.isArray(meta.entries) && meta.entries.length) {
-      const allEntries = extractWakeEntries(item)
-      const live = []
-      for (const e of allEntries) {
-        if (isObsoleteWakeEntry(e, topicId)) {
-          if (e.wakeId) db.updateWakeLog(e.wakeId, { status: 'settled' }, { from: ['pending', 'delivered'] })
-        } else {
-          live.push(e)
-        }
-      }
-      if (!live.length) return null
-      const liveWakeIds = [...new Set(live.map(e => e.wakeId).filter(Boolean))]
-      const nextMeta = {
-        ...meta,
-        entries: live,
-        coalescedCount: live.length,
-        coalescedTodoIds: [...new Set(live.map(e => e.todoId).filter(Boolean))],
-      }
-      if (liveWakeIds.length) {
-        nextMeta.wakeId = liveWakeIds[0]
-        nextMeta.wakeIds = liveWakeIds
-      } else {
-        delete nextMeta.wakeId
-        delete nextMeta.wakeIds
-      }
-      delete nextMeta.todoId
-      delete nextMeta.expectedPhase
-      delete nextMeta.trigger
-      delete nextMeta.originRunId
-      return {
-        ...item,
-        text: live.map(e => e.text).join('\n\n---\n').slice(0, MAX_COALESCED_WAKE_CHARS),
-        meta: nextMeta,
-      }
-    }
-    return isObsoleteWakeEntry(meta, topicId) ? null : item
-  }
-
-  function finishQueuedWakes(item, status) {
-    for (const wid of collectMetaWakeIds(item?.meta)) {
-      db.updateWakeLog(wid, { status }, { from: ['pending', 'delivered'] })
-    }
-  }
-
-  function dropAutomatedQueue(topicId) {
-    const cleared = db.clearTopicQueue(topicId, { automatedOnly: true })
-    for (const item of cleared.removed) finishQueuedWakes(item, 'dropped')
-    return cleared
-  }
-
-  function updateTopicSettings(topicId, patch) {
-    const topic = db.updateTopic(topicId, patch)
-    if (topic && patch.autopilot !== undefined && !topic.autopilot) {
-      const { remaining } = dropAutomatedQueue(topic.id)
-      if (!remaining.length && topic.queuePaused) db.updateTopic(topic.id, { queuePaused: false })
-    }
-    emit('core.topic.updated', { topicId })
-    return db.getTopic(topicId)
-  }
-
-  async function drainTopicQueue(topicId) {
-    if (shuttingDown) return null
-    const stopState = stoppingTopics.get(topicId)
-    if (stopState?.waiting) return null
-    if (hasPendingTopicOutbox(topicId)) {
-      await flushPendingTopicOutbox({ topicId, drainAfter: false })
-      if (hasPendingTopicOutbox(topicId)) return null
-    }
-    if (shuttingDown || activeTopicRuns.has(topicId) || stoppingTopics.has(topicId)) return null
-    const topic = db.getTopic(topicId)
-    if (!topic || topic.running || topic.queuePaused || topic.archived || topicCompacting(topic)) return null
-    // #130: queued messages wait for an unconfirmed stop instead of going out on a fresh session.
-    if (topicStopPending(topic)) return null
-    // Peek first. An unavailable engine must leave the exact same rows, IDs and order for manual retry.
-    const batch = []
-    let size = 0
-    for (const next of db.listTopicQueue(topicId)) {
-      if (batch.length && !next.meta?.automatedWake) break
-      if (next.meta?.automatedWake && !topic.autopilot) {
-        finishQueuedWakes(next, 'dropped')
-        db.cancelTopicQueueItem(next.id)
-        continue
-      }
-      const live = filterLiveWakeItem(next, topicId)
-      if (!live) {
-        finishQueuedWakes(next, 'settled')
-        db.cancelTopicQueueItem(next.id)
-        continue
-      }
-      const added = live.text.length + (batch.length ? 6 : 0)
-      if (batch.length && size + added > MAX_COALESCED_WAKE_CHARS) break
-      batch.push(live)
-      size += added
-      if (!live.meta?.automatedWake) break
-    }
-    if (!batch.length) return null
-    const combinedText = batch.map(item => item.text).join('\n\n---\n')
-    const combinedMeta = { ...batch[0].meta }
-    const deferred = batch.some(item => item.meta?.deferredChatLog)
-    delete combinedMeta.deferredChatLog
-    if (batch.length > 1) {
-      const entries = batch.flatMap(extractWakeEntries)
-      const wakeIds = [...new Set(batch.flatMap(item => collectMetaWakeIds(item.meta)))]
-      Object.assign(combinedMeta, {
-        entries, coalesced: true, coalescedCount: entries.length,
-        coalescedTodoIds: [...new Set(entries.map(e => e.todoId).filter(Boolean))],
-        ...(wakeIds.length ? { wakeId: wakeIds[0], wakeIds } : {}),
-      })
-      delete combinedMeta.todoId
-      delete combinedMeta.expectedPhase
-      delete combinedMeta.trigger
-      delete combinedMeta.originRunId
-    }
-    let launched
-    try {
-      launched = launchTopicTurn(topic, combinedText, { meta: combinedMeta, logged: !deferred })
-    } catch (err) {
-      db.updateTopic(topicId, { queuePaused: true })
-      const reason = clampText(String(err?.message || err), 300)
-      const message = db.appendTopicMessage(topicId, {
-        role: 'system', content: `队列启动失败，待发消息已保留。请检查引擎后点击「继续发送」。${reason}`,
-        meta: { kind: 'queue_launch_failed', ...(combinedMeta.role === 'executor' ? { role: 'executor', agentId: combinedMeta.agentId } : {}) },
-      })
-      recordTopicFault(topicId, { error: reason, errorCode: 'queue_launch_failed', messageId: message?.id })
-      emit('core.topic.message', { topicId, message })
-      return null
-    }
-    for (const item of batch) db.cancelTopicQueueItem(item.id)
-    if (deferred) {
-      const message = db.appendTopicMessage(topicId, { role: 'user', content: combinedText, meta: combinedMeta })
-      const liveRun = activeTopicRuns.get(topicId)
-      if (liveRun) {
-        liveRun.messageId = message.id
-        runtime?.updateRunSettlementMeta?.(liveRun.runId, { messageId: message.id })
-      }
-      emit('core.topic.message', { topicId, message })
-    }
-    return launched
-  }
-
-  async function sendTopicMessage({ topicId, content, attachments = [], meta = {}, role = 'user', replyToWaiting = false, executorAgentId }) {
-    const topic = db.getTopic(topicId)
-    if (!topic) throw new Error(`Topic not found: ${topicId}`)
-    const text = String(content || '').trim()
-    const baseMeta = meta && typeof meta === 'object' && !Array.isArray(meta) ? { ...meta } : {}
-    const rawAttachments = Array.isArray(attachments) && attachments.length > 0
-      ? attachments
-      : (Array.isArray(baseMeta.attachments) ? baseMeta.attachments : [])
-    // Strip any client-supplied meta.attachments before merging so forged paths/URLs never persist or reach Agent prompts
-    delete baseMeta.attachments
-    delete baseMeta.role
-    delete baseMeta.agentId
-    delete baseMeta.agentName
-    delete baseMeta.baseDir
-    delete baseMeta.stopReason
-    delete baseMeta.provisionalTitle
-    const ordinary = role === 'user' && (!meta?.role || meta.role === 'user') && !replyToWaiting
-      && !baseMeta.automatedWake && !baseMeta.trigger && !baseMeta.scheduleId && !collectMetaWakeIds(baseMeta).length
-    // An explicit chief executor is a bad request (400), checked before the executor-changed conflict (409).
-    if (ordinary && executorAgentId) assertNonChiefTopicExecutor(db.getAgent(executorAgentId), topic)
-    if (ordinary && executorAgentId !== undefined && executorAgentId !== topic.executorAgentId) {
-      throw Object.assign(new Error('执行对象已变化，请确认后重新发送'), { status: 409 })
-    }
-    if (ordinary && topic.executorAgentId) {
-      const agent = requireTopicExecutor(topic.executorAgentId, topic)
-      Object.assign(baseMeta, { role: 'executor', agentId: agent.id, agentName: agent.name, baseDir: topicWorkspace(workspaceDir, topic.id) })
-    }
-    const resolvedAttachments = resolveMessageAttachments(rawAttachments)
-    if (!text && resolvedAttachments.length === 0) throw new Error('消息内容不能为空')
-
-    const mergedMeta = {
-      ...baseMeta,
-      ...(resolvedAttachments.length > 0 ? { attachments: resolvedAttachments } : {}),
-    }
-
-    // #254: flush any previously lock-deferred settlement before deciding whether this send may launch or must queue.
-    if (hasPendingTopicOutbox(topic.id)) {
-      await flushPendingTopicOutbox({ topicId: topic.id, drainAfter: false })
-    }
-    const freshTopic = db.getTopic(topic.id) || topic
-    // #130 + #254: with an unconfirmed stop or unapplied outbox on any of the topic's sessions a message queues.
-    const mustQueue = activeTopicRuns.has(freshTopic.id) || freshTopic.running || freshTopic.queuePaused || stoppingTopics.has(freshTopic.id)
-      || topicCompacting(freshTopic)
-      || topicStopPending(freshTopic)
-      || hasPendingTopicOutbox(freshTopic.id)
-    if (mustQueue && !mergedMeta.automatedWake && text.length > MAX_TOPIC_MESSAGE_CHARS) {
-      throw Object.assign(new Error(`排队消息超过 ${MAX_TOPIC_MESSAGE_CHARS} 字符，请分段发送或添加文档附件`), { status: 400 })
-    }
-    // A rejected send stays in the draft. Only accepted instructions may enter the cold-start history.
-    const launched = mustQueue ? null : launchTopicTurn(freshTopic, text, { meta: mergedMeta, logged: false })
-
-    // Local distill of the person's own typed words only (never wakes/schedules/replies), executor topics included: no Chief turn there renames them, and the Chief sees this title but no executor turn.
-    if (ordinary && !mergedMeta.automatedWake && !topic.isUserNamed && isDefaultTopicTitle(topic.title)) {
-      const provisional = distillProvisionalTitle(text)
-      if (provisional && provisional !== topic.title) {
-        const renamed = db.updateTopic(topic.id, { title: provisional, isUserNamed: false })
-        if (renamed) {
-          // Persist provenance with this message, including when its delivery is queued.
-          mergedMeta.provisionalTitle = { previous: topic.title, generated: renamed.title }
-          topic.title = renamed.title
-          emit('core.topic.updated', { topicId: topic.id, title: renamed.title })
-        }
-      }
-    }
-
-    if (mustQueue) {
-      // Coalesce consecutive automated wakes (including ledgered wakes) strictly at the queue tail
-      // without exceeding MAX_COALESCED_WAKE_CHARS and without leapfrogging any queued human turn.
-      if (mergedMeta.automatedWake) {
-        const queuedMeta = { ...mergedMeta, deferredChatLog: true }
-        const pendingQueue = db.listTopicQueue(topic.id)
-        const targetWake = pendingQueue.at(-1)
-        const projectedLen = targetWake ? (String(targetWake.text || '').length + 6 + text.length) : Infinity
-        if (targetWake && targetWake.meta?.automatedWake && projectedLen <= MAX_COALESCED_WAKE_CHARS) {
-          const entries = [
-            ...extractWakeEntries(targetWake),
-            {
-              text,
-              todoId: String(queuedMeta.todoId || ''),
-              expectedPhase: String(queuedMeta.expectedPhase || ''),
-              trigger: String(queuedMeta.trigger || ''),
-              originRunId: String(queuedMeta.originRunId || ''),
-              wakeId: String(queuedMeta.wakeId || ''),
-              wakeKey: String(queuedMeta.wakeKey || ''),
-            },
-          ]
-          const nextIds = [...new Set(entries.map(e => e.todoId).filter(Boolean))]
-          const nextWakeIds = [...new Set([...collectMetaWakeIds(targetWake.meta), ...collectMetaWakeIds(queuedMeta)])]
-          const combinedText = entries.map(e => e.text).join('\n\n---\n')
-          const combinedMeta = {
-            ...targetWake.meta,
-            automatedWake: true,
-            deferredChatLog: true,
-            entries,
-            coalesced: true,
-            coalescedCount: entries.length,
-            coalescedTodoIds: nextIds,
-            ...(nextWakeIds.length ? { wakeId: nextWakeIds[0], wakeIds: nextWakeIds } : {}),
-          }
-          delete combinedMeta.todoId
-          delete combinedMeta.expectedPhase
-          delete combinedMeta.trigger
-          delete combinedMeta.originRunId
-          db.db.prepare('UPDATE topic_queue SET text = ?, meta_json = ? WHERE id = ?').run(combinedText, JSON.stringify(combinedMeta), targetWake.id)
-          return { queued: true, coalesced: true, queuePaused: Boolean(topic.queuePaused), message: null, queueItem: { ...targetWake, text: combinedText, meta: combinedMeta }, topic: db.getTopic(topic.id) }
-        }
-        const queueItem = db.enqueueTopicMessage(topic.id, text, queuedMeta)
-        return { queued: true, queuePaused: Boolean(topic.queuePaused), message: null, queueItem, topic: db.getTopic(topic.id) }
-      }
-      const queueItem = db.enqueueTopicMessage(topic.id, text, { ...mergedMeta, deferredChatLog: true })
-      emit('core.topic.updated', { topicId: topic.id })
-      return { queued: true, queuePaused: Boolean(topic.queuePaused), message: null, queueItem, topic: db.getTopic(topic.id) }
-    }
-    const message = db.appendTopicMessage(topic.id, { role: 'user', content: text, meta: mergedMeta })
-    const liveRun = activeTopicRuns.get(topic.id)
-    if (liveRun) {
-      liveRun.messageId = message.id
-      runtime?.updateRunSettlementMeta?.(liveRun.runId, { messageId: message.id })
-    }
-    emit('core.topic.message', { topicId: topic.id, message })
-    return { queued: false, message, ...launched, topic: db.getTopic(topic.id) }
-  }
+  const {
+    sendTopicMessage, drainTopicQueue, resumeTopicQueue, clearTopicQueue, cancelTopicQueueItem, promoteTopicQueueItem,
+    updateTopicSettings, dropAutomatedQueue, wakeCarrier, releaseTopicRun, cancelQueuedWakeCopy,
+  } = createTopicQueue({
+    db, runtime, workspaceDir, emit, isStopping,
+    activeTopicRuns, stoppingTopics, lastCompletedTopicRunId,
+    hasPendingTopicOutbox, flushPendingTopicOutbox, topicCompacting, topicStopPending, assertTopicStopConfirmed,
+    assertNonChiefTopicExecutor, requireTopicExecutor, resolveMessageAttachments, launchTopicTurn, recordTopicFault,
+  })
 
   // ---- #254 (OPT-5 Slice 1): Dual-DB Outbox Settlement & Stop Intent Closure ----
 
@@ -2626,94 +2104,6 @@ export function createOrchestrator({
       void flushPendingOutbox().catch(err => log?.warn?.('[core] outbox retry failed', { error: String(err?.message || err) }))
     }, Math.max(50, Number(delayMs) || 200))
     outboxRetryTimer.unref?.()
-  }
-
-  function hasPendingTopicOutbox(topicId = '', sessionId = '') {
-    if (!runtime || typeof runtime.listPendingOutbox !== 'function') return false
-    const tid = String(topicId || '')
-    const sid = String(sessionId || '')
-    const pending = runtime.listPendingOutbox({ ...(tid ? { topicId: tid } : {}), ...(sid ? { sessionId: sid } : {}) })
-    for (const entry of pending) {
-      if (!entry.topicId && !tid) continue
-      const targetTopicId = tid || entry.topicId
-      // Live in-flight runs that are still awaiting #130 confirmation or diagnosis are tracked by activeTopicRuns.
-      const live = targetTopicId ? activeTopicRuns.get(targetTopicId) : null
-      if (live && live.runId === entry.runId && !entry.payload?.stopIntent) continue
-      return true
-    }
-    return false
-  }
-
-  // Verify outbox ownership strictly against kernel.sqlite runs.session_id, topic_id, diagnosis & stop markers.
-  // Cross-session references (e.g. a pinned topic pointing to another session's runId) are rejected; ambiguous
-  // same-session duplicate references are held in outboxConflicts until resolved.
-  function resolveTopicOutboxOwner(entry) {
-    const authRun = runtime?.getRun?.(entry.runId) || null
-    if (authRun?.sessionId && entry.sessionId && authRun.sessionId !== entry.sessionId) {
-      return {
-        conflict: true,
-        reason: 'session_id_mismatch',
-        runId: entry.runId,
-        sessionId: authRun.sessionId,
-        outboxSessionId: entry.sessionId,
-        candidateTopicIds: entry.topicId ? [entry.topicId] : [],
-      }
-    }
-    const authSessionId = String(authRun?.sessionId || entry.sessionId || '').trim()
-    const allTopics = db.listTopics({ includeArchived: true })
-    const sessionOwners = authSessionId ? allTopics.filter(t => topicOwnsSession(t, authSessionId)) : []
-    const foreignRefs = allTopics.filter(t => t.activeRunId === entry.runId && !topicOwnsSession(t, authSessionId))
-
-    if (sessionOwners.length === 0) {
-      if (entry.topicId && !db.getTopic(entry.topicId)) {
-        return { missing: true, topicId: entry.topicId, sessionId: authSessionId, foreignRefs }
-      }
-      return {
-        conflict: true,
-        reason: 'no_matching_session_owner',
-        runId: entry.runId,
-        sessionId: authSessionId,
-        candidateTopicIds: entry.topicId ? [entry.topicId] : [],
-      }
-    }
-    if (sessionOwners.length === 1) {
-      const owner = sessionOwners[0]
-      if (entry.topicId && entry.topicId !== owner.id) {
-        return {
-          conflict: true,
-          reason: 'topic_session_mismatch',
-          runId: entry.runId,
-          sessionId: authSessionId,
-          candidateTopicIds: [entry.topicId, owner.id],
-        }
-      }
-      return { owner, sessionId: authSessionId, foreignRefs }
-    }
-    // Same-session duplicate reference: multiple topics share authSessionId.
-    // Hold whenever ownership is ambiguous (multiple active claims, missing/disputed topicId, or pause/diagnosis conflict).
-    const activeClaimants = sessionOwners.filter(t => t.activeRunId === entry.runId || t.running)
-    const explicitOwner = entry.topicId ? sessionOwners.find(t => t.id === entry.topicId) : null
-    const hasCompetingClaim = activeClaimants.some(t => !explicitOwner || t.id !== explicitOwner.id)
-    const hasStopOrPauseRisk = Boolean(entry.payload?.stopIntent || entry.payload?.diagnosing || sessionOwners.some(t => t.queuePaused))
-    if (!explicitOwner || hasCompetingClaim || hasStopOrPauseRisk) {
-      return {
-        conflict: true,
-        reason: 'duplicate_session_owners',
-        runId: entry.runId,
-        sessionId: authSessionId,
-        candidateTopicIds: sessionOwners.map(t => t.id),
-      }
-    }
-    return { owner: explicitOwner, sessionId: authSessionId, foreignRefs }
-  }
-
-  function emitCollectedEvents(eventsToEmit) {
-    for (const ev of eventsToEmit) {
-      if (ev.afterCommit) {
-        try { ev.afterCommit() } catch {}
-      }
-      if (ev.type) emit(ev.type, ev.payload)
-    }
   }
 
   function settleTopicTurnInTx(topicId, executor, patch = {}, eventsToEmit = null) {
@@ -2737,41 +2127,10 @@ export function createOrchestrator({
     deferClearStopping = false,
   }) {
     const rid = String(runId || outbox?.runId || active?.runId || '')
-    let authOutbox = outbox || (rid ? runtime?.getOutboxEntry?.(rid) : null)
-    // Outbox durability invariant: never consume a memory-buffered kernel commit into infinite-code.sqlite
-    // until kernel.sqlite has actually committed messages + runs + settlement_outbox to disk.
-    if (authOutbox?.buffered && rid) {
-      try { runtime?.flushPendingCommits?.() } catch {}
-      authOutbox = runtime?.getOutboxEntry?.(rid) || authOutbox
-      if (authOutbox?.buffered) {
-        if (rid) settledRuns.delete(rid)
-        scheduleOutboxRetry()
-        return { deferred: true, locked: true, terminalKind: authOutbox.terminalKind, error: 'kernel commit pending (database is locked)' }
-      }
-    }
-    const authRun = rid ? runtime?.getRun?.(rid) : null
-    const payload = authOutbox?.payload && typeof authOutbox.payload === 'object' ? authOutbox.payload : {}
-    const sid = String(authRun?.sessionId || sessionId || authOutbox?.sessionId || active?.sessionId || '')
-
-    // Authoritative terminal kind: never downgrade a kernel-committed `completed` to failed/stopped.
-    let terminalKind = String(authOutbox?.terminalKind || '')
-    if (!terminalKind) {
-      if (authRun?.status === 'completed' || liveEvent?.__terminalKind === 'completed') terminalKind = 'completed'
-      else if (authRun?.status === 'stopped' || liveEvent?.__terminalKind === 'stopped') terminalKind = 'stopped'
-      else if (authRun?.status === 'failed' || liveEvent?.__terminalKind === 'failed') terminalKind = 'failed'
-    }
-    if (authRun?.status === 'completed' || authOutbox?.terminalKind === 'completed') {
-      terminalKind = 'completed'
-    }
-    if (!terminalKind) return { skipped: true }
-
-    const stopIntent = Boolean(
-      stopIntentOverride
-      || payload.stopIntent
-      || authRun?.stopIntent
-      || liveEvent?.stop_intent
-      || (active && stoppingTopics.get(topicId)?.dispatchId === active.dispatchId),
-    )
+    const source = readRunSettlement(rid, { sessionId, outbox, active, liveEvent })
+    if (source.deferred || source.skipped) return source
+    const { authOutbox, authRun, payload, sid, terminalKind } = source
+    const stopIntent = hasTopicStopIntent(topicId, { stopIntentOverride, active, payload, authRun, liveEvent })
     const executor = active?.executor || payload.executor || null
     const agentId = String(active?.agentId || payload.agentId || '')
     const configId = String(active?.configId || payload.configId || '')
@@ -2794,35 +2153,32 @@ export function createOrchestrator({
 
     const appliedAt = clock()
     const eventsToEmit = []
-    let txResult
-    try {
-      txResult = db.withTransaction('topic_settlement', () => {
-        if (rid) {
-          const existing = db.getAppliedSettlement(rid)
-          if (existing) {
-            if (stopIntent && !existing.result?.stopIntentApplied) {
-              const clearedAutomated = dropAutomatedQueue(topicId)
-              const remainingQueue = clearedAutomated.remaining
-              const shouldPauseQueue = remainingQueue.length > 0
-              const updated = settleTopicTurnInTx(topicId, executor, { queuePaused: shouldPauseQueue }, eventsToEmit)
-              db.updateAppliedSettlementResult(rid, {
-                stopIntentApplied: true,
-                queuePaused: shouldPauseQueue,
-                remainingQueueCount: remainingQueue.length,
-              })
-              return {
-                alreadyApplied: true,
-                stopApplied: true,
-                updated,
-                clearedAutomated,
-                queuePaused: shouldPauseQueue,
-                remainingQueueCount: remainingQueue.length,
-                terminalKind: existing.terminalKind || terminalKind,
-                appliedAt: existing.appliedAt,
-              }
+    const txResult = withSettlementTransaction(
+      'topic_settlement', { topicId, runId: rid, terminalKind },
+      existing => {
+        if (existing) {
+          if (stopIntent && !existing.result?.stopIntentApplied) {
+            const clearedAutomated = dropAutomatedQueue(topicId)
+            const remainingQueue = clearedAutomated.remaining
+            const shouldPauseQueue = remainingQueue.length > 0
+            const updated = settleTopicTurnInTx(topicId, executor, { queuePaused: shouldPauseQueue }, eventsToEmit)
+            db.updateAppliedSettlementResult(rid, {
+              stopIntentApplied: true,
+              queuePaused: shouldPauseQueue,
+              remainingQueueCount: remainingQueue.length,
+            })
+            return {
+              alreadyApplied: true,
+              stopApplied: true,
+              updated,
+              clearedAutomated,
+              queuePaused: shouldPauseQueue,
+              remainingQueueCount: remainingQueue.length,
+              terminalKind: existing.terminalKind || terminalKind,
+              appliedAt: existing.appliedAt,
             }
-            return { alreadyApplied: true, existing, terminalKind: existing.terminalKind || terminalKind, appliedAt: existing.appliedAt }
           }
+          return { alreadyApplied: true, existing, terminalKind: existing.terminalKind || terminalKind, appliedAt: existing.appliedAt }
         }
 
         const topic = db.getTopic(topicId)
@@ -3047,33 +2403,10 @@ export function createOrchestrator({
           remainingQueueCount: remainingQueue ? remainingQueue.length : 0,
           appliedAt,
         }
-      })
-    } catch (err) {
-      if (isSqliteLockError(err)) {
-        if (rid) settledRuns.delete(rid)
-        log?.warn?.('[core] topic settlement deferred (database locked)', {
-          topicId, runId: rid, terminalKind, error: String(err?.message || err),
-        })
-        scheduleOutboxRetry()
-        return { deferred: true, locked: true, terminalKind, error: String(err?.message || err) }
-      }
-      throw err
-    }
-
-    // Transaction committed cleanly in infinite-code.sqlite.
-    // Now mark applied_at in kernel.sqlite (safe to retry idempotently if kernel.sqlite is briefly locked).
-    if (rid) {
-      outboxConflicts.delete(rid)
-      outboxHeldByStop.delete(rid)
-      settledRuns.add(rid)
-      if (settledRuns.size > 5000) settledRuns.delete(settledRuns.values().next().value)
-      try {
-        runtime?.markOutboxApplied?.(rid, txResult.appliedAt || appliedAt)
-      } catch (err) {
-        log?.warn?.('[core] markOutboxApplied deferred', { runId: rid, error: String(err?.message || err) })
-        scheduleOutboxRetry()
-      }
-    }
+      },
+    )
+    if (txResult.deferred) return txResult
+    stampSettlement(rid, txResult.appliedAt || appliedAt, 'topic')
 
     const curActive = activeTopicRuns.get(topicId)
     if (curActive && (!active || curActive === active) && (!rid || !curActive.runId || curActive.runId === rid)) {
@@ -3123,21 +2456,13 @@ export function createOrchestrator({
         if (stopIntentState?.waiting && (!stopIntentState.runId || stopIntentState.runId === entry.runId)) continue
 
         const res = await serializeSessionEvent(entry.sessionId || entry.runId || entry.topicId, async () => {
-          const already = db.getAppliedSettlement(entry.runId)
-          if (already && (!entry.payload?.stopIntent || already.result?.stopIntentApplied)) {
-            try { runtime.markOutboxApplied?.(entry.runId, already.appliedAt) } catch {}
+          const already = acknowledgeAppliedOutbox(entry)
+          if (already) {
             return { alreadyApplied: true, runId: entry.runId, topicId: already.topicId || entry.topicId }
           }
           const ownership = resolveTopicOutboxOwner(entry)
           if (ownership.conflict) {
-            const conflictInfo = {
-              runId: entry.runId,
-              sessionId: ownership.sessionId || entry.sessionId,
-              reason: ownership.reason,
-              candidateTopicIds: ownership.candidateTopicIds || [],
-              detectedAt: clock(),
-            }
-            outboxConflicts.set(entry.runId, conflictInfo)
+            const conflictInfo = recordOutboxConflict(entry, ownership)
             return { conflict: conflictInfo }
           }
           if (ownership.missing) {
@@ -3145,16 +2470,10 @@ export function createOrchestrator({
             return { missing: true, runId: entry.runId }
           }
           // #130 fail-closed: keep failed/stopped outbox pending while an unconfirmed stop is held on this session.
-          const pendingCancel = (entry.terminalKind === 'stopped' || entry.terminalKind === 'failed')
-            && runtime?.pendingCancellation?.(ownership.sessionId)
+          const pendingCancel = pendingOutboxStop(entry, ownership)
           if (pendingCancel) {
-            if (!outboxHeldByStop.has(entry.runId)) {
-              outboxHeldByStop.add(entry.runId)
-              pendingCancel.then(() => {
-                outboxHeldByStop.delete(entry.runId)
-                return flushPendingTopicOutbox({ topicId: ownership.owner.id })
-              }).catch(err => log?.warn?.('[core] deferred outbox after stop confirm failed', err))
-            }
+            retryAfterStop(entry, pendingCancel, () => flushPendingTopicOutbox({ topicId: ownership.owner.id }),
+              '[core] deferred outbox after stop confirm failed')
             return { heldByStop: true, runId: entry.runId, topicId: ownership.owner.id }
           }
           return {
@@ -3185,2359 +2504,10 @@ export function createOrchestrator({
     }
   }
 
-  // Authoritative terminal read: kernel.sqlite (outbox / runs) wins over stale topic-DB flags.
-  function getTopicRunStatus(runId) {
-    const rid = String(runId || '').trim()
-    if (!rid) return null
-    const authoritative = runtime?.getAuthoritativeRunState?.(rid) || null
-    const applied = db.getAppliedSettlement(rid)
-    const conflict = outboxConflicts.get(rid) || null
-    if (!authoritative && !applied && !conflict) return null
-    return {
-      runId: rid,
-      sessionId: authoritative?.sessionId || applied?.sessionId || conflict?.sessionId || '',
-      topicId: authoritative?.topicId || applied?.topicId || '',
-      status: authoritative?.status || applied?.terminalKind || '',
-      terminalKind: authoritative?.terminalKind || applied?.terminalKind || '',
-      stopIntent: Boolean(authoritative?.stopIntent || applied?.result?.stopIntentApplied),
-      reply: authoritative?.reply || '',
-      outboxPending: Boolean(authoritative?.outboxPending),
-      applied: Boolean(applied),
-      appliedAt: applied?.appliedAt || authoritative?.appliedAt || null,
-      conflict,
-      source: authoritative?.source || 'applied_settlements',
-    }
-  }
-
   // ---- #256 (OPT-5 Slice 2): Task Card Outbox Settlement (build / review / merge) ----
 
-  function hasPendingTodoOutbox(todoId = '', sessionId = '') {
-    if (!runtime || typeof runtime.listPendingOutbox !== 'function') return false
-    const tdId = String(todoId || '').trim()
-    const sid = String(sessionId || '').trim()
-    const pending = runtime.listPendingOutbox({ ...(tdId ? { todoId: tdId } : {}), ...(sid ? { sessionId: sid } : {}) })
-    for (const entry of pending) {
-      if (!entry.todoId || entry.topicId) continue
-      if (tdId && entry.todoId !== tdId) continue
-      try {
-        if (db.hasAppliedSettlement(entry.runId)) continue
-      } catch {}
-      return true
-    }
-    return false
-  }
-
-  function serializeTodoSettlement(todoId, fn) {
-    return serializeSessionEvent(`todo:${String(todoId || '__global__')}`, fn)
-  }
-
-  function recordSupersededCardRun(run, todoId, extraResult = {}) {
-    const rid = String(run?.runId || '').trim()
-    if (!rid) return false
-    const at = clock()
-    try {
-      db.recordAppliedSettlement({
-        runId: rid,
-        sessionId: String(run?.sessionId || ''),
-        topicId: '',
-        todoId: String(todoId || ''),
-        terminalKind: 'stopped',
-        result: { superseded: true, ...extraResult },
-        appliedAt: at,
-      })
-      settledRuns.add(rid)
-      if (settledRuns.size > 5000) settledRuns.delete(settledRuns.values().next().value)
-      try { runtime?.markOutboxApplied?.(rid, at) } catch {}
-      return true
-    } catch {
-      return false
-    }
-  }
-
-  function inferTodoOutboxStage(entry) {
-    const explicit = String(entry?.payload?.stage || '').trim()
-    if (explicit === 'build' || explicit === 'review' || explicit === 'merge') return explicit
-    const kind = String(entry?.terminalKind || '')
-    if (kind === 'merge_completed' || kind === 'merge_failed' || kind === 'complete_completed') return 'merge'
-    return 'build'
-  }
-
-  // Verify task-card outbox ownership strictly against kernel.sqlite runs.session_id/todo_id and current card bindings.
-  function resolveTodoOutboxOwner(entry) {
-    const stage = inferTodoOutboxStage(entry)
-    const entryTodoId = String(entry?.todoId || '').trim()
-    if (!entryTodoId) {
-      return { conflict: true, reason: 'missing_todo_id', runId: entry.runId, sessionId: entry.sessionId || '', stage }
-    }
-
-    if (stage === 'merge') {
-      const payloadTodoId = String(entry.payload?.todoId || '').trim()
-      if (payloadTodoId && payloadTodoId !== entryTodoId) {
-        return {
-          conflict: true,
-          reason: 'todo_id_mismatch',
-          runId: entry.runId,
-          sessionId: '',
-          stage,
-          candidateTodoIds: [entryTodoId, payloadTodoId],
-        }
-      }
-      const todo = db.getTodo(entryTodoId)
-      if (!todo) return { missing: true, todoId: entryTodoId, sessionId: '', stage }
-      if (
-        entry.terminalKind === 'merge_completed'
-        && todo.mergeCommitSha
-        && entry.payload?.mergeCommitSha
-        && todo.mergeCommitSha !== entry.payload.mergeCommitSha
-      ) {
-        return {
-          conflict: true,
-          reason: 'merge_sha_mismatch',
-          runId: entry.runId,
-          sessionId: '',
-          stage,
-          candidateTodoIds: [todo.id],
-        }
-      }
-      if (entry.terminalKind === 'merge_failed' && isTerminalPhase(todo.phase)) {
-        return { superseded: true, reason: `todo_already_terminal:${todo.phase}`, owner: todo, sessionId: '', stage }
-      }
-      return { owner: todo, sessionId: '', stage }
-    }
-
-    const authRun = runtime?.getRun?.(entry.runId) || null
-    if (authRun?.sessionId && entry.sessionId && authRun.sessionId !== entry.sessionId) {
-      return {
-        conflict: true,
-        reason: 'session_id_mismatch',
-        runId: entry.runId,
-        sessionId: authRun.sessionId,
-        outboxSessionId: entry.sessionId,
-        stage,
-        candidateTodoIds: [entryTodoId],
-      }
-    }
-    if (authRun?.todoId && authRun.todoId !== entryTodoId) {
-      return {
-        conflict: true,
-        reason: 'todo_id_mismatch',
-        runId: entry.runId,
-        sessionId: authRun.sessionId || entry.sessionId || '',
-        stage,
-        candidateTodoIds: [entryTodoId, authRun.todoId],
-      }
-    }
-    const authSessionId = String(authRun?.sessionId || entry.sessionId || '').trim()
-    const authTodoId = String(authRun?.todoId || entryTodoId).trim()
-    const sessionOwners = authSessionId ? db.listTodosBySessionId(authSessionId) : []
-    const foreignTodoOwners = sessionOwners.filter(t => t.id !== authTodoId)
-    if (foreignTodoOwners.length > 0) {
-      return {
-        conflict: true,
-        reason: 'cross_todo_session_mismatch',
-        runId: entry.runId,
-        sessionId: authSessionId,
-        stage,
-        candidateTodoIds: [...new Set([authTodoId, ...foreignTodoOwners.map(t => t.id)].filter(Boolean))],
-      }
-    }
-
-    const todo = db.getTodo(authTodoId)
-    if (!todo) return { missing: true, todoId: authTodoId, sessionId: authSessionId, stage }
-
-    if (stage === 'review') {
-      if (todo.reviewSessionId && authSessionId && todo.reviewSessionId !== authSessionId) {
-        return { superseded: true, reason: 'review_session_replaced', owner: todo, sessionId: authSessionId, stage }
-      }
-      if (!todo.reviewSessionId && todo.phase === 'reviewing' && authSessionId) {
-        return {
-          conflict: true,
-          reason: 'review_session_mismatch',
-          runId: entry.runId,
-          sessionId: authSessionId,
-          stage,
-          candidateTodoIds: [todo.id],
-        }
-      }
-      if (todo.phase !== 'reviewing') {
-        return { superseded: true, reason: `phase_changed:${todo.phase}`, owner: todo, sessionId: authSessionId, stage }
-      }
-      return { owner: todo, sessionId: authSessionId, stage }
-    }
-
-    // stage === 'build'
-    if (todo.sessionId && authSessionId && todo.sessionId !== authSessionId) {
-      return { superseded: true, reason: 'session_replaced', owner: todo, sessionId: authSessionId, stage }
-    }
-    if (!todo.sessionId && todo.phase === 'building' && authSessionId) {
-      return {
-        conflict: true,
-        reason: 'build_session_mismatch',
-        runId: entry.runId,
-        sessionId: authSessionId,
-        stage,
-        candidateTodoIds: [todo.id],
-      }
-    }
-    if (todo.phase !== 'building') {
-      return { superseded: true, reason: `phase_changed:${todo.phase}`, owner: todo, sessionId: authSessionId, stage }
-    }
-    return { owner: todo, sessionId: authSessionId, stage }
-  }
-
-  // Apply one merge/completion outbox settlement atomically to infinite-code.sqlite with run_id idempotency.
-  function consumeMergeSettlementSync({
-    todoId,
-    runId = '',
-    outbox = null,
-    inlinePayload = null,
-    fromBoot = false,
-  }) {
-    const rid = String(runId || outbox?.runId || '').trim()
-    let authOutbox = outbox || (rid ? runtime?.getOutboxEntry?.(rid) : null)
-    // Outbox durability invariant: never consume a memory-buffered kernel commit into infinite-code.sqlite
-    // until kernel.sqlite has actually committed settlement_outbox to disk.
-    if (authOutbox?.buffered && rid) {
-      try { runtime?.flushPendingCommits?.() } catch {}
-      authOutbox = runtime?.getOutboxEntry?.(rid) || authOutbox
-      if (authOutbox?.buffered) {
-        if (rid) settledRuns.delete(rid)
-        scheduleOutboxRetry()
-        return { deferred: true, locked: true, terminalKind: authOutbox.terminalKind, error: 'kernel commit pending (database is locked)' }
-      }
-    }
-    const payload = (authOutbox?.payload && typeof authOutbox.payload === 'object')
-      ? authOutbox.payload
-      : (inlinePayload && typeof inlinePayload === 'object' ? inlinePayload : {})
-    const terminalKind = String(
-      authOutbox?.terminalKind
-      || (payload.outcome === 'failed' ? 'merge_failed' : (payload.nonGitComplete ? 'complete_completed' : 'merge_completed')),
-    )
-    const appliedAt = clock()
-    const eventsToEmit = []
-    let txResult
-    try {
-      txResult = db.withTransaction('todo_merge_settlement', () => {
-        if (rid) {
-          const existing = db.getAppliedSettlement(rid)
-          if (existing) {
-            return {
-              alreadyApplied: true,
-              existing,
-              terminalKind: existing.terminalKind || terminalKind,
-              todo: db.getTodo(todoId),
-              appliedAt: existing.appliedAt,
-            }
-          }
-        }
-        const cur = db.getTodo(todoId)
-        if (!cur) {
-          if (rid) {
-            db.recordAppliedSettlement({
-              runId: rid, sessionId: '', topicId: '', todoId: String(todoId || ''), terminalKind,
-              result: { stage: 'merge', missing: true }, appliedAt,
-            })
-          }
-          return { missing: true, terminalKind, appliedAt }
-        }
-
-        if (terminalKind === 'merge_completed') {
-          const mergeSha = String(payload.mergeCommitSha || '')
-          const baseBranch = String(payload.baseBranch || cur.baseBranch || 'main')
-          const mergeResView = {
-            ok: true,
-            outcome: 'merged',
-            baseBranch,
-            branchName: String(payload.branchName || cur.branchName || ''),
-            branchHead: String(payload.branchHead || ''),
-            mergeCommitSha: mergeSha,
-            worktreeRemoved: Boolean(payload.worktreeRemoved),
-            branchDeleted: Boolean(payload.branchDeleted),
-          }
-          if (cur.phase === 'done' && mergeSha && cur.mergeCommitSha === mergeSha) {
-            if (rid) {
-              db.recordAppliedSettlement({
-                runId: rid, sessionId: '', topicId: cur.topicId || '', todoId: cur.id, terminalKind: 'merge_completed',
-                result: { stage: 'merge', alreadyDone: true, mergeCommitSha: mergeSha }, appliedAt,
-              })
-            }
-            return { alreadyApplied: true, terminalKind: 'merge_completed', todo: cur, merge: mergeResView, appliedAt }
-          }
-          const donePhase = cur.phase === 'done'
-            ? 'done'
-            : (canTransition(cur.phase, 'MERGE_COMPLETED')
-                ? transitionPhase(cur.phase, 'MERGE_COMPLETED')
-                : (canTransition(cur.phase, 'APPROVE_MERGE') ? transitionPhase(cur.phase, 'APPROVE_MERGE') : 'done'))
-          const cleanupSuffix = payload.worktreeRemoved && payload.branchDeleted
-            ? '（已自动清理工作树与分支）'
-            : (payload.worktreeRemoved ? '（已自动清理工作树）' : '')
-          const skillsLine = String(payload.skillsLine || '')
-          const mergedSkills = Array.isArray(payload.mergedSkills) ? payload.mergedSkills : []
-          const acceptanceResults = Array.isArray(payload.acceptanceResults) ? payload.acceptanceResults : []
-          const caller = String(payload.caller || 'chief')
-          const finished = db.finishTodoWithPendingJournal(cur.id, {
-            phase: donePhase,
-            mergeCommitSha: mergeSha,
-            ...(payload.worktreeRemoved ? { worktreePath: '' } : {}),
-            lastError: '',
-            ...(acceptanceResults.length ? { acceptance: acceptanceResults } : {}),
-            timeline: [
-              ...(cur.timeline || []),
-              { at: appliedAt, event: `已合入 ${baseBranch}（${mergeSha.slice(0, 8)}）${cleanupSuffix}` },
-              ...(skillsLine ? [{ at: appliedAt, event: skillsLine }] : []),
-            ],
-          }, {
-            eventKind: 'merged',
-            summary: `合入 ${baseBranch} (${mergeSha.slice(0, 8)})`,
-            actor: caller,
-          })
-          unlockDependentTodos(finished, eventsToEmit)
-          settleSupersededCardsForTodo(finished.id, { kinds: ['delivery', 'plan', 'decision'], via: 'todo_merged', actor: caller, eventsToEmit })
-          if (payload.autoMerged) {
-            try {
-              createAutoMergedSummaryCardSync(finished.id, { mergeRes: mergeResView, eventsToEmit })
-            } catch (summaryErr) {
-              if (isSqliteLockError(summaryErr)) throw summaryErr
-              log?.warn?.('[core] auto-merged summary card skipped', { todoId: finished.id, error: String(summaryErr?.message || summaryErr) })
-            }
-          }
-          if (rid) {
-            db.recordAppliedSettlement({
-              runId: rid,
-              sessionId: '',
-              topicId: finished.topicId || '',
-              todoId: finished.id,
-              terminalKind: 'merge_completed',
-              result: {
-                stage: 'merge',
-                phase: donePhase,
-                mergeCommitSha: mergeSha,
-                autoMerged: Boolean(payload.autoMerged),
-              },
-              appliedAt,
-            })
-          }
-          eventsToEmit.push({ type: 'core.todo.merged', payload: { todo: finished, merge: mergeResView, mergedSkills } })
-          return {
-            applied: true,
-            terminalKind: 'merge_completed',
-            todo: finished,
-            previousTodo: cur,
-            merge: mergeResView,
-            mergedSkills,
-            skillsLine,
-            callerSessionId: String(payload.callerSessionId || ''),
-            appliedAt,
-          }
-        }
-
-        if (terminalKind === 'complete_completed') {
-          if (cur.phase === 'done') {
-            if (rid) {
-              db.recordAppliedSettlement({
-                runId: rid, sessionId: '', topicId: cur.topicId || '', todoId: cur.id, terminalKind: 'complete_completed',
-                result: { stage: 'merge', alreadyDone: true }, appliedAt,
-              })
-            }
-            return { alreadyApplied: true, terminalKind: 'complete_completed', todo: cur, appliedAt }
-          }
-          const donePhase = canTransition(cur.phase, 'APPROVE_MERGE')
-            ? transitionPhase(cur.phase, 'APPROVE_MERGE')
-            : (canTransition(cur.phase, 'COMPLETE') ? transitionPhase(cur.phase, 'COMPLETE') : 'done')
-          const acceptanceResults = Array.isArray(payload.acceptanceResults) ? payload.acceptanceResults : []
-          const caller = String(payload.caller || 'chief')
-          const isWs = Boolean(payload.isWorkspaceProject)
-          const finished = db.finishTodoWithPendingJournal(cur.id, {
-            phase: donePhase,
-            ...(acceptanceResults.length ? { acceptance: acceptanceResults } : {}),
-            timeline: [
-              ...(cur.timeline || []),
-              { at: appliedAt, event: isWs ? '已完成并关闭验收（文件夹 workspace 项目：无 git 合入）' : '已完成并关闭验收' },
-            ],
-          }, {
-            eventKind: 'completed',
-            summary: isWs ? 'workspace 项目验收完成' : '非代码卡验收完成',
-            actor: caller,
-          })
-          unlockDependentTodos(finished, eventsToEmit)
-          settleSupersededCardsForTodo(finished.id, { kinds: ['delivery', 'plan', 'decision'], via: 'todo_completed', actor: caller, eventsToEmit })
-          if (payload.autoMerged) {
-            try {
-              createAutoMergedSummaryCardSync(finished.id, { mergeRes: null, eventsToEmit })
-            } catch (summaryErr) {
-              if (isSqliteLockError(summaryErr)) throw summaryErr
-              log?.warn?.('[core] auto-completed summary card skipped', { todoId: finished.id, error: String(summaryErr?.message || summaryErr) })
-            }
-          }
-          if (rid) {
-            db.recordAppliedSettlement({
-              runId: rid,
-              sessionId: '',
-              topicId: finished.topicId || '',
-              todoId: finished.id,
-              terminalKind: 'complete_completed',
-              result: { stage: 'merge', phase: donePhase, autoMerged: Boolean(payload.autoMerged) },
-              appliedAt,
-            })
-          }
-          eventsToEmit.push({ type: 'core.todo.completed', payload: { todo: finished } })
-          return {
-            applied: true,
-            terminalKind: 'complete_completed',
-            todo: finished,
-            previousTodo: cur,
-            appliedAt,
-          }
-        }
-
-        // terminalKind === 'merge_failed'
-        if (isTerminalPhase(cur.phase)) {
-          if (rid) {
-            db.recordAppliedSettlement({
-              runId: rid, sessionId: '', topicId: cur.topicId || '', todoId: cur.id, terminalKind: 'merge_failed',
-              result: { stage: 'merge', superseded: true, currentPhase: cur.phase }, appliedAt,
-            })
-          }
-          return { superseded: true, terminalKind: 'merge_failed', todo: cur, appliedAt }
-        }
-        const errMsg = String(payload.error || '合入主分支失败')
-        const errCode = String(payload.errorCode || '')
-        const failedPhase = cur.phase === 'failed'
-          ? 'failed'
-          : (canTransition(cur.phase, 'MERGE_FAILED') ? transitionPhase(cur.phase, 'MERGE_FAILED') : 'failed')
-        const failed = db.updateTodo(cur.id, {
-          phase: failedPhase,
-          lastError: errMsg,
-          timeline: [...(cur.timeline || []), { at: appliedAt, event: `合入失败：${errMsg}` }],
-        })
-        if (rid) {
-          db.recordAppliedSettlement({
-            runId: rid,
-            sessionId: '',
-            topicId: cur.topicId || '',
-            todoId: cur.id,
-            terminalKind: 'merge_failed',
-            result: { stage: 'merge', phase: failedPhase, errorCode: errCode },
-            appliedAt,
-          })
-        }
-        eventsToEmit.push({ type: 'core.todo.merge.failed', payload: { todo: failed, error: errMsg, errorCode: errCode || undefined } })
-        return {
-          applied: true,
-          terminalKind: 'merge_failed',
-          todo: failed,
-          error: errMsg,
-          baseDrift: payload.baseDrift || null,
-          appliedAt,
-        }
-      })
-    } catch (err) {
-      if (isSqliteLockError(err)) {
-        if (rid) settledRuns.delete(rid)
-        log?.warn?.('[core] todo merge settlement deferred (database locked)', {
-          todoId, runId: rid, terminalKind, error: String(err?.message || err),
-        })
-        scheduleOutboxRetry()
-        return { deferred: true, locked: true, terminalKind, error: String(err?.message || err) }
-      }
-      throw err
-    }
-
-    if (rid) {
-      outboxConflicts.delete(rid)
-      outboxHeldByStop.delete(rid)
-      settledRuns.add(rid)
-      if (settledRuns.size > 5000) settledRuns.delete(settledRuns.values().next().value)
-      try {
-        runtime?.markOutboxApplied?.(rid, txResult.appliedAt || appliedAt)
-      } catch (err) {
-        log?.warn?.('[core] markOutboxApplied deferred (merge)', { runId: rid, error: String(err?.message || err) })
-        scheduleOutboxRetry()
-      }
-    }
-
-    if (txResult.applied && (terminalKind === 'merge_completed' || terminalKind === 'complete_completed')) {
-      const targetTodo = txResult.todo
-      let finalTodo = targetTodo
-      try {
-        if (syncWorkJournal(targetTodo.id, false)) {
-          finalTodo = { ...db.appendTodoTimeline(targetTodo.id, '完工流水待同步，可使用 retry_merge 补写'), journalPending: true }
-        }
-      } catch (journalErr) {
-        log?.warn?.('[core] post-merge syncWorkJournal deferred', { todoId: targetTodo.id, error: String(journalErr?.message || journalErr) })
-      }
-      txResult.todo = finalTodo
-      try {
-        hygieneService.scheduleCard(txResult.previousTodo || targetTodo, terminalKind === 'merge_completed' ? 'merged' : 'completed')
-      } catch {}
-    }
-
-    if (!fromBoot) emitCollectedEvents(eventsToEmit)
-    return txResult
-  }
-
-  // Apply one build terminal outbox settlement atomically to infinite-code.sqlite with run_id idempotency.
-  // Async Git / test-gate work executes before the single infinite-code.sqlite transaction so a transient lock
-  // rolls back cleanly without duplicating build_chat replies or losing the committed build output.
-  async function consumeBuildSettlement({
-    todoId,
-    runId = '',
-    sessionId = '',
-    active = null,
-    outbox = null,
-    liveEvent = null,
-    fromBoot = false,
-  }) {
-    const rid = String(runId || outbox?.runId || active?.runId || '').trim()
-    let authOutbox = outbox || (rid ? runtime?.getOutboxEntry?.(rid) : null)
-    if (authOutbox?.buffered && rid) {
-      try { runtime?.flushPendingCommits?.() } catch {}
-      authOutbox = runtime?.getOutboxEntry?.(rid) || authOutbox
-      if (authOutbox?.buffered) {
-        if (rid) settledRuns.delete(rid)
-        scheduleOutboxRetry()
-        return { deferred: true, locked: true, terminalKind: authOutbox.terminalKind, error: 'kernel commit pending (database is locked)' }
-      }
-    }
-    const authRun = rid ? runtime?.getRun?.(rid) : null
-    const payload = authOutbox?.payload && typeof authOutbox.payload === 'object' ? authOutbox.payload : {}
-    const sid = String(authRun?.sessionId || sessionId || authOutbox?.sessionId || active?.sessionId || '')
-
-    let terminalKind = String(authOutbox?.terminalKind || '')
-    if (!terminalKind) {
-      if (authRun?.status === 'completed' || liveEvent?.__terminalKind === 'completed') terminalKind = 'completed'
-      else if (authRun?.status === 'stopped' || liveEvent?.__terminalKind === 'stopped') terminalKind = 'stopped'
-      else if (authRun?.status === 'failed' || liveEvent?.__terminalKind === 'failed') terminalKind = 'failed'
-    }
-    if (authRun?.status === 'completed' || authOutbox?.terminalKind === 'completed') {
-      terminalKind = 'completed'
-    }
-    if (!terminalKind) return { skipped: true }
-
-    if (rid) {
-      const already = db.getAppliedSettlement(rid)
-      if (already) {
-        try { runtime?.markOutboxApplied?.(rid, already.appliedAt) } catch {}
-        settledRuns.add(rid)
-        return { alreadyApplied: true, existing: already, terminalKind: already.terminalKind || terminalKind, appliedAt: already.appliedAt }
-      }
-    }
-
-    const effectiveActive = {
-      runId: rid,
-      sessionId: sid,
-      agentId: String(active?.agentId || payload.agentId || ''),
-      configId: String(active?.configId || payload.configId || ''),
-      triedConfigIds: Array.isArray(active?.triedConfigIds) && active.triedConfigIds.length
-        ? active.triedConfigIds
-        : (Array.isArray(payload.triedConfigIds) ? payload.triedConfigIds : []),
-      withPlan: Boolean(active?.withPlan ?? payload.withPlan ?? false),
-      instructions: String(active?.instructions || payload.instructions || ''),
-      dispatchId: String(active?.dispatchId || payload.dispatchId || ''),
-    }
-    const isCurrentBuild = row => Boolean(
-      row
-      && row.phase === 'building'
-      && !activeBuilds.has(todoId)
-      && (!sid || row.sessionId === sid),
-    )
-
-    const stampApplied = appliedAt => {
-      if (!rid) return
-      outboxConflicts.delete(rid)
-      outboxHeldByStop.delete(rid)
-      settledRuns.add(rid)
-      if (settledRuns.size > 5000) settledRuns.delete(settledRuns.values().next().value)
-      pendingBuildGateCache.delete(rid)
-      try {
-        runtime?.markOutboxApplied?.(rid, appliedAt)
-      } catch (err) {
-        log?.warn?.('[core] markOutboxApplied deferred (build)', { runId: rid, error: String(err?.message || err) })
-        scheduleOutboxRetry()
-      }
-    }
-
-    const todo = db.getTodo(todoId)
-    if (!todo) {
-      if (rid) {
-        try {
-          const at = clock()
-          db.recordAppliedSettlement({
-            runId: rid, sessionId: sid, topicId: '', todoId: String(todoId || ''), terminalKind,
-            result: { stage: 'build', missing: true }, appliedAt: at,
-          })
-          stampApplied(at)
-        } catch (err) {
-          if (isSqliteLockError(err)) { scheduleOutboxRetry(); return { deferred: true, locked: true, terminalKind, error: String(err?.message || err) } }
-          throw err
-        }
-      }
-      return { missing: true, terminalKind }
-    }
-    if (!isCurrentBuild(todo)) {
-      if (rid) {
-        try {
-          const at = clock()
-          db.recordAppliedSettlement({
-            runId: rid, sessionId: sid, topicId: todo.topicId || '', todoId: todo.id, terminalKind,
-            result: { stage: 'build', superseded: true, currentPhase: todo.phase }, appliedAt: at,
-          })
-          stampApplied(at)
-        } catch (err) {
-          if (isSqliteLockError(err)) { scheduleOutboxRetry(); return { deferred: true, locked: true, terminalKind, error: String(err?.message || err) } }
-          throw err
-        }
-      }
-      return { superseded: true, terminalKind }
-    }
-    const project = executionProject(todo, { create: false })
-    const reportedModel = String(liveEvent?.model || payload.model || '')
-    const reportedEffort = String(liveEvent?.effort || payload.effort || '')
-
-    if (terminalKind === 'completed') {
-      const reply = (authOutbox && typeof payload.reply === 'string') ? payload.reply : readLastAssistantReply(sid)
-      const displayReply = materializeRunText(todo, reply)
-      const toolCalls = (authOutbox && Number.isFinite(payload.toolCallsCount) && payload.toolCallsCount > 0)
-        ? Number(payload.toolCallsCount)
-        : readLastTurnToolCalls(sid)
-
-      const buildModelStatePatch = row => {
-        if (!reportedModel && !reportedEffort) return {}
-        const prevMs = row?.modelState || {}
-        return {
-          modelState: {
-            ...prevMs,
-            ...(reportedModel && !prevMs.actualModelId ? { actualModelId: reportedModel } : {}),
-            ...(reportedEffort && !prevMs.currentEffort ? { currentEffort: reportedEffort } : {}),
-          },
-        }
-      }
-
-      // 1A. Plan-mode completion (`withPlan` -> `confirm`)
-      if (effectiveActive.withPlan && !todo.plan?.confirmedAt) {
-        const appliedAt = clock()
-        const eventsToEmit = []
-        let txResult
-        try {
-          txResult = db.withTransaction('todo_build_settlement', () => {
-            if (rid) {
-              const existing = db.getAppliedSettlement(rid)
-              if (existing) return { alreadyApplied: true, existing, appliedAt: existing.appliedAt }
-            }
-            const cur = db.getTodo(todoId)
-            if (!isCurrentBuild(cur)) {
-              if (rid) {
-                db.recordAppliedSettlement({
-                  runId: rid, sessionId: sid, topicId: cur?.topicId || '', todoId, terminalKind: 'completed',
-                  result: { stage: 'build', superseded: true, currentPhase: cur?.phase || '' }, appliedAt,
-                })
-              }
-              return { superseded: true, appliedAt }
-            }
-            releaseCooldownOnSuccess(effectiveActive.agentId, effectiveActive.configId, eventsToEmit)
-            if (reply) db.appendTodoChat(todoId, { role: 'assistant', text: displayReply, runId: rid })
-            const staleMid = discardStaleMidRunQueue(todoId, effectiveActive, rid, eventsToEmit)
-            const confirmPhase = canTransition(cur.phase, 'PLAN_READY') ? transitionPhase(cur.phase, 'PLAN_READY') : 'confirm'
-            const updated = db.updateTodo(todoId, {
-              phase: confirmPhase,
-              ...(cur.quotaFailCount ? { quotaFailCount: 0 } : {}),
-              ...buildModelStatePatch(cur),
-              plan: { text: reply, proposedAt: appliedAt },
-              timeline: [
-                ...(db.getTodo(todoId)?.timeline || []),
-                { at: appliedAt, event: '方案已产出，等待确认' },
-                ...(staleMid ? [{ at: appliedAt, event: staleMid.timelineEvent }] : []),
-              ],
-            })
-            eventsToEmit.push({ type: 'core.todo.plan.ready', payload: { todo: updated } })
-            try {
-              syncTodoPlanCardSync(updated.id, { trigger: 'plan_ready', eventsToEmit })
-            } catch (planCardErr) {
-              if (isSqliteLockError(planCardErr)) throw planCardErr
-              log?.warn?.('[core] syncTodoPlanCard skipped', { todoId: updated.id, error: String(planCardErr?.message || planCardErr) })
-            }
-            if (rid) {
-              db.recordAppliedSettlement({
-                runId: rid, sessionId: sid, topicId: updated.topicId || '', todoId, terminalKind: 'completed',
-                result: { stage: 'build', outcome: 'plan_ready', phase: confirmPhase }, appliedAt,
-              })
-            }
-            return { applied: true, outcome: 'plan_ready', todo: updated, staleMid, appliedAt }
-          })
-        } catch (err) {
-          if (isSqliteLockError(err)) {
-            if (rid) settledRuns.delete(rid)
-            log?.warn?.('[core] todo build settlement deferred (database locked)', { todoId, runId: rid, error: String(err?.message || err) })
-            scheduleOutboxRetry()
-            return { deferred: true, locked: true, terminalKind: 'completed', error: String(err?.message || err) }
-          }
-          throw err
-        }
-        stampApplied(txResult.appliedAt || appliedAt)
-        if (!fromBoot) emitCollectedEvents(eventsToEmit)
-        if (txResult.applied && !fromBoot) {
-          await wakeManagingTopic(txResult.todo, 'plan_ready', txResult.staleMid ? `方案已就绪，请确认\n${txResult.staleMid.wakeNote}` : '方案已就绪，请确认')
-        }
-        return { ...txResult, terminalKind: 'completed' }
-      }
-
-      // 1B. Non-code deliverable cards (`question` / `content` / `research` / `deploy` / `ops`)
-      if (isNoCodeKind(todo.kind)) {
-        const judgment = judgeTextDeliverable({ text: reply, kind: todo.kind, toolCalls })
-        const appliedAt = clock()
-        const eventsToEmit = []
-        let txResult
-        try {
-          txResult = db.withTransaction('todo_build_settlement', () => {
-            if (rid) {
-              const existing = db.getAppliedSettlement(rid)
-              if (existing) return { alreadyApplied: true, existing, appliedAt: existing.appliedAt }
-            }
-            const cur = db.getTodo(todoId)
-            if (!isCurrentBuild(cur)) {
-              if (rid) {
-                db.recordAppliedSettlement({
-                  runId: rid, sessionId: sid, topicId: cur?.topicId || '', todoId, terminalKind: 'completed',
-                  result: { stage: 'build', superseded: true, currentPhase: cur?.phase || '' }, appliedAt,
-                })
-              }
-              return { superseded: true, appliedAt }
-            }
-            releaseCooldownOnSuccess(effectiveActive.agentId, effectiveActive.configId, eventsToEmit)
-            if (reply) db.appendTodoChat(todoId, { role: 'assistant', text: displayReply, runId: rid })
-            const owner = gateOwnerFor(cur, project)
-            const clampedReply = clampText(deliverableBaseDir(cur, project)
-              ? displayReply
-              : materializeMarkdown(reply, cur?.projectId || project?.id || '', 'todo'), MAX_DELIVERABLE_TEXT_CHARS)
-
-            if (!judgment.ok) {
-              const parkPhase = cur.phase === 'building' ? transitionPhase(cur.phase, 'BUILD_COMPLETED') : cur.phase
-              const rejected = db.updateTodo(todoId, {
-                phase: parkPhase,
-                ...(cur.quotaFailCount ? { quotaFailCount: 0 } : {}),
-                ...buildModelStatePatch(cur),
-                deliverable: {
-                  delivered: false,
-                  reason: judgment.reason,
-                  hint: judgment.hint,
-                  text: clampedReply,
-                  toolCalls,
-                  checkedAt: appliedAt,
-                  gateOwner: owner,
-                },
-                timeline: [
-                  ...(cur.timeline || []),
-                  {
-                    at: appliedAt,
-                    event: `本轮回复（${reply.length} 字，工具调用 ${toolCalls} 次）未通过交付判定（${judgment.reason}）：${judgment.hint}，已转入待处理等待总管补充指令（不可直接收口）`,
-                  },
-                ],
-              })
-              if (rid) {
-                db.recordAppliedSettlement({
-                  runId: rid, sessionId: sid, topicId: rejected.topicId || '', todoId, terminalKind: 'completed',
-                  result: { stage: 'build', outcome: 'deliverable_rejected', phase: parkPhase, reason: judgment.reason }, appliedAt,
-                })
-              }
-              eventsToEmit.push({ type: 'core.todo.deliverable.rejected', payload: { todo: rejected, judgment } })
-              return { applied: true, outcome: 'deliverable_rejected', todo: rejected, judgment, appliedAt }
-            }
-
-            const staleMid = discardStaleMidRunQueue(todoId, effectiveActive, rid, eventsToEmit)
-            const reviewPhase = cur.phase === 'building' ? transitionPhase(cur.phase, 'BUILD_COMPLETED') : cur.phase
-            const ready = db.updateTodo(todoId, {
-              phase: reviewPhase,
-              ...(cur.quotaFailCount ? { quotaFailCount: 0 } : {}),
-              ...buildModelStatePatch(cur),
-              deliverable: {
-                delivered: true,
-                reason: '',
-                hint: '',
-                text: clampedReply,
-                toolCalls,
-                deliveredAt: appliedAt,
-                gateOwner: owner,
-              },
-              timeline: [
-                ...(cur.timeline || []),
-                {
-                  at: appliedAt,
-                  event: isDeployKind(cur.kind)
-                    ? `部署报告已通过证据校验（${reply.length} 字，工具调用 ${toolCalls} 次），进入待验收（${owner === 'human' ? '需人工放行' : '可验收'}）`
-                    : isOpsKind(cur.kind)
-                      ? `运维报告已通过证据校验（${reply.length} 字，工具调用 ${toolCalls} 次），进入待验收（review）`
-                      : `文本交付已通过充分性判定（${reply.length} 字，工具调用 ${toolCalls} 次），进入待验收（review）`,
-                },
-                ...(staleMid ? [{ at: appliedAt, event: staleMid.timelineEvent }] : []),
-              ],
-            })
-            eventsToEmit.push({ type: 'core.todo.build.completed', payload: { todo: ready } })
-            try {
-              const readySnap = buildHostDeliverySnapshotSync(ready, { liveBinding: null, baseDrift: null })
-              if (readySnap.deliveryState.deployPending || readySnap.deliveryState.uiConfirmPending) {
-                syncTodoDeliveryCardWithSnapshot(ready, project, readySnap, {
-                  trigger: readySnap.deliveryState.deployPending ? 'deploy_review_ready' : 'visual_review_ready',
-                  liveBinding: null,
-                  baseDrift: null,
-                  eventsToEmit,
-                })
-              }
-            } catch (dlvErr) {
-              if (isSqliteLockError(dlvErr)) throw dlvErr
-              log?.warn?.('[core] non-code delivery card sync skipped', { todoId: ready.id, error: String(dlvErr?.message || dlvErr) })
-            }
-            if (rid) {
-              db.recordAppliedSettlement({
-                runId: rid, sessionId: sid, topicId: ready.topicId || '', todoId, terminalKind: 'completed',
-                result: { stage: 'build', outcome: 'completed', phase: reviewPhase }, appliedAt,
-              })
-            }
-            return { applied: true, outcome: 'completed', todo: ready, staleMid, appliedAt }
-          })
-        } catch (err) {
-          if (isSqliteLockError(err)) {
-            if (rid) settledRuns.delete(rid)
-            log?.warn?.('[core] todo build settlement deferred (database locked)', { todoId, runId: rid, error: String(err?.message || err) })
-            scheduleOutboxRetry()
-            return { deferred: true, locked: true, terminalKind: 'completed', error: String(err?.message || err) }
-          }
-          throw err
-        }
-        if (txResult.outcome === 'deliverable_rejected') parkedRuns.delete(todoId)
-        stampApplied(txResult.appliedAt || appliedAt)
-        if (!fromBoot) emitCollectedEvents(eventsToEmit)
-        if (txResult.applied && !fromBoot) {
-          if (txResult.outcome === 'deliverable_rejected') {
-            await wakeManagingTopic(txResult.todo, 'deliverable_insufficient', `${judgment.hint}（已停靠待处理，需补证据后再收口）`)
-          } else {
-            const baseWake = isDeployKind(txResult.todo.kind)
-              ? '部署报告已就绪，请人工验收放行'
-              : (isOpsKind(txResult.todo.kind) ? '运维报告已就绪，请验收' : '文本交付已就绪，请验收')
-            await wakeManagingTopic(txResult.todo, 'build_completed', txResult.staleMid ? `${baseWake}\n${txResult.staleMid.wakeNote}` : baseWake)
-          }
-        }
-        return { ...txResult, terminalKind: 'completed' }
-      }
-
-      // 1C. Workspace or Git worktree code build (async commit + diff + test gate BEFORE single atomic DB tx)
-      let gateArtifact = null
-      const cached = rid ? pendingBuildGateCache.get(rid) : null
-      if (cached && cached.todoId === todoId) {
-        if (cached.kind === 'code' && todo.worktreePath && existsSync(todo.worktreePath)) {
-          const curBinding = await readReviewBinding(todo.worktreePath, { repoPath: project?.repoPath }).catch(() => null)
-          if (curBinding?.clean && cached.headSha && curBinding.headSha === cached.headSha) {
-            gateArtifact = cached
-          } else {
-            pendingBuildGateCache.delete(rid)
-          }
-        } else if (cached.kind === 'workspace' || cached.kind === 'plain') {
-          gateArtifact = cached
-        }
-      }
-
-      const recordSupersededBuild = curRow => {
-        if (!rid) return
-        try {
-          const at = clock()
-          db.recordAppliedSettlement({
-            runId: rid, sessionId: sid, topicId: curRow?.topicId || '', todoId, terminalKind: 'completed',
-            result: { stage: 'build', superseded: true, currentPhase: curRow?.phase || '' }, appliedAt: at,
-          })
-          stampApplied(at)
-        } catch (supErr) {
-          if (isSqliteLockError(supErr)) throw supErr
-        }
-      }
-
-      try {
-        if (!gateArtifact) {
-          if (isCodeKind(todo.kind) && isWorkspaceProject(project)) {
-            const snap = captureWorkspaceDelivery({ dataDir, todoId, dir: project.repoPath })
-            const { gate, cancelled } = await runTrackedTestGate({
-              todoId, todoNumber: todo.number,
-              command: project.testCommand,
-              cwd: project.repoPath,
-              project,
-              sessionId: sid,
-              runId: rid,
-            })
-            if (disposed) return { skipped: true }
-            const cur = db.getTodo(todoId)
-            if (cancelled || !isCurrentBuild(cur)) {
-              if (!cancelled) recordSupersededBuild(cur)
-              return { cancelled: Boolean(cancelled), superseded: !cancelled }
-            }
-            gateArtifact = {
-              todoId, kind: 'workspace', headSha: '',
-              commitInfo: null, snap, gate, postGateDrift: null, readyLiveBinding: null,
-            }
-          } else if (isCodeKind(todo.kind) && todo.worktreePath && project) {
-            let commitInfo = { committed: false, headSha: '' }
-            try {
-              commitInfo = await commitWorktreeChanges(todo.worktreePath, `feat(#${todo.number}): ${todo.title}`, {
-                repoPath: project.repoPath,
-              })
-            } catch (err) {
-              log?.warn?.('[core] auto-commit worktree failed', { todoId, error: String(err?.message || err) })
-            }
-            if (disposed) return { skipped: true }
-            const afterCommitTodo = db.getTodo(todoId)
-            if (!isCurrentBuild(afterCommitTodo)) {
-              recordSupersededBuild(afterCommitTodo)
-              return { superseded: true }
-            }
-            const snap = await captureWorktreeSnapshot({
-              repoPath: project.repoPath,
-              worktreePath: todo.worktreePath,
-              baseBranch: todo.baseBranch || project.defaultBranch || 'main',
-              baseSha: todo.baseSha,
-            })
-            if (disposed) return { skipped: true }
-            const afterSnapTodo = db.getTodo(todoId)
-            if (!isCurrentBuild(afterSnapTodo)) {
-              recordSupersededBuild(afterSnapTodo)
-              return { superseded: true }
-            }
-            ensureWorktreeDeps(todo, project)
-            const { gate, cancelled } = await runTrackedTestGate({
-              todoId, todoNumber: todo.number,
-              command: project.testCommand,
-              cwd: todo.worktreePath,
-              bindGitHead: true,
-              project,
-              sessionId: sid,
-              runId: rid,
-              baseDrift: snap.baseDrift,
-            })
-            if (disposed) return { skipped: true }
-            const cur = db.getTodo(todoId)
-            if (cancelled || !isCurrentBuild(cur)) {
-              if (!cancelled) recordSupersededBuild(cur)
-              return { cancelled: Boolean(cancelled), superseded: !cancelled }
-            }
-            const postGateDrift = await readTodoBaseDrift(cur, project) || (snap.baseDrift?.available ? snap.baseDrift : null)
-            if (disposed) return { skipped: true }
-            const afterDriftTodo = db.getTodo(todoId)
-            if (!isCurrentBuild(afterDriftTodo)) {
-              recordSupersededBuild(afterDriftTodo)
-              return { superseded: true }
-            }
-            let readyLiveBinding = existsSync(cur.worktreePath)
-              ? await readReviewBinding(cur.worktreePath, { repoPath: project?.repoPath }).catch(() => null)
-              : null
-            if (disposed) return { skipped: true }
-            if (readyLiveBinding) {
-              readyLiveBinding = await attachUiChangeSinceConfirm(cur, project, readyLiveBinding)
-              if (disposed) return { skipped: true }
-            }
-            gateArtifact = {
-              todoId,
-              kind: 'code',
-              headSha: String(gate?.headSha || commitInfo.headSha || readyLiveBinding?.headSha || ''),
-              commitInfo,
-              snap,
-              gate,
-              postGateDrift,
-              readyLiveBinding,
-            }
-          } else {
-            gateArtifact = {
-              todoId, kind: 'plain', headSha: '',
-              commitInfo: null, snap: null, gate: null, postGateDrift: null, readyLiveBinding: null,
-            }
-          }
-          if (rid && gateArtifact) {
-            pendingBuildGateCache.set(rid, gateArtifact)
-            if (pendingBuildGateCache.size > 100) pendingBuildGateCache.delete(pendingBuildGateCache.keys().next().value)
-          }
-        }
-      } catch (err) {
-        if (isSqliteLockError(err)) {
-          if (rid) settledRuns.delete(rid)
-          log?.warn?.('[core] todo build gate prep deferred (database locked)', { todoId, runId: rid, error: String(err?.message || err) })
-          scheduleOutboxRetry()
-          return { deferred: true, locked: true, terminalKind: 'completed', error: String(err?.message || err) }
-        }
-        throw err
-      }
-
-      const appliedAt = clock()
-      const eventsToEmit = []
-      let txResult
-      try {
-        txResult = db.withTransaction('todo_build_settlement', () => {
-          if (rid) {
-            const existing = db.getAppliedSettlement(rid)
-            if (existing) return { alreadyApplied: true, existing, appliedAt: existing.appliedAt }
-          }
-          const cur = db.getTodo(todoId)
-          if (!isCurrentBuild(cur)) {
-            if (rid) {
-              db.recordAppliedSettlement({
-                runId: rid, sessionId: sid, topicId: cur?.topicId || '', todoId, terminalKind: 'completed',
-                result: { stage: 'build', superseded: true, currentPhase: cur?.phase || '' }, appliedAt,
-              })
-            }
-            return { superseded: true, appliedAt }
-          }
-          releaseCooldownOnSuccess(effectiveActive.agentId, effectiveActive.configId, eventsToEmit)
-          if (reply) db.appendTodoChat(todoId, { role: 'assistant', text: displayReply, runId: rid })
-
-          if (gateArtifact.kind === 'workspace') {
-            const { snap, gate } = gateArtifact
-            const evidenceLine = describeWorkspaceDelivery(snap.diffStat)
-            if (gate.executed && gate.exitCode !== 0) {
-              const failedPhase = canTransition(cur.phase, 'BUILD_FAILED') ? transitionPhase(cur.phase, 'BUILD_FAILED') : 'failed'
-              const failedTodo = db.updateTodo(todoId, {
-                phase: failedPhase,
-                ...(cur.quotaFailCount ? { quotaFailCount: 0 } : {}),
-                ...buildModelStatePatch(cur),
-                diffs: snap.diffs,
-                diffStat: snap.diffStat,
-                testGate: gate,
-                lastError: gate.summary,
-                failedCount: Number(cur.failedCount || 0) + 1,
-                timeline: [...(cur.timeline || []), { at: appliedAt, event: evidenceLine }, { at: appliedAt, event: `测试门禁失败：${gate.summary}` }],
-              })
-              if (rid) {
-                db.recordAppliedSettlement({
-                  runId: rid, sessionId: sid, topicId: failedTodo.topicId || '', todoId, terminalKind: 'completed',
-                  result: { stage: 'build', outcome: 'gate_failed', phase: failedPhase, exitCode: gate.exitCode }, appliedAt,
-                })
-              }
-              eventsToEmit.push({ type: 'core.todo.gate.failed', payload: { todo: failedTodo, testGate: gate } })
-              return { applied: true, outcome: 'gate_failed', todo: failedTodo, gate, baseDrift: null, appliedAt }
-            }
-            const staleMid = discardStaleMidRunQueue(todoId, effectiveActive, rid, eventsToEmit)
-            const reviewPhase = transitionPhase(cur.phase, 'BUILD_COMPLETED')
-            const ready = db.updateTodo(todoId, {
-              phase: reviewPhase,
-              ...(cur.quotaFailCount ? { quotaFailCount: 0 } : {}),
-              ...buildModelStatePatch(cur),
-              diffs: snap.diffs,
-              diffStat: snap.diffStat,
-              testGate: gate,
-              timeline: [
-                ...(cur.timeline || []),
-                { at: appliedAt, event: evidenceLine },
-                { at: appliedAt, event: gate.executed ? `测试门禁通过：${gate.summary}` : '未配置门禁（文件夹 workspace 项目：不建分支、不跑合并门禁）' },
-                { at: appliedAt, event: '构建完成，进入待验收（review）' },
-                ...(staleMid ? [{ at: appliedAt, event: staleMid.timelineEvent }] : []),
-              ],
-            })
-            eventsToEmit.push({ type: 'core.todo.build.completed', payload: { todo: ready } })
-            try {
-              const readySnap = buildHostDeliverySnapshotSync(ready, { liveBinding: null, baseDrift: null })
-              if (readySnap.deliveryState.deployPending || readySnap.deliveryState.uiConfirmPending) {
-                syncTodoDeliveryCardWithSnapshot(ready, project, readySnap, {
-                  trigger: readySnap.deliveryState.deployPending ? 'build_completed_deploy_redline' : 'build_completed_ui_confirm',
-                  liveBinding: null,
-                  baseDrift: null,
-                  eventsToEmit,
-                })
-              }
-            } catch (dlvErr) {
-              if (isSqliteLockError(dlvErr)) throw dlvErr
-              log?.warn?.('[core] build_completed delivery card sync skipped', { todoId: ready.id, error: String(dlvErr?.message || dlvErr) })
-            }
-            if (rid) {
-              db.recordAppliedSettlement({
-                runId: rid, sessionId: sid, topicId: ready.topicId || '', todoId, terminalKind: 'completed',
-                result: { stage: 'build', outcome: 'completed', phase: reviewPhase }, appliedAt,
-              })
-            }
-            return { applied: true, outcome: 'completed', todo: ready, staleMid, hasRepoCode: false, uiConfirmAutoCard: false, baseDrift: null, appliedAt }
-          }
-
-          if (gateArtifact.kind === 'code') {
-            const { commitInfo, snap, gate, postGateDrift, readyLiveBinding } = gateArtifact
-            const effectiveDiffStat = mergeDiffStatWithDrift(snap.diffStat, postGateDrift)
-            const deliveryDriftNote = postGateDrift?.notice && (!gate.executed || postGateDrift.notice !== snap.baseDrift?.notice)
-              ? [{ at: appliedAt, event: postGateDrift.notice }]
-              : []
-            const zeroChangeNote = (!commitInfo.committed && snap.diffs.length === 0)
-              ? [{ at: appliedAt, event: '注意：本轮构建未检测到任何代码文件改动（0 files changed）' }]
-              : []
-            if (gate.exitCode !== 0) {
-              const failedPhase = canTransition(cur.phase, 'BUILD_FAILED') ? transitionPhase(cur.phase, 'BUILD_FAILED') : 'failed'
-              const failedTodo = db.updateTodo(todoId, {
-                phase: failedPhase,
-                ...(cur.quotaFailCount ? { quotaFailCount: 0 } : {}),
-                ...buildModelStatePatch(cur),
-                diffs: snap.diffs,
-                diffStat: effectiveDiffStat,
-                testGate: gate,
-                lastError: gate.summary,
-                failedCount: Number(cur.failedCount || 0) + 1,
-                timeline: [...(cur.timeline || []), ...zeroChangeNote, ...deliveryDriftNote, { at: appliedAt, event: `测试门禁失败：${gate.summary}` }],
-              })
-              if (rid) {
-                db.recordAppliedSettlement({
-                  runId: rid, sessionId: sid, topicId: failedTodo.topicId || '', todoId, terminalKind: 'completed',
-                  result: { stage: 'build', outcome: 'gate_failed', phase: failedPhase, exitCode: gate.exitCode, headSha: gate.headSha || '' }, appliedAt,
-                })
-              }
-              eventsToEmit.push({
-                type: 'core.todo.gate.failed',
-                payload: { todo: failedTodo, testGate: gate, ...(postGateDrift ? { baseDrift: postGateDrift } : {}) },
-              })
-              return { applied: true, outcome: 'gate_failed', todo: failedTodo, gate, baseDrift: postGateDrift, appliedAt }
-            }
-
-            const staleMid = discardStaleMidRunQueue(todoId, effectiveActive, rid, eventsToEmit)
-            const reviewPhase = transitionPhase(cur.phase, 'BUILD_COMPLETED')
-            const ready = db.updateTodo(todoId, {
-              phase: reviewPhase,
-              ...(cur.quotaFailCount ? { quotaFailCount: 0 } : {}),
-              ...buildModelStatePatch(cur),
-              diffs: snap.diffs,
-              diffStat: effectiveDiffStat,
-              testGate: gate,
-              timeline: [
-                ...(cur.timeline || []),
-                ...(commitInfo.committed ? [{ at: appliedAt, event: `工作树已自动提交（${commitInfo.headSha.slice(0, 8)}）` }] : []),
-                ...zeroChangeNote,
-                ...deliveryDriftNote,
-                { at: appliedAt, event: gate.executed ? `测试门禁通过：${gate.summary}` : '构建完成（未配置测试门禁）' },
-                { at: appliedAt, event: '构建与门禁完成，进入待处理（待总管派发独立审查）' },
-                ...(staleMid ? [{ at: appliedAt, event: staleMid.timelineEvent }] : []),
-              ],
-            })
-            eventsToEmit.push({
-              type: 'core.todo.build.completed',
-              payload: { todo: ready, ...(postGateDrift ? { baseDrift: postGateDrift } : {}) },
-            })
-            let uiConfirmAutoCard = false
-            try {
-              const readySnap = buildHostDeliverySnapshotSync(ready, { liveBinding: readyLiveBinding, baseDrift: postGateDrift })
-              if (readySnap.deliveryState.deployPending || readySnap.deliveryState.uiConfirmPending) {
-                const synced = syncTodoDeliveryCardWithSnapshot(ready, project, readySnap, {
-                  trigger: readySnap.deliveryState.deployPending ? 'build_completed_deploy_redline' : 'build_completed_ui_confirm',
-                  liveBinding: readyLiveBinding,
-                  baseDrift: postGateDrift,
-                  eventsToEmit,
-                })
-                uiConfirmAutoCard = Boolean(synced?.card && readySnap.deliveryState.uiConfirmPending)
-              }
-            } catch (dlvErr) {
-              if (isSqliteLockError(dlvErr)) throw dlvErr
-              log?.warn?.('[core] build_completed delivery card sync skipped', { todoId: ready.id, error: String(dlvErr?.message || dlvErr) })
-            }
-            if (rid) {
-              db.recordAppliedSettlement({
-                runId: rid, sessionId: sid, topicId: ready.topicId || '', todoId, terminalKind: 'completed',
-                result: { stage: 'build', outcome: 'completed', phase: reviewPhase, headSha: gateArtifact.headSha || '' }, appliedAt,
-              })
-            }
-            return { applied: true, outcome: 'completed', todo: ready, staleMid, hasRepoCode: true, uiConfirmAutoCard, baseDrift: postGateDrift, appliedAt }
-          }
-
-          // Plain build completion (code kind without repo/worktree)
-          const staleMid = discardStaleMidRunQueue(todoId, effectiveActive, rid, eventsToEmit)
-          const reviewPhase = transitionPhase(cur.phase, 'BUILD_COMPLETED')
-          const ready = db.updateTodo(todoId, {
-            phase: reviewPhase,
-            ...(cur.quotaFailCount ? { quotaFailCount: 0 } : {}),
-            ...buildModelStatePatch(cur),
-            timeline: [
-              ...(cur.timeline || []),
-              { at: appliedAt, event: '构建完成，进入待验收（review）' },
-              ...(staleMid ? [{ at: appliedAt, event: staleMid.timelineEvent }] : []),
-            ],
-          })
-          eventsToEmit.push({ type: 'core.todo.build.completed', payload: { todo: ready } })
-          if (rid) {
-            db.recordAppliedSettlement({
-              runId: rid, sessionId: sid, topicId: ready.topicId || '', todoId, terminalKind: 'completed',
-              result: { stage: 'build', outcome: 'completed', phase: reviewPhase }, appliedAt,
-            })
-          }
-          return { applied: true, outcome: 'completed', todo: ready, staleMid, hasRepoCode: false, uiConfirmAutoCard: false, baseDrift: null, appliedAt }
-        })
-      } catch (err) {
-        if (isSqliteLockError(err)) {
-          if (rid) settledRuns.delete(rid)
-          log?.warn?.('[core] todo build settlement deferred (database locked)', { todoId, runId: rid, error: String(err?.message || err) })
-          scheduleOutboxRetry()
-          return { deferred: true, locked: true, terminalKind: 'completed', error: String(err?.message || err) }
-        }
-        throw err
-      }
-
-      stampApplied(txResult.appliedAt || appliedAt)
-      if (!fromBoot) emitCollectedEvents(eventsToEmit)
-      if (txResult.applied && !fromBoot) {
-        if (txResult.outcome === 'gate_failed') {
-          await wakeManagingTopic(txResult.todo, 'gate_failed', txResult.gate.summary, txResult.baseDrift ? { baseDrift: txResult.baseDrift } : undefined)
-        } else {
-          const baseWake = txResult.hasRepoCode
-            ? (txResult.uiConfirmAutoCard
-                ? '构建与测试门禁已完成，该项目已开启 UI 人工确认且检测到 UI 源码改动，已生成待拍板交付卡，待用户确认后再送独立审查'
-                : '构建与测试门禁已完成，已停靠待处理，请核验变更并调用 run_review 派发独立审查')
-            : '构建完成，请验收'
-          await wakeManagingTopic(
-            txResult.todo,
-            'build_completed',
-            txResult.staleMid ? `${baseWake}\n${txResult.staleMid.wakeNote}` : baseWake,
-            txResult.baseDrift ? { baseDrift: txResult.baseDrift } : undefined,
-          )
-        }
-      }
-      return { ...txResult, terminalKind: 'completed' }
-    }
-
-    const userAborted = terminalKind === 'stopped'
-      || Boolean(payload.userAborted)
-      || (terminalKind === 'failed' && isUserAbortedFailure(liveEvent || payload.failure || {}, liveEvent?.error || payload.error || authRun?.error || ''))
-
-    if (terminalKind === 'failed' && !userAborted) {
-      const rawErrText = String(liveEvent?.error || payload.error || authRun?.error || '构建会话异常结束')
-      const tailExcerpt = extractProviderErrorExcerpt(liveEvent?.turn_tail)
-      const errText = (tailExcerpt && !rawErrText.includes(tailExcerpt.slice(0, 40)) && /^(?:Internal error|ACP process exited|HARNESS_STREAM_ERROR)/i.test(rawErrText.trim()))
-        ? clampText(`${rawErrText} — ${tailExcerpt}`, 2000)
-        : rawErrText
-      const builder = effectiveActive.agentId ? db.getAgent(effectiveActive.agentId) : null
-      const stopReason = String(liveEvent?.stop_reason || payload.stopReason || payload.failure?.stopReason || '')
-      const abnormalStop = acpStopFailure(stopReason)
-      let failure = abnormalStop || payload.diagnosedFailure || null
-      if (!failure) {
-        const diagInput = liveEvent || (payload.failure ? { error_code: payload.failure.code, remedy: payload.failure.remedy, matched_rule_id: payload.failure.matchedRuleId, stop_reason: stopReason } : {})
-        failure = (await diagnoseRunFailure(diagInput, errText, builder, { todoId })).failure
-        if (rid) runtime?.updateRunSettlementMeta?.(rid, { diagnosing: false, diagnosedFailure: failure })
-      }
-      if (disposed || shuttingDown) return { skipped: true }
-      const curAfterDiag = db.getTodo(todoId)
-      if (!isCurrentBuild(curAfterDiag)) {
-        if (rid) {
-          const at = clock()
-          try {
-            db.recordAppliedSettlement({
-              runId: rid, sessionId: sid, topicId: curAfterDiag?.topicId || '', todoId, terminalKind: 'failed',
-              result: { stage: 'build', superseded: true, currentPhase: curAfterDiag?.phase || '' }, appliedAt: at,
-            })
-            stampApplied(at)
-          } catch (err) {
-            if (isSqliteLockError(err)) { scheduleOutboxRetry(); return { deferred: true, locked: true, terminalKind: 'failed', error: String(err?.message || err) } }
-            throw err
-          }
-        }
-        return { superseded: true, terminalKind: 'failed' }
-      }
-
-      const cls = resolveEffectiveModelFailure(errText, failure)
-      const quotaKind = quotaFailureKind(failure, cls)
-      const quotaLimit = db.getSettings().quotaFailLimit
-      const wouldReachQuotaLimit = Boolean(quotaKind && (Number(curAfterDiag.quotaFailCount || 0) + 1 >= quotaLimit))
-
-      // Automatic failover to next fallback config (live only; atomic prep transaction so lock rolls back cleanly).
-      if (!fromBoot && !abnormalStop && cls.switchable && builder?.autoFallback && !wouldReachQuotaLimit) {
-        const tried = mergeTriedConfigIds(effectiveActive.triedConfigIds, effectiveActive.configId)
-        let fallback = null
-        let failoverAt = 0
-        const prepEvents = []
-        try {
-          db.withTransaction('build_failover_prep', () => {
-            if (rid && db.getAppliedSettlement(rid)) return
-            const cur = db.getTodo(todoId)
-            if (!isCurrentBuild(cur)) return
-            const cooldownsBefore = db.listCooldownsForAgent(builder.id)
-            const candidate = selectNextFallbackConfig({
-              agent: builder,
-              failedConfigId: effectiveActive.configId,
-              cooldowns: cooldownsBefore,
-              excludeConfigIds: tried,
-            })
-            if (!candidate) return
-            failoverAt = clock()
-            countQuotaFailure(todoId, quotaKind, errText, prepEvents)
-            db.recordConfigCooldown({
-              agentId: builder.id,
-              configId: effectiveActive.configId,
-              category: quotaKind === 'quota' ? QUOTA_COOLDOWN_CATEGORY : cls.category,
-              reason: errText,
-            })
-            db.appendTodoTimeline(todoId, `构建故障（${cls.label}），自动切换至 ${formatConfigLabel(candidate.config, candidate.index)} 重跑`)
-            if (rid) {
-              db.recordAppliedSettlement({
-                runId: rid, sessionId: sid, topicId: cur.topicId || '', todoId, terminalKind: 'failed',
-                result: { stage: 'build', failover: true, fallbackConfigId: candidate.config.id }, appliedAt: failoverAt,
-              })
-            }
-            fallback = candidate
-          })
-        } catch (err) {
-          if (isSqliteLockError(err)) {
-            if (rid) settledRuns.delete(rid)
-            log?.warn?.('[core] build failover prep deferred (database locked)', { todoId, runId: rid, error: String(err?.message || err) })
-            scheduleOutboxRetry()
-            return { deferred: true, locked: true, terminalKind: 'failed', error: String(err?.message || err) }
-          }
-          throw err
-        }
-        if (fallback) {
-          stampApplied(failoverAt || clock())
-          emitCollectedEvents(prepEvents)
-          await startBuild({
-            todoId,
-            agentId: builder.id,
-            configId: fallback.config.id,
-            explicitConfig: true,
-            triedConfigIds: tried,
-            withPlan: effectiveActive.withPlan,
-            retryOf: effectiveActive,
-            fresh: true,
-            auto: true,
-          })
-          return { applied: true, failover: true, terminalKind: 'failed' }
-        }
-      }
-
-      const failDrift = await readTodoBaseDrift(curAfterDiag, project)
-      const appliedAt = clock()
-      const eventsToEmit = []
-      let txResult
-      try {
-        txResult = db.withTransaction('todo_build_settlement', () => {
-          if (rid) {
-            const existing = db.getAppliedSettlement(rid)
-            if (existing) return { alreadyApplied: true, existing, appliedAt: existing.appliedAt }
-          }
-          const cur = db.getTodo(todoId)
-          if (!isCurrentBuild(cur)) {
-            if (rid) {
-              db.recordAppliedSettlement({
-                runId: rid, sessionId: sid, topicId: cur?.topicId || '', todoId, terminalKind: 'failed',
-                result: { stage: 'build', superseded: true, currentPhase: cur?.phase || '' }, appliedAt,
-              })
-            }
-            return { superseded: true, appliedAt }
-          }
-          const quotaGuard = countQuotaFailure(todoId, quotaKind, errText, eventsToEmit)
-          if (quotaKind === 'quota' && builder && effectiveActive.configId) {
-            db.recordConfigCooldown({ agentId: builder.id, configId: effectiveActive.configId, category: QUOTA_COOLDOWN_CATEGORY, reason: errText })
-          }
-          const storedError = clampText(errText, MAX_LAST_ERROR_CHARS)
-          if (!abnormalStop && quotaKind === 'quota' && builder && !quotaGuard.reached) {
-            const pause = syncQuotaPause(builder, appliedAt, eventsToEmit)
-            if (pause) {
-              const curQ = db.getTodo(todoId)
-              if (project?.systemKey === 'adhoc') assertAdhocAgentUnchanged(curQ, requireAdhocAgent(builder.id).id)
-              db.updateTodo(todoId, {
-                phase: 'queued',
-                lastError: storedError,
-                failedCount: Number(curQ.failedCount || 0) + 1,
-                timeline: [
-                  ...(curQ.timeline || []),
-                  {
-                    at: appliedAt,
-                    event: `构建失败：${errText}${failure.remedy ? `（建议处置：${failure.remedy}）` : ''}`,
-                    kind: 'run.failed',
-                    error: storedError,
-                    errorCode: failure.code,
-                    remedy: failure.remedy,
-                    matchedRuleId: failure.matchedRuleId,
-                  },
-                ],
-              })
-              const instructions = retryInstructions(effectiveActive, db.getTodoQueueItem(todoId))
-              db.enqueueTodoBuild({ todoId, projectId: curQ.projectId, withPlan: effectiveActive.withPlan, fresh: false })
-              if (instructions) db.appendTodoQueueStartNote(todoId, instructions)
-              notePausedOnCard(todoId, pause, builder)
-              const queuedTodo = db.getTodo(todoId)
-              if (rid) {
-                db.recordAppliedSettlement({
-                  runId: rid, sessionId: sid, topicId: queuedTodo?.topicId || '', todoId, terminalKind: 'failed',
-                  result: { stage: 'build', outcome: 'quota_requeued', phase: 'queued', errorCode: failure.code }, appliedAt,
-                })
-              }
-              eventsToEmit.push({ type: 'core.todo.queued', payload: { todo: queuedTodo, quotaPaused: true } })
-              return { applied: true, outcome: 'quota_requeued', todo: queuedTodo, appliedAt }
-            }
-          }
-
-          const freshCur = db.getTodo(todoId)
-          const failedPhase = canTransition(freshCur.phase, 'BUILD_FAILED') ? transitionPhase(freshCur.phase, 'BUILD_FAILED') : 'failed'
-          const timelineEntry = {
-            at: appliedAt,
-            event: `构建失败：${errText}${failure.remedy ? `（建议处置：${failure.remedy}）` : ''}`,
-            kind: 'run.failed',
-            error: storedError,
-            errorCode: failure.code,
-            remedy: failure.remedy,
-            matchedRuleId: failure.matchedRuleId,
-          }
-          if (abnormalStop) {
-            holdBuildForRetry(freshCur, effectiveActive)
-            timelineEntry.event += '。已保留原任务要求，等待明确重试'
-          }
-          const failed = db.updateTodo(todoId, {
-            phase: failedPhase,
-            lastError: storedError,
-            failedCount: Number(freshCur.failedCount || 0) + 1,
-            timeline: [...(freshCur.timeline || []), timelineEntry],
-          })
-          recordTodoJournal(failed, {
-            eventKind: 'failed',
-            finalStatus: 'failed',
-            summary: errText,
-            actor: effectiveActive.agentId || 'builder',
-            idempotencyKey: `${failed.id}:build_failed:${rid || failed.updatedAt}`,
-          })
-          if (rid) {
-            db.recordAppliedSettlement({
-              runId: rid, sessionId: sid, topicId: failed.topicId || '', todoId, terminalKind: 'failed',
-              result: { stage: 'build', outcome: 'failed', phase: failedPhase, errorCode: failure.code }, appliedAt,
-            })
-          }
-          eventsToEmit.push({
-            type: 'core.todo.build.failed',
-            payload: {
-              todo: failed,
-              error: errText,
-              errorCode: failure.code,
-              remedy: failure.remedy,
-              matchedRuleId: failure.matchedRuleId,
-            },
-          })
-          return { applied: true, outcome: 'failed', todo: failed, appliedAt }
-        })
-      } catch (err) {
-        if (isSqliteLockError(err)) {
-          if (rid) settledRuns.delete(rid)
-          log?.warn?.('[core] todo build failure settlement deferred (database locked)', { todoId, runId: rid, error: String(err?.message || err) })
-          scheduleOutboxRetry()
-          return { deferred: true, locked: true, terminalKind: 'failed', error: String(err?.message || err) }
-        }
-        throw err
-      }
-
-      stampApplied(txResult.appliedAt || appliedAt)
-      if (!fromBoot) emitCollectedEvents(eventsToEmit)
-      if (txResult.applied && txResult.outcome === 'failed' && !fromBoot) {
-        await wakeManagingTopic(txResult.todo, 'build_failed', failure.remedy ? `${errText}\n建议处置：${failure.remedy}` : errText, { baseDrift: failDrift })
-      }
-      return { ...txResult, terminalKind: 'failed' }
-    }
-
-    // Stopped (including user-aborted run.failed arriving outside cancelBuild)
-    const appliedAt = clock()
-    const eventsToEmit = []
-    let txResult
-    try {
-      txResult = db.withTransaction('todo_build_settlement', () => {
-        if (rid) {
-          const existing = db.getAppliedSettlement(rid)
-          if (existing) return { alreadyApplied: true, existing, appliedAt: existing.appliedAt }
-        }
-        const curStopped = db.getTodo(todoId)
-        if (!curStopped || curStopped.phase !== 'building' || (sid && curStopped.sessionId !== sid)) {
-          if (rid) {
-            db.recordAppliedSettlement({
-              runId: rid, sessionId: sid, topicId: curStopped?.topicId || '', todoId, terminalKind: 'stopped',
-              result: { stage: 'build', superseded: true, currentPhase: curStopped?.phase || '' }, appliedAt,
-            })
-          }
-          return { superseded: true, appliedAt }
-        }
-        const nextPhase = canTransition(curStopped.phase, 'CANCEL') ? transitionPhase(curStopped.phase, 'CANCEL') : 'todo'
-        const stopped = db.updateTodo(todoId, {
-          phase: nextPhase,
-          timeline: [...(curStopped.timeline || []), { at: appliedAt, event: '构建运行已中止，退回待开始' }],
-        })
-        if (rid) {
-          db.recordAppliedSettlement({
-            runId: rid, sessionId: sid, topicId: stopped.topicId || '', todoId, terminalKind: 'stopped',
-            result: { stage: 'build', outcome: 'stopped', phase: nextPhase }, appliedAt,
-          })
-        }
-        eventsToEmit.push({ type: 'core.todo.build.stopped', payload: { todo: stopped, sessionId: sid, runId: rid } })
-        return { applied: true, outcome: 'stopped', todo: stopped, appliedAt }
-      })
-    } catch (err) {
-      if (isSqliteLockError(err)) {
-        if (rid) settledRuns.delete(rid)
-        log?.warn?.('[core] todo build stop settlement deferred (database locked)', { todoId, runId: rid, error: String(err?.message || err) })
-        scheduleOutboxRetry()
-        return { deferred: true, locked: true, terminalKind: 'stopped', error: String(err?.message || err) }
-      }
-      throw err
-    }
-
-    stampApplied(txResult.appliedAt || appliedAt)
-    if (!fromBoot) emitCollectedEvents(eventsToEmit)
-    return { ...txResult, terminalKind: 'stopped' }
-  }
-
-  // Apply one independent review terminal outbox settlement atomically to infinite-code.sqlite with run_id idempotency.
-  // Preserves reviewSha binding, stale-worktree rejection, reworkCount ceiling, and enqueueRepoAutoMerge serialization.
-  async function consumeReviewSettlement({
-    todoId,
-    runId = '',
-    sessionId = '',
-    active = null,
-    outbox = null,
-    liveEvent = null,
-    fromBoot = false,
-  }) {
-    const rid = String(runId || outbox?.runId || active?.runId || '').trim()
-    let authOutbox = outbox || (rid ? runtime?.getOutboxEntry?.(rid) : null)
-    if (authOutbox?.buffered && rid) {
-      try { runtime?.flushPendingCommits?.() } catch {}
-      authOutbox = runtime?.getOutboxEntry?.(rid) || authOutbox
-      if (authOutbox?.buffered) {
-        if (rid) settledRuns.delete(rid)
-        scheduleOutboxRetry()
-        return { deferred: true, locked: true, terminalKind: authOutbox.terminalKind, error: 'kernel commit pending (database is locked)' }
-      }
-    }
-    const authRun = rid ? runtime?.getRun?.(rid) : null
-    const payload = authOutbox?.payload && typeof authOutbox.payload === 'object' ? authOutbox.payload : {}
-    const sid = String(authRun?.sessionId || sessionId || authOutbox?.sessionId || active?.sessionId || '')
-
-    let terminalKind = String(authOutbox?.terminalKind || '')
-    if (!terminalKind) {
-      if (authRun?.status === 'completed' || liveEvent?.__terminalKind === 'completed') terminalKind = 'completed'
-      else if (authRun?.status === 'stopped' || liveEvent?.__terminalKind === 'stopped') terminalKind = 'stopped'
-      else if (authRun?.status === 'failed' || liveEvent?.__terminalKind === 'failed') terminalKind = 'failed'
-    }
-    if (authRun?.status === 'completed' || authOutbox?.terminalKind === 'completed') {
-      terminalKind = 'completed'
-    }
-    if (!terminalKind) return { skipped: true }
-
-    if (rid) {
-      const already = db.getAppliedSettlement(rid)
-      if (already) {
-        pendingReviewNudges.delete(rid)
-        try { runtime?.markOutboxApplied?.(rid, already.appliedAt) } catch {}
-        settledRuns.add(rid)
-        return { alreadyApplied: true, existing: already, terminalKind: already.terminalKind || terminalKind, appliedAt: already.appliedAt }
-      }
-    }
-
-    const effectiveActive = {
-      runId: rid,
-      sessionId: sid,
-      agentId: String(active?.agentId || payload.agentId || ''),
-      configId: String(active?.configId || payload.configId || ''),
-      triedConfigIds: Array.isArray(active?.triedConfigIds) && active.triedConfigIds.length
-        ? active.triedConfigIds
-        : (Array.isArray(payload.triedConfigIds) ? payload.triedConfigIds : []),
-      targetHeadSha: String(active?.targetHeadSha || payload.targetHeadSha || ''),
-      dispatchId: String(active?.dispatchId || payload.dispatchId || ''),
-      routing: active?.routing || payload.routing || null,
-      handoff: active?.handoff || payload.handoff || null,
-      verdictNudged: Boolean(active?.verdictNudged ?? payload.verdictNudged ?? false),
-      priorReviewSummary: String(active?.priorReviewSummary || payload.priorReviewSummary || ''),
-      priorReviewFullChars: Number(active?.priorReviewFullChars || payload.priorReviewFullChars || 0),
-      priorReviewTruncated: Boolean(active?.priorReviewTruncated ?? payload.priorReviewTruncated ?? false),
-    }
-    const isCurrentReview = row => Boolean(
-      row
-      && row.phase === 'reviewing'
-      && (!sid || row.reviewSessionId === sid),
-    )
-
-    const stampApplied = appliedAt => {
-      if (!rid) return
-      outboxConflicts.delete(rid)
-      outboxHeldByStop.delete(rid)
-      pendingReviewNudges.delete(rid)
-      settledRuns.add(rid)
-      if (settledRuns.size > 5000) settledRuns.delete(settledRuns.values().next().value)
-      try {
-        runtime?.markOutboxApplied?.(rid, appliedAt)
-      } catch (err) {
-        log?.warn?.('[core] markOutboxApplied deferred (review)', { runId: rid, error: String(err?.message || err) })
-        scheduleOutboxRetry()
-      }
-    }
-
-    const todo = db.getTodo(todoId)
-    if (!todo) {
-      if (rid) {
-        try {
-          const at = clock()
-          db.recordAppliedSettlement({
-            runId: rid, sessionId: sid, topicId: '', todoId: String(todoId || ''), terminalKind,
-            result: { stage: 'review', missing: true }, appliedAt: at,
-          })
-          stampApplied(at)
-        } catch (err) {
-          if (isSqliteLockError(err)) { scheduleOutboxRetry(); return { deferred: true, locked: true, terminalKind, error: String(err?.message || err) } }
-          throw err
-        }
-      }
-      return { missing: true, terminalKind }
-    }
-    if (!isCurrentReview(todo)) {
-      if (rid) {
-        try {
-          const at = clock()
-          db.recordAppliedSettlement({
-            runId: rid, sessionId: sid, topicId: todo.topicId || '', todoId: todo.id, terminalKind,
-            result: { stage: 'review', superseded: true, currentPhase: todo.phase }, appliedAt: at,
-          })
-          stampApplied(at)
-        } catch (err) {
-          if (isSqliteLockError(err)) { scheduleOutboxRetry(); return { deferred: true, locked: true, terminalKind, error: String(err?.message || err) } }
-          throw err
-        }
-      }
-      return { superseded: true, terminalKind }
-    }
-    const project = db.getProject(todo.projectId)
-
-    if (terminalKind === 'completed') {
-      const reply = (authOutbox && typeof payload.reply === 'string') ? payload.reply : readLastAssistantReply(sid)
-      const displayReply = materializeRunText(todo, reply)
-      const parsed = parseReviewVerdict(reply)
-      const displayTrimmed = displayReply.trim()
-      let summaryFullChars = displayTrimmed.length
-      let summaryTruncated = summaryFullChars > REVIEW_SUMMARY_CHARS
-      if (displayReply !== reply) parsed.summary = clampText(displayTrimmed, REVIEW_SUMMARY_CHARS)
-      const strippedNudgeReply = displayTrimmed.replace(/VERDICT\s*:\s*(APPROVED|CHANGES_REQUESTED)\b/gi, '').trim()
-      if (effectiveActive.verdictNudged && effectiveActive.priorReviewSummary && strippedNudgeReply.length < 40) {
-        const combined = `${effectiveActive.priorReviewSummary}\n\n${displayTrimmed}`.trim()
-        const priorFull = Number(effectiveActive.priorReviewFullChars) || effectiveActive.priorReviewSummary.length
-        summaryFullChars = effectiveActive.priorReviewTruncated
-          ? priorFull + (displayTrimmed ? 2 + displayTrimmed.length : 0)
-          : combined.length
-        summaryTruncated = Boolean(effectiveActive.priorReviewTruncated) || combined.length > REVIEW_SUMMARY_CHARS
-        parsed.summary = clampText(combined, REVIEW_SUMMARY_CHARS)
-      }
-      parsed.summaryFullChars = summaryFullChars
-      parsed.summaryTruncated = summaryTruncated
-
-      let binding = todo.worktreePath
-        ? await readReviewBinding(todo.worktreePath, { repoPath: project?.repoPath })
-        : { headSha: effectiveActive.targetHeadSha, clean: true, dirtyCount: 0, dirtyFiles: [] }
-      if (todo.worktreePath && !isWorkspaceProject(project)) {
-        binding = await attachUiChangeSinceConfirm(todo, project, binding)
-      }
-      const reviewSettleDrift = await readTodoBaseDrift(todo, project)
-      if (disposed) return { skipped: true }
-      const preTxTodo = db.getTodo(todoId)
-      if (!isCurrentReview(preTxTodo)) {
-        if (rid) {
-          try {
-            const at = clock()
-            db.recordAppliedSettlement({
-              runId: rid, sessionId: sid, topicId: preTxTodo?.topicId || '', todoId, terminalKind: 'completed',
-              result: { stage: 'review', superseded: true, currentPhase: preTxTodo?.phase || '' }, appliedAt: at,
-            })
-            stampApplied(at)
-          } catch (err) {
-            if (isSqliteLockError(err)) { scheduleOutboxRetry(); return { deferred: true, locked: true, terminalKind: 'completed', error: String(err?.message || err) } }
-            throw err
-          }
-        }
-        return { superseded: true, terminalKind: 'completed' }
-      }
-
-      const boundSha = effectiveActive.targetHeadSha || binding.headSha || ''
-      const staleWorktree = Boolean(
-        preTxTodo.worktreePath
-        && effectiveActive.targetHeadSha
-        && (!binding.clean || binding.headSha !== effectiveActive.targetHeadSha),
-      )
-
-      // Turn-1 INCONCLUSIVE auto-nudge (live only): commit Turn-1 chat + ledger and launch Turn-2 with settlement metadata.
-      // Deduplicate by original runId so core DB write-lock retries reuse the already-launched nudgeRunId without re-calling runtime.run().
-      if (!staleWorktree && parsed.verdict === 'INCONCLUSIVE' && !effectiveActive.verdictNudged && !fromBoot && runtime && preTxTodo.reviewSessionId) {
-        const existingNudge = rid ? pendingReviewNudges.get(rid) : null
-        let nudgeRunId = String(existingNudge?.nudgeRunId || '')
-        let nudgeLaunched = Boolean(existingNudge)
-        let nudgeErr = null
-        if (!nudgeLaunched) {
-          const reviewer = effectiveActive.agentId ? db.getAgent(effectiveActive.agentId) : null
-          const revConfigs = reviewer ? normalizeModelConfigs(reviewer.modelConfigs, reviewer) : []
-          const revCfg = revConfigs.find(c => c.id === effectiveActive.configId) || revConfigs[0] || null
-          const nudgePrompt = '你的上一条审查回复未包含必需的结构化裁决行。请勿修改任何文件，直接在最后一行独占输出 `VERDICT: APPROVED` 或 `VERDICT: CHANGES_REQUESTED`（若需返工请附具体文件路径与修复建议）。'
-          try {
-            const launched = runtime.run(preTxTodo.reviewSessionId, nudgePrompt, {
-              ...(revCfg ? { modelConfig: revCfg } : {}),
-              settlement: {
-                stage: 'review',
-                todoId,
-                agentId: effectiveActive.agentId,
-                configId: effectiveActive.configId,
-                dispatchId: effectiveActive.dispatchId,
-                targetHeadSha: effectiveActive.targetHeadSha,
-                triedConfigIds: effectiveActive.triedConfigIds,
-                routing: effectiveActive.routing,
-                handoff: effectiveActive.handoff,
-                verdictNudged: true,
-                priorReviewSummary: parsed.summary,
-                priorReviewFullChars: summaryFullChars,
-                priorReviewTruncated: summaryTruncated,
-              },
-            })
-            if (launched) {
-              nudgeLaunched = true
-              nudgeRunId = String(launched?.run_id || '')
-              if (rid) {
-                pendingReviewNudges.set(rid, {
-                  todoId,
-                  sessionId: preTxTodo.reviewSessionId,
-                  nudgeRunId,
-                  createdAt: clock(),
-                })
-                if (pendingReviewNudges.size > 200) {
-                  pendingReviewNudges.delete(pendingReviewNudges.keys().next().value)
-                }
-              }
-            }
-          } catch (err) {
-            nudgeErr = err
-          }
-        }
-        if (nudgeLaunched) {
-          const appliedAt = clock()
-          const nudgeEvents = []
-          let nudgeTx
-          try {
-            nudgeTx = db.withTransaction('todo_review_nudge', () => {
-              if (rid) {
-                const existing = db.getAppliedSettlement(rid)
-                if (existing) return { alreadyApplied: true, appliedAt: existing.appliedAt }
-              }
-              const latestTodo = db.getTodo(todoId)
-              if (!isCurrentReview(latestTodo)) {
-                if (rid) {
-                  db.recordAppliedSettlement({
-                    runId: rid, sessionId: sid, topicId: latestTodo?.topicId || '', todoId, terminalKind: 'completed',
-                    result: { stage: 'review', superseded: true, currentPhase: latestTodo?.phase || '' }, appliedAt,
-                  })
-                }
-                return { superseded: true, appliedAt }
-              }
-              releaseCooldownOnSuccess(effectiveActive.agentId, effectiveActive.configId, nudgeEvents)
-              if (reply) db.appendTodoChat(todoId, { role: 'assistant', src: 'review', text: displayReply, runId: rid })
-              db.appendTodoTimeline(todoId, '独立审查回复缺少 VERDICT 裁决行，内核已自动追问一次确认结论', { reviewDispatchId: effectiveActive.dispatchId })
-              if (rid) {
-                db.recordAppliedSettlement({
-                  runId: rid, sessionId: sid, topicId: latestTodo.topicId || '', todoId, terminalKind: 'completed',
-                  result: { stage: 'review', outcome: 'verdict_nudged', nextRunId: nudgeRunId }, appliedAt,
-                })
-              }
-              return { applied: true, appliedAt }
-            })
-          } catch (err) {
-            if (isSqliteLockError(err)) {
-              if (rid) settledRuns.delete(rid)
-              log?.warn?.('[core] todo review nudge settlement deferred (database locked)', {
-                todoId, runId: rid, nudgeRunId, error: String(err?.message || err),
-              })
-              scheduleOutboxRetry()
-              return { deferred: true, locked: true, terminalKind: 'completed', error: String(err?.message || err) }
-            }
-            throw err
-          }
-          stampApplied(nudgeTx?.appliedAt || appliedAt)
-          if (nudgeTx?.applied) {
-            emitCollectedEvents(nudgeEvents)
-            const nudgeAuth = nudgeRunId ? runtime?.getAuthoritativeRunState?.(nudgeRunId) : null
-            const nudgeEnded = Boolean(
-              nudgeAuth && (nudgeAuth.status === 'completed' || nudgeAuth.status === 'failed' || nudgeAuth.status === 'stopped'),
-            )
-            if (!nudgeEnded) {
-              activeReviews.set(todoId, {
-                ...effectiveActive,
-                runId: nudgeRunId,
-                verdictNudged: true,
-                priorReviewSummary: parsed.summary,
-                priorReviewFullChars: summaryFullChars,
-                priorReviewTruncated: summaryTruncated,
-              })
-              watchStall(todoId, preTxTodo.reviewSessionId, 'reviewing')
-            } else {
-              scheduleOutboxRetry(50)
-            }
-            return { applied: true, outcome: 'verdict_nudged', terminalKind: 'completed', skipDrain: true }
-          }
-          return {
-            alreadyApplied: Boolean(nudgeTx?.alreadyApplied),
-            superseded: Boolean(nudgeTx?.superseded),
-            terminalKind: 'completed',
-            skipDrain: true,
-          }
-        }
-        // Auto-nudge failed to launch; fall through to INCONCLUSIVE settlement with note.
-        effectiveActive.nudgeFailedNote = `独立审查自动追问失败（${clampText(String(nudgeErr?.message || nudgeErr), 160)}），将直接退回待验收`
-      }
-
-      const appliedAt = clock()
-      const eventsToEmit = []
-      let txResult
-      try {
-        txResult = db.withTransaction('todo_review_settlement', () => {
-          if (rid) {
-            const existing = db.getAppliedSettlement(rid)
-            if (existing) return { alreadyApplied: true, existing, appliedAt: existing.appliedAt }
-          }
-          const latestTodo = db.getTodo(todoId)
-          if (!isCurrentReview(latestTodo)) {
-            if (rid) {
-              db.recordAppliedSettlement({
-                runId: rid, sessionId: sid, topicId: latestTodo?.topicId || '', todoId, terminalKind: 'completed',
-                result: { stage: 'review', superseded: true, currentPhase: latestTodo?.phase || '' }, appliedAt,
-              })
-            }
-            return { superseded: true, appliedAt }
-          }
-          releaseCooldownOnSuccess(effectiveActive.agentId, effectiveActive.configId, eventsToEmit)
-          if (reply) db.appendTodoChat(todoId, { role: 'assistant', src: 'review', text: displayReply, runId: rid })
-
-          const reviewerModel = String(
-            liveEvent?.model
-            || payload.model
-            || latestTodo.reviewModelState?.actualModelId
-            || latestTodo.reviewModelState?.requestedModel
-            || '',
-          )
-          const priorHandoff = effectiveActive.handoff || null
-          const reviewObj = {
-            verdict: parsed.verdict,
-            explicit: parsed.explicit,
-            summary: parsed.summary,
-            summaryFullChars,
-            summaryTruncated,
-            reviewerAgentId: effectiveActive.agentId,
-            reviewerModel,
-            headSha: boundSha,
-            reviewedAt: appliedAt,
-            ...(priorHandoff?.previousHeadSha ? { previousHeadSha: priorHandoff.previousHeadSha } : {}),
-            ...(priorHandoff?.previousChangesRequestedSummary ? {
-              previousChangesRequestedSummary: priorHandoff.previousChangesRequestedSummary,
-              ...(priorHandoff.previousChangesRequestedHeadSha ? { previousChangesRequestedHeadSha: priorHandoff.previousChangesRequestedHeadSha } : {}),
-              ...(priorHandoff.previousChangesRequestedAt ? { previousChangesRequestedAt: priorHandoff.previousChangesRequestedAt } : {}),
-              ...(priorHandoff.previousSummaryFullChars ? { previousSummaryFullChars: priorHandoff.previousSummaryFullChars } : {}),
-              ...(priorHandoff.previousSummaryTruncated ? { previousSummaryTruncated: true } : {}),
-            } : {}),
-            ...(priorHandoff ? {
-              handoff: {
-                status: priorHandoff.status,
-                previousHeadSha: priorHandoff.previousHeadSha,
-                commitCount: priorHandoff.commitCount,
-                rewritten: priorHandoff.rewritten,
-              },
-            } : {}),
-            ...(effectiveActive.routing && (effectiveActive.routing.reason || effectiveActive.routing.crossFamily || effectiveActive.routing.quota) ? { routing: effectiveActive.routing } : {}),
-            ...(staleWorktree ? { stale: true, dirtyFiles: binding.dirtyFiles || [] } : {}),
-          }
-
-          if (staleWorktree) {
-            const dirtyNote = Array.isArray(binding.dirtyFiles) && binding.dirtyFiles.length
-              ? `（未提交文件：${binding.dirtyFiles.slice(0, 6).join(', ')}）`
-              : ''
-            const reason = `审查期间工作树发生变更，审查结论已失效${dirtyNote}`
-            const failedPhase = canTransition(latestTodo.phase, 'BUILD_FAILED') ? transitionPhase(latestTodo.phase, 'BUILD_FAILED') : 'failed'
-            const invalidated = db.updateTodo(todoId, {
-              phase: failedPhase,
-              reviewSha: '',
-              review: { ...reviewObj, staleReason: reason },
-              lastError: reason,
-              timeline: [...(latestTodo.timeline || []), { at: appliedAt, event: reason }],
-            })
-            if (rid) {
-              db.recordAppliedSettlement({
-                runId: rid, sessionId: sid, topicId: invalidated.topicId || '', todoId, terminalKind: 'completed',
-                result: { stage: 'review', outcome: 'stale', phase: failedPhase, headSha: boundSha }, appliedAt,
-              })
-            }
-            eventsToEmit.push({
-              type: 'core.todo.review.stale',
-              payload: { todo: invalidated, review: invalidated.review, expectedHeadSha: effectiveActive.targetHeadSha, observedHeadSha: binding.headSha, clean: binding.clean, dirtyFiles: binding.dirtyFiles || [] },
-            })
-            return { applied: true, outcome: 'stale', todo: invalidated, reason, appliedAt }
-          }
-
-          if (parsed.verdict === 'INCONCLUSIVE') {
-            const reviewPhase = canTransition(latestTodo.phase, 'CANCEL') ? transitionPhase(latestTodo.phase, 'CANCEL') : 'review'
-            const inconclusive = db.updateTodo(todoId, {
-              phase: reviewPhase,
-              reviewSha: '',
-              review: reviewObj,
-              timeline: [
-                ...(latestTodo.timeline || []),
-                ...(effectiveActive.nudgeFailedNote ? [{ at: appliedAt, event: effectiveActive.nudgeFailedNote }] : []),
-                { at: appliedAt, event: '独立审查未输出明确 VERDICT 裁决，退回待验收（未消耗返工次数）' },
-              ],
-            })
-            if (rid) {
-              db.recordAppliedSettlement({
-                runId: rid, sessionId: sid, topicId: inconclusive.topicId || '', todoId, terminalKind: 'completed',
-                result: { stage: 'review', outcome: 'inconclusive', phase: reviewPhase }, appliedAt,
-              })
-            }
-            eventsToEmit.push({ type: 'core.todo.review.inconclusive', payload: { todo: inconclusive, review: reviewObj } })
-            return { applied: true, outcome: 'inconclusive', todo: inconclusive, reviewObj, appliedAt }
-          }
-
-          if (parsed.verdict === 'APPROVED') {
-            const nextPhase = canTransition(latestTodo.phase, 'REVIEW_APPROVED') ? transitionPhase(latestTodo.phase, 'REVIEW_APPROVED') : 'review'
-            const approved = db.updateTodo(todoId, {
-              phase: nextPhase,
-              reviewSha: boundSha,
-              review: reviewObj,
-              timeline: [...(latestTodo.timeline || []), { at: appliedAt, event: `独立审查通过（VERDICT: APPROVED${boundSha ? `, ${boundSha.slice(0, 8)}` : ''}）` }],
-            })
-            eventsToEmit.push({ type: 'core.todo.review.approved', payload: { todo: approved, review: reviewObj } })
-            const deployHumanGate = Boolean(
-              isDeployKind(approved.kind)
-              && project?.requireHumanForDeploy !== false
-              && !approved.deployApprovedAt,
-            )
-            const reviewLiveBinding = approved.worktreePath && !isWorkspaceProject(project)
-              ? {
-                  headSha: boundSha || binding.headSha || '',
-                  clean: Boolean(binding.clean),
-                  dirtyFiles: binding.dirtyFiles || [],
-                  ...(typeof binding.uiChangedSinceConfirm === 'boolean' ? { uiChangedSinceConfirm: binding.uiChangedSinceConfirm } : {}),
-                }
-              : null
-            let approvedSnap = null
-            try {
-              approvedSnap = buildHostDeliverySnapshotSync(approved, { liveBinding: reviewLiveBinding, baseDrift: reviewSettleDrift })
-            } catch (snapErr) {
-              if (isSqliteLockError(snapErr)) throw snapErr
-              log?.warn?.('[core] post-review delivery snapshot failed', { todoId, error: String(snapErr?.message || snapErr) })
-            }
-            const uiHumanGate = Boolean(approvedSnap?.deliveryState?.uiConfirmPending)
-            const canAutoMerge = Boolean(project?.autoMergeAfterReview && !deployHumanGate && !uiHumanGate)
-            if (!canAutoMerge) {
-              try {
-                const trigger = deployHumanGate
-                  ? 'review_approved_deploy_redline'
-                  : (uiHumanGate ? 'review_approved_ui_confirm' : 'review_approved_manual_merge')
-                syncTodoDeliveryCardWithSnapshot(approved, project, approvedSnap, { trigger, liveBinding: reviewLiveBinding, baseDrift: reviewSettleDrift, eventsToEmit })
-              } catch (dlvErr) {
-                if (isSqliteLockError(dlvErr)) throw dlvErr
-                log?.warn?.('[core] review_approved delivery card sync skipped', { todoId, error: String(dlvErr?.message || dlvErr) })
-              }
-            }
-            if (rid) {
-              db.recordAppliedSettlement({
-                runId: rid, sessionId: sid, topicId: approved.topicId || '', todoId, terminalKind: 'completed',
-                result: { stage: 'review', outcome: 'approved', verdict: 'APPROVED', phase: nextPhase, reviewSha: boundSha, canAutoMerge }, appliedAt,
-              })
-            }
-            return {
-              applied: true,
-              outcome: 'approved',
-              todo: approved,
-              reviewObj,
-              deployHumanGate,
-              uiHumanGate,
-              canAutoMerge,
-              reviewLiveBinding,
-              appliedAt,
-            }
-          }
-
-          // CHANGES_REQUESTED
-          const nextReworkCount = Number(latestTodo.reworkCount || 0) + 1
-          const maxAutoReworks = db.getSettings().maxAutoReworks ?? REWORK_STREAK_THRESHOLD
-          if (nextReworkCount > maxAutoReworks) {
-            const question = {
-              title: `已连续返工 ${latestTodo.reworkCount || 0} 次（达上限 ${maxAutoReworks}），请拍板是否继续返工或人工介入`,
-              why: clampText(parsed.summary || '独立审查再次要求返工', 600),
-              recommendation: '先查看最新审查意见并补充更明确约束，再继续返工或关闭卡片。',
-              options: [
-                { id: 'continue', label: '补充说明并继续返工' },
-                { id: 'review', label: '人工接管评审' },
-              ],
-              askedAt: appliedAt,
-              answeredAt: 0,
-              answeredOptionId: '',
-              answeredText: '',
-            }
-            const confirmPhase = canTransition(latestTodo.phase, 'ASK_QUESTION')
-              ? transitionPhase(latestTodo.phase, 'ASK_QUESTION')
-              : 'confirm'
-            const escalated = db.updateTodo(todoId, {
-              phase: confirmPhase,
-              reviewSha: '',
-              review: reviewObj,
-              reworkCount: nextReworkCount,
-              question,
-              timeline: [...(latestTodo.timeline || []), { at: appliedAt, event: `独立审查第 ${nextReworkCount} 次要求返工，已超过自动返工上限（${maxAutoReworks}），转入待你拍板（confirm）` }],
-            })
-            recordTodoJournal(escalated, {
-              eventKind: 'rework_limit',
-              finalStatus: 'confirm',
-              summary: `自动返工达上限 (${maxAutoReworks})：${parsed.summary || ''}`,
-              actor: effectiveActive.agentId || 'reviewer',
-              idempotencyKey: `${escalated.id}:rework_limit:${nextReworkCount}`,
-            })
-            if (rid) {
-              db.recordAppliedSettlement({
-                runId: rid, sessionId: sid, topicId: escalated.topicId || '', todoId, terminalKind: 'completed',
-                result: { stage: 'review', outcome: 'rework_limit', verdict: 'CHANGES_REQUESTED', phase: confirmPhase, reworkCount: nextReworkCount }, appliedAt,
-              })
-            }
-            eventsToEmit.push({ type: 'core.todo.review.changes_requested', payload: { todo: escalated, review: reviewObj, reworkLimitReached: true } })
-            eventsToEmit.push({ type: 'core.todo.question', payload: { todo: escalated, question } })
-            return { applied: true, outcome: 'rework_limit', todo: escalated, reviewObj, maxAutoReworks, nextReworkCount, appliedAt }
-          }
-
-          const nextPhase = canTransition(latestTodo.phase, 'REVIEW_CHANGES_REQUESTED')
-            ? transitionPhase(latestTodo.phase, 'REVIEW_CHANGES_REQUESTED')
-            : 'review'
-          const parkedReview = db.updateTodo(todoId, {
-            phase: nextPhase,
-            reviewSha: '',
-            review: reviewObj,
-            reworkCount: nextReworkCount,
-            timeline: [
-              ...(latestTodo.timeline || []),
-              {
-                at: appliedAt,
-                event: `独立审查要求返工（VERDICT: CHANGES_REQUESTED，第 ${nextReworkCount}/${maxAutoReworks} 次），已停靠待处理等待总管调度返工`,
-              },
-            ],
-          })
-          if (rid) {
-            db.recordAppliedSettlement({
-              runId: rid, sessionId: sid, topicId: parkedReview.topicId || '', todoId, terminalKind: 'completed',
-              result: { stage: 'review', outcome: 'changes_requested', verdict: 'CHANGES_REQUESTED', phase: nextPhase, reworkCount: nextReworkCount }, appliedAt,
-            })
-          }
-          eventsToEmit.push({ type: 'core.todo.review.changes_requested', payload: { todo: parkedReview, review: reviewObj } })
-          return { applied: true, outcome: 'changes_requested', todo: parkedReview, reviewObj, maxAutoReworks, nextReworkCount, appliedAt }
-        })
-      } catch (err) {
-        if (isSqliteLockError(err)) {
-          if (rid) settledRuns.delete(rid)
-          log?.warn?.('[core] todo review settlement deferred (database locked)', { todoId, runId: rid, error: String(err?.message || err) })
-          scheduleOutboxRetry()
-          return { deferred: true, locked: true, terminalKind: 'completed', error: String(err?.message || err) }
-        }
-        throw err
-      }
-
-      stampApplied(txResult.appliedAt || appliedAt)
-      if (!fromBoot) emitCollectedEvents(eventsToEmit)
-
-      if (txResult.applied) {
-        if (txResult.outcome === 'stale' && !fromBoot) {
-          await wakeManagingTopic(txResult.todo, 'review_stale', txResult.reason, { baseDrift: reviewSettleDrift })
-        } else if (txResult.outcome === 'inconclusive' && !fromBoot) {
-          await wakeManagingTopic(txResult.todo, 'review_inconclusive', '独立审查未输出明确的 VERDICT（APPROVED / CHANGES_REQUESTED），请查看审查输出后决定重审或返工', { baseDrift: reviewSettleDrift })
-        } else if (txResult.outcome === 'approved') {
-          if (txResult.canAutoMerge && (!fromBoot || drainOnStartup)) {
-            return {
-              ...txResult,
-              terminalKind: 'completed',
-              autoMergePlan: {
-                todoId,
-                project,
-                approved: txResult.todo,
-                reviewLiveBinding: txResult.reviewLiveBinding,
-                reviewSettleDrift,
-                fromBoot,
-              },
-            }
-          }
-          if (!fromBoot) {
-            const detail = txResult.deployHumanGate
-              ? '独立审查已通过，但本卡受部署人工红线保护，需用户在看板人工放行后再收口'
-              : txResult.uiHumanGate
-                ? '独立审查已通过，但本卡含 UI 改动或截图待人工确认，已生成待拍板交付卡等待用户确认后合入'
-                : (isWorkspaceProject(project) ? '独立审查通过，交付文件待验收' : '独立审查通过，可合入主分支')
-            await wakeManagingTopic(txResult.todo, 'review_approved', detail, { baseDrift: reviewSettleDrift })
-          }
-        } else if (txResult.outcome === 'rework_limit' && !fromBoot) {
-          const escalatedSummary = [parsed.summary, formatReviewSummaryTruncationNote(txResult.reviewObj, txResult.todo)].filter(Boolean).join('\n')
-          await wakeManagingTopic(txResult.todo, 'rework_limit_reached', `已达自动返工上限（${txResult.maxAutoReworks} 次），请结合以下审查意见决定下一步：\n${escalatedSummary}`, { baseDrift: reviewSettleDrift })
-        } else if (txResult.outcome === 'changes_requested' && !fromBoot) {
-          const pivotNotice = txResult.nextReworkCount >= 2
-            ? `提示：本卡已连续第 ${txResult.nextReworkCount} 次被审查打回，请先核查根因并调整方案/拆卡，勿原样重试。`
-            : '卡片已停靠在待处理（review），请结合审查意见调用 message_todo 或 run_build 安排返工。'
-          await wakeManagingTopic(
-            txResult.todo,
-            'review_changes_requested',
-            [pivotNotice, parsed.summary, formatReviewSummaryTruncationNote(txResult.reviewObj, txResult.todo)].filter(Boolean).join('\n'),
-            { baseDrift: reviewSettleDrift },
-          )
-        }
-      }
-      return { ...txResult, terminalKind: 'completed' }
-    }
-
-    const userAborted = terminalKind === 'stopped'
-      || Boolean(payload.userAborted)
-      || (terminalKind === 'failed' && isUserAbortedFailure(liveEvent || payload.failure || {}, liveEvent?.error || payload.error || authRun?.error || ''))
-
-    if (terminalKind === 'failed' && !userAborted) {
-      const errText = String(liveEvent?.error || payload.error || authRun?.error || '审查会话异常结束')
-      const reviewer = effectiveActive.agentId ? db.getAgent(effectiveActive.agentId) : null
-      const stopReason = String(liveEvent?.stop_reason || payload.stopReason || payload.failure?.stopReason || '')
-      const abnormalStop = acpStopFailure(stopReason)
-      let failure = abnormalStop || payload.diagnosedFailure || null
-      if (!failure) {
-        const diagInput = liveEvent || (payload.failure ? { error_code: payload.failure.code, remedy: payload.failure.remedy, matched_rule_id: payload.failure.matchedRuleId, stop_reason: stopReason } : {})
-        failure = (await diagnoseRunFailure(diagInput, errText, reviewer, { todoId })).failure
-        if (rid) runtime?.updateRunSettlementMeta?.(rid, { diagnosing: false, diagnosedFailure: failure })
-      }
-      if (disposed || shuttingDown) return { skipped: true }
-      const latestTodo = db.getTodo(todoId)
-      if (!isCurrentReview(latestTodo)) {
-        if (rid) {
-          const at = clock()
-          try {
-            db.recordAppliedSettlement({
-              runId: rid, sessionId: sid, topicId: latestTodo?.topicId || '', todoId, terminalKind: 'failed',
-              result: { stage: 'review', superseded: true, currentPhase: latestTodo?.phase || '' }, appliedAt: at,
-            })
-            stampApplied(at)
-          } catch (err) {
-            if (isSqliteLockError(err)) { scheduleOutboxRetry(); return { deferred: true, locked: true, terminalKind: 'failed', error: String(err?.message || err) } }
-            throw err
-          }
-        }
-        return { superseded: true, terminalKind: 'failed' }
-      }
-      const cls = resolveEffectiveModelFailure(errText, failure)
-      const quotaKind = quotaFailureKind(failure, cls)
-      const quotaLimit = db.getSettings().quotaFailLimit
-      const wouldReachQuotaLimit = Boolean(quotaKind && (Number(latestTodo.quotaFailCount || 0) + 1 >= quotaLimit))
-
-      if (!fromBoot && !abnormalStop && cls.switchable && reviewer?.autoFallback && !wouldReachQuotaLimit) {
-        const tried = mergeTriedConfigIds(effectiveActive.triedConfigIds, effectiveActive.configId)
-        let fallback = null
-        let failoverAt = 0
-        const prepEvents = []
-        try {
-          db.withTransaction('review_failover_prep', () => {
-            if (rid && db.getAppliedSettlement(rid)) return
-            const cur = db.getTodo(todoId)
-            if (!isCurrentReview(cur)) return
-            const candidate = selectNextFallbackConfig({
-              agent: reviewer,
-              failedConfigId: effectiveActive.configId,
-              cooldowns: db.listCooldownsForAgent(reviewer.id),
-              quotaSnapshots: db.listQuotaProviders(),
-              avoidFamily: resolveTodoBuildModelInfo(cur, project)?.family || '',
-              nowMs: clock(),
-              excludeConfigIds: tried,
-            })
-            if (!candidate) return
-            failoverAt = clock()
-            countQuotaFailure(todoId, quotaKind, errText, prepEvents)
-            db.recordConfigCooldown({
-              agentId: reviewer.id,
-              configId: effectiveActive.configId,
-              category: quotaKind === 'quota' ? QUOTA_COOLDOWN_CATEGORY : cls.category,
-              reason: errText,
-            })
-            if (quotaKind === 'quota') syncQuotaPause(reviewer, failoverAt, prepEvents)
-            db.appendTodoTimeline(todoId, `审查故障（${cls.label}），自动切换至 ${formatConfigLabel(candidate.config, candidate.index)} 重审`)
-            if (rid) {
-              db.recordAppliedSettlement({
-                runId: rid, sessionId: sid, topicId: cur.topicId || '', todoId, terminalKind: 'failed',
-                result: { stage: 'review', failover: true, fallbackConfigId: candidate.config.id }, appliedAt: failoverAt,
-              })
-            }
-            fallback = candidate
-          })
-        } catch (err) {
-          if (isSqliteLockError(err)) {
-            if (rid) settledRuns.delete(rid)
-            log?.warn?.('[core] review failover prep deferred (database locked)', { todoId, runId: rid, error: String(err?.message || err) })
-            scheduleOutboxRetry()
-            return { deferred: true, locked: true, terminalKind: 'failed', error: String(err?.message || err) }
-          }
-          throw err
-        }
-        if (fallback) {
-          stampApplied(failoverAt || clock())
-          emitCollectedEvents(prepEvents)
-          await runIndependentReview({
-            todoId,
-            reviewerAgentId: reviewer.id,
-            configId: fallback.config.id,
-            explicitConfig: true,
-            triedConfigIds: tried,
-          })
-          return { applied: true, failover: true, terminalKind: 'failed' }
-        }
-      }
-
-      const reviewFailDrift = await readTodoBaseDrift(latestTodo, project)
-      const appliedAt = clock()
-      const eventsToEmit = []
-      let txResult
-      try {
-        txResult = db.withTransaction('todo_review_settlement', () => {
-          if (rid) {
-            const existing = db.getAppliedSettlement(rid)
-            if (existing) return { alreadyApplied: true, existing, appliedAt: existing.appliedAt }
-          }
-          const freshLatestTodo = db.getTodo(todoId)
-          if (!isCurrentReview(freshLatestTodo)) {
-            if (rid) {
-              db.recordAppliedSettlement({
-                runId: rid, sessionId: sid, topicId: freshLatestTodo?.topicId || '', todoId, terminalKind: 'failed',
-                result: { stage: 'review', superseded: true, currentPhase: freshLatestTodo?.phase || '' }, appliedAt,
-              })
-            }
-            return { superseded: true, appliedAt }
-          }
-          countQuotaFailure(todoId, quotaKind, errText, eventsToEmit)
-          if (quotaKind === 'quota' && reviewer && effectiveActive.configId) {
-            db.recordConfigCooldown({ agentId: reviewer.id, configId: effectiveActive.configId, category: QUOTA_COOLDOWN_CATEGORY, reason: errText })
-            syncQuotaPause(reviewer, appliedAt, eventsToEmit)
-          }
-          const curAfterQuota = db.getTodo(todoId)
-          const failedPhase = canTransition(curAfterQuota.phase, 'BUILD_FAILED') ? transitionPhase(curAfterQuota.phase, 'BUILD_FAILED') : 'failed'
-          const storedError = clampText(errText, MAX_LAST_ERROR_CHARS)
-          const timelineEntry = {
-            at: appliedAt,
-            event: `独立审查失败：${errText}${failure.remedy ? `（建议处置：${failure.remedy}）` : ''}`,
-            kind: 'run.failed',
-            error: storedError,
-            errorCode: failure.code,
-            remedy: failure.remedy,
-            matchedRuleId: failure.matchedRuleId,
-          }
-          if (abnormalStop && db.getTodoQueueItem(todoId)) {
-            holdBuildForRetry(curAfterQuota, effectiveActive)
-            timelineEntry.event += '。已保留未送达的指令，等待明确重试或返工'
-          }
-          const failedTodo = db.updateTodo(todoId, {
-            phase: failedPhase,
-            lastError: storedError,
-            timeline: [...(curAfterQuota.timeline || []), timelineEntry],
-          })
-          recordTodoJournal(failedTodo, {
-            eventKind: 'review_failed',
-            finalStatus: 'failed',
-            summary: `独立审查失败：${errText}`,
-            actor: effectiveActive.agentId || 'reviewer',
-            idempotencyKey: `${failedTodo.id}:review_failed:${rid || failedTodo.updatedAt}`,
-          })
-          if (rid) {
-            db.recordAppliedSettlement({
-              runId: rid, sessionId: sid, topicId: failedTodo.topicId || '', todoId, terminalKind: 'failed',
-              result: { stage: 'review', outcome: 'failed', phase: failedPhase, errorCode: failure.code }, appliedAt,
-            })
-          }
-          eventsToEmit.push({
-            type: 'core.todo.review.failed',
-            payload: {
-              todo: failedTodo,
-              error: errText,
-              errorCode: failure.code,
-              remedy: failure.remedy,
-              matchedRuleId: failure.matchedRuleId,
-            },
-          })
-          return { applied: true, outcome: 'failed', todo: failedTodo, appliedAt }
-        })
-      } catch (err) {
-        if (isSqliteLockError(err)) {
-          if (rid) settledRuns.delete(rid)
-          log?.warn?.('[core] todo review failure settlement deferred (database locked)', { todoId, runId: rid, error: String(err?.message || err) })
-          scheduleOutboxRetry()
-          return { deferred: true, locked: true, terminalKind: 'failed', error: String(err?.message || err) }
-        }
-        throw err
-      }
-
-      stampApplied(txResult.appliedAt || appliedAt)
-      if (!fromBoot) emitCollectedEvents(eventsToEmit)
-      if (txResult.applied && !fromBoot) {
-        await wakeManagingTopic(txResult.todo, 'review_failed', failure.remedy ? `独立审查失败：${errText}\n建议处置：${failure.remedy}` : `独立审查失败：${errText}`, { baseDrift: reviewFailDrift })
-      }
-      return { ...txResult, terminalKind: 'failed' }
-    }
-
-    // Stopped (or user-aborted) review
-    const appliedAt = clock()
-    const eventsToEmit = []
-    let txResult
-    try {
-      txResult = db.withTransaction('todo_review_settlement', () => {
-        if (rid) {
-          const existing = db.getAppliedSettlement(rid)
-          if (existing) return { alreadyApplied: true, existing, appliedAt: existing.appliedAt }
-        }
-        const curStopped = db.getTodo(todoId)
-        if (!isCurrentReview(curStopped)) {
-          if (rid) {
-            db.recordAppliedSettlement({
-              runId: rid, sessionId: sid, topicId: curStopped?.topicId || '', todoId, terminalKind: 'stopped',
-              result: { stage: 'review', superseded: true, currentPhase: curStopped?.phase || '' }, appliedAt,
-            })
-          }
-          return { superseded: true, appliedAt }
-        }
-        const nextPhase = canTransition(curStopped.phase, 'CANCEL') ? transitionPhase(curStopped.phase, 'CANCEL') : 'review'
-        const stopped = db.updateTodo(todoId, {
-          phase: nextPhase,
-          timeline: [...(curStopped.timeline || []), { at: appliedAt, event: '独立审查已中止，退回待验收（review）' }],
-        })
-        if (rid) {
-          db.recordAppliedSettlement({
-            runId: rid, sessionId: sid, topicId: stopped.topicId || '', todoId, terminalKind: 'stopped',
-            result: { stage: 'review', outcome: 'stopped', phase: nextPhase }, appliedAt,
-          })
-        }
-        eventsToEmit.push({ type: 'core.todo.review.stopped', payload: { todo: stopped, sessionId: sid, runId: rid } })
-        return { applied: true, outcome: 'stopped', todo: stopped, appliedAt }
-      })
-    } catch (err) {
-      if (isSqliteLockError(err)) {
-        if (rid) settledRuns.delete(rid)
-        log?.warn?.('[core] todo review stop settlement deferred (database locked)', { todoId, runId: rid, error: String(err?.message || err) })
-        scheduleOutboxRetry()
-        return { deferred: true, locked: true, terminalKind: 'stopped', error: String(err?.message || err) }
-      }
-      throw err
-    }
-
-    stampApplied(txResult.appliedAt || appliedAt)
-    if (!fromBoot) emitCollectedEvents(eventsToEmit)
-    return { ...txResult, terminalKind: 'stopped' }
-  }
-
-  // Execute post-APPROVED autoMergeAfterReview outside todoOutboxInFlight / settlingRuns so repo-serialized mergeBuild never deadlocks.
-  async function executeApprovedAutoMerge({ todoId, project, approved, reviewLiveBinding, reviewSettleDrift, fromBoot = false }) {
-    if (shuttingDown || disposed) return null
-    const cur = db.getTodo(todoId)
-    if (!cur || cur.phase !== 'review' || cur.review?.verdict !== 'APPROVED') return null
-    try {
-      const mergeRes = project?.repoPath && !isWorkspaceProject(project)
-        ? await enqueueRepoAutoMerge(canonicalRepoKey(project.repoPath), () => mergeBuild({ todoId, autoMerged: true }))
-        : await mergeBuild({ todoId, autoMerged: true })
-      if (!mergeRes?.merge && !mergeRes?.deferred && !fromBoot) {
-        const doneTodo = mergeRes?.todo || db.getTodo(todoId) || approved
-        const doneDetail = isWorkspaceProject(project)
-          ? '独立审查通过，已完成并关闭验收（文件夹 workspace 项目）'
-          : '独立审查通过，已完成并关闭验收'
-        await wakeManagingTopic(doneTodo, 'completed', doneDetail)
-      }
-      return mergeRes
-    } catch (err) {
-      const errMsg = String(err?.message || err)
-      log?.warn?.('[core] autoMergeAfterReview failed', { todoId, error: errMsg })
-      const afterFail = db.getTodo(todoId) || approved
-      if (afterFail.phase === 'review') {
-        try {
-          const failSnap = buildHostDeliverySnapshotSync(afterFail, { liveBinding: reviewLiveBinding, baseDrift: reviewSettleDrift })
-          syncTodoDeliveryCardWithSnapshot(afterFail, project, failSnap, { trigger: 'auto_merge_failed', liveBinding: reviewLiveBinding, baseDrift: reviewSettleDrift })
-        } catch {}
-        if (!fromBoot) {
-          const action = isWorkspaceProject(project) ? '自动收口' : '自动合入'
-          await wakeManagingTopic(afterFail, 'review_approved', `独立审查通过，但${action}未能完成：${errMsg}`, { baseDrift: reviewSettleDrift })
-        }
-      }
-      if (!fromBoot) await drainTodoQueue().catch(() => {})
-      return null
-    }
-  }
+  // Build and review settlement live in build-settlement.mjs and review-settlement.mjs (#304). Their factories are
+  // created next to the merge settlement below, once every helper they capture is initialised.
 
   // Consume all pending task-card outbox entries (build / review / merge; idempotent, serialized per todo).
   async function flushPendingTodoOutbox({ todoId = '', sessionId = '', drainAfter = true } = {}) {
@@ -5570,23 +2540,13 @@ export function createOrchestrator({
           if (disposed || inFlightMerges.has(tid) || cancellingTodos.has(tid) || activeGates.has(tid) || settlingRuns.has(tid)) {
             return { skipped: true }
           }
-          const already = db.getAppliedSettlement(entry.runId)
+          const already = acknowledgeAppliedOutbox(entry)
           if (already) {
-            try { runtime.markOutboxApplied?.(entry.runId, already.appliedAt) } catch {}
             return { alreadyApplied: true, runId: entry.runId, todoId: already.todoId || tid }
           }
           const ownership = resolveTodoOutboxOwner(entry)
           if (ownership.conflict) {
-            const conflictInfo = {
-              runId: entry.runId,
-              sessionId: ownership.sessionId || entry.sessionId || '',
-              todoId: tid,
-              stage: ownership.stage,
-              reason: ownership.reason,
-              candidateTodoIds: ownership.candidateTodoIds || [tid],
-              detectedAt: clock(),
-            }
-            outboxConflicts.set(entry.runId, conflictInfo)
+            const conflictInfo = recordOutboxConflict(entry, ownership)
             return { conflict: conflictInfo }
           }
           if (ownership.missing) {
@@ -5596,17 +2556,7 @@ export function createOrchestrator({
           if (ownership.superseded) {
             const at = clock()
             try {
-              db.recordAppliedSettlement({
-                runId: entry.runId,
-                sessionId: ownership.sessionId || '',
-                topicId: ownership.owner?.topicId || '',
-                todoId: tid,
-                terminalKind: entry.terminalKind,
-                result: { stage: ownership.stage, superseded: true, reason: ownership.reason },
-                appliedAt: at,
-              })
-              settledRuns.add(entry.runId)
-              try { runtime.markOutboxApplied?.(entry.runId, at) } catch {}
+              recordSupersededOutbox(entry, ownership, at)
             } catch (err) {
               if (isSqliteLockError(err)) {
                 scheduleOutboxRetry()
@@ -5617,18 +2567,10 @@ export function createOrchestrator({
             return { superseded: true, runId: entry.runId, todoId: tid }
           }
           // #130 fail-closed: keep failed/stopped build/review outbox pending while an unconfirmed stop is held on this session.
-          const pendingCancel = (ownership.stage === 'build' || ownership.stage === 'review')
-            && (entry.terminalKind === 'stopped' || entry.terminalKind === 'failed')
-            && ownership.sessionId
-            && runtime?.pendingCancellation?.(ownership.sessionId)
+          const pendingCancel = pendingOutboxStop(entry, ownership)
           if (pendingCancel) {
-            if (!outboxHeldByStop.has(entry.runId)) {
-              outboxHeldByStop.add(entry.runId)
-              pendingCancel.then(() => {
-                outboxHeldByStop.delete(entry.runId)
-                return flushPendingTodoOutbox({ todoId: ownership.owner.id })
-              }).catch(err => log?.warn?.('[core] deferred todo outbox after stop confirm failed', err))
-            }
+            retryAfterStop(entry, pendingCancel, () => flushPendingTodoOutbox({ todoId: ownership.owner.id }),
+              '[core] deferred todo outbox after stop confirm failed')
             return { heldByStop: true, runId: entry.runId, todoId: ownership.owner.id }
           }
 
@@ -5641,22 +2583,7 @@ export function createOrchestrator({
                 outbox: entry,
                 fromBoot: false,
               })
-              if (mergeOut?.applied) {
-                if (mergeOut.terminalKind === 'merge_completed') {
-                  postMergeWake = {
-                    todo: mergeOut.todo,
-                    trigger: 'merged',
-                    detail: `已合入 ${mergeOut.merge.baseBranch} (${mergeOut.merge.mergeCommitSha.slice(0, 8)})${mergeOut.skillsLine ? `；${mergeOut.skillsLine}` : ''}`,
-                  }
-                } else if (mergeOut.terminalKind === 'merge_failed') {
-                  postMergeWake = {
-                    todo: mergeOut.todo,
-                    trigger: 'merge_failed',
-                    detail: mergeOut.error,
-                    extra: { baseDrift: mergeOut.baseDrift },
-                  }
-                }
-              }
+              postMergeWake = mergeReplayWake(mergeOut)
               return { ownerId: ownership.owner.id, stage: 'merge', result: mergeOut }
             }
             if (ownership.stage === 'review') {
@@ -5734,34 +2661,6 @@ export function createOrchestrator({
       deferred: [...(topicRes.deferred || []), ...(todoRes.deferred || [])],
       topic: topicRes,
       todo: todoRes,
-    }
-  }
-
-  // Authoritative terminal read for task-card runs (build / review / merge): kernel.sqlite wins over stale core-DB flags.
-  function getTodoRunStatus(runId) {
-    const rid = String(runId || '').trim()
-    if (!rid) return null
-    const authoritative = runtime?.getAuthoritativeRunState?.(rid) || null
-    const applied = db.getAppliedSettlement(rid)
-    const conflict = outboxConflicts.get(rid) || null
-    if (!authoritative && !applied && !conflict) return null
-    return {
-      runId: rid,
-      sessionId: authoritative?.sessionId || applied?.sessionId || conflict?.sessionId || '',
-      todoId: authoritative?.todoId || applied?.todoId || conflict?.todoId || '',
-      stage: authoritative?.stage || applied?.result?.stage || conflict?.stage || '',
-      status: authoritative?.status || applied?.terminalKind || '',
-      terminalKind: authoritative?.terminalKind || applied?.terminalKind || '',
-      reply: authoritative?.reply || '',
-      ...(authoritative?.mergeCommitSha || applied?.result?.mergeCommitSha
-        ? { mergeCommitSha: authoritative?.mergeCommitSha || applied?.result?.mergeCommitSha }
-        : {}),
-      outboxPending: Boolean(authoritative?.outboxPending),
-      applied: Boolean(applied),
-      appliedAt: applied?.appliedAt || authoritative?.appliedAt || null,
-      result: applied?.result || null,
-      conflict,
-      source: authoritative?.source || 'applied_settlements',
     }
   }
 
@@ -5949,36 +2848,6 @@ export function createOrchestrator({
       }
       throw err
     }
-  }
-
-  async function resumeTopicQueue(topicId) {
-    const topic = db.getTopic(topicId)
-    if (!topic) throw new Error(`Topic not found: ${topicId}`)
-    if (hasPendingTopicOutbox(topicId)) {
-      await flushPendingTopicOutbox({ topicId, drainAfter: false })
-      if (hasPendingTopicOutbox(topicId)) {
-        throw Object.assign(new Error('话题仍有待同步的回合结算，请稍后再继续发送'), { status: 409 })
-      }
-    }
-    const fresh = db.getTopic(topicId) || topic
-    if (stoppingTopics.has(topicId) || fresh.running || fresh.archived) {
-      throw Object.assign(new Error('请先等待话题空闲或恢复归档话题'), { status: 409 })
-    }
-    assertTopicStopConfirmed(fresh)
-    const updated = db.updateTopic(fresh.id, { queuePaused: false })
-    emit('core.topic.queue.resumed', { topicId: fresh.id, topic: updated })
-    const launched = await drainTopicQueue(fresh.id)
-    return { ok: true, topic: db.getTopic(fresh.id), launched: Boolean(launched) }
-  }
-
-  async function clearTopicQueue(topicId) {
-    const topic = db.getTopic(topicId)
-    if (!topic) throw new Error(`Topic not found: ${topicId}`)
-    const cleared = db.clearTopicQueue(topic.id, { automatedOnly: false })
-    for (const item of cleared.removed) finishQueuedWakes(item, 'dropped')
-    const updated = db.updateTopic(topic.id, { queuePaused: false })
-    emit('core.topic.queue.cleared', { topicId: topic.id, cleared, topic: updated })
-    return { ok: true, cleared, topic: updated }
   }
 
   // ---- Todo lifecycle & build pipeline ----
@@ -6480,7 +3349,7 @@ export function createOrchestrator({
       todo: updated,
       project,
       agent: builder,
-      memoryHome: collectRelevantMemories({ projectId: project.id, agentId: builder.id, purpose: 'build', todoId: todo.id }),
+      memoryHome: collectRelevantMemories({ projectId: project.id, agentId: builder.id, purpose: 'build', todoId: todo.id, task: memoryTaskContext({ todo: updated }) }),
       documentIndex: collectRelevantDocuments({ projectId: project.id, topicId: todo.topicId, todoId: todo.id, purpose: 'build' }),
       skills: worktreeSkills, ...selfServeCtx, // #66: globalSkills + tools + selfServe
       memoryToken,
@@ -6717,28 +3586,6 @@ export function createOrchestrator({
     })
   }
 
-  function quotaPauseView(pause) {
-    const agent = db.getAgent(pause.agentId)
-    return {
-      ...pause,
-      agentName: agent?.name || pause.agentId,
-      queuedCount: pause.resumedAt ? 0 : queuedTodosForAgent(pause.agentId).length,
-    }
-  }
-
-  // Read-only view for get-state / get-diagnostics. A pause whose cooldowns already ran out is not shown; the
-  // ledger row is closed (and the queue drained) by tickQuotaGate or the next dispatch attempt, never by a read.
-  function quotaGateSnapshot(now = clock()) {
-    const active = []
-    for (const p of db.listActiveQuotaPauses()) {
-      const agent = db.getAgent(p.agentId)
-      if (!agent) continue
-      if (!quotaGateStatus({ agent, cooldowns: db.listCooldownsForAgent(agent.id), nowMs: now }).paused) continue
-      active.push(quotaPauseView(p))
-    }
-    return active
-  }
-
   function releaseCooldownOnSuccess(agentId, configId = '', eventsToEmit = null) {
     if (!agentId) return
     const agent = db.getAgent(agentId)
@@ -6797,16 +3644,6 @@ export function createOrchestrator({
     }
     const started = await drainTodoQueue()
     return { resumed, started: started.length }
-  }
-
-  function sanitizeQuotaProviderForUi(row) {
-    if (!row || typeof row !== 'object') return row
-    // The stored value may contain request headers without an API key.
-    return {
-      ...row,
-      apiKey: '',
-      ...quotaCredentialFlags(row.apiKey),
-    }
   }
 
   function ensureStoredQuotaProviders() {
@@ -7428,6 +4265,26 @@ export function createOrchestrator({
     })
     const reviewPickNote = describeStartPick(pick, agentCooldownMs(reviewer))
     const reviewStartPick = (pick.reason || pick.crossFamily || pick.quota) ? summarizeStartPick(pick, reviewPickNote) : null
+    const reviewPinned = Boolean(explicitConfig && configId && pick.config.id === configId)
+    const reviewRoutingMeta = {
+      reason: pick.reason || '',
+      note: reviewPickNote,
+      configId: pick.config.id,
+      preferredConfigId: pick.preferred?.id || '',
+      buildFamily: buildModelInfo?.family || '',
+      reviewerFamily: detectModelFamily(pick.config),
+      ...(pick.crossFamily ? { crossFamily: { ...pick.crossFamily } } : {}),
+      ...(pick.quota ? { quota: { providerId: pick.quota.providerId || '', label: pick.quota.label || '', resetAt: Number(pick.quota.resetAt || 0) } } : {}),
+      // #310 stable facts for the review routing notice (UI): the switch at start, the agent's first config, whether
+      // the config was pinned by the caller and whether that pin came from a failover round, and the model names.
+      crossFamilyReview: crossFamilyReviewEnabled(reviewer),
+      primaryConfigId: pick.configs?.[0]?.id || '',
+      ...(reviewPinned ? { explicit: true } : {}),
+      ...(reviewPinned && Array.isArray(triedConfigIds) && triedConfigIds.length ? { failover: true } : {}),
+      buildModel: buildModelInfo?.model || '',
+      reviewerModel: pick.config.model || '',
+    }
+    const { note: _reviewRoutingNote, ...reviewRoutingFacts } = reviewRoutingMeta
     const engine = resolveRuntimeEngine(pick.config.harness)
     if (harnessUpdater.isUpdating(engine)) {
       throw Object.assign(new Error(`引擎 ${engine} 正在更新中，请等待更新完成后再试`), { status: 409, code: 'HARNESS_UPDATE_IN_PROGRESS' })
@@ -7467,7 +4324,7 @@ export function createOrchestrator({
           ...(pick.crossFamily ? { crossFamily: pick.crossFamily } : {}),
           ...(pick.quota ? { quotaProviderId: pick.quota.providerId, quotaResetAt: pick.quota.resetAt } : {}),
         }] : []),
-        { at: Date.now(), reviewDispatchId: preparation.dispatchId, event: `启动独立审查：${reviewer.name} / ${formatConfigLabel(pick.config, pick.index)}` },
+        { at: Date.now(), reviewDispatchId: preparation.dispatchId, event: `启动独立审查：${reviewer.name} / ${formatConfigLabel(pick.config, pick.index)}`, kind: 'review.start', routing: reviewRoutingFacts },
         ...(reviewHandoff?.git?.note ? [{
           at: clock(),
           reviewDispatchId: preparation.dispatchId,
@@ -7486,7 +4343,7 @@ export function createOrchestrator({
       todo: updated,
       project,
       agent: reviewer,
-      memoryHome: collectRelevantMemories({ projectId: project.id, agentId: reviewer.id, purpose: 'review', todoId: todo.id }),
+      memoryHome: collectRelevantMemories({ projectId: project.id, agentId: reviewer.id, purpose: 'review', todoId: todo.id, task: memoryTaskContext({ todo: updated }) }),
       documentIndex: collectRelevantDocuments({ projectId: project.id, topicId: todo.topicId, todoId: todo.id, purpose: 'review' }),
       diffSummary,
       testGate: updated.testGate,
@@ -7496,16 +4353,6 @@ export function createOrchestrator({
       routingNote: reviewPickNote,
     })
 
-    const reviewRoutingMeta = {
-      reason: pick.reason || '',
-      note: reviewPickNote,
-      configId: pick.config.id,
-      preferredConfigId: pick.preferred?.id || '',
-      buildFamily: buildModelInfo?.family || '',
-      reviewerFamily: detectModelFamily(pick.config),
-      ...(pick.crossFamily ? { crossFamily: { ...pick.crossFamily } } : {}),
-      ...(pick.quota ? { quota: { providerId: pick.quota.providerId || '', label: pick.quota.label || '', resetAt: Number(pick.quota.resetAt || 0) } } : {}),
-    }
     const activeHandoffMeta = reviewHandoff
       ? {
           previousHeadSha: reviewHandoff.previousHeadSha || '',
@@ -7725,84 +4572,14 @@ export function createOrchestrator({
         baseBranch = todo.baseBranch || project.defaultBranch || 'main'
         preMergeDrift = await readTodoBaseDrift(todo, project)
         const beforeTip = await readBranchTip(project.repoPath, baseBranch)
-        const curBeforeMerge = db.getTodo(todo.id) || todo
-        const mergingPhase = curBeforeMerge.phase === 'merging' ? 'merging' : transitionPhase(curBeforeMerge.phase, 'START_MERGE')
-        db.updateTodo(todo.id, {
-          phase: mergingPhase,
-          unreviewedMergeAskSha: '',
-          timeline: [
-            ...(curBeforeMerge.timeline || []),
-            ...(unreviewedNote ? [{ at: clock(), event: unreviewedNote }] : []),
-            {
-              at: clock(),
-              event: `开始合入分支 ${todo.branchName} -> ${baseBranch}${preMergeDrift?.behind > 0 && !preMergeDrift.alreadyMerged ? `（合入前基准分支 ${baseBranch} 已前进 ${preMergeDrift.behind} 提交）` : ''}`,
-            },
-          ],
-        })
+        recordMergeStart({ todo, baseBranch, unreviewedNote, preMergeDrift })
         enteredMerging = true
 
-        const mergeRes = await mergeWorktreeBranch({
-          repoPath: project.repoPath,
-          worktreePath: todo.worktreePath,
-          branchName: todo.branchName,
-          baseBranch,
-          commitMessage: commitMessage || `feat(#${todo.number}): ${todo.title}`,
-          expectedGateSha,
-          expectedReviewSha: todo.reviewSha,
-          confirmedHeadSha,
-          deleteBranchAfterMerge: true,
-          allowedRoot: worktreesRoot,
-        })
+        const mergeRes = await mergeBranch({ todo, project, baseBranch, commitMessage, expectedGateSha, confirmedHeadSha })
         enteredMerging = false // Git already succeeded. Subsequent bookkeeping is never a merge failure.
         const mergedSkills = await skillsChangedBetween(project.repoPath, beforeTip, mergeRes.mergeCommitSha)
-        const skillsLine = skillsMergedTimelineText(mergeRes.baseBranch, mergedSkills)
-        const mergeRunId = `merge:${todo.id}:${mergeRes.mergeCommitSha}`
-        const mergePayload = {
-          version: 1,
-          stage: 'merge',
-          outcome: 'completed',
-          todoId: todo.id,
-          baseBranch: mergeRes.baseBranch,
-          branchName: mergeRes.branchName,
-          branchHead: mergeRes.branchHead,
-          mergeCommitSha: mergeRes.mergeCommitSha,
-          worktreeRemoved: Boolean(mergeRes.worktreeRemoved),
-          branchDeleted: Boolean(mergeRes.branchDeleted),
-          mergedSkills,
-          skillsLine,
-          acceptanceResults,
-          caller,
-          callerSessionId,
-          autoMerged: Boolean(autoMerged),
-          reviewSha: todo.reviewSha || '',
-          expectedGateSha,
-          endedAt: clock(),
-        }
-        const kernelOut = runtime?.commitExternalOutbox?.({
-          runId: mergeRunId,
-          sessionId: '',
-          todoId: todo.id,
-          terminalKind: 'merge_completed',
-          payload: mergePayload,
-        })
-        if (kernelOut?.buffered) {
-          scheduleOutboxRetry()
-          return {
-            ok: true,
-            deferred: true,
-            settlementPending: true,
-            todo: db.getTodo(todo.id) || todo,
-            merge: mergeRes,
-            mergedSkills,
-            ...(preMergeDrift ? { baseDrift: preMergeDrift } : {}),
-          }
-        }
-        const settled = consumeMergeSettlementSync({
-          todoId: todo.id,
-          runId: mergeRunId,
-          outbox: kernelOut?.outboxEntry || null,
-          inlinePayload: mergePayload,
-          fromBoot: false,
+        const { settled, skillsLine } = settleMergedBranch({
+          todo, mergeRes, mergedSkills, acceptanceResults, caller, callerSessionId, autoMerged, expectedGateSha,
         })
         if (settled?.deferred) {
           return {
@@ -7820,12 +4597,7 @@ export function createOrchestrator({
           const watchTopicId = db.getTodoWatch(finished.id)?.topicId || finished.topicId
           const activeTopic = watchTopicId ? activeTopicRuns.get(watchTopicId) : null
           const originRunId = (callerSessionId && activeTopic && activeTopic.sessionId === callerSessionId) ? activeTopic.runId : ''
-          await wakeManagingTopic(
-            finished,
-            'merged',
-            `已合入 ${mergeRes.baseBranch} (${mergeRes.mergeCommitSha.slice(0, 8)})${skillsLine ? `；${skillsLine}` : ''}`,
-            { originRunId },
-          )
+          await wakeManagingTopic(finished, 'merged', mergedDetail(mergeRes, skillsLine), { originRunId })
         }
         return {
           ok: true,
@@ -7836,42 +4608,9 @@ export function createOrchestrator({
         }
       } catch (err) {
         if (enteredMerging) {
-          const errMsg = String(err?.message || err)
-          const errCode = String(err?.outcome || err?.code || '')
-          const failRunId = `merge-fail:${todo.id}:${mergeOpId}`
-          const failPayload = {
-            version: 1,
-            stage: 'merge',
-            outcome: 'failed',
-            todoId: todo.id,
-            error: errMsg,
-            errorCode: errCode,
-            baseBranch,
-            branchName: todo.branchName,
-            baseDrift: preMergeDrift || null,
-            caller,
-            endedAt: clock(),
-          }
-          const kernelFail = runtime?.commitExternalOutbox?.({
-            runId: failRunId,
-            sessionId: '',
-            todoId: todo.id,
-            terminalKind: 'merge_failed',
-            payload: failPayload,
-          })
-          if (kernelFail?.buffered) {
-            scheduleOutboxRetry()
-          } else {
-            const settledFail = consumeMergeSettlementSync({
-              todoId: todo.id,
-              runId: failRunId,
-              outbox: kernelFail?.outboxEntry || null,
-              inlinePayload: failPayload,
-              fromBoot: false,
-            })
-            if (settledFail?.applied && settledFail.todo) {
-              await wakeManagingTopic(settledFail.todo, 'merge_failed', errMsg, { baseDrift: preMergeDrift })
-            }
+          const { settledFail, errMsg } = settleMergeFailure({ err, todo, mergeOpId, baseBranch, preMergeDrift, caller })
+          if (settledFail?.applied && settledFail.todo) {
+            await wakeManagingTopic(settledFail.todo, 'merge_failed', errMsg, { baseDrift: preMergeDrift })
           }
         }
         throw err
@@ -7891,41 +4630,7 @@ export function createOrchestrator({
     if (!force && todo.deliverable && todo.deliverable.delivered === false) {
       throw new Error(`任务卡文本交付尚未通过充分性判定（${todo.deliverable.reason || 'undelivered'}），拒绝关闭`)
     }
-    const completeRunId = `merge-complete:${todo.id}:${randomBytes(6).toString('hex')}`
-    const completePayload = {
-      version: 1,
-      stage: 'merge',
-      outcome: 'completed',
-      nonGitComplete: true,
-      todoId: todo.id,
-      isWorkspaceProject: isWorkspaceProject(project),
-      acceptanceResults,
-      caller,
-      autoMerged: Boolean(autoMerged),
-      endedAt: clock(),
-    }
-    const kernelComp = runtime?.commitExternalOutbox?.({
-      runId: completeRunId,
-      sessionId: '',
-      todoId: todo.id,
-      terminalKind: 'complete_completed',
-      payload: completePayload,
-    })
-    if (kernelComp?.buffered) {
-      scheduleOutboxRetry()
-      return { ok: true, deferred: true, settlementPending: true, todo: db.getTodo(todo.id) || todo }
-    }
-    const settledComp = consumeMergeSettlementSync({
-      todoId: todo.id,
-      runId: completeRunId,
-      outbox: kernelComp?.outboxEntry || null,
-      inlinePayload: completePayload,
-      fromBoot: false,
-    })
-    if (settledComp?.deferred) {
-      return { ok: true, deferred: true, settlementPending: true, todo: db.getTodo(todo.id) || todo }
-    }
-    return { ok: true, todo: settledComp?.todo || db.getTodo(todo.id) }
+    return settleNonGitCompletion({ todo, project, acceptanceResults, caller, autoMerged })
   }
 
   async function retryMerge({ todoId }) {
@@ -7962,25 +4667,6 @@ export function createOrchestrator({
   function assertStopConfirmed(todo) {
     if (activeBuilds.get(todo.id)?.recoveringStop || activeReviews.get(todo.id)?.recoveringStop || pendingCardStop(todo)) {
       throw Object.assign(new Error('上一回合尚未确认停止，请稍后再试'), { status: 409 })
-    }
-  }
-
-  // Card view of stops no engine evidence can confirm any more: why, which engine session to check, and whether the
-  // user can release it with confirm_stopped. null while nothing is held (a stop still in its grace is not shown).
-  function unconfirmedStopView(todo) {
-    if (!runtime?.stopStatus) return null
-    const sessions = []
-    for (const [role, sessionId] of [['build', todo.sessionId], ['review', todo.reviewSessionId]]) {
-      if (!sessionId || sessions.some(s => s.sessionId === sessionId)) continue
-      const status = runtime.stopStatus(sessionId)
-      if (status.pending && status.held.length) sessions.push({ role, sessionId, acknowledgeable: status.acknowledgeable, held: status.held })
-    }
-    if (!sessions.length) return null
-    return {
-      acknowledgeable: sessions.every(s => s.acknowledgeable),
-      reason: sessions.map(s => unconfirmedStopText(s)).join('；'),
-      hint: UNCONFIRMED_STOP_HINT,
-      sessions,
     }
   }
 
@@ -8023,25 +4709,6 @@ export function createOrchestrator({
     return { ok: true, released, todo: db.getTodo(todoId) }
   }
 
-  // #130: the topic side of unconfirmedStopView / confirmStopped, over the chief and executor sessions of a topic.
-  function topicStopView(topic) {
-    if (!runtime?.stopStatus || !topic) return null
-    const sessions = []
-    for (const sessionId of topicSessionIds(topic)) {
-      const status = runtime.stopStatus(sessionId)
-      if (!status.pending || !status.held.length) continue
-      const agentId = Object.keys(topic.executorSessions || {}).find(id => topic.executorSessions[id] === sessionId) || ''
-      sessions.push({ role: agentId ? 'executor' : 'chief', agentId, sessionId, acknowledgeable: status.acknowledgeable, held: status.held })
-    }
-    if (!sessions.length) return null
-    return {
-      acknowledgeable: sessions.every(s => s.acknowledgeable),
-      reason: sessions.map(s => unconfirmedStopText(s)).join('；'),
-      hint: UNCONFIRMED_TOPIC_STOP_HINT,
-      sessions,
-    }
-  }
-
   // The user's explicit confirmation that the engine turns behind a topic's unconfirmed stops have ended. Nothing is
   // sent to the engine. A held terminal event settles once (failover included), then queued messages go out.
   async function confirmTopicStopped({ topicId }) {
@@ -8074,697 +4741,40 @@ export function createOrchestrator({
     return { ok: true, released, topic: db.getTopic(topic.id) }
   }
 
-  const CARD_EVIDENCE_ATT_RE = /\/api\/attachments\/([A-Za-z0-9_-]{4,64})/g
+  const {
+    assertCardEvidenceScope,
+    discoverCardAutoVisualImages,
+    uiDiffDigest,
+    uiEvidenceDigest,
+    clearPendingUiConfirmation,
+    reusableUiConfirmation,
+    attachUiChangeSinceConfirm,
+    enrichCardForRead,
+    buildHostDeliverySnapshotSync,
+    buildHostDeliverySnapshotForTodo,
+    getDeliverySnapshot,
+    listCards,
+    getCard,
+  } = createCardViews({ db, dataDir, clock, readTodoBaseDrift, isSqliteLockError })
 
-  function collectAttachmentIdsFromDeliverySources({ todo, documents = [], cards = [] }) {
-    const ids = new Set()
-    const scan = text => {
-      const s = String(text || '')
-      if (!s) return
-      for (const m of s.matchAll(CARD_EVIDENCE_ATT_RE)) ids.add(m[1])
-    }
-    for (const c of cards) {
-      for (const ev of Array.isArray(c?.evidence) ? c.evidence : []) {
-        if (ev?.attachmentId) ids.add(ev.attachmentId)
-        if (ev?.before?.attachmentId) ids.add(ev.before.attachmentId)
-        if (ev?.after?.attachmentId) ids.add(ev.after.attachmentId)
-      }
-    }
-    for (const doc of documents) scan(doc?.content)
-    if (todo?.deliverable) scan(JSON.stringify(todo.deliverable))
-    for (const msg of Array.isArray(todo?.buildChat) ? todo.buildChat : []) {
-      if (msg?.role !== 'run') scan(msg?.text)
-    }
-    return [...ids]
-  }
-
-  function cardDocumentScope({ projectId = '', topicId = '', todoId = '' } = {}) {
-    const pid = String(projectId || '').trim()
-    const tid = String(topicId || '').trim()
-    const cid = String(todoId || '').trim()
-    if (cid) return { role: 'card', projectId: pid, topicId: tid, todoId: cid }
-    if (tid) return { role: 'topic', projectId: pid, topicId: tid }
-    if (pid) return { role: 'project', projectId: pid }
-    return { role: 'none' }
-  }
-
-  function attachmentRefInCardScope(ref, target, { adhocProjectId = '' } = {}) {
-    if (!ref || typeof ref !== 'object') return false
-    const adhoc = String(adhocProjectId || '').trim()
-    const tPid = String(target.projectId || '').trim()
-    const tTid = String(target.topicId || '').trim()
-    const tCid = String(target.todoId || '').trim()
-    const rPid = String(ref.projectId || '').trim()
-    const rTid = String(ref.topicId || '').trim()
-    const rCid = String(ref.todoId || '').trim()
-    if (tCid) {
-      if (rCid && rCid === tCid && (!rPid || rPid === tPid)) return true
-      if (adhoc && tPid === adhoc) {
-        return Boolean(tTid) && !rCid && rTid === tTid && (!rPid || rPid === adhoc)
-      }
-      return Boolean(tPid) && rPid === tPid
-    }
-    if (tTid) {
-      if (tPid && (!adhoc || tPid !== adhoc) && rPid === tPid) return true
-      return !rPid && !rCid && rTid === tTid
-    }
-    if (tPid) {
-      if (adhoc && tPid === adhoc) return false
-      return rPid === tPid
-    }
-    return false
-  }
-
-  function attachmentInCardScope(attId, scope, ownerScopes, { adhocProjectId = '' } = {}) {
-    const refs = ownerScopes?.get(attId) || []
-    if (!refs.length) return false
-    return refs.some(r => attachmentRefInCardScope(r, scope, { adhocProjectId }))
-  }
-
-  function repoImageInCardScope(ref, scope) {
-    const scopePid = String(scope?.projectId || '').trim()
-    const refPid = String(ref?.projectId || '').trim()
-    if (!scopePid) return false
-    if (refPid && refPid !== scopePid) return false
-    const scopeTid = String(scope?.todoId || '').trim()
-    const refTid = String(ref?.todoId || '').trim()
-    if (scopeTid && refTid && refTid !== scopeTid) return false
-    return true
-  }
-
-  function collectCardEvidenceAttachmentIds(evidence = []) {
-    const ids = []
-    for (const ev of Array.isArray(evidence) ? evidence : []) {
-      if (ev?.attachmentId) ids.push(ev.attachmentId)
-      if (ev?.before?.attachmentId) ids.push(ev.before.attachmentId)
-      if (ev?.after?.attachmentId) ids.push(ev.after.attachmentId)
-    }
-    return ids
-  }
-
-  // #248: Fail-closed ownership check for declarative card evidence[] on create / revise.
-  // Rejects cross-project documents, attachments, and repo_images without acting as a cross-project existence oracle.
-  function assertCardEvidenceScope(evidence = [], scope = {}, { excludeCardId = '' } = {}) {
-    const list = Array.isArray(evidence) ? evidence : []
-    if (!list.length) return
-    const adhocProjectId = db.getAdhocProject?.()?.id || ''
-    const docScope = cardDocumentScope(scope)
-    const attIds = collectCardEvidenceAttachmentIds(list)
-    const attById = attIds.length ? db.getAttachmentsByIds(attIds) : new Map()
-    const ownerScopes = attIds.length ? db.getAttachmentOwnerScopes(attIds, { excludeCardId }) : new Map()
-
-    const checkImageSubRef = ref => {
-      if (!ref || typeof ref !== 'object') return
-      if (ref.kind === 'attachment') {
-        const att = attById.get(ref.attachmentId)
-        if (!att || !attachmentInCardScope(ref.attachmentId, scope, ownerScopes, { adhocProjectId })) {
-          throw cardForbiddenError('证据附件不存在或超出当前项目/任务范围')
-        }
-      } else if (ref.kind === 'repo_image') {
-        if (!repoImageInCardScope(ref, scope)) {
-          throw cardForbiddenError('证据仓库图片超出当前项目范围')
-        }
-      }
-    }
-
-    for (const ev of list) {
-      if (!ev || typeof ev !== 'object') continue
-      if (ev.kind === 'document') {
-        const doc = db.getDocument(ev.documentId)
-        if (!doc || !documentInReadScope(doc, docScope, { adhocProjectId })) {
-          throw cardForbiddenError('证据文档不存在或超出当前项目/任务范围')
-        }
-      } else if (ev.kind === 'attachment' || ev.kind === 'repo_image') {
-        checkImageSubRef(ev)
-      } else if (ev.kind === 'before_after') {
-        if (ev.before) checkImageSubRef(ev.before)
-        if (ev.after) checkImageSubRef(ev.after)
-      }
-    }
-  }
-
-  /**
-   * #262: Universal auto-discovery of verified in-scope visual evidence for any pending-decision card
-   * (`decision` / `plan` / `delivery`): discovers worktree `evidence/k<N>-*` images (when bound to a todo)
-   * AND extracts verified in-scope images from documents explicitly attached in `evidence[]`.
-   */
-  function discoverCardAutoVisualImages({ todo = null, project = null, evidence = [], scope = {}, excludeCardId = '' } = {}) {
-    const found = []
-    const seen = new Set()
-    const pushImg = img => {
-      if (!img) return
-      const key = img.kind === 'attachment'
-        ? `att:${img.attachmentId}`
-        : (img.kind === 'repo_image' ? `repo:${img.projectId || ''}:${img.path || ''}` : '')
-      if (!key || seen.has(key)) return
-      seen.add(key)
-      found.push(img)
-    }
-
-    if (todo) {
-      for (const img of discoverWorktreeEvidenceImages({ todo, project })) {
-        pushImg(img)
-      }
-    }
-
-    const docIds = [...new Set((Array.isArray(evidence) ? evidence : [])
-      .filter(ev => ev?.kind === 'document' && ev.documentId)
-      .map(ev => ev.documentId))]
-    if (docIds.length > 0) {
-      const adhocProjectId = db.getAdhocProject?.()?.id || ''
-      const docScope = cardDocumentScope(scope)
-      const docs = docIds
-        .map(id => db.getDocument(id))
-        .filter(doc => doc && documentInReadScope(doc, docScope, { adhocProjectId }))
-      if (docs.length > 0) {
-        const refAtts = []
-        const refRepos = []
-        const ATT_RE = /\/api\/attachments\/([A-Za-z0-9_-]{4,64})/g
-        const LEGACY_RE = /\/api\/projects\/([A-Za-z0-9_-]{2,80})\/image\?path=([^)\s"'<>]+)/g
-        const ASSET_RE = /\/api\/repo-asset\?([^)\s"'<>]+)/g
-        for (const doc of docs) {
-          const text = String(doc.content || '')
-          for (const m of text.matchAll(ATT_RE)) refAtts.push({ id: m[1], docTitle: doc.title || '' })
-          for (const m of text.matchAll(LEGACY_RE)) refRepos.push({ pid: m[1], rawPath: m[2], docTitle: doc.title || '' })
-          for (const m of text.matchAll(ASSET_RE)) {
-            try {
-              const sp = new URLSearchParams(m[1])
-              const pid = String(sp.get('projectId') || '').trim()
-              const rawPath = String(sp.get('path') || '').trim()
-              if (pid && rawPath) refRepos.push({ pid, rawPath, docTitle: doc.title || '' })
-            } catch {}
-          }
-        }
-        if (refAtts.length > 0) {
-          const uniqueIds = [...new Set(refAtts.map(x => x.id))]
-          const attById = db.getAttachmentsByIds(uniqueIds)
-          const ownerScopes = db.getAttachmentOwnerScopes(uniqueIds, { excludeCardId })
-          for (const { id, docTitle } of refAtts) {
-            const att = attById.get(id)
-            if (!att) continue
-            const mime = String(att.mime || '').split(';')[0].trim().toLowerCase()
-            if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(mime)) continue
-            if (!attachmentInCardScope(id, scope, ownerScopes, { adhocProjectId })) continue
-            pushImg({
-              kind: 'attachment',
-              attachmentId: att.id,
-              originalName: att.originalName || '',
-              ...(docTitle ? { label: docTitle } : {}),
-            })
-          }
-        }
-        for (const { pid, rawPath, docTitle } of refRepos) {
-          if (!scope.projectId || pid !== scope.projectId) continue
-          let decoded = String(rawPath || '').trim()
-          try { decoded = decodeURIComponent(decoded) } catch { continue }
-          decoded = decoded.replace(/^\.\//, '')
-          if (!decoded || decoded.startsWith('/') || decoded.includes('\\') || decoded.includes('..') || decoded.includes(':') || decoded.includes('\0')) continue
-          if (!/\.(png|jpe?g|webp|gif)$/i.test(decoded)) continue
-          const effectiveTodoId = scope.todoId && isAllowedWorktreeAssetPath(decoded) ? scope.todoId : ''
-          pushImg({
-            kind: 'repo_image',
-            projectId: pid,
-            ...(effectiveTodoId ? { todoId: effectiveTodoId } : {}),
-            path: decoded,
-            originalName: basename(decoded),
-            ...(docTitle ? { label: docTitle } : {}),
-          })
-        }
-      }
-    }
-
-    return found
-  }
-
-  /**
-   * #262: Computes whether any UI source files changed between `todo.uiConfirmedSha` and `binding.headSha`.
-   * Fail-closed: if git cannot diff the two commits, treats UI as potentially changed (`true`).
-   */
-  async function attachUiChangeSinceConfirm(todo, project, binding) {
-    if (!binding || !todo?.uiConfirmedSha || !binding.headSha) return binding
-    if (binding.headSha === todo.uiConfirmedSha) {
-      return { ...binding, uiChangedSinceConfirm: false }
-    }
-    const changedPaths = await readChangedPathsBetweenCommits(
-      todo.worktreePath,
-      todo.uiConfirmedSha,
-      binding.headSha,
-      { repoPath: project?.repoPath || '' },
-    ).catch(() => null)
-    const uiChanged = changedPaths === null
-      ? true
-      : extractUiChangedPaths(changedPaths.map(p => ({ path: p }))).length > 0
-    return { ...binding, uiChangedSinceConfirm: uiChanged }
-  }
-
-  function enrichCardForRead(card) {
-    if (!card) return null
-    const rawEv = Array.isArray(card.evidence) ? card.evidence : []
-    if (!rawEv.length) return card
-    const scope = { projectId: card.projectId || '', topicId: card.topicId || '', todoId: card.todoId || '' }
-    const docScope = cardDocumentScope(scope)
-    const adhocProjectId = db.getAdhocProject?.()?.id || ''
-    const attIds = collectCardEvidenceAttachmentIds(rawEv)
-    const attById = attIds.length ? db.getAttachmentsByIds(attIds) : new Map()
-    const ownerScopes = attIds.length ? db.getAttachmentOwnerScopes(attIds, { excludeCardId: card.id }) : new Map()
-    let cachedRepoRoots = undefined
-    const resolveRepoRoots = () => {
-      if (cachedRepoRoots !== undefined) return cachedRepoRoots
-      const roots = []
-      const todo = scope.todoId ? db.getTodo(scope.todoId) : null
-      if (todo?.worktreePath && existsSync(todo.worktreePath)) {
-        roots.push(todo.worktreePath)
-      }
-      const proj = scope.projectId ? db.getProject(scope.projectId) : null
-      const repoDir = String(proj?.repoPath || '').trim()
-      if (repoDir && existsSync(repoDir) && !roots.includes(repoDir)) {
-        roots.push(repoDir)
-      }
-      cachedRepoRoots = roots
-      return cachedRepoRoots
-    }
-    const redactedEvidencePlaceholder = kind => ({
-      kind,
-      exists: false,
-      url: '',
-    })
-    const enrichImgRef = ref => {
-      if (!ref || typeof ref !== 'object') return redactedEvidencePlaceholder('unknown')
-      if (ref.kind === 'attachment') {
-        const rawAtt = attById.get(ref.attachmentId)
-        const allowed = Boolean(rawAtt) && attachmentInCardScope(ref.attachmentId, scope, ownerScopes, { adhocProjectId })
-        if (!allowed) {
-          return redactedEvidencePlaceholder('attachment')
-        }
-        return {
-          kind: 'attachment',
-          attachmentId: rawAtt.id,
-          url: `/api/attachments/${encodeURIComponent(rawAtt.id)}`,
-          exists: true,
-          originalName: rawAtt.originalName || '',
-          mime: rawAtt.mime || '',
-          width: rawAtt.width ?? null,
-          height: rawAtt.height ?? null,
-          ...(ref.label ? { label: ref.label } : {}),
-          ...(ref.caption ? { caption: ref.caption } : {}),
-          ...(ref.role ? { role: ref.role } : {}),
-        }
-      }
-      if (ref.kind === 'repo_image') {
-        if (!repoImageInCardScope(ref, scope)) {
-          return redactedEvidencePlaceholder('repo_image')
-        }
-        const allowWorktree = Boolean(scope.todoId && isAllowedWorktreeAssetPath(ref.path))
-        const proj = scope.projectId ? db.getProject(scope.projectId) : null
-        const mainRepoDir = String(proj?.repoPath || '').trim()
-        const roots = allowWorktree
-          ? resolveRepoRoots()
-          : (mainRepoDir && existsSync(mainRepoDir) ? [mainRepoDir] : [])
-        let fileExists = false
-        for (const root of roots) {
-          if (!root || !ref.path || !existsSync(root)) continue
-          const abs = resolve(root, ref.path)
-          const rel = relative(root, abs)
-          if (rel && !rel.startsWith('..') && !isAbsolute(rel) && existsSync(abs)) {
-            try {
-              const realRoot = realpathSync(root)
-              const realAbs = realpathSync(abs)
-              const realRel = relative(realRoot, realAbs)
-              if (realRel && !realRel.startsWith('..') && !isAbsolute(realRel)) {
-                const realRelPosix = realRel.replace(/\\/g, '/')
-                if (!allowWorktree || isAllowedWorktreeAssetPath(realRelPosix)) {
-                  fileExists = true
-                  break
-                }
-              }
-            } catch {
-              // continue checking fallback root
-            }
-          }
-        }
-        if (!fileExists) {
-          return redactedEvidencePlaceholder('repo_image')
-        }
-        const effectiveTodoId = allowWorktree ? scope.todoId : ''
-        return {
-          kind: 'repo_image',
-          projectId: scope.projectId,
-          ...(effectiveTodoId ? { todoId: effectiveTodoId } : {}),
-          path: ref.path,
-          url: buildRepoAssetUrl({ projectId: scope.projectId, path: ref.path, todoId: effectiveTodoId }),
-          exists: true,
-          ...(ref.label ? { label: ref.label } : {}),
-          ...(ref.caption ? { caption: ref.caption } : {}),
-          ...(ref.role ? { role: ref.role } : {}),
-        }
-      }
-      return redactedEvidencePlaceholder(String(ref.kind || 'unknown'))
-    }
-    const evidence = rawEv.map(ev => {
-      if (!ev || typeof ev !== 'object') return redactedEvidencePlaceholder('unknown')
-      if (ev.kind === 'attachment' || ev.kind === 'repo_image') return enrichImgRef(ev)
-      if (ev.kind === 'document') {
-        const rawDoc = db.getDocument(ev.documentId)
-        const allowed = Boolean(rawDoc) && documentInReadScope(rawDoc, docScope, { adhocProjectId })
-        if (!allowed) {
-          return redactedEvidencePlaceholder('document')
-        }
-        return {
-          kind: 'document',
-          documentId: rawDoc.id,
-          url: `/api/documents/${encodeURIComponent(rawDoc.id)}`,
-          exists: true,
-          title: rawDoc.title || '',
-          docKind: rawDoc.kind || 'note',
-          charCount: String(rawDoc.content || '').length,
-          ...(ev.label ? { label: ev.label } : {}),
-          ...(ev.caption ? { caption: ev.caption } : {}),
-        }
-      }
-      if (ev.kind === 'before_after') {
-        return {
-          kind: 'before_after',
-          before: ev.before ? enrichImgRef(ev.before) : null,
-          after: ev.after ? enrichImgRef(ev.after) : null,
-          isNew: !ev.before,
-          ...(ev.label ? { label: ev.label } : {}),
-          ...(ev.caption ? { caption: ev.caption } : {}),
-        }
-      }
-      return redactedEvidencePlaceholder(String(ev.kind || 'unknown'))
-    })
-    return { ...card, evidence }
-  }
-
-  function buildHostDeliverySnapshotSync(todo, { extraCards = [], liveBinding = null, baseDrift = null } = {}) {
-    const project = db.getProject(todo.projectId)
-    const documents = db.listDocuments({ todoId: todo.id, includeContent: true })
-    const storedCards = db.listCards({ todoId: todo.id, includeClosed: true, limit: 50 }).cards
-    const cards = Array.isArray(extraCards) && extraCards.length > 0
-      ? [...storedCards, ...extraCards.filter(Boolean)]
-      : storedCards
-    const attIds = collectAttachmentIdsFromDeliverySources({ todo, documents, cards })
-    const rawAttachmentsById = attIds.length ? db.getAttachmentsByIds(attIds) : new Map()
-    const ownerScopes = attIds.length ? db.getAttachmentOwnerScopes(attIds) : new Map()
-    const adhocProjectId = db.getAdhocProject?.()?.id || ''
-    const todoScope = { projectId: todo.projectId || '', topicId: todo.topicId || '', todoId: todo.id }
-    const attachmentsById = new Map()
-    for (const [aid, att] of rawAttachmentsById.entries()) {
-      if (attachmentInCardScope(aid, todoScope, ownerScopes, { adhocProjectId })) {
-        attachmentsById.set(aid, att)
-      }
-    }
-    const reviewerId = String(todo.review?.reviewerAgentId || todo.reviewerAgentId || '').trim()
-    const reviewerAgent = reviewerId ? db.getAgent(reviewerId) : null
-    return buildDeliverySnapshot({
-      todo,
-      project,
-      documents,
-      cards,
-      attachmentsById,
-      reviewerAgent,
-      liveBinding,
-      baseDrift,
-      now: clock(),
-    })
-  }
-
-  async function buildHostDeliverySnapshotForTodo(todo, { extraCards = [], liveBinding = undefined, baseDrift = undefined } = {}) {
-    const project = db.getProject(todo.projectId)
-    let resolvedBinding = liveBinding
-    if (resolvedBinding === undefined) {
-      resolvedBinding = null
-      if (todo.worktreePath && !isWorkspaceProject(project) && existsSync(todo.worktreePath)) {
-        try {
-          resolvedBinding = await readReviewBinding(todo.worktreePath, { repoPath: project?.repoPath })
-          if (resolvedBinding) {
-            resolvedBinding = await attachUiChangeSinceConfirm(todo, project, resolvedBinding)
-          }
-        } catch {
-          resolvedBinding = null
-        }
-      }
-    }
-    let resolvedDrift = baseDrift
-    if (resolvedDrift === undefined) {
-      resolvedDrift = null
-      try {
-        resolvedDrift = await readTodoBaseDrift(todo, project)
-      } catch {
-        resolvedDrift = null
-      }
-    }
-    return buildHostDeliverySnapshotSync(todo, { extraCards, liveBinding: resolvedBinding, baseDrift: resolvedDrift })
-  }
-
-  /**
-   * Read-only host-authoritative delivery facts aggregation (#248 OPT-1 Slice 1).
-   * Single-card mode (`todoId`): returns authoritative snapshot for that task card.
-   * List mode (`!todoId`): returns authoritative snapshots for eligible `review` / deploy-redline /
-   * unreviewed-merge (and optionally `done`) task cards matching optional `projectId` / `topicId`.
-   * Ignores any caller-supplied facts/overrides.
-   */
-  async function getDeliverySnapshot({
-    todoId = '',
-    projectId = '',
-    topicId = '',
-    includeCompleted = false,
-    limit = 50,
-  } = {}) {
-    const tid = String(todoId || '').trim()
-    if (tid) {
-      const todo = db.getTodo(tid)
-      if (!todo) throw Object.assign(new Error(`Todo not found: ${tid}`), { status: 404 })
-      const snapshot = await buildHostDeliverySnapshotForTodo(todo)
-      return { ok: true, todoId: todo.id, snapshot }
-    }
-    const lim = Math.max(1, Math.min(100, Math.floor(Number(limit) || 50)))
-    const allTodos = db.listTodos({ projectId: String(projectId || ''), includeArchived: false })
-    const filtered = allTodos.filter(t => {
-      if (topicId && t.topicId !== String(topicId)) return false
-      if (t.phase === 'review') return true
-      if (includeCompleted && t.phase === 'done') return true
-      if (t.unreviewedMergeAskSha && !isTerminalPhase(t.phase)) return true
-      const proj = db.getProject(t.projectId)
-      if (isDeployKind(t.kind) && proj?.requireHumanForDeploy !== false && !t.deployApprovedAt && !isTerminalPhase(t.phase)) return true
-      return false
-    }).slice(0, lim)
-    const snapshots = []
-    for (const todo of filtered) {
-      snapshots.push(await buildHostDeliverySnapshotForTodo(todo))
-    }
-    return { ok: true, snapshots, total: snapshots.length, capturedAt: clock() }
-  }
-
-  function listCards({
-    projectId = '',
-    topicId = '',
-    todoId = '',
-    kind = '',
-    status = '',
-    statuses = null,
-    includeClosed = false,
-    limit = 50,
-    cursor = '',
-  } = {}) {
-    const page = db.listCards({ projectId, topicId, todoId, kind, status, statuses, includeClosed, limit, cursor })
-    const counts = db.cardCounts({ projectId, topicId, todoId })
-    return {
-      ok: true,
-      cards: page.cards.map(enrichCardForRead),
-      counts,
-      hasMore: page.hasMore,
-      nextCursor: page.nextCursor,
-    }
-  }
-
-  async function getCard({ cardId = '', id = '', includeObservations = false, includeLiveFacts = false } = {}) {
-    const cid = String(cardId || id || '').trim()
-    if (!cid) throw cardSchemaError('缺少 cardId')
-    const card = db.getCard(cid)
-    if (!card) throw cardNotFoundError(cid)
-    const out = {
-      ok: true,
-      card: enrichCardForRead(card),
-    }
-    if (includeObservations) {
-      out.observations = db.listCardObservations(card.id)
-    }
-    if (includeLiveFacts && card.todoId) {
-      const todo = db.getTodo(card.todoId)
-      if (todo) out.deliverySnapshot = await buildHostDeliverySnapshotForTodo(todo)
-    }
-    return out
-  }
-
-  const CARD_CREATOR_ROLES = Object.freeze(new Set(['user', 'chief', 'system', 'worker']))
-
-  async function createCard({
-    cardId = '',
-    lifecycleId = '',
-    kind = 'decision',
-    projectId = '',
-    topicId = '',
-    todoId = '',
-    title = '',
-    summary = '',
-    why = '',
-    body = '',
-    recommendation = '',
-    options = undefined,
-    questions = undefined,
-    evidence = undefined,
-    risk = undefined,
-    actions = undefined,
-    afterSteps = undefined,
-    after_steps = undefined,
-    facts = undefined,
-    caller = '',
-    callerAgentId = '',
-    callerSessionId = '',
-    reason = '',
-    ...rest
-  } = {}) {
-    const role = String(caller || '').trim().toLowerCase()
-    if (!CARD_CREATOR_ROLES.has(role)) {
-      throw cardForbiddenError(`权限不足：角色 "${role || 'unknown'}" 无权创建或修订声明式卡片`)
-    }
-    const rawTodoId = String(todoId || '').trim()
-    const rawTopicId = String(topicId || '').trim()
-    const rawProjectId = String(projectId || '').trim()
-
-    let resolvedTodo = null
-    let resolvedTopic = null
-    let resolvedProjectId = rawProjectId
-    let resolvedTopicId = rawTopicId
-    let resolvedTodoId = rawTodoId
-
-    if (rawTodoId) {
-      resolvedTodo = db.getTodo(rawTodoId)
-      if (!resolvedTodo) throw Object.assign(new Error(`Todo not found: ${rawTodoId}`), { status: 404 })
-      if (rawProjectId && rawProjectId !== resolvedTodo.projectId) {
-        throw cardForbiddenError('卡片 projectId 与目标任务卡所属项目不一致')
-      }
-      resolvedProjectId = resolvedTodo.projectId
-      if (rawTopicId && resolvedTodo.topicId && rawTopicId !== resolvedTodo.topicId) {
-        throw cardForbiddenError('卡片 topicId 与目标任务卡所属话题不一致')
-      }
-      resolvedTopicId = rawTopicId || resolvedTodo.topicId || ''
-    } else if (rawTopicId) {
-      resolvedTopic = db.getTopic(rawTopicId)
-      if (!resolvedTopic) throw Object.assign(new Error(`Topic not found: ${rawTopicId}`), { status: 404 })
-      if (rawProjectId && resolvedTopic.projectId && rawProjectId !== resolvedTopic.projectId) {
-        throw cardForbiddenError('卡片 projectId 与目标话题所属项目不一致')
-      }
-      resolvedProjectId = resolvedTopic.projectId || rawProjectId
-    } else if (rawProjectId) {
-      const proj = db.getProject(rawProjectId)
-      if (!proj) throw Object.assign(new Error(`Project not found: ${rawProjectId}`), { status: 404 })
-    } else {
-      throw cardSchemaError('创建声明式卡片必须绑定 todoId、topicId 或 projectId 之一')
-    }
-
-    const normalized = normalizeCardInput({
-      kind,
-      title,
-      summary,
-      why,
-      body,
-      recommendation,
-      options,
-      questions,
-      evidence,
-      risk,
-      actions,
-      afterSteps: afterSteps ?? after_steps,
-      facts,
-      ...rest,
-    }, { defaultProjectId: resolvedProjectId, defaultTodoId: resolvedTodoId, rejectCallerFacts: true })
-
-    if (role === 'worker' && (normalized.kind !== 'decision' || !resolvedTodo)) {
-      throw cardForbiddenError('权限不足：任务卡执行会话仅可为本卡发起 decision 卡片')
-    }
-    if ((normalized.kind === 'delivery' || normalized.kind === 'plan') && !resolvedTodo) {
-      throw cardSchemaError(`${normalized.kind} 卡片必须绑定已存在的 todoId`)
-    }
-
-    const targetCardId = String(cardId || '').trim()
-    const targetLifecycleId = String(lifecycleId || '').trim()
-    let existing = null
-    if (targetCardId || targetLifecycleId) {
-      const byCard = targetCardId ? db.getCard(targetCardId) : null
-      const byLifecycle = targetLifecycleId ? db.getCardByLifecycleId(targetLifecycleId) : null
-      if (targetCardId && !byCard) throw cardNotFoundError(targetCardId)
-      if (targetLifecycleId && !byLifecycle) throw cardNotFoundError(targetLifecycleId)
-      if (byCard && byLifecycle && byCard.id !== byLifecycle.id) {
-        throw cardSchemaError('cardId 与 lifecycleId 指向不同卡片')
-      }
-      existing = byCard || byLifecycle
-      if (String(existing.todoId || '') !== resolvedTodoId) {
-        throw cardForbiddenError('禁止跨任务卡或跨目标修订已有卡片')
-      }
-      if (String(existing.topicId || '') !== resolvedTopicId) {
-        throw cardForbiddenError('禁止跨话题或跨目标修订已有卡片')
-      }
-      if (String(existing.projectId || '') !== resolvedProjectId) {
-        throw cardForbiddenError('禁止跨项目修订已有卡片')
-      }
-      if (existing.kind !== normalized.kind) {
-        throw cardForbiddenError(`卡片类型不可修改（当前 ${existing.kind}）`)
-      }
-    }
-
-    assertCardEvidenceScope(
-      normalized.evidence,
-      { projectId: resolvedProjectId, topicId: resolvedTopicId, todoId: resolvedTodoId },
-      { excludeCardId: existing?.id || '' },
-    )
-
-    if (normalized.kind === 'decision' || normalized.kind === 'plan' || normalized.kind === 'delivery') {
-      const resolvedProj = resolvedProjectId ? db.getProject(resolvedProjectId) : null
-      const discovered = discoverCardAutoVisualImages({
-        todo: resolvedTodo,
-        project: resolvedProj,
-        evidence: normalized.evidence,
-        scope: { projectId: resolvedProjectId, topicId: resolvedTopicId, todoId: resolvedTodoId },
-        excludeCardId: existing?.id || '',
-      })
-      if (discovered.length > 0) {
-        const merged = mergeAutoVisualEvidence(normalized.evidence, discovered)
-        if (merged.length !== normalized.evidence.length) {
-          normalized.evidence = normalizeCardEvidence(merged, {
-            defaultProjectId: resolvedProjectId,
-            defaultTodoId: resolvedTodoId,
-          })
-        }
-      }
-    }
-
-    let hostFacts = null
-    if (resolvedTodo && (normalized.kind === 'delivery' || normalized.kind === 'plan' || normalized.kind === 'note')) {
-      const pendingCard = !existing && normalized.evidence.length > 0
-        ? [{ id: '__pending__', projectId: resolvedProjectId, evidence: normalized.evidence }]
-        : []
-      hostFacts = await buildHostDeliverySnapshotForTodo(resolvedTodo, { extraCards: pendingCard })
-    }
-
-    const saved = existing
-      ? db.reviseCard(existing.id, { ...normalized, facts: hostFacts }, { actor: role, reason })
-      : db.createCard({
-          ...normalized,
-          projectId: resolvedProjectId,
-          topicId: resolvedTopicId,
-          todoId: resolvedTodoId,
-          authorRole: role,
-          authorAgentId: String(callerAgentId || ''),
-          authorSessionId: String(callerSessionId || ''),
-          facts: hostFacts,
-        })
-
-    const enriched = enrichCardForRead(saved)
-    emit(existing ? 'core.card.revised' : 'core.card.created', { card: enriched })
-    return { ok: true, card: enriched, revised: Boolean(existing) }
-  }
+  const {
+    createCard,
+    syncTodoDeliveryCardWithSnapshot,
+    syncTodoDeliveryCard,
+    createAutoMergedSummaryCardSync,
+    createAutoMergedSummaryCard,
+    syncTodoPlanCardSync,
+    syncTodoPlanCard,
+  } = createCardWriters({
+    db,
+    clock,
+    emit,
+    assertCardEvidenceScope,
+    discoverCardAutoVisualImages,
+    enrichCardForRead,
+    buildHostDeliverySnapshotSync,
+    buildHostDeliverySnapshotForTodo,
+  })
 
   /**
    * Automatically settles open/put_aside cards belonging to a todo when a legacy or card action
@@ -8819,201 +4829,6 @@ export function createOrchestrator({
       }
     }
     return settled
-  }
-
-  function syncTodoDeliveryCardWithSnapshot(todo, project, snap, { trigger = 'sync', liveBinding = null, baseDrift = null, eventsToEmit = null } = {}) {
-    if (!todo || isTerminalPhase(todo.phase) || !snap) return null
-    const spec = buildAutoDeliveryCardSpec({ todo, project, snapshot: snap })
-    if (!spec) return null
-
-    const normalized = normalizeCardInput(spec, {
-      defaultProjectId: todo.projectId || '',
-      defaultTodoId: todo.id || '',
-      rejectCallerFacts: true,
-    })
-    const existing = db.findActiveCard({ todoId: todo.id, kind: 'delivery' })
-    const nowTs = clock()
-
-    if (existing) {
-      const sameFacts = existing.facts?.snapshotOfferId === snap.snapshotOfferId
-      const sameTitle = existing.title === normalized.title
-      const sameActions = JSON.stringify(existing.actions || []) === JSON.stringify(normalized.actions || [])
-      const sameEvidence = JSON.stringify(existing.evidence || []) === JSON.stringify(normalized.evidence || [])
-      if (sameFacts && sameTitle && sameActions && sameEvidence) {
-        return { ok: true, card: enrichCardForRead(existing), unchanged: true, revised: false }
-      }
-      const nextFacts = normalized.evidence.length > 0
-        ? buildHostDeliverySnapshotSync(todo, {
-            extraCards: [{ id: existing.id, projectId: todo.projectId || '', evidence: normalized.evidence }],
-            liveBinding,
-            baseDrift,
-          })
-        : snap
-      const revised = db.reviseCard(
-        existing.id,
-        { ...normalized, facts: nextFacts },
-        { actor: 'system', reason: trigger, reopenIfPutAside: true, now: nowTs },
-      )
-      const enriched = enrichCardForRead(revised)
-      if (eventsToEmit) eventsToEmit.push({ type: 'core.card.revised', payload: { card: enriched, trigger } })
-      else emit('core.card.revised', { card: enriched, trigger })
-      return { ok: true, card: enriched, unchanged: false, revised: true }
-    }
-
-    const finalFacts = normalized.evidence.length > 0
-      ? buildHostDeliverySnapshotSync(todo, {
-          extraCards: [{ id: '__auto_delivery__', projectId: todo.projectId || '', evidence: normalized.evidence }],
-          liveBinding,
-          baseDrift,
-        })
-      : snap
-    const created = db.createCard({
-      ...normalized,
-      projectId: todo.projectId || '',
-      topicId: todo.topicId || '',
-      todoId: todo.id,
-      authorRole: 'system',
-      facts: finalFacts,
-      createdAt: nowTs,
-    })
-    const enriched = enrichCardForRead(created)
-    if (eventsToEmit) eventsToEmit.push({ type: 'core.card.created', payload: { card: enriched, trigger } })
-    else emit('core.card.created', { card: enriched, trigger })
-    return { ok: true, card: enriched, unchanged: false, revised: false }
-  }
-
-  /**
-   * #255 (OPT-1 Slice 3 + D3A): Automatically synthesizes or revises a pending-approval `delivery` card
-   * for tasks requiring human sign-off (UI confirmation, manual merge / confirmUnreviewedMerge, or deploy redline).
-   */
-  async function syncTodoDeliveryCard(todoId, { trigger = 'sync', snapshot = null, liveBinding = undefined, baseDrift = undefined } = {}) {
-    const tid = String(todoId || '').trim()
-    if (!tid) return null
-    const todo = db.getTodo(tid)
-    if (!todo || isTerminalPhase(todo.phase)) return null
-    const project = db.getProject(todo.projectId)
-    const snap = snapshot || await buildHostDeliverySnapshotForTodo(todo, { liveBinding, baseDrift })
-    const resolvedBinding = liveBinding !== undefined ? liveBinding : (snap.diff?.headSha ? { headSha: snap.diff.headSha, clean: snap.diff.worktreeClean !== false, dirtyFiles: snap.diff.dirtyFiles || [] } : null)
-    const resolvedDrift = baseDrift !== undefined ? baseDrift : (snap.diff?.baseDrift || null)
-    return syncTodoDeliveryCardWithSnapshot(todo, project, snap, { trigger, liveBinding: resolvedBinding, baseDrift: resolvedDrift })
-  }
-
-  /**
-   * #255 (OPT-1 Slice 3 + D3A): Generates a non-blocking read-only `note` result summary card
-   * after `autoMergeAfterReview` merges/completes a backend (or already UI-confirmed) card.
-   */
-  function createAutoMergedSummaryCardSync(todoId, { mergeRes = null, eventsToEmit = null } = {}) {
-    const tid = String(todoId || '').trim()
-    if (!tid) return null
-    const todo = db.getTodo(tid)
-    if (!todo || todo.phase !== 'done') return null
-    const project = db.getProject(todo.projectId)
-    const mergeSha = String(mergeRes?.mergeCommitSha || todo.mergeCommitSha || '')
-    const existingNotes = db.listCards({ todoId: todo.id, kind: 'note', includeClosed: true, limit: 20 }).cards
-    const dup = existingNotes.find(c => {
-      if (mergeSha) return String(c.facts?.todo?.mergeCommitSha || '') === mergeSha
-      return c.facts?.deliveryState?.reasons?.includes('completed') && Number(c.createdAt || 0) >= Number(todo.updatedAt || 0) - 5000
-    })
-    if (dup) return { ok: true, card: enrichCardForRead(dup), unchanged: true }
-
-    const snap = buildHostDeliverySnapshotSync(todo, { liveBinding: null, baseDrift: null })
-    const spec = buildAutoMergedSummaryCardSpec({ todo, project, snapshot: snap, mergeRes })
-    if (!spec) return null
-    const normalized = normalizeCardInput(spec, {
-      defaultProjectId: todo.projectId || '',
-      defaultTodoId: todo.id || '',
-      rejectCallerFacts: true,
-    })
-    const created = db.createCard({
-      ...normalized,
-      projectId: todo.projectId || '',
-      topicId: todo.topicId || '',
-      todoId: todo.id,
-      authorRole: 'system',
-      facts: snap,
-      createdAt: clock(),
-    })
-    const enriched = enrichCardForRead(created)
-    if (eventsToEmit) eventsToEmit.push({ type: 'core.card.created', payload: { card: enriched, trigger: 'auto_merged_summary' } })
-    else emit('core.card.created', { card: enriched, trigger: 'auto_merged_summary' })
-    return { ok: true, card: enriched, unchanged: false }
-  }
-
-  async function createAutoMergedSummaryCard(todoId, { mergeRes = null } = {}) {
-    return createAutoMergedSummaryCardSync(todoId, { mergeRes })
-  }
-
-  /**
-   * #255 (OPT-1 Slice 3): Automatically synthesizes or revises a `plan` card on the deck when `PLAN_READY` fires.
-   */
-  function syncTodoPlanCardSync(todoId, { trigger = 'plan_ready', liveBinding = null, baseDrift = null, eventsToEmit = null } = {}) {
-    const tid = String(todoId || '').trim()
-    if (!tid) return null
-    const todo = db.getTodo(tid)
-    if (!todo || todo.phase !== 'confirm' || !todo.plan) return null
-    const project = db.getProject(todo.projectId)
-    const snap = buildHostDeliverySnapshotSync(todo, { liveBinding, baseDrift })
-    const spec = buildAutoPlanCardSpec({ todo, project, snapshot: snap })
-    if (!spec) return null
-    const normalized = normalizeCardInput(spec, {
-      defaultProjectId: todo.projectId || '',
-      defaultTodoId: todo.id || '',
-      rejectCallerFacts: true,
-    })
-    const existing = db.findActiveCard({ todoId: todo.id, kind: 'plan' })
-    const nowTs = clock()
-
-    if (existing) {
-      const sameFacts = existing.facts?.snapshotOfferId === snap.snapshotOfferId
-      const sameTitle = existing.title === normalized.title
-      const sameBody = existing.body === normalized.body
-      const sameActions = JSON.stringify(existing.actions || []) === JSON.stringify(normalized.actions || [])
-      const sameEvidence = JSON.stringify(existing.evidence || []) === JSON.stringify(normalized.evidence || [])
-      if (trigger === 'document_saved' && sameTitle && sameBody && sameActions && sameEvidence) {
-        return { ok: true, card: enrichCardForRead(existing), unchanged: true, revised: false }
-      }
-      const nextFacts = normalized.evidence.length > 0
-        ? buildHostDeliverySnapshotSync(todo, {
-            extraCards: [{ id: existing.id, projectId: todo.projectId || '', evidence: normalized.evidence }],
-            liveBinding,
-            baseDrift,
-          })
-        : snap
-      const revised = db.reviseCard(
-        existing.id,
-        { ...normalized, facts: nextFacts },
-        { actor: 'system', reason: trigger, reopenIfPutAside: true, now: nowTs },
-      )
-      const enriched = enrichCardForRead(revised)
-      if (eventsToEmit) eventsToEmit.push({ type: 'core.card.revised', payload: { card: enriched, trigger } })
-      else emit('core.card.revised', { card: enriched, trigger })
-      return { ok: true, card: enriched, unchanged: false, revised: true }
-    }
-
-    const finalFacts = normalized.evidence.length > 0
-      ? buildHostDeliverySnapshotSync(todo, {
-          extraCards: [{ id: '__auto_plan__', projectId: todo.projectId || '', evidence: normalized.evidence }],
-          liveBinding,
-          baseDrift,
-        })
-      : snap
-    const created = db.createCard({
-      ...normalized,
-      projectId: todo.projectId || '',
-      topicId: todo.topicId || '',
-      todoId: todo.id,
-      authorRole: 'system',
-      facts: finalFacts,
-      createdAt: nowTs,
-    })
-    const enriched = enrichCardForRead(created)
-    if (eventsToEmit) eventsToEmit.push({ type: 'core.card.created', payload: { card: enriched, trigger } })
-    else emit('core.card.created', { card: enriched, trigger })
-    return { ok: true, card: enriched, unchanged: false, revised: false }
-  }
-
-  async function syncTodoPlanCard(todoId, { trigger = 'plan_ready' } = {}) {
-    return syncTodoPlanCardSync(todoId, { trigger })
   }
 
   /**
@@ -9305,6 +5120,7 @@ export function createOrchestrator({
               declinedReason: cleanReason,
               offerId: card.offerId,
             }
+            delete declinedQuestion.uiConfirmOffer
             updatedTodo = db.updateTodo(todo.id, {
               phase: nextPhase,
               question: declinedQuestion,
@@ -9342,6 +5158,22 @@ export function createOrchestrator({
         ...(updatedTopic ? { topic: updatedTopic } : {}),
       }
     })
+  }
+
+  async function reviewConfirmedUi(todo, note = '') {
+    const project = db.getProject(todo.projectId)
+    const reviewer = pickAgentByRole(todo.reviewerAgentId || project?.reviewerAgentId, 'reviewer')
+    if (runtime && reviewer?.role === 'reviewer' && reviewer.id !== todo.agentId) {
+      const result = await runIndependentReview({ todoId: todo.id, reviewerAgentId: reviewer.id, caller: 'user' })
+      return { result, launched: !result.cancelled }
+    }
+    db.appendTodoTimeline(todo.id, 'UI 确认完成，待独立审查官执行只读审查（不会跳过独立审查）')
+    await wakeManagingTopic(
+      db.getTodo(todo.id) || todo,
+      'ui_confirmed',
+      `用户已确认 UI 改动与截图${note ? `（${note}）` : ''}，请调用 run_review 发起独立审查`,
+    )
+    return { result: { ok: true, todo: db.getTodo(todo.id) || todo }, launched: false }
   }
 
   async function resolveCard({
@@ -9553,19 +5385,9 @@ export function createOrchestrator({
           })
           emit('core.todo.ui.confirmed', { todo: confirmedTodo, headSha: confirmedSha })
           if (liveSnapshot.deliveryState.requiresMerge && !liveSnapshot.review.approved) {
-            const reviewer = pickAgentByRole(confirmedTodo.reviewerAgentId || project?.reviewerAgentId, 'reviewer')
-            if (runtime && reviewer && reviewer.role === 'reviewer' && (!confirmedTodo.agentId || reviewer.id !== confirmedTodo.agentId)) {
-              actionResult = await runIndependentReview({ todoId: todo.id, caller: 'user' })
-              uiReviewLaunched = true
-            } else {
-              db.appendTodoTimeline(todo.id, 'UI 确认完成，待独立审查官执行只读审查（不会跳过独立审查）')
-              await wakeManagingTopic(
-                db.getTodo(todo.id) || confirmedTodo,
-                'ui_confirmed',
-                `用户已确认 UI 改动与截图${cleanNote ? `（${cleanNote}）` : ''}，请调用 run_review 发起独立审查`,
-              )
-              actionResult = { ok: true, todo: db.getTodo(todo.id) || confirmedTodo }
-            }
+            const dispatch = await reviewConfirmedUi(confirmedTodo, cleanNote)
+            actionResult = dispatch.result
+            uiReviewLaunched = dispatch.launched
           } else {
             await wakeManagingTopic(
               confirmedTodo,
@@ -9730,7 +5552,7 @@ export function createOrchestrator({
     if (!todoId && !topicId) {
       throw new Error('ask_user 必须提供 todo_id 或 topic_id')
     }
-    const targetTodo = todoId ? db.getTodo(todoId) : null
+    let targetTodo = todoId ? db.getTodo(todoId) : null
     if (todoId && !targetTodo) throw new Error(`Todo not found: ${todoId}`)
     const targetTopic = !todoId && topicId ? db.getTopic(topicId) : null
     if (!todoId && topicId && !targetTopic) throw new Error(`Topic not found: ${topicId}`)
@@ -9794,6 +5616,29 @@ export function createOrchestrator({
       })
     }
 
+    const targetProject = targetProjectId ? db.getProject(targetProjectId) : null
+    const uiOption = normalized.questions[0]?.options.find(o => o.confirmUi)
+    let uiSnapshot = null
+    if (uiOption) {
+      const revising = targetTodo?.phase === 'confirm' && existingCard && existingCard.id === targetTodo.question?.cardId
+        && existingCard.authorSessionId === callerSessionId
+      if (caller !== 'worker' || !callerSessionId || callerSessionId !== targetTodo?.sessionId
+        || !isCodeKind(targetTodo.kind) || (targetTodo.phase !== 'building' && !revising)) {
+        throw cardForbiddenError('confirm_ui 仅允许主程在本卡构建中通过 ask_user 发起')
+      }
+      if (targetProject?.requireUiConfirm && !isWorkspaceProject(targetProject) && targetTodo.worktreePath) {
+        uiSnapshot = await captureWorktreeSnapshot({
+          repoPath: targetProject.repoPath, worktreePath: targetTodo.worktreePath,
+          baseBranch: targetTodo.baseBranch || targetProject.defaultBranch, baseSha: targetTodo.baseSha,
+        }).catch(() => null)
+        const current = db.getTodo(todoId)
+        if (current?.sessionId !== callerSessionId || current.phase !== targetTodo.phase
+          || current.worktreePath !== targetTodo.worktreePath || current.question?.offerId !== targetTodo.question?.offerId) {
+          throw cardForbiddenError('构建或决策卡已变化，请重新发起 UI 确认')
+        }
+        targetTodo = current
+      }
+    }
     const askScope = {
       projectId: targetProjectId,
       topicId: targetTodo ? (targetTodo.topicId || '') : targetTopic.id,
@@ -9805,7 +5650,6 @@ export function createOrchestrator({
       { excludeCardId: existingCard?.id || '' },
     )
 
-    const targetProject = targetProjectId ? db.getProject(targetProjectId) : null
     const autoVisualImages = discoverCardAutoVisualImages({
       todo: targetTodo,
       project: targetProject,
@@ -9839,6 +5683,13 @@ export function createOrchestrator({
           })
       const askedAt = Math.max(clock(), Number(targetTodo.question?.askedAt || 0) + 1)
       const question = buildCompatQuestionFromCard(card, { askedAt })
+      if (uiSnapshot?.clean && uiSnapshot.headSha) {
+        const diffDigest = uiDiffDigest(uiSnapshot)
+        const evidenceDigest = uiEvidenceDigest(card)
+        if (diffDigest && evidenceDigest) {
+          question.uiConfirmOffer = { headSha: uiSnapshot.headSha, uiDiffDigest: diffDigest, evidenceDigest, optionId: uiOption.id }
+        }
+      }
       // Suspend any active build/review/gate tracking so an in-flight settle cannot overwrite `confirm`.
       const gateEntry = activeGates.get(targetTodo.id)
       if (gateEntry) {
@@ -9934,7 +5785,15 @@ export function createOrchestrator({
     humanApproved = false,
     skipCardSync = false,
   }) {
-    const found = db.getTodo(todoId)
+    let found = db.getTodo(todoId)
+    let uiBinding = null
+    if (caller === 'user' && found?.question?.uiConfirmOffer && found.worktreePath) {
+      const { worktreePath, sessionId } = found
+      uiBinding = await readReviewBinding(worktreePath, { repoPath: db.getProject(found.projectId)?.repoPath }).catch(() => null)
+      // Re-read the active offer and phase after Git I/O, before validating or resuming.
+      found = db.getTodo(todoId)
+      if (found?.sessionId !== sessionId || found?.worktreePath !== worktreePath) uiBinding = null
+    }
     if (!found) throw new Error(`Todo not found: ${todoId}`)
     assertStopConfirmed(found)
     const activeCard = found.question?.cardId
@@ -10029,13 +5888,28 @@ export function createOrchestrator({
       ...(resolvedAnswers ? { answers: resolvedAnswers } : {}),
       ...(cleanCustomText ? { customText: cleanCustomText } : {}),
     }
-    const takeover = resolvedOptionId === 'review' && todo.review?.verdict === 'CHANGES_REQUESTED'
+    const offer = answered.uiConfirmOffer
+    delete answered.uiConfirmOffer
+    const uiOption = activeCard?.questions?.[0]?.options?.find(o => o.confirmUi)
+    if (offer && caller === 'user' && project?.requireUiConfirm && isCodeKind(todo.kind)
+      && activeCard?.todoId === todo.id && activeCard.offerId === answered.offerId && providedOffer === answered.offerId
+      && uiBinding?.clean && uiBinding.headSha === offer.headSha
+      && uiOption?.id === offer.optionId && resolvedOptionId === offer.optionId && !resolvedAnswers?.[0]?.customText
+      && uiEvidenceDigest(activeCard) === offer.evidenceDigest) {
+      answered.pendingUiConfirmation = {
+        ...offer, todoId: todo.id, cardId: activeCard.id, offerId: activeCard.offerId,
+        actor: caller, confirmedAt: answeredAt,
+      }
+    }
+    // An explicit UI decision owns its option IDs, even during a changes-requested rework.
+    const reviewGate = !uiOption && todo.review?.verdict === 'CHANGES_REQUESTED'
+    const takeover = reviewGate && resolvedOptionId === 'review'
     const nextPhase = transitionPhase(todo.phase, takeover ? 'ANSWER_AT_GATE' : 'ANSWER_QUESTION')
     if (takeover) {
       const row = db.getTodoQueueItem(todo.id)
       if (row?.resume?.keepPhase) holdBuildForRetry(todo, { dispatchId: row.dispatchId || reviewDispatchId(todo) })
     }
-    const rework = resolvedOptionId === 'continue' && todo.review?.verdict === 'CHANGES_REQUESTED'
+    const rework = reviewGate && resolvedOptionId === 'continue'
     const willRun = Boolean(!takeover && runtime && (todo.sessionId || (rework && db.getTodoQueueItem(todo.id)?.status === 'held')))
     const admitted = !willRun || hasBuildSlot(todo.id)
 
@@ -10189,6 +6063,7 @@ export function createOrchestrator({
       const preserveGitUiConfirm = isMergeRequiredTodo(latestTodo, project)
       const changePatch = {
         ...(admitted ? { phase: nextPhase, reviewSha: '' } : (!keepPhase ? { phase: 'queued', reviewSha: '' } : {})),
+        ...clearPendingUiConfirmation(latestTodo),
         progress: '',
         progressUpdatedAt: 0,
         // #262: On git-repo cards, keep uiConfirmedAt/uiConfirmedSha across rework so non-UI edits
@@ -10977,54 +6852,6 @@ export function createOrchestrator({
     return res
   }
 
-  function resolveTodoLastErrorDiagnosis(todo) {
-    const lastError = typeof todo?.lastError === 'string' ? todo.lastError : ''
-    if (!lastError) return null
-
-    const timeline = Array.isArray(todo.timeline) ? todo.timeline : []
-    let lastRunFailed = null
-    for (let i = timeline.length - 1; i >= 0; i -= 1) {
-      const item = timeline[i]
-      if (item && typeof item === 'object' && item.kind === 'run.failed') {
-        lastRunFailed = item
-        break
-      }
-    }
-
-    if (lastRunFailed) {
-      if (typeof lastRunFailed.error === 'string' && lastRunFailed.error === lastError) {
-        return {
-          code: String(lastRunFailed.errorCode || ''),
-          remedy: String(lastRunFailed.remedy || ''),
-          matchedRuleId: String(lastRunFailed.matchedRuleId || ''),
-        }
-      }
-      return null
-    }
-
-    // Legacy compatibility fallback: only for cards with NO `run.failed` timeline entry.
-    // Never classify non-engine failures (test gate, merge failure, stale worktree, etc.)
-    // as harness/provider errors; require a matching legacy engine-failure timeline entry.
-    if (todo.testGate?.executed && todo.testGate.exitCode !== 0 && todo.testGate.summary === lastError) {
-      return null
-    }
-    const buildEventFull = `构建失败：${lastError}`
-    const reviewEventFull = `独立审查失败：${lastError}`
-    const buildEventClamped = clampText(buildEventFull, MAX_TIMELINE_EVENT_CHARS)
-    const reviewEventClamped = clampText(reviewEventFull, MAX_TIMELINE_EVENT_CHARS)
-    const hasLegacyEngineFailure = timeline.some(item => {
-      const ev = typeof item === 'string' ? item : String(item?.event || '')
-      return ev === buildEventFull
-        || ev === reviewEventFull
-        || ev === buildEventClamped
-        || ev === reviewEventClamped
-    })
-    if (hasLegacyEngineFailure) {
-      return classifyHarnessFailure(lastError)
-    }
-    return null
-  }
-
   function documentBaseDir(todoId, artifactTopicId) {
     if (todoId) return deliverableBaseDir(db.getTodo(todoId))
     if (!artifactTopicId) return ''
@@ -11037,9 +6864,10 @@ export function createOrchestrator({
     })
   }
 
-  function listArtifacts() {
+  function listArtifacts(readScope) {
     const groups = new Map()
-    for (const topic of db.listTopics({ includeArchived: true })) {
+    // Filesystem manifests belong to the local workbench. A bound caller only sees scoped documents.
+    for (const topic of readScope ? [] : db.listTopics({ includeArchived: true })) {
       let baseDir
       try { baseDir = ensureTopicWorkspace(workspaceDir, topic.id, { create: false }) } catch { continue }
       const manifest = captureWorkspaceManifest(baseDir)
@@ -11050,14 +6878,14 @@ export function createOrchestrator({
         topicId: topic.id, title: topic.title, baseDir, files, truncated: manifest.truncated, documents: [],
       })
     }
-    for (const doc of db.listDocuments({ kind: 'artifact' })) {
+    for (const doc of db.listArtifactDocuments(readScope)) {
       if (!groups.has(doc.topicId)) {
         groups.set(doc.topicId, {
-          topicId: doc.topicId, title: db.getTopic(doc.topicId)?.title || doc.topicId,
+          topicId: doc.topicId, title: readScope ? doc.topicId : db.getTopic(doc.topicId)?.title || doc.topicId,
           files: [], documents: [],
         })
       }
-      groups.get(doc.topicId).documents.push(documentForPreview(doc))
+      groups.get(doc.topicId).documents.push(readScope ? doc : documentForPreview(doc))
     }
     return { groups: [...groups.values()] }
   }
@@ -11076,56 +6904,6 @@ export function createOrchestrator({
     return baseDir ? { ...doc, baseDir } : doc
   }
 
-  async function getTodoDetail({ todoId }) {
-    const todo = db.getTodo(todoId)
-    if (!todo) throw new Error(`Todo not found: ${todoId}`)
-    const project = db.getProject(todo.projectId)
-    const diagnosis = resolveTodoLastErrorDiagnosis(todo)
-    const warnPercent = db.getSettings().contextWarnPercent
-    const modelWindows = collectKnownModelWindows()
-    const baseDrift = await readTodoBaseDrift(todo, project)
-    const enriched = {
-      ...todo,
-      modelState: enrichModelStateWithContext(todo.modelState, { warnPercent, modelWindows }),
-      reviewModelState: enrichModelStateWithContext(todo.reviewModelState, { warnPercent, modelWindows }),
-      lastErrorRemedy: diagnosis?.remedy || '',
-      lastErrorCode: diagnosis?.code || '',
-      lastErrorRuleId: diagnosis?.matchedRuleId || '',
-      gateOwner: gateOwnerFor(todo, project),
-      stall: stallView(todo.id),
-      liveActivity: liveActivityView(todo.id),
-      blockedBy: db.getUnmetDependencies(todo),
-      reworkLimit: db.getSettings().maxAutoReworks ?? REWORK_STREAK_THRESHOLD,
-      workJournal: db.listWorkJournal({ todoId: todo.id, limit: 8 }),
-      journalPending: db.listPendingWorkJournal(todo.id).length > 0,
-      projectMode: project?.mode || 'repo',
-      stopUnconfirmed: unconfirmedStopView(todo),
-      ...(baseDrift ? { baseDrift } : {}),
-    }
-    return { todoId: todo.id, todo: fitTodoDetail(enriched) }
-  }
-
-  async function getTodoConversation({ todoId, limit = 100 }) {
-    const todo = db.getTodo(todoId)
-    if (!todo) throw new Error(`Todo not found: ${todoId}`)
-    const safeLimit = Math.max(1, Math.min(500, Number(limit) || 100))
-    const buildPage = (todo.sessionId && runtime) ? runtime.messages(todo.sessionId, { limit: safeLimit, tail: true }) : null
-    const reviewPage = (todo.reviewSessionId && runtime) ? runtime.messages(todo.reviewSessionId, { limit: safeLimit, tail: true }) : null
-    const buildLive = (todo.sessionId && runtime?.getSession) ? (runtime.getSession(todo.sessionId)?.live || null) : null
-    const reviewLive = (todo.reviewSessionId && runtime?.getSession) ? (runtime.getSession(todo.reviewSessionId)?.live || null) : null
-    return {
-      todoId: todo.id,
-      sessionId: todo.sessionId,
-      reviewSessionId: todo.reviewSessionId,
-      messages: buildPage?.messages || [],
-      totalMessages: Number(buildPage?.total || 0),
-      reviewMessages: reviewPage?.messages || [],
-      totalReviewMessages: Number(reviewPage?.total || 0),
-      ...(buildLive?.running ? { live: buildLive } : {}),
-      ...(reviewLive?.running ? { reviewLive } : {}),
-    }
-  }
-
   // ---- Runtime event settlement (serial, idempotent, failover-aware) ----
   async function handleRuntimeEvent(event) {
     if (!event || disposed) return
@@ -11137,417 +6915,45 @@ export function createOrchestrator({
     const sessionId = String(data.session_id || data.sessionId || '')
     const runId = String(data.run_id || data.runId || ''); runLogTap.observe(type, sessionId) // #55 run log tap
 
-    // Track real activity for stall watchdog (heartbeat events do NOT refresh silence timer)
-    if (sessionId && !isStallHeartbeat(type)) {
-      for (const [watchTodoId, entry] of stallWatch.entries()) {
-        if (entry.sessionId !== sessionId) continue
-        const wasSuspicious = Boolean(entry.suspicious)
-        entry.lastActivityAt = clock()
-        entry.suspicious = false
-        entry.unknownSince = 0
-        if (type === 'chat.tool.started' || type === 'tool.started') {
-          entry.openTools += 1
-          const toolName = String(data.tool || data.name || data.toolName || '').trim()
-          if (toolName) {
-            if (!Array.isArray(entry.activeTools)) entry.activeTools = []
-            entry.activeTools.push(toolName)
-            if (entry.activeTools.length > 10) entry.activeTools.shift()
-          }
-        } else if (type === 'chat.tool.completed' || type === 'chat.tool.failed' || type === 'tool.completed' || type === 'tool.failed') {
-          entry.openTools = Math.max(0, entry.openTools - 1)
-          if (Array.isArray(entry.activeTools) && entry.activeTools.length) {
-            const toolName = String(data.tool || data.name || data.toolName || '').trim()
-            const idx = toolName ? entry.activeTools.lastIndexOf(toolName) : -1
-            if (idx >= 0) entry.activeTools.splice(idx, 1)
-            else entry.activeTools.shift()
-          }
-        }
-        if (wasSuspicious) {
-          emit('core.todo.stall.cleared', { todoId: watchTodoId, sessionId, phase: entry.phase })
-        }
-      }
-      for (const tEntry of topicStallWatch.values()) {
-        if (tEntry.sessionId !== sessionId) continue
-        tEntry.lastActivityAt = clock()
-        tEntry.suspicious = false
-      }
-    }
-
-    // In-memory live execution telemetry for Kanban cards (zero SQLite writes; throttled SSE patch).
-    if (sessionId) {
-      for (const [actTodoId, act] of sessionActivity.entries()) {
-        if (act.sessionId !== sessionId) continue
-        const nowTs = clock()
-        if (type === 'chat.tool.started' || type === 'tool.started') {
-          act.toolCalls += 1
-          const toolName = String(data.tool || data.name || data.toolName || '').trim() || 'tool'
-          act.activeTool = toolName
-          act.lastTool = toolName
-          act.currentCommand = extractToolCommand(data)
-          act.thinking = false
-          act.updatedAt = nowTs
-          emitLiveActivityThrottled(actTodoId, { force: true })
-        } else if (type === 'chat.tool.completed' || type === 'chat.tool.failed' || type === 'tool.completed' || type === 'tool.failed') {
-          const st = stallWatch.get(actTodoId)
-          const finishedName = String(data.tool || data.name || data.toolName || act.activeTool || '').trim()
-          if (finishedName) act.lastTool = finishedName
-          act.activeTool = Array.isArray(st?.activeTools) && st.activeTools.length ? st.activeTools[st.activeTools.length - 1] : ''
-          act.currentCommand = ''
-          act.updatedAt = nowTs
-          emitLiveActivityThrottled(actTodoId, { force: true })
-        } else if (type === 'chat.thinking.delta' || type === 'thinking.delta' || type === 'reasoning.delta' || type === 'chat.reasoning.delta') {
-          act.thinking = true
-          act.updatedAt = nowTs
-          emitLiveActivityThrottled(actTodoId)
-        } else if (type === 'chat.message.delta' || type === 'message.delta' || type === 'text.delta') {
-          if (act.thinking) {
-            act.thinking = false
-            act.updatedAt = nowTs
-            emitLiveActivityThrottled(actTodoId)
-          }
-        }
-      }
-    }
-
-    // Record applied model / effort state on active topic, build, or review
-    if (type === 'chat.model.applied' || type === 'model.applied') {
-      try {
-        if (data.model_windows && typeof data.model_windows === 'object') {
-          db.recordModelWindows(data.model_windows)
-        }
-        const ms = data.model_state && typeof data.model_state === 'object' ? data.model_state : null
-        if (ms && sessionId) {
-          const knownWindows = collectKnownModelWindows()
-          const resolvedWindow = parseContextWindow(ms.contextWindow)
-            ?? (ms.actualModelId ? resolveModelContextWindow(knownWindows, ms.actualModelId) : undefined)
-            ?? null
-          if (ms.actualModelId && resolvedWindow !== null) {
-            db.recordModelWindows({ [ms.actualModelId]: resolvedWindow })
-          }
-          const normalizedMs = { ...ms, contextWindow: resolvedWindow }
-          const line = formatModelStateTimeline(normalizedMs)
-          const topic = db.getTopicBySessionId(sessionId)
-          if (topic) {
-            const merged = mergeAppliedModelState(topic.modelState, normalizedMs, sessionId)
-            db.updateTopic(topic.id, { modelState: merged })
-            emit('core.topic.model.applied', { topicId: topic.id, sessionId, modelState: merged })
-          }
-          const todo = db.getTodoBySessionId(sessionId)
-          const isReviewSession = Boolean(todo && todo.reviewSessionId === sessionId && todo.sessionId !== sessionId)
-          if (todo && !isReviewSession) {
-            const merged = mergeAppliedModelState(todo.modelState, normalizedMs, sessionId)
-            const nextTimeline = line ? [...(todo.timeline || []), { at: clock(), event: line }] : todo.timeline
-            db.updateTodo(todo.id, { modelState: merged, timeline: nextTimeline })
-            emit('core.todo.model.applied', { todoId: todo.id, sessionId, role: 'build', modelState: merged })
-          } else if (todo && isReviewSession) {
-            const mergedReview = mergeAppliedModelState(todo.reviewModelState, normalizedMs, sessionId)
-            const nextTimeline = line ? [...(todo.timeline || []), { at: clock(), event: `审查会话 — ${line}` }] : todo.timeline
-            db.updateTodo(todo.id, { reviewModelState: mergedReview, timeline: nextTimeline })
-            emit('core.todo.model.applied', { todoId: todo.id, sessionId, role: 'review', reviewModelState: mergedReview })
-          } else {
-            for (const [revTodoId, rev] of activeReviews.entries()) {
-              if (rev.sessionId === sessionId) {
-                const revTodo = db.getTodo(revTodoId)
-                if (revTodo) {
-                  const mergedReview = mergeAppliedModelState(revTodo.reviewModelState, normalizedMs, sessionId)
-                  const nextTimeline = line ? [...(revTodo.timeline || []), { at: clock(), event: `审查会话 — ${line}` }] : revTodo.timeline
-                  db.updateTodo(revTodoId, { reviewModelState: mergedReview, timeline: nextTimeline })
-                  emit('core.todo.model.applied', { todoId: revTodoId, sessionId, role: 'review', reviewModelState: mergedReview })
-                }
-              }
-            }
-          }
-        }
-      } catch (err) {
-        if (disposed) return
-        if (isSqliteLockError(err)) {
-          log?.warn?.('[core] model.applied metadata skipped (database locked)', { sessionId, error: String(err?.message || err) })
-          return
-        }
-        throw err
-      }
-      return
-    }
-
-    // Record usage events immediately
-    if (type === 'chat.usage.updated' || type === 'usage.updated') {
-      try {
-        const u = data.usage
-        if (u && typeof u === 'object') {
-          const topic = db.getTopicBySessionId(sessionId)
-          const todo = topic ? null : db.getTodoBySessionId(sessionId)
-          const executor = !topic && !todo && db.getExecutorTopic(sessionId)
-          const executorId = executor && Object.keys(executor.executorSessions).find(id => executor.executorSessions[id] === sessionId)
-          const isReviewSession = Boolean(todo && todo.reviewSessionId === sessionId && todo.sessionId !== sessionId)
-          const revAgentId = isReviewSession
-            ? (activeReviews.get(todo.id)?.agentId || todo.reviewerAgentId || db.getProject(todo.projectId)?.reviewerAgentId || '')
-            : ''
-          const agent = executorId ? db.getAgent(executorId) : topic
-            ? db.getAgent(topic.chiefAgentId)
-            : (isReviewSession ? (revAgentId ? db.getAgent(revAgentId) : null) : (todo ? db.getAgent(todo.agentId) : null))
-          const actualModel = String(
-            data.model
-            || topic?.modelState?.actualModelId
-            || (isReviewSession ? todo?.reviewModelState?.actualModelId : todo?.modelState?.actualModelId)
-            || agent?.model
-            || '',
-          )
-          let accountedUsage = u
-          const alreadyRecordedRun = Boolean(sessionId && runId && db.hasUsageForRun?.(sessionId, runId))
-          if (!alreadyRecordedRun && !u.usageAccounting && resolveUsageScope(u) === USAGE_SCOPES.sessionCumulative) {
-            const cid = String(u.usageCycleId || u.cycleId || '').trim()
-            const stateKey = sessionId || cid || '__default__'
-            const prepared = prepareUsageCycleState(rawCumulativeUsageStates.get(stateKey) || null, {
-              scope: USAGE_SCOPES.sessionCumulative,
-              cycleId: cid,
-              sessionOpened: u.sessionOpened || '',
-              baselineKnown: u.usageBaselineKnown,
-              now: clock(),
-            })
-            const reconciled = reconcileRunUsage({
-              rawUsage: u,
-              scope: USAGE_SCOPES.sessionCumulative,
-              cycleState: prepared,
-              cycleId: cid,
-              now: clock(),
-            })
-            if (reconciled.nextState) rawCumulativeUsageStates.set(stateKey, reconciled.nextState)
-            accountedUsage = reconciled.usage || u
-          }
-          const billable = alreadyRecordedRun ? null : extractBillableUsage(accountedUsage)
-          if (billable) {
-            db.recordUsage({
-              sessionId,
-              runId,
-              topicId: topic?.id || executor?.id || '',
-              todoId: todo?.id || '',
-              projectId: topic?.projectId || todo?.projectId || '',
-              agentId: agent?.id || '',
-              harness: agent?.harness || '',
-              provider: agent?.provider || '',
-              model: actualModel,
-              inputTokens: billable.inputTokens,
-              outputTokens: billable.outputTokens,
-              cacheReadTokens: billable.cacheReadTokens,
-              cacheWriteTokens: billable.cacheWriteTokens,
-              totalTokens: billable.totalTokens,
-              isEstimated: billable.isEstimated,
-            })
-          }
-          const ctxEvent = data.context_usage && typeof data.context_usage === 'object' ? data.context_usage : null
-          const used = parseContextUsed(ctxEvent?.contextUsed) ?? parseContextUsed(u.contextUsed)
-          const reportedWindow = parseContextWindow(ctxEvent?.contextSize) ?? parseContextWindow(u.contextSize) ?? null
-          const reportedModel = String(data.model || '')
-          if (reportedWindow !== null && actualModel) {
-            db.recordModelWindows({ [actualModel]: reportedWindow })
-          }
-          const target = topic || todo
-          if (target && (used !== null || reportedWindow !== null)) {
-            const prevMs = topic
-              ? (topic.modelState && typeof topic.modelState === 'object' ? topic.modelState : {})
-              : (isReviewSession
-                  ? (todo.reviewModelState && typeof todo.reviewModelState === 'object' ? todo.reviewModelState : {})
-                  : (todo.modelState && typeof todo.modelState === 'object' ? todo.modelState : {}))
-            const knownWindows = collectKnownModelWindows()
-            const lookupModel = prevMs.unsupported ? reportedModel : actualModel
-            const resolvedWindow = parseContextWindow(prevMs.contextWindow)
-              ?? (lookupModel ? resolveModelContextWindow(knownWindows, lookupModel) : undefined)
-              ?? reportedWindow
-              ?? null
-            const nextMs = {
-              ...prevMs,
-              ...(reportedModel && !prevMs.actualModelId && !prevMs.unsupported ? { actualModelId: reportedModel } : {}),
-              contextWindow: resolvedWindow,
-              ...(used !== null
-                ? {
-                    contextUsed: used,
-                    contextUsedSource: 'usage_update',
-                    contextUpdatedAt: clock(),
-                  }
-                : {}),
-            }
-            if (topic) db.updateTopic(topic.id, { modelState: nextMs })
-            else if (todo && isReviewSession) db.updateTodo(todo.id, { reviewModelState: nextMs })
-            else if (todo) db.updateTodo(todo.id, { modelState: nextMs })
-            const threshold = evaluateContextThreshold({
-              contextUsed: used,
-              contextWindow: resolvedWindow,
-              warnPercent: db.getSettings().contextWarnPercent,
-            })
-            if (threshold.shouldWarn) {
-              emit('core.context.threshold.warn', {
-                sessionId,
-                topicId: topic?.id || '',
-                todoId: todo?.id || '',
-                model: actualModel,
-                ...threshold,
-              })
-            }
-          }
-        }
-      } catch (err) {
-        if (disposed) return
-        if (isSqliteLockError(err)) {
-          log?.warn?.('[core] usage.updated metadata skipped (database locked)', { sessionId, error: String(err?.message || err) })
-          return
-        }
-        throw err
-      }
-      return
-    }
+    // Stall watchdog activity (heartbeats do not refresh the silence timer) and live card telemetry.
+    observeSessionActivity(type, data, sessionId)
+    if (type === 'chat.model.applied' || type === 'model.applied') return recordModelApplied(data, sessionId)
+    if (type === 'chat.usage.updated' || type === 'usage.updated') return recordUsageUpdated(data, sessionId, runId)
 
     const isCompleted = type === 'chat.run.completed' || type === 'run.completed'
     const isFailed = type === 'chat.run.failed' || type === 'run.failed'
     const isStopped = type === 'chat.run.stopped' || type === 'abort.completed'
     if (!isCompleted && !isFailed && !isStopped) return
-    // A local stop completes the caller, not necessarily the engine. Retain the same owner,
-    // slot and run id until the adapter confirms the stop, even after a bounded wait fails.
-    // #130: the same holds for a local failure that left an unconfirmed stop behind (the viewing process died under a
-    // running gateway turn, a turn given up locally): the owner of a card's build/review run or of a topic's chief or
-    // executor turn, its worktree, slot and queue stay until the original turn's reply or the user's acknowledgement,
-    // then this very event settles once. Until then nothing fails over, wakes, drains a queue or opens a fresh session.
-    // A failure the original turn answered itself (max_tokens, refusal, a JSON-RPC error; for Hermes only its terminal
-    // admitted_turn_failed) has no held stop and settles as before. A Hermes answer that does not prove the turn ended
-    // (no valid stopReason, a lost link, an unknown outcome) leaves a held stop (reply-unverified) and is held here.
-    const heldFailure = isFailed && sessionId && Boolean(runtime?.stopStatus?.(sessionId)?.held?.length)
-    const pending = (isStopped || heldFailure) && sessionId && runtime?.pendingCancellation?.(sessionId)
-    if (pending) {
-      for (const owners of [activeTopicRuns, activeBuilds, activeReviews]) {
-        for (const [id, active] of owners) {
-          if (active.sessionId !== sessionId || (active.runId && runId && active.runId !== runId)) continue
-          const { dispatchId } = active
-          if (heldFailure && !active.heldFailureNoted) {
-            active.heldFailureNoted = true
-            const status = runtime.stopStatus(sessionId)
-            if (owners === activeTopicRuns) {
-              const message = db.appendTopicMessage(id, {
-                role: 'system',
-                content: `会话异常结束，但原回合未确认结束，保留本轮与待发消息，暂停切换备用模型、自动唤醒和队列发送：${unconfirmedStopText(status)}。${UNCONFIRMED_TOPIC_STOP_HINT}`,
-                meta: { ...active.executor, kind: 'stop_unconfirmed' },
-              })
-              emit('core.topic.message', { topicId: id, message })
-            } else {
-              db.appendTodoTimeline(id, `${owners === activeReviews ? '独立审查' : '构建'}会话异常结束，但原回合未确认结束，保留任务、工作树与并发名额，暂停结算、续跑与重派：${unconfirmedStopText(status)}。${UNCONFIRMED_STOP_HINT}`)
-            }
-          }
-          pending.then(() => {
-            if (owners.get(id)?.dispatchId === dispatchId) return handleRuntimeEvent(event)
-          }).catch(err => log?.warn?.('[core] deferred stop failed', err))
-          return
-        }
-      }
-      if (isStopped) return
-    }
+    const flags = { isCompleted, isFailed, isStopped }
+    // A local stop or a failure with a held stop waits for the engine to confirm the end of the turn (#130).
+    if (holdForUnconfirmedStop(event, flags, sessionId, runId)) return
     if (sessionId) unsettledSessions.delete(sessionId)
 
     // Watchdog-initiated stops own cooldown/failover/transition directly; suppress synthetic chat.run.stopped
     // while still allowing genuine chat.run.completed / chat.run.failed races to settle normally.
-    if (isStopped && sessionId) {
-      const wd = watchdogStoppingRuns.get(sessionId)
-      if (wd) {
-        const stillOwned = (wd.kind === 'topic' && activeTopicRuns.get(wd.entityId)?.dispatchId === wd.dispatchId)
-          || (wd.kind === 'build' && activeBuilds.get(wd.entityId)?.dispatchId === wd.dispatchId)
-          || (wd.kind === 'review' && activeReviews.get(wd.entityId)?.dispatchId === wd.dispatchId)
-        if (stillOwned) return
-      }
-    }
+    if (isStopped && sessionId && watchdogOwnsStop(sessionId)) return
 
-    // 0. Check independent read-only Plan Critique runs (#255 OPT-1 Slice 3)
-    if (sessionId && activePlanCritiques.has(sessionId)) {
-      const critique = activePlanCritiques.get(sessionId)
-      if (!critique.runId || !runId || critique.runId === runId) {
-        activePlanCritiques.delete(sessionId)
-        try {
-          if (isCompleted) {
-            const rawReply = readLastAssistantReply(sessionId)
-            const critiqueText = String(rawReply || '').trim() || '独立方案批判已完成（未输出正文）。'
-            const now = clock()
-            const card = db.getCard(critique.cardId)
-            const todo = db.getTodo(critique.todoId)
-            const header = `【独立方案批判 · ${critique.reviewerName}】\n${critiqueText}`
-            if (todo) {
-              db.appendTodoChat(todo.id, { role: 'assistant', text: header, src: 'critique', runId })
-              db.appendTodoTimeline(todo.id, `独立方案批判（Critique · ${critique.reviewerName}）已完成`)
-            }
-            if (critique.topicId && card) {
-              const msg = db.appendTopicMessage(critique.topicId, {
-                role: 'assistant',
-                content: `[card:${card.id} r${Number(card.revision || 1)} · ${card.title}]\n${header}`,
-                meta: {
-                  cardId: card.id,
-                  cardKind: 'plan',
-                  cardThread: true,
-                  cardCritique: true,
-                  critiqueReviewer: critique.reviewerName,
-                },
-              })
-              emit('core.topic.message', { topicId: critique.topicId, message: msg })
-            }
-            if (card && (card.status === 'open' || card.status === 'put_aside')) {
-              const nextBody = appendPlanCritiqueSection(card.body, critiqueText, critique.reviewerName)
-              const liveFacts = todo ? await buildHostDeliverySnapshotForTodo(todo) : card.facts
-              const revised = db.reviseCard(
-                card.id,
-                { body: nextBody, facts: liveFacts },
-                { actor: 'reviewer', reason: 'plan_critique', reopenIfPutAside: false, now },
-              )
-              db.recordCardObservation({
-                cardId: revised.id,
-                eventKind: 'critique_completed',
-                actor: 'reviewer',
-                payload: { reviewerAgentId: critique.reviewerAgentId, reviewerName: critique.reviewerName, chars: critiqueText.length },
-                at: now,
-              })
-              emit('core.card.revised', { card: enrichCardForRead(revised), trigger: 'plan_critique' })
-            }
-          } else {
-            const errNote = isStopped ? '独立方案批判已中止' : `独立方案批判失败：${String(data.error || '审查会话异常结束')}`
-            if (critique.todoId && db.getTodo(critique.todoId)) {
-              db.appendTodoTimeline(critique.todoId, errNote)
-            }
-            const card = db.getCard(critique.cardId)
-            if (critique.topicId && card) {
-              const msg = db.appendTopicMessage(critique.topicId, {
-                role: 'system',
-                content: `[card:${card.id} r${Number(card.revision || 1)} · ${card.title}]\n${errNote}`,
-                meta: { cardId: card.id, cardKind: 'plan', cardThread: true, cardCritique: true },
-              })
-              emit('core.topic.message', { topicId: critique.topicId, message: msg })
-            }
-          }
-        } catch (err) {
-          log?.warn?.('[core] plan critique settlement failed', { cardId: critique.cardId, error: String(err?.message || err) })
-        } finally {
-          try { runtime?.remove?.(sessionId) } catch {}
-        }
-        return
-      }
+    // 0. Independent read-only Plan Critique runs (#255 OPT-1 Slice 3)
+    // Matched synchronously so other terminal events reach their settlement chain without yielding first.
+    const critique = ownedPlanCritique(sessionId, runId)
+    if (critique) {
+      await settlePlanCritique({ critique, sessionId, runId, data, isCompleted, isStopped })
+      return
     }
 
     // 1. Check active topic runs FIRST (outbox-backed atomic settlement; diagnosis runs outside session lock
     // so stopTopicRun never deadlocks against a slow failure probe, and transient DB locks retry via outbox).
-    let matchedTopic = null
-    for (const [topicId, active] of activeTopicRuns.entries()) {
-      if (active.sessionId !== sessionId) continue
-      if (active.runId && runId && active.runId !== runId) continue
-      matchedTopic = { topicId, active }
-      break
-    }
+    const matchedTopic = findRunBySession(activeTopicRuns, sessionId, runId)
     if (matchedTopic) {
-      const { topicId, active } = matchedTopic
+      const { id: topicId, active } = matchedTopic
       const effectiveRunId = runId || active.runId || ''
-      const userAborted = isStopped || (isFailed && isUserAbortedFailure(data, data.error))
-      const liveEvent = { ...data, __terminalKind: isCompleted ? 'completed' : (userAborted ? 'stopped' : 'failed') }
+      const { userAborted, liveEvent } = liveTerminalEvent(data, flags)
 
       if (isFailed && !userAborted) {
         if (effectiveRunId && (settledRuns.has(effectiveRunId) || db.hasAppliedSettlement(effectiveRunId))) return
         if (diagnosingTopicRuns.get(topicId)?.dispatchId === active.dispatchId) return
         const refused = data.stop_reason === 'refusal' || data.error_code === 'acp_refusal'
-        const rawErrText = String(data.error || '会话执行失败')
-        const tailExcerpt = extractProviderErrorExcerpt(data.turn_tail)
-        let errText = (tailExcerpt && !rawErrText.includes(tailExcerpt.slice(0, 40)) && /^(?:Internal error|ACP process exited|HARNESS_STREAM_ERROR)/i.test(rawErrText.trim()))
-          ? clampText(`${rawErrText} — ${tailExcerpt}`, 2000)
-          : rawErrText
+        let errText = withProviderTail(String(data.error || '会话执行失败'), data.turn_tail)
         const chief = active.agentId ? db.getAgent(active.agentId) : null
         diagnosingTopicRuns.set(topicId, { runId: effectiveRunId, dispatchId: active.dispatchId })
         if (effectiveRunId) runtime?.updateRunSettlementMeta?.(effectiveRunId, { diagnosing: true })
@@ -11699,225 +7105,33 @@ export function createOrchestrator({
     }
 
     // 2. Check active todo builds (outbox-backed atomic settlement; serialized per todo)
-    let matchedBuild = null
-    for (const [todoId, active] of activeBuilds.entries()) {
-      if (active.sessionId !== sessionId) continue
-      if (active.runId && runId && active.runId !== runId) continue
-      matchedBuild = { todoId, active }
-      break
-    }
+    const matchedBuild = findRunBySession(activeBuilds, sessionId, runId)
     if (matchedBuild) {
-      const { todoId, active } = matchedBuild
-      const effectiveRunId = runId || active.runId || ''
-      const userAborted = isStopped || (isFailed && isUserAbortedFailure(data, data.error))
-      const liveEvent = { ...data, __terminalKind: isCompleted ? 'completed' : (userAborted ? 'stopped' : 'failed') }
-      let buildDeferred = false
-      await serializeTodoSettlement(todoId, async () => {
-        if (activeBuilds.get(todoId) !== active) return
-        if (effectiveRunId && (settledRuns.has(effectiveRunId) || db.hasAppliedSettlement(effectiveRunId))) return
-        settlingRuns.add(todoId)
-        settlingBuildMeta.set(todoId, { runId: effectiveRunId, dispatchId: active.dispatchId || '', sessionId: active.sessionId || sessionId || '' })
-        activeBuilds.delete(todoId)
-        forgetStall(todoId)
-        try {
-          const res = await consumeBuildSettlement({
-            todoId,
-            runId: effectiveRunId,
-            sessionId,
-            active,
-            liveEvent,
-            fromBoot: false,
-          })
-          buildDeferred = Boolean(res?.deferred)
-        } catch (err) {
-          if (disposed) return
-          const msg = clampText(String(err?.message || err || '构建收尾异常'), MAX_LAST_ERROR_CHARS)
-          log?.warn?.('[core] settleBuildRun threw unexpectedly', { todoId, error: msg })
-          const cur = db.getTodo(todoId)
-          if (cur && cur.phase === 'building' && !activeBuilds.has(todoId)) {
-            const failedPhase = canTransition(cur.phase, 'BUILD_FAILED') ? transitionPhase(cur.phase, 'BUILD_FAILED') : 'failed'
-            const failed = db.updateTodo(todoId, {
-              phase: failedPhase,
-              lastError: msg,
-              failedCount: Number(cur.failedCount || 0) + 1,
-              timeline: [...(cur.timeline || []), { at: clock(), event: `构建收尾异常，已自动退回失败（工作树已保留）：${msg}` }],
-            })
-            emit('core.todo.build.failed', { todo: failed, error: msg, errorCode: err?.code })
-            await wakeManagingTopic(failed, 'build_failed', `构建收尾异常：${msg}`).catch(() => {})
-          }
-        } finally {
-          if (!activeBuilds.has(todoId) && !activeReviews.has(todoId)) clearLiveActivity(todoId)
-          settlingBuildMeta.delete(todoId)
-          settlingRuns.delete(todoId)
-        }
-      })
-      if (!buildDeferred && !shuttingDown && db.listTodoQueue().length > 0) await drainTodoQueue().catch(() => {})
+      const { id: todoId, active } = matchedBuild
+      const { liveEvent } = liveTerminalEvent(data, flags)
+      await settleLiveBuildRun({ todoId, active, runId: runId || active.runId || '', sessionId, liveEvent })
       return
     }
 
     // 3. Check active independent reviews (outbox-backed atomic settlement; serialized per todo)
-    let matchedReview = null
-    for (const [todoId, active] of activeReviews.entries()) {
-      if (active.sessionId !== sessionId) continue
-      if (active.runId && runId && active.runId !== runId) continue
-      matchedReview = { todoId, active }
-      break
-    }
+    const matchedReview = findRunBySession(activeReviews, sessionId, runId)
     if (matchedReview) {
-      const { todoId, active } = matchedReview
-      const effectiveRunId = runId || active.runId || ''
-      const userAborted = isStopped || (isFailed && isUserAbortedFailure(data, data.error))
-      const liveEvent = { ...data, __terminalKind: isCompleted ? 'completed' : (userAborted ? 'stopped' : 'failed') }
-      let reviewDeferred = false
-      let reviewSkipDrain = false
-      let autoMergePlan = null
-      await serializeTodoSettlement(todoId, async () => {
-        if (activeReviews.get(todoId) !== active) return
-        // A real completion/failure may already be queued when rework starts.
-        // Settle it only if the replacement failed to take ownership.
-        if (active.replacing) {
-          await active.replacing
-          if (shuttingDown || activeReviews.get(todoId) !== active) return
-        }
-        if (effectiveRunId && (settledRuns.has(effectiveRunId) || db.hasAppliedSettlement(effectiveRunId))) return
-        settlingRuns.add(todoId)
-        activeReviews.delete(todoId)
-        forgetStall(todoId)
-        try {
-          const res = await consumeReviewSettlement({
-            todoId,
-            runId: effectiveRunId,
-            sessionId,
-            active,
-            liveEvent,
-            fromBoot: false,
-          })
-          reviewDeferred = Boolean(res?.deferred)
-          reviewSkipDrain = Boolean(res?.skipDrain)
-          if (res?.autoMergePlan) autoMergePlan = res.autoMergePlan
-        } catch (err) {
-          if (disposed) return
-          const msg = clampText(String(err?.message || err || '审查收尾异常'), MAX_LAST_ERROR_CHARS)
-          log?.warn?.('[core] settleReviewRun threw unexpectedly', { todoId, error: msg })
-          const cur = db.getTodo(todoId)
-          if (cur && cur.phase === 'reviewing' && !activeReviews.has(todoId)) {
-            const failedPhase = canTransition(cur.phase, 'BUILD_FAILED') ? transitionPhase(cur.phase, 'BUILD_FAILED') : 'failed'
-            const failed = db.updateTodo(todoId, {
-              phase: failedPhase,
-              lastError: msg,
-              timeline: [...(cur.timeline || []), { at: clock(), event: `独立审查收尾异常，已自动退回失败：${msg}` }],
-            })
-            emit('core.todo.review.failed', { todo: failed, error: msg })
-            await wakeManagingTopic(failed, 'review_failed', `独立审查收尾异常：${msg}`).catch(() => {})
-          }
-        } finally {
-          if (!activeBuilds.has(todoId) && !activeReviews.has(todoId)) clearLiveActivity(todoId)
-          settlingRuns.delete(todoId)
-        }
-      })
-      if (autoMergePlan && !shuttingDown) {
-        await executeApprovedAutoMerge(autoMergePlan)
-      }
-      if (!reviewDeferred && !reviewSkipDrain && !shuttingDown && db.listTodoQueue().length > 0) await drainTodoQueue().catch(() => {})
-      return
+      const { id: todoId, active } = matchedReview
+      const { liveEvent } = liveTerminalEvent(data, flags)
+      await settleLiveReviewRun({ todoId, active, runId: runId || active.runId || '', sessionId, liveEvent })
     }
   }
 
-  // ---- Schedules ----
-  function saveSchedule(input = {}, { caller = 'user' } = {}) {
-    const existing = input.id ? db.getSchedule(input.id) : null
-    if (!existing && db.listSchedules({ withRuns: false }).length >= MAX_SCHEDULES) {
-      throw new Error(`定时规则数量已达上限（${MAX_SCHEDULES}）`)
-    }
-    const normalized = normalizeScheduleInput(input, existing)
-    // #61: card target → the card must exist; topic target → the topic must exist and not be archived. An archived topic
-    // is never (re)saved as the target, projectId follows a retarget, and a stale "target gone" auto-disable reason is cleared.
-    const { projectId, todo, targetFix } = assertScheduleTarget(normalized, { getTodo: db.getTodo, getTopic: db.getTopic }, { existing, input })
-    let scheduleOverrideNote = ''
-    const cardProject = todo && normalized.agentId ? db.getProject(todo.projectId) : null
-    if (cardProject?.systemKey === 'adhoc') {
-      assertAdhocAgentUnchanged(todo, normalized.agentId)
-      validateChiefAgentDispatch({ project: cardProject, requestedAgentId: todo.agentId, caller })
-    } else if (caller === 'chief' && normalized.target === 'card' && normalized.agentId) {
-      const schProj = projectId ? db.getProject(projectId) : null
-      const explicitAgentInput = input.agentId !== undefined && String(input.agentId).trim() !== ''
-      const resolvedInput = explicitAgentInput ? db.findAgentByRef(String(input.agentId).trim()) : null
-      const resolvedInputId = resolvedInput ? resolvedInput.id : String(input.agentId || '').trim()
-      const agentChanged = !existing || (explicitAgentInput && resolvedInputId !== existing.agentId)
-      const check = validateChiefAgentDispatch({
-        project: schProj,
-        requestedAgentId: normalized.agentId,
-        caller: 'chief',
-        allowAgentOverride: Boolean(input.allowAgentOverride),
-        overrideReason: String(input.overrideReason || ''),
-        enforceOwnership: agentChanged,
-      })
-      normalized.agentId = check.agentId
-      if (agentChanged && check.overrideNote) scheduleOverrideNote = check.overrideNote
-    }
-    const isReenabling = Boolean(existing && !existing.enabled && normalized.enabled)
-    const keepCompletedOnce = Boolean(
-      existing
-      && existing.frequency === 'once'
-      && normalized.frequency === 'once'
-      && Number(existing.nextRunAt || 0) === 0
-      && normalized.runAtIso === existing.runAtIso
-      && normalized.timezone === existing.timezone
-      && !isReenabling,
-    )
-    const nextRunAt = keepCompletedOnce ? 0 : computeNextRunAt(normalized, Date.now())
-    // A user (re-)enable clears the auto-disable reason and the failure counters; a disable stops pending retries.
-    const lifecycle = normalized.enabled
-      ? (existing && !existing.enabled ? { disabledReason: '', failCount: 0, probeChecks: 0, retryAt: 0 } : {})
-      : { retryAt: 0, checkAt: 0 }
-    const savedSchedule = db.saveSchedule({
-      ...(existing ? { id: existing.id } : {}),
-      ...normalized,
-      projectId,
-      nextRunAt,
-      ...lifecycle,
-      ...targetFix,
-    })
-    if (scheduleOverrideNote && normalized.todoId) {
-      db.appendTodoTimeline(normalized.todoId, `定时调度${scheduleOverrideNote}`)
-    }
-    return savedSchedule
-  }
-
-  // #61: trigger / tick policy lives in schedule-engine.createScheduleRunner (card → startBuild exactly as before,
-  // topic → ledgered wake message, quota retry with probe + backoff + limits). Built on first use.
-  let scheduleRunner = null
-  function getScheduleRunner() {
-    if (scheduleRunner) return scheduleRunner
-    scheduleRunner = createScheduleRunner({
-      db,
-      startBuild,
-      sendTopicMessage,
-      emit,
-      chiefAgentFor: topic => pickAgentByRole(topic.chiefAgentId || db.getSettings().chiefAgentId, 'chief'),
-      builderAgentFor: (todo, agentId) => builderAgentForTodo(todo, agentId),
-      quotaPaused: (agent, now) => quotaGateStatus({ agent, cooldowns: db.listCooldownsForAgent(agent.id), nowMs: now }).paused,
-      probeQuota: agent => (typeof quotaProbe === 'function' ? quotaProbe : defaultQuotaProbe)({ agent }),
-      canAutoRun: () => Boolean(runtime),
-      isStopping: () => shuttingDown,
-    })
-    return scheduleRunner
-  }
-
-  async function triggerSchedule(scheduleId, now = Date.now()) {
-    return getScheduleRunner().trigger(scheduleId, now, { mode: 'manual' })
-  }
-
-  let scheduleTickInFlight = false
-  async function tickSchedules(now = Date.now()) {
-    if (shuttingDown || scheduleTickInFlight) return []
-    scheduleTickInFlight = true
-    try {
-      return await getScheduleRunner().tick(now)
-    } finally {
-      scheduleTickInFlight = false
-    }
-  }
+  // Schedules use wall time, independently of the clock injected for the autonomy loops.
+  const { saveSchedule, triggerSchedule, tickSchedules } = createScheduleService({
+    db, wallClock: () => Date.now(), isStopping, assertAdhocAgentUnchanged, validateChiefAgentDispatch,
+    startBuild, sendTopicMessage, emit,
+    chiefAgentFor: topic => pickAgentByRole(topic.chiefAgentId || db.getSettings().chiefAgentId, 'chief'),
+    builderAgentFor: (todo, agentId) => builderAgentForTodo(todo, agentId),
+    quotaPaused: (agent, now) => quotaGateStatus({ agent, cooldowns: db.listCooldownsForAgent(agent.id), nowMs: now }).paused,
+    probeQuota: agent => (typeof quotaProbe === 'function' ? quotaProbe : defaultQuotaProbe)({ agent }),
+    canAutoRun: () => Boolean(runtime),
+  })
 
   async function stopStalledSession(sessionId, options = undefined) {
     if (!runtime || typeof runtime.stop !== 'function') {
@@ -12515,1344 +7729,29 @@ export function createOrchestrator({
     },
   })
 
-  function isTrackedRun(todoId) {
-    return activeBuilds.has(todoId) || activeReviews.has(todoId) || activeGates.has(todoId)
-      || reservingBuilds.has(todoId) || (reservingReviews.get(todoId) || 0) > 0
-      || inFlightMerges.has(todoId) || stallWatch.has(String(todoId))
-      || settlingRuns.has(todoId) || todoOutboxInFlight.has(todoId) || hasPendingTodoOutbox(todoId)
-  }
-
-  // A parked card is a deliberate wait, not a lost run. Both the in-memory marker (set by the rejection, cleared by
-  // any later run dispatch) and the DB state must agree, so a stale marker or a stale `deliverable` alone never hides
-  // a card. Restart drops the marker on purpose: startup reconciliation owns those cards.
-  function isParkedForDeliverable(todo) {
-    return parkedRuns.has(todo.id) && todo.phase === 'building' && todo.deliverable?.delivered === false
-  }
-
-  // Move one interrupted card to `failed` (retryable via 继续重跑 / 全新重跑 / retry_merge) with an explicit error
-  // code bound to lastError, and drop any residual run state. Worktree and branch are kept, never deleted.
-  function interruptOrphanedRun(todo, { code, reason }) {
-    const cur = db.getTodo(todo.id)
-    if (!cur || !INTERRUPTIBLE_PHASES.includes(cur.phase)) return null
-    // #130: a run with an unconfirmed stop is not orphaned: it keeps its card, worktree and slot until confirmation
-    // (boot restores its owner first; the watchdog's orphan scan and any later caller land here).
-    if ([cur.sessionId, cur.reviewSessionId].some(sid => sid && runtime?.pendingCancellation?.(sid))) return null
-    const fromPhase = cur.phase
-    const failEvent = fromPhase === 'merging' ? 'MERGE_FAILED' : 'BUILD_FAILED'
-    const toPhase = canTransition(fromPhase, failEvent) ? transitionPhase(fromPhase, failEvent) : 'failed'
-    const stage = fromPhase === 'reviewing' ? '独立审查' : (fromPhase === 'merging' ? '合入主分支' : '构建')
-    // A building card whose deliverable had been rejected was waiting for message_todo, not mid-build: say so and
-    // keep the original judgment reason instead of overwriting it.
-    const rejectedDeliverable = fromPhase === 'building' && cur.deliverable?.delivered === false
-    const rejectedNote = rejectedDeliverable
-      ? `此前交付未通过：${cur.deliverable.reason || 'undelivered'}${cur.deliverable.hint ? `（${cur.deliverable.hint}）` : ''}`
-      : ''
-    const message = rejectedDeliverable ? `${reason}（${rejectedNote}）` : `${reason}（中断于${stage}阶段）`
-    const failure = classifyHarnessFailure({ code, message })
-    const storedError = clampText(message, MAX_LAST_ERROR_CHARS)
-    if (fromPhase === 'building') holdBuildForRetry(cur, db.getBuildIntent(cur.id))
-    if (fromPhase === 'reviewing') {
-      // An older nudge could change the dispatch ID. Never let pending instructions
-      // bypass the interrupted review, even when its two recorded IDs disagree.
-      const queued = db.getTodoQueueItem(cur.id)
-      if (queued?.resume?.keepPhase) holdBuildForRetry(cur, { dispatchId: reviewDispatchId(cur) })
-    }
-    activeBuilds.delete(cur.id)
-    activeReviews.delete(cur.id)
-    inFlightMerges.delete(cur.id)
-    settlingRuns.delete(cur.id)
-    parkedRuns.delete(cur.id)
-    forgetStall(cur.id)
-    const at = clock()
-    const timeline = [...(cur.timeline || []), {
-      at,
-      event: `${reason}：${rejectedDeliverable ? `交付未通过（${cur.deliverable.reason || 'undelivered'}），${code === RESTART_INTERRUPTION.code ? '内核重启后' : ''}退回失败` : `${stage}未完成，卡片已退回失败`}${failure.remedy ? `（建议处置：${failure.remedy}）` : ''}`,
-      kind: 'run.failed',
-      error: storedError,
-      errorCode: failure.code,
-      remedy: failure.remedy,
-      matchedRuleId: failure.matchedRuleId,
-      interruptedPhase: fromPhase,
-    }]
-    if (cur.worktreePath || cur.branchName) {
-      timeline.push({ at, event: `工作树与分支已保留，未删除：${[cur.worktreePath, cur.branchName].filter(Boolean).join(' / ')}` })
-    }
-    if (fromPhase === 'merging') {
-      timeline.push({ at, event: '合入在途被中断：主仓可能残留未完成的合并或已产生合并提交，重试合入前请先核对 base 分支' })
-    }
-    const updated = db.updateTodo(cur.id, { phase: toPhase, lastError: storedError, timeline })
-    emit('core.todo.interrupted', { todo: updated, previousPhase: fromPhase, errorCode: failure.code })
-    return { todoId: cur.id, number: cur.number, fromPhase, toPhase, worktreePath: cur.worktreePath || '' }
-  }
-
   function reviewDispatchId(todo) {
     return todo.timeline.findLast(e => e.reviewDispatchId)?.reviewDispatchId || db.getTodoQueueItem(todo.id)?.dispatchId
   }
 
-  function todoHasChatForRun(todo, runId) {
-    const rid = String(runId || '').trim()
-    if (!todo || !rid) return false
-    return Array.isArray(todo.buildChat) && todo.buildChat.some(m => m && m.runId === rid)
-  }
-
-  // #256 (OPT-5 Slice 2): Synchronous boot inspection & replay for pending task-card outbox rows (build / review / merge).
-  // Runs BEFORE reconcileInterruptedRunsAtBoot so committed merge terminals settle immediately and committed build/review
-  // terminals (plus legacy pre-outbox completed runs) are held out of KERNEL_RESTART_INTERRUPTED and replayed in boot async phase.
-  function replayPendingTodoOutboxAtBootSync(errors) {
-    const replayed = []
-    const conflicts = []
-    const heldTodoIds = new Set()
-    const heldRunIds = new Set()
-    const asyncQueue = []
-    if (!runtime || typeof runtime.listPendingOutbox !== 'function') {
-      return { replayed, conflicts, heldTodoIds, heldRunIds, asyncQueue }
-    }
-    try { runtime.flushPendingCommits?.() } catch {}
-    const pending = runtime.listPendingOutbox()
-    for (const entry of pending) {
-      if (!entry.todoId || entry.topicId) continue
-      try {
-        const already = db.getAppliedSettlement(entry.runId)
-        if (already) {
-          try { runtime.markOutboxApplied?.(entry.runId, already.appliedAt) } catch {}
-          continue
-        }
-        const ownership = resolveTodoOutboxOwner(entry)
-        if (ownership.conflict) {
-          const conflictInfo = {
-            runId: entry.runId,
-            sessionId: ownership.sessionId || entry.sessionId || '',
-            todoId: entry.todoId,
-            stage: ownership.stage,
-            reason: ownership.reason,
-            candidateTodoIds: ownership.candidateTodoIds || [entry.todoId],
-            detectedAt: clock(),
-          }
-          outboxConflicts.set(entry.runId, conflictInfo)
-          conflicts.push(conflictInfo)
-          heldRunIds.add(entry.runId)
-          heldTodoIds.add(entry.todoId)
-          for (const cid of conflictInfo.candidateTodoIds) heldTodoIds.add(cid)
-          continue
-        }
-        if (ownership.missing) {
-          try { runtime.markOutboxApplied?.(entry.runId, clock()) } catch {}
-          continue
-        }
-        if (ownership.superseded) {
-          const at = clock()
-          db.recordAppliedSettlement({
-            runId: entry.runId,
-            sessionId: ownership.sessionId || '',
-            topicId: ownership.owner?.topicId || '',
-            todoId: entry.todoId,
-            terminalKind: entry.terminalKind,
-            result: { stage: ownership.stage, superseded: true, reason: ownership.reason },
-            appliedAt: at,
-          })
-          settledRuns.add(entry.runId)
-          try { runtime.markOutboxApplied?.(entry.runId, at) } catch {}
-          continue
-        }
-        const owner = ownership.owner
-        // #130 fail-closed: keep failed/stopped build/review outbox pending while an unconfirmed stop is held on this session.
-        const pendingCancel = (ownership.stage === 'build' || ownership.stage === 'review')
-          && (entry.terminalKind === 'stopped' || entry.terminalKind === 'failed')
-          && ownership.sessionId
-          && runtime?.pendingCancellation?.(ownership.sessionId)
-        if (pendingCancel) {
-          heldTodoIds.add(owner.id)
-          heldRunIds.add(entry.runId)
-          if (!outboxHeldByStop.has(entry.runId)) {
-            outboxHeldByStop.add(entry.runId)
-            pendingCancel.then(() => {
-              outboxHeldByStop.delete(entry.runId)
-              return flushPendingTodoOutbox({ todoId: owner.id })
-            }).catch(err => log?.warn?.('[core] deferred boot todo outbox after stop confirm failed', err))
-          }
-          continue
-        }
-        if (ownership.stage === 'merge') {
-          const res = consumeMergeSettlementSync({
-            todoId: owner.id,
-            runId: entry.runId,
-            outbox: entry,
-            fromBoot: true,
-          })
-          if (res?.applied) {
-            replayed.push({
-              runId: entry.runId,
-              todoId: owner.id,
-              stage: 'merge',
-              terminalKind: res.terminalKind || entry.terminalKind,
-              phase: res.todo?.phase || '',
-            })
-          } else if (res?.deferred) {
-            heldTodoIds.add(owner.id)
-            heldRunIds.add(entry.runId)
-            errors.push({ todoId: owner.id, runId: entry.runId, error: res.error || 'todo merge outbox replay deferred' })
-          }
-          continue
-        }
-        // Build / review outbox: hold card out of KERNEL_RESTART_INTERRUPTED synchronously and replay in boot async phase.
-        heldTodoIds.add(owner.id)
-        heldRunIds.add(entry.runId)
-        asyncQueue.push({
-          entry,
-          runId: entry.runId,
-          ownerId: owner.id,
-          sessionId: ownership.sessionId,
-          stage: ownership.stage,
-          legacy: false,
-        })
-      } catch (err) {
-        errors.push({ todoId: entry.todoId, runId: entry.runId, error: String(err?.message || err) })
-      }
-    }
-
-    // Legacy pre-outbox migration fallback: recover already-completed build/review runs from kernel.sqlite runs table
-    // when no settlement_outbox row exists yet (pre-#256 DB), without misclassifying them as KERNEL_RESTART_INTERRUPTED.
-    if (typeof runtime.getLatestRunForSession === 'function') {
-      for (const t of db.listTodoRunStates({ phases: ['building', 'reviewing'] })) {
-        if (heldTodoIds.has(t.id)) continue
-        const stage = t.phase === 'reviewing' ? 'review' : 'build'
-        const sid = stage === 'review' ? t.reviewSessionId : t.sessionId
-        if (!sid || runtime?.pendingCancellation?.(sid)) continue
-        try {
-          const latestRun = runtime.getLatestRunForSession(sid)
-          if (!latestRun || latestRun.status !== 'completed') continue
-          if (latestRun.todoId && latestRun.todoId !== t.id) continue
-          if (db.hasAppliedSettlement(latestRun.id)) continue
-          const fullTodo = db.getTodo(t.id)
-          if (!fullTodo || fullTodo.phase !== t.phase) continue
-          if (stage === 'build' && fullTodo.deliverable?.delivered === false) continue
-          if (todoHasChatForRun(fullTodo, latestRun.id)) continue
-          if (Number(latestRun.endedAt || 0) < Number(fullTodo.updatedAt || 0) - 1000) continue
-          heldTodoIds.add(t.id)
-          heldRunIds.add(latestRun.id)
-          asyncQueue.push({
-            entry: null,
-            runId: latestRun.id,
-            ownerId: t.id,
-            sessionId: sid,
-            stage,
-            legacy: true,
-          })
-        } catch (err) {
-          errors.push({ todoId: t.id, error: String(err?.message || err) })
-        }
-      }
-    }
-
-    return { replayed, conflicts, heldTodoIds, heldRunIds, asyncQueue }
-  }
-
-  async function replayPendingTodoOutboxAtBootAsync(todoOutboxBoot, report) {
-    if (!todoOutboxBoot?.asyncQueue?.length || shuttingDown || disposed) return
-    for (const item of todoOutboxBoot.asyncQueue) {
-      if (shuttingDown || disposed) break
-      let autoMergePlan = null
-      try {
-        const res = await serializeTodoSettlement(item.ownerId, async () => {
-          if (shuttingDown || disposed) return { skipped: true }
-          todoOutboxInFlight.add(item.ownerId)
-          try {
-            if (item.stage === 'review') {
-              const out = await consumeReviewSettlement({
-                todoId: item.ownerId,
-                runId: item.runId,
-                sessionId: item.sessionId,
-                outbox: item.entry,
-                liveEvent: item.legacy ? { __terminalKind: 'completed' } : null,
-                fromBoot: true,
-              })
-              if (out?.autoMergePlan) autoMergePlan = out.autoMergePlan
-              return out
-            }
-            return await consumeBuildSettlement({
-              todoId: item.ownerId,
-              runId: item.runId,
-              sessionId: item.sessionId,
-              outbox: item.entry,
-              liveEvent: item.legacy ? { __terminalKind: 'completed' } : null,
-              fromBoot: true,
-            })
-          } finally {
-            todoOutboxInFlight.delete(item.ownerId)
-          }
-        })
-        if (res?.applied) {
-          const rec = {
-            runId: item.runId,
-            todoId: item.ownerId,
-            stage: item.stage,
-            terminalKind: res.terminalKind || item.entry?.terminalKind || 'completed',
-            phase: res.todo?.phase || '',
-            ...(item.legacy ? { legacy: true } : {}),
-          }
-          report.outboxReplayed.push(rec)
-          report.todoOutboxReplayed.push(rec)
-        } else if (res?.deferred) {
-          report.errors.push({ todoId: item.ownerId, runId: item.runId, error: res.error || 'todo outbox replay deferred' })
-        }
-        if (autoMergePlan && !shuttingDown) {
-          await executeApprovedAutoMerge(autoMergePlan)
-        }
-      } catch (err) {
-        report.errors.push({ todoId: item.ownerId, runId: item.runId, error: String(err?.message || err) })
-      }
-    }
-  }
-
-  // Synchronous part of startup reconciliation; runs inside createOrchestrator before any timer can tick.
-  function reconcileInterruptedRunsAtBoot(todoOutboxBoot = null) {
-    const interrupted = []
-    const requeued = []
-    const errors = []
-    // The previous process reserved these dispatches but never handed them to the
-    // runtime. Recover the exact row before reconciling already accepted runs.
-    for (const row of db.listTodoQueue('preparing')) {
-      try {
-        const todo = db.getTodo(row.todoId)
-        if (!todo || isTerminalPhase(todo.phase)) {
-          db.removeTodoFromQueue(row.todoId)
-          continue
-        }
-        const error = holdInvalidAssignment(todo, row)
-        if (error) {
-          errors.push({ todoId: todo.id, error })
-          continue
-        }
-        if (todo.phase !== 'queued') db.updateTodo(todo.id, { phase: 'queued' })
-        db.enqueueTodoBuild({ ...row, status: 'queued' })
-        requeued.push(todo.id)
-      } catch (err) {
-        errors.push({ todoId: row.todoId, error: String(err?.message || err) })
-      }
-    }
-    // askUser can leave a running gateway prompt behind in confirm. Restore both
-    // session owners before any dispatch or cleanup, independently of card phase.
-    for (const t of db.listTodoRunStates({ phases: TODO_PHASES })) {
-      try {
-        for (const [owners, sessionId] of [[activeBuilds, t.sessionId], [activeReviews, t.reviewSessionId]]) {
-          if (!sessionId || !runtime?.pendingCancellation?.(sessionId)) continue
-          const dispatchId = owners === activeReviews ? reviewDispatchId(db.getTodo(t.id)) : db.getBuildIntent(t.id)?.dispatchId
-          owners.set(t.id, { sessionId, dispatchId: dispatchId || nextDispatchId(), recoveringStop: true })
-        }
-        if (activeBuilds.has(t.id) || activeReviews.has(t.id) || todoOutboxBoot?.heldTodoIds?.has(t.id) || !INTERRUPTIBLE_PHASES.includes(t.phase)) continue
-        const res = interruptOrphanedRun(t, RESTART_INTERRUPTION)
-        if (res) interrupted.push(res)
-      } catch (err) {
-        errors.push({ todoId: t.id, error: String(err?.message || err) })
-      }
-    }
-    // Repair legacy queued cards whose original row was already removed before admission.
-    const queuedIds = new Set(db.listTodoQueue().map(q => q.todoId))
-    for (const t of db.listTodos({ phase: 'queued' })) {
-      if (queuedIds.has(t.id)) continue
-      try {
-        if (t.projectId === db.getAdhocProject().id) requireAdhocAgent(t.agentId)
-        // Older kernels could move a held rework to queued without releasing its row.
-        const prior = db.getTodoQueueItem(t.id)
-        if (prior?.status === 'held') {
-          if (!(t.question?.answeredAt && t.question.answeredOptionId === 'continue' && t.review?.verdict === 'CHANGES_REQUESTED')) {
-            db.updateTodo(t.id, { phase: 'review' })
-            continue
-          }
-          db.enqueueTodoBuild({ ...prior, status: 'queued', dispatchId: nextDispatchId() })
-        } else db.enqueueTodoBuild({ todoId: t.id, projectId: t.projectId })
-        db.appendTodoTimeline(t.id, '内核重启对账：排队卡缺少队列记录，已重新入队')
-        requeued.push(t.id)
-      } catch (err) {
-        errors.push({ todoId: t.id, error: String(err?.message || err) })
-      }
-    }
-    return { at: clock(), interrupted, requeued, errors }
-  }
-
-  // #254 (OPT-5 Slice 1): Synchronous boot replay of unapplied kernel.sqlite settlement_outbox rows.
-  // Runs BEFORE reconcileInterruptedTopicsAtBoot so committed replies, failed diagnoses, and stop-pause
-  // intents are restored authoritatively (verified against runs.session_id) instead of being misclassified
-  // as interrupted/stopped or attributed to a foreign pinned topic.
-  function replayPendingTopicOutboxAtBoot(errors) {
-    const replayed = []
-    const conflicts = []
-    const heldTopicIds = new Set()
-    const heldRunIds = new Set()
-    if (!runtime || typeof runtime.listPendingOutbox !== 'function') {
-      return { replayed, conflicts, heldTopicIds, heldRunIds }
-    }
-    try { runtime.flushPendingCommits?.() } catch {}
-    const pending = runtime.listPendingOutbox()
-    for (const entry of pending) {
-      if (!entry.topicId) continue
-      try {
-        const already = db.getAppliedSettlement(entry.runId)
-        if (already && (!entry.payload?.stopIntent || already.result?.stopIntentApplied)) {
-          try { runtime.markOutboxApplied?.(entry.runId, already.appliedAt) } catch {}
-          continue
-        }
-        const ownership = resolveTopicOutboxOwner(entry)
-        if (ownership.conflict) {
-          const conflictInfo = {
-            runId: entry.runId,
-            sessionId: ownership.sessionId || entry.sessionId,
-            reason: ownership.reason,
-            candidateTopicIds: ownership.candidateTopicIds || [],
-            detectedAt: clock(),
-          }
-          outboxConflicts.set(entry.runId, conflictInfo)
-          conflicts.push(conflictInfo)
-          heldRunIds.add(entry.runId)
-          if (entry.topicId) heldTopicIds.add(entry.topicId)
-          for (const cid of conflictInfo.candidateTopicIds) heldTopicIds.add(cid)
-          continue
-        }
-        if (ownership.missing) {
-          try { runtime.markOutboxApplied?.(entry.runId, clock()) } catch {}
-          continue
-        }
-        const owner = ownership.owner
-        // #130 fail-closed: if the session still holds an unconfirmed stop after reboot, keep failed/stopped outbox
-        // pending until user confirms via confirm-topic-stopped (while clearing stale running=1 so UI is not wedged).
-        const pendingCancel = (entry.terminalKind === 'stopped' || entry.terminalKind === 'failed')
-          && runtime?.pendingCancellation?.(ownership.sessionId)
-        if (pendingCancel) {
-          heldTopicIds.add(owner.id)
-          heldRunIds.add(entry.runId)
-          if (owner.running) {
-            try { db.updateTopic(owner.id, { running: false }) } catch {}
-          }
-          if (!outboxHeldByStop.has(entry.runId)) {
-            outboxHeldByStop.add(entry.runId)
-            pendingCancel.then(() => {
-              outboxHeldByStop.delete(entry.runId)
-              return flushPendingTopicOutbox({ topicId: owner.id })
-            }).catch(err => log?.warn?.('[core] deferred boot outbox after stop confirm failed', err))
-          }
-          continue
-        }
-        const res = consumeTopicSettlementSync({
-          topicId: owner.id,
-          runId: entry.runId,
-          sessionId: ownership.sessionId,
-          outbox: entry,
-          fromBoot: true,
-        })
-        if (res?.applied || res?.stopApplied) {
-          replayed.push({
-            runId: entry.runId,
-            topicId: owner.id,
-            sessionId: ownership.sessionId,
-            terminalKind: res.terminalKind || entry.terminalKind,
-            stopIntent: Boolean(entry.payload?.stopIntent),
-          })
-        } else if (res?.deferred) {
-          heldTopicIds.add(owner.id)
-          heldRunIds.add(entry.runId)
-          errors.push({ topicId: owner.id, runId: entry.runId, error: res.error || 'outbox replay deferred' })
-        }
-      } catch (err) {
-        errors.push({ topicId: entry.topicId, runId: entry.runId, error: String(err?.message || err) })
-      }
-    }
-    return { replayed, conflicts, heldTopicIds, heldRunIds }
-  }
-
-  // #63: topic side of the same boot reconciliation. `topics.running` / `active_run_id` are DB columns but the run
-  // behind them lives only in activeTopicRuns (memory). A residual running=1 makes sendTopicMessage queue every new
-  // message forever (nothing in a fresh process ever drains it), so the topic goes silently dead. Runs inside the
-  // synchronous boot phase, before the RPC/HTTP layer can deliver any message; a topic this process already tracks
-  // is never touched. Queued messages are left in place (not auto-launched); the system message reports how many.
-  function reconcileInterruptedTopicsAtBoot(errors, outboxBoot = null) {
-    const reset = []
-    for (const topic of db.listTopics({ includeArchived: true })) {
-      if (activeTopicRuns.has(topic.id)) continue
-      if (outboxBoot?.heldTopicIds?.has(topic.id)) continue
-      if (!topic.running && !topic.activeRunId) continue
-      try {
-        // #254: consult kernel.sqlite authoritative runs table before attributing topic.activeRunId.
-        if (topic.activeRunId && runtime?.getRun) {
-          const authRun = runtime.getRun(topic.activeRunId)
-          if (authRun?.sessionId && !topicOwnsSession(topic, authRun.sessionId)) {
-            // Foreign run reference (cross-session duplicate): clear stale pointer without emitting a second terminal for authRun.id.
-            settleTopicModelSelection(topic.id, { running: false, activeRunId: '' })
-            log?.warn?.('[core] cleared foreign activeRunId at boot', {
-              topicId: topic.id, activeRunId: topic.activeRunId, runSessionId: authRun.sessionId, topicSessionId: topic.sessionId,
-            })
-            continue
-          }
-          if (db.hasAppliedSettlement(topic.activeRunId)) {
-            // Already settled idempotently (e.g. via outbox replay or prior boot): clear residual flag without duplicate message.
-            settleTopicModelSelection(topic.id, { running: false, activeRunId: '' })
-            continue
-          }
-          if (authRun && authRun.status === 'completed' && topicOwnsSession(topic, authRun.sessionId)) {
-            // Legacy/pre-outbox fallback: runtime already committed completed — restore reply instead of marking interrupted.
-            consumeTopicSettlementSync({
-              topicId: topic.id,
-              runId: authRun.id,
-              sessionId: authRun.sessionId,
-              liveEvent: { __terminalKind: 'completed' },
-              fromBoot: true,
-            })
-            continue
-          }
-        }
-        const wasRunning = Boolean(topic.running)
-        settleTopicModelSelection(topic.id, { running: false, activeRunId: '' }) // #68 promote a pending model choice
-        const pendingQueue = db.listTopicQueue(topic.id).length
-        if (wasRunning) {
-          // #130: a turn this kernel cannot confirm stopped (its in-flight record became an unconfirmed stop) keeps the
-          // topic holding: new messages only queue until the user confirms. Say so instead of "ready to send".
-          const stopUnconfirmed = topicStopPending(topic)
-          const queueNote = pendingQueue > 0
-            ? `队列中仍有 ${pendingQueue} 条待处理消息，${stopUnconfirmed ? '确认后按序发送' : '下一轮结束后按序继续'}。`
-            : ''
-          db.appendTopicMessage(topic.id, {
-            role: 'system',
-            content: stopUnconfirmed
-              ? `上次运行已随内核中断（未正常收尾），原回合的停止仍待确认：新消息只进队列，请先在话题中「确认已停止」。${queueNote}`
-              : `上次运行已随内核中断（未正常收尾），话题已恢复为可发送状态。${queueNote}`,
-            meta: { kind: 'run_interrupted', reason: 'kernel_restart', previousRunId: topic.activeRunId || '', pendingQueue, stopUnconfirmed },
-          })
-        }
-        reset.push({ topicId: topic.id, wasRunning, previousRunId: topic.activeRunId || '', pendingQueue })
-      } catch (err) {
-        errors.push({ topicId: topic.id, error: String(err?.message || err) })
-      }
-    }
-    return reset
-  }
-
-  function summarizeStartupRecovery(report) {
-    if (!report) return null
-    if (report.skipped) return { skipped: true }
-    return {
-      at: report.at,
-      interrupted: report.interrupted?.length || 0,
-      requeued: report.requeued?.length || 0,
-      topicsReset: report.topicsReset?.length || 0,
-      outboxReplayed: report.outboxReplayed?.length || 0,
-      todoOutboxReplayed: report.todoOutboxReplayed?.length || 0,
-      outboxConflicts: report.outboxConflicts?.length || 0,
-      errors: report.errors?.length || 0,
-      // #64: { wakesRequeued, resumesScheduled, resumeLimitReached } from the autonomy boot step; null = switch off.
-      autonomy: report.autonomy || null,
-    }
-  }
-
-  let bootRecoveryReport = null
-
-  async function confirmInterruptedStops(now, a, report = null) {
-    const checks = []
-    for (const owners of [activeBuilds, activeReviews]) {
-      for (const [todoId, owner] of owners) {
-        if (!owner.recoveringStop || owner.nextCheck > now || cancellingTodos.has(todoId)) continue
-        owner.nextCheck = now + a.restartResumeBaseMs
-        checks.push((async () => {
-          const confirmed = await runtime.waitForStop(owner.sessionId)
-          if (shuttingDown || owners.get(todoId) !== owner || cancellingTodos.has(todoId)) return
-          if (!confirmed) {
-            if (!owner.observingStop) {
-              const pending = runtime.pendingCancellation(owner.sessionId)
-              if (pending) {
-                owner.observingStop = true
-                pending.then(async () => {
-                  if (shuttingDown || owners.get(todoId) !== owner || cancellingTodos.has(todoId)) return
-                  if (hasPendingTodoOutbox(todoId)) {
-                    owners.delete(todoId)
-                    await flushPendingTodoOutbox({ todoId })
-                    return
-                  }
-                  releaseInterruptedStop(owners, todoId, getAutonomy(), clock())
-                  return drainTodoQueue()
-                }).catch(err => log?.warn?.('[core] stop recovery failed', err))
-              }
-            }
-            if (report) {
-              const status = runtime.stopStatus?.(owner.sessionId)
-              db.appendTodoTimeline(todoId, `内核重启后无法确认原回合已结束，保留任务和工作树，暂停自动续跑${status?.held?.length ? `：${unconfirmedStopText(status)}` : ''}。${UNCONFIRMED_STOP_HINT}`)
-            }
-            return
-          }
-          releaseInterruptedStop(owners, todoId, a, now, report)
-        })())
-      }
-    }
-    await Promise.all(checks)
-  }
-
-  function releaseInterruptedStop(owners, todoId, a, now, report) {
-    owners.delete(todoId)
-    if (activeBuilds.has(todoId) || activeReviews.has(todoId)) return
-    const interrupted = interruptOrphanedRun({ id: todoId }, RESTART_INTERRUPTION)
-    if (!interrupted) return
-    report?.interrupted.push(interrupted)
-    if (a.enabled && a.restartResume) {
-      const result = scheduleRestartResume(db.getTodo(todoId), a, now)
-      if (report?.autonomy && result === 'scheduled') report.autonomy.resumesScheduled++
-    }
-  }
-
-  function runStartupRecovery() {
-    if (startupRecovery === false) {
-      bootRecoveryReport = { skipped: true }
-      return Promise.resolve({ skipped: true, interrupted: [], requeued: [], topicsReset: [], outboxReplayed: [], todoOutboxReplayed: [], outboxConflicts: [], errors: [], drained: 'skipped' })
-    }
-    // #256 (OPT-5 Slice 2): inspect/replay pending task-card outbox rows BEFORE reconcileInterruptedRunsAtBoot
-    // so committed merge/build/review results are never misclassified as KERNEL_RESTART_INTERRUPTED.
-    const preBootErrors = []
-    let todoOutboxBoot = { replayed: [], conflicts: [], heldTodoIds: new Set(), heldRunIds: new Set(), asyncQueue: [] }
-    try {
-      todoOutboxBoot = replayPendingTodoOutboxAtBootSync(preBootErrors)
-    } catch (err) {
-      preBootErrors.push({ error: String(err?.message || err) })
-    }
-    let report
-    try {
-      report = reconcileInterruptedRunsAtBoot(todoOutboxBoot)
-    } catch (err) {
-      report = { at: clock(), interrupted: [], requeued: [], errors: [{ error: String(err?.message || err) }] }
-    }
-    if (preBootErrors.length) report.errors.unshift(...preBootErrors)
-    try {
-      syncWorkJournal()
-    } catch (err) {
-      report.errors.push({ error: String(err?.message || err) })
-    }
-    // #254 (OPT-5 Slice 1): replay pending topic outbox rows first (runs.session_id ownership verified).
-    let outboxBoot = { replayed: [], conflicts: [], heldTopicIds: new Set(), heldRunIds: new Set() }
-    try {
-      outboxBoot = replayPendingTopicOutboxAtBoot(report.errors)
-      report.outboxReplayed = [...outboxBoot.replayed, ...todoOutboxBoot.replayed]
-      report.todoOutboxReplayed = [...todoOutboxBoot.replayed]
-      report.outboxConflicts = [...outboxBoot.conflicts, ...todoOutboxBoot.conflicts]
-    } catch (err) {
-      report.outboxReplayed = [...todoOutboxBoot.replayed]
-      report.todoOutboxReplayed = [...todoOutboxBoot.replayed]
-      report.outboxConflicts = [...todoOutboxBoot.conflicts]
-      report.errors.push({ error: String(err?.message || err) })
-    }
-    // #63: topics reconcile in their own guard so a topic-side failure never discards the card report (and vice versa).
-    try {
-      report.topicsReset = reconcileInterruptedTopicsAtBoot(report.errors, outboxBoot)
-    } catch (err) {
-      report.topicsReset = []
-      report.errors.push({ error: String(err?.message || err) })
-    }
-    // #64: autonomy side of the same boot (own guard): wakes whose carrying turn died go back to pending, cards
-    // failed by KERNEL_RESTART_INTERRUPTED get a backed-off automatic retry_continue scheduled. null = switch off.
-    try {
-      report.autonomy = reconcileAutonomyAtBoot()
-    } catch (err) {
-      report.autonomy = null
-      report.errors.push({ error: String(err?.message || err) })
-    }
-    bootRecoveryReport = report
-    if (report.interrupted.length || report.requeued.length || report.topicsReset.length || report.errors.length) {
-      log?.warn?.('[core] startup recovery: reconciled cards/topics left by the previous process', {
-        interrupted: report.interrupted.map(x => `#${x.number} ${x.fromPhase}->${x.toPhase}`),
-        requeued: report.requeued.length,
-        topicsReset: report.topicsReset.length,
-        errors: report.errors.length,
-      })
-    }
-    // Never rejects (#48: no dropped rejection). Deferred one macrotask so the caller finishes wiring
-    // the engine (main.mjs assigns `core` before runtime events of the drained builds can arrive).
-    return (async () => {
-      if (todoOutboxBoot.asyncQueue.length > 0) {
-        await new Promise(r => setImmediate(r))
-        if (!shuttingDown && !disposed) {
-          await replayPendingTodoOutboxAtBootAsync(todoOutboxBoot, report)
-          bootRecoveryReport = report
-        }
-      }
-      if (!drainOnStartup) return { ...report, drained: 'skipped' }
-      if (todoOutboxBoot.asyncQueue.length === 0) await new Promise(r => setImmediate(r))
-      if (shuttingDown) return { ...report, drained: 'skipped' }
-      try {
-        await confirmInterruptedStops(clock(), getAutonomy(), report)
-        if (shuttingDown) return { ...report, drained: 'skipped' }
-        const started = await drainTodoQueue()
-        return { ...report, drained: started.length }
-      } catch (err) {
-        log?.warn?.('[core] startup recovery: drainTodoQueue failed', { error: String(err?.message || err) })
-        return { ...report, drained: 0, drainError: String(err?.message || err) }
-      }
-    })()
-  }
-
-  // ── #64 autonomy loops ──────────────────────────────────────────────────────────────────────────────────────
-  // Six bounded loops that keep a chain moving without a person: the wake ledger (resend a wake that did not land),
-  // gate resweep (wake an idle Chief again when a card sits at its gate), stall resweep (wake it when the watchdog
-  // judged a worker silent), heal reopen (start a card again after the watchdog healed it), restart resume
-  // (automatic retry_continue of cards failed by KERNEL_RESTART_INTERRUPTED) and detached launch (queue rows left
-  // when a drain pass's 120 s handle ended start under a new handle). Every loop: own switch under one master switch,
-  // a per-card/per-gate limit, a cooldown or time bucket, and one timeline line when it gives up. Master switch off →
-  // none of them runs and every touched path takes its previous branch. Settings live in kv_state (user RPC only;
-  // no MCP tool can change them). Ticks ride the existing poll loop (schedulePollMs / watchdogPollMs).
-  const AUTONOMY_KV_KEY = 'autonomy_settings'
-  const MINUTE_MS = 60 * 1000
-  const AUTONOMY_LIMITS = Object.freeze({
-    // [default, min, max]
-    wakeResendMs: [RUN_TIMEOUT_MS, RUN_TIMEOUT_MS, 60 * MINUTE_MS],
-    wakeMaxAttempts: [3, 1, 10],
-    gateResweepMs: [10 * MINUTE_MS, MINUTE_MS, 24 * 60 * MINUTE_MS],
-    gateResweepMax: [2, 1, 10],
-    stallResweepMs: [10 * MINUTE_MS, MINUTE_MS, 24 * 60 * MINUTE_MS],
-    stallResweepMax: [2, 1, 10],
-    healReopenMax: [2, 1, 10],
-    healReopenCooldownMs: [5 * MINUTE_MS, 0, 24 * 60 * MINUTE_MS],
-    restartResumeMax: [3, 1, 10],
-    restartResumeBaseMs: [MINUTE_MS, 1000, 60 * MINUTE_MS],
-    restartResumeWindowMs: [24 * 60 * MINUTE_MS, MINUTE_MS, 7 * 24 * 60 * MINUTE_MS],
+  // #64 autonomy loops (src/core/entry-loops.mjs). Created before the poll timers and the system views, which read
+  // the loop settings, statistics and pending maps. confirmInterruptedStops belongs to the startup recovery created
+  // after the settlement factories, so a tick looks it up when it runs.
+  const {
+    getAutonomy, saveAutonomy, wakeLedgerActive, timelineKinds, chiefIdle, settleTopicTurn, deliverLedgeredWake,
+    noteHealedForReopen, scheduleRestartResume, openDrainHandle, drainHandleEnded, reconcileAutonomyAtBoot, tickAutonomy,
+    launchCapable, loopStats, pendingReopens, restartResumes, detachedRows,
+  } = createAutonomyLoops({
+    db, clock, emit, log, drainOnStartup, isStopping, RESTART_INTERRUPTION,
+    activeTopicRuns, stoppingTopics, activeBuilds, activeReviews, inFlightMerges, settlingRuns, stallWatch,
+    topicStopPending, topicCompacting, hasPendingTopicOutbox, settleTopicModelSelection,
+    sendTopicMessage, wakeCarrier, cancelQueuedWakeCopy, wakeManagingTopic,
+    gateOwnerFor, readTodoBaseDrift, isSessionUnsettled, startBuild, runIndependentReview, drainTodoQueue,
+    pickAgentByRole, syncQuotaPause, quotaPauseForTodo,
+    confirmInterruptedStops: (now, a) => confirmInterruptedStops(now, a),
   })
-  const AUTONOMY_SWITCHES = Object.freeze(['enabled', 'wakeLedger', 'gateResweep', 'stallResweep', 'healReopen', 'restartResume', 'detachedLaunch'])
-  const AUTONOMY_LOOPS = Object.freeze(['wakeLedger', 'gateResweep', 'stallResweep', 'healReopen', 'restartResume', 'detachedLaunch'])
-  // Builds started by the loops below can only outlive this process when an engine is attached and the process
-  // serves (main.mjs passes drainOnStartup=false for --rpc and --no-engine); otherwise no loop launches anything.
-  const launchCapable = drainOnStartup !== false
-  const pendingReopens = new Map() // todoId -> { from: 'building'|'reviewing', healedAt }
-  const restartResumes = new Map() // todoId -> { interruptedAt, error, attempt, dueAt }
-  const detachedRows = new Map() // todoId -> { handleId, at }
-  const loopStats = Object.fromEntries(AUTONOMY_LOOPS.map(k => [k, { runs: 0, lastAt: 0, lastResult: '' }]))
-  let autonomyTickInFlight = false
-  let launchHandleSeq = 0
 
-  function normalizeAutonomy(raw) {
-    const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
-    const out = {}
-    for (const k of AUTONOMY_SWITCHES) out[k] = src[k] === undefined || src[k] === null ? true : Boolean(src[k])
-    for (const [k, [def, min, max]] of Object.entries(AUTONOMY_LIMITS)) {
-      const n = Math.floor(Number(src[k]))
-      out[k] = Number.isFinite(n) && src[k] !== null && src[k] !== '' ? Math.min(max, Math.max(min, n)) : def
-    }
-    return out
-  }
-
-  function getAutonomy() {
-    return normalizeAutonomy(db.getKv(AUTONOMY_KV_KEY, {}))
-  }
-
-  function saveAutonomy(patch = {}) {
-    const src = patch && typeof patch === 'object' ? patch : {}
-    const known = Object.fromEntries(Object.entries(src).filter(([k]) => AUTONOMY_SWITCHES.includes(k) || Object.hasOwn(AUTONOMY_LIMITS, k)))
-    const next = normalizeAutonomy({ ...getAutonomy(), ...known })
-    db.setKv(AUTONOMY_KV_KEY, next)
-    return next
-  }
-
-  function loopOn(name, a = getAutonomy()) {
-    return Boolean(a.enabled && a[name])
-  }
-
-  // A resweep (explicit time-bucketed key) always goes through the ledger: its dedupe needs the row.
-  function wakeLedgerActive(hasExplicitKey = false) {
-    const a = getAutonomy()
-    return Boolean(a.enabled && (a.wakeLedger || hasExplicitKey))
-  }
-
-  function detachedLaunchActive() {
-    return launchCapable && loopOn('detachedLaunch')
-  }
-
-  function noteLoop(name, result) {
-    const s = loopStats[name]
-    if (!s) return
-    s.runs += 1
-    s.lastAt = clock()
-    s.lastResult = String(result || '').slice(0, 300)
-  }
-
-  // Last moment the card moved by anything but these loops (their own timeline lines carry kind autonomy.*).
-  function cardActivityAt(todo) {
-    let at = Number(todo?.createdAt || 0)
-    for (const e of todo?.timeline || []) {
-      if (!e || typeof e !== 'object') continue
-      if (String(e.kind || '').startsWith('autonomy.')) continue
-      if (Number(e.at) > at) at = Number(e.at)
-    }
-    return at
-  }
-
-  function timelineKinds(todo, kind, sinceMs = 0) {
-    return (todo?.timeline || []).filter(e => e && e.kind === kind && Number(e.at || 0) >= sinceMs)
-  }
-
-  // Timeline lines of these loops carry the kernel clock and their kind (cardActivityAt skips them).
-  function noteCard(todoId, event, extra = {}) {
-    return db.appendTodoTimeline(todoId, event, { at: clock(), ...extra })
-  }
-
-  // One line per card, kind and episode (the episode is the moment the stuck state began).
-  function noteOnce(todoId, kind, event, episode = 0) {
-    const cur = db.getTodo(todoId)
-    const ep = String(episode)
-    if (!cur || (cur.timeline || []).some(e => e && e.kind === kind && String(e.episode) === ep)) return false
-    noteCard(todoId, event, { kind, episode: ep })
-    return true
-  }
-
-  function managingTopicOf(todo) {
-    const watch = db.getTodoWatch(todo.id)
-    const topicId = watch?.topicId || todo.topicId
-    return topicId ? db.getTopic(topicId) : null
-  }
-
-  // #130 + #254: a topic whose previous turn is unconfirmed or still has an unapplied outbox is not idle either.
-  function chiefIdle(topic) {
-    return Boolean(topic && !activeTopicRuns.has(topic.id) && !stoppingTopics.has(topic.id) && !topic.running && !topic.queuePaused
-      && !topicStopPending(topic) && !topicCompacting(topic) && !hasPendingTopicOutbox(topic.id))
-  }
-
-  function hasOpenWake(todoId) {
-    return db.listWakeLog(1, { status: ['pending', 'delivered'], todoId }).length > 0
-  }
-
-  // ---- wake ledger ----
-  function wakeCarrier(wakeId) {
-    for (const [topicId, run] of activeTopicRuns) {
-      if (run.wakeId === wakeId || (Array.isArray(run.wakeIds) && run.wakeIds.includes(wakeId))) return topicId
-    }
-    return ''
-  }
-
-  // Only the chief owns activeRunId and pending topic model selections.
-  function settleTopicTurn(topicId, active, patch = {}) {
-    return active?.executor
-      ? db.updateTopic(topicId, { running: false, ...patch })
-      : settleTopicModelSelection(topicId, { running: false, activeRunId: '', ...patch })
-  }
-
-  // Carried wakes settle on completion, return to pending on failure, or drop on a manual stop.
-  function releaseTopicRun(topicId, outcome) {
-    const run = activeTopicRuns.get(topicId)
-    activeTopicRuns.delete(topicId)
-    const ids = collectMetaWakeIds(run)
-    if (!ids.length) return
-    const from = outcome === 'pending' ? ['delivered'] : ['pending', 'delivered']
-    for (const wid of ids) db.updateWakeLog(wid, { status: outcome }, { from })
-  }
-
-  // Called by wakeManagingTopic for an AUTO topic with a runtime while the ledger is on (an explicit resweep key
-  // forces the ledger: its dedupe needs the row). Switch off / non-AUTO topic: wakeManagingTopic keeps the plain
-  // `sent` notification row exactly as before.
-  async function deliverLedgeredWake({ todo, topic, trigger, detail = '', prompt, wakeKey = '', originRunId = '' }) {
-    const summary = detail || `${todo.title} -> ${todo.phase}`
-    // Event wakes key on the card write that caused them (a later event of the same kind is a new wake); resweeps
-    // pass their bucketed key.
-    const key = wakeKey || `${todo.phase}:${trigger}:${todo.id}:${Number(todo.updatedAt || 0)}`
-    const row = db.appendWakeLog({ topicId: topic.id, todoId: todo.id, trigger, status: 'pending', summary, wakeKey: key, phase: todo.phase, at: clock() })
-    if (row.duplicate) {
-      noteLoop('wakeLedger', `去重：${key} 仍有未结算的投递，未重复发送`)
-      return { topicId: topic.id, trigger, wakeKey: key, wakeId: row.id, duplicate: true }
-    }
-    emit('core.wake', { topicId: topic.id, todoId: todo.id, trigger, phase: todo.phase, wakeKey: key })
-    await sendLedgeredWake(row, topic, prompt, { originRunId })
-    return { topicId: topic.id, trigger, wakeKey: key, wakeId: row.id }
-  }
-
-  async function sendLedgeredWake(row, topic, prompt, { originRunId = '' } = {}) {
-    db.updateWakeLog(row.id, { attempts: Number(row.attempts || 0) + 1, attemptedAt: clock() })
-    try {
-      const res = await sendTopicMessage({
-        topicId: topic.id,
-        content: prompt,
-        meta: {
-          automatedWake: true,
-          trigger: row.trigger,
-          todoId: row.todoId,
-          expectedPhase: row.phase || '',
-          ...(originRunId ? { originRunId } : {}),
-          wakeKey: row.wakeKey,
-          wakeId: row.id,
-        },
-      })
-      // Launched now → delivered. Queued behind a running turn → stays pending; the resend pass marks it delivered
-      // once the turn that carries it is under way (wakeCarrier).
-      if (res && !res.queued) db.updateWakeLog(row.id, { status: 'delivered' }, { from: 'pending' })
-      return res
-    } catch (err) {
-      log?.warn?.('[core] autopilot wake failed', { topicId: topic.id, todoId: row.todoId, wakeKey: row.wakeKey, error: String(err?.message || err) })
-      return null
-    }
-  }
-
-  // Resend pass. A pending row older than wakeResendMs (≥ the 120 s handle: no call that could still be delivering
-  // it is alive) is sent again with the same key while the Chief is idle; attempts reaching wakeMaxAttempts → dropped
-  // with one timeline line. A card that left the wake's phase settles it; a topic switched off AUTO drops it.
-  async function tickWakeLedger(now, a) {
-    let resent = 0
-    let settled = 0
-    let dropped = 0
-    for (const row of db.listWakeLog(200, { status: 'pending' })) {
-      if (shuttingDown) break
-      if (!row.wakeKey) continue
-      if (wakeCarrier(row.id)) { // launched from the topic queue or by a failover relaunch: under way
-        db.updateWakeLog(row.id, { status: 'delivered' }, { from: 'pending' })
-        continue
-      }
-      if (now - Number(row.attemptedAt || row.createdAt || 0) < a.wakeResendMs) continue
-      const isTopicWake = !String(row.todoId || '').trim()
-      const todo = isTopicWake ? null : db.getTodo(row.todoId)
-      const topic = db.getTopic(row.topicId)
-      if ((!isTopicWake && !todo) || !topic || !topic.autopilot || topic.archived) {
-        db.updateWakeLog(row.id, { status: 'dropped' }, { from: 'pending' })
-        dropped += 1
-        continue
-      }
-      if (todo && row.phase && todo.phase !== row.phase) {
-        db.updateWakeLog(row.id, { status: 'settled' }, { from: 'pending' })
-        settled += 1
-        continue
-      }
-      // Pause resend countdown cleanly while Chief is quota-paused or user paused the topic queue.
-      const chiefForTopic = pickAgentByRole(topic.chiefAgentId || db.getSettings().chiefAgentId, 'chief')
-      if (chiefForTopic && syncQuotaPause(chiefForTopic, now)) continue
-      if (topic.queuePaused) continue
-      if (row.attempts >= a.wakeMaxAttempts) {
-        db.updateWakeLog(row.id, { status: 'dropped' }, { from: 'pending' })
-        if (todo) noteCard(todo.id, `唤醒总管已投递 ${row.attempts} 次仍未被处理（${row.trigger}），停止补发，需人工介入`, { kind: 'autonomy.wake.dropped', wakeKey: row.wakeKey })
-        dropped += 1
-        continue
-      }
-      if (!chiefIdle(topic)) continue
-      // The copy still waiting in the topic queue (e.g. a queue left by a restart, which is never auto-drained) is
-      // replaced by this delivery, so the Chief gets the wake once.
-      for (const q of db.listTopicQueue(topic.id)) {
-        const qWakeIds = collectMetaWakeIds(q.meta)
-        if (qWakeIds.length === 1 && qWakeIds[0] === row.id) db.cancelTopicQueueItem(q.id)
-      }
-      if (todo) {
-        const project = db.getProject(todo.projectId)
-        const agentName = todo.agentId ? (db.getAgent(todo.agentId)?.name || '') : ''
-        const resendDrift = (row.trigger === 'merged' || row.trigger === 'completed' || isTerminalPhase(todo.phase))
-          ? null
-          : await readTodoBaseDrift(todo, project)
-        noteCard(todo.id, `唤醒补发：上次投递未被处理，第 ${row.attempts + 1}/${a.wakeMaxAttempts} 次投递（${row.trigger}）`, { kind: 'autonomy.wake.resent', wakeKey: row.wakeKey })
-        await sendLedgeredWake(row, topic, buildAutomatedWakePrompt({ trigger: row.trigger, todo, project, detail: row.summary, agentName, baseDrift: resendDrift }))
-      } else {
-        await sendLedgeredWake(row, topic, `[infinite-code 定时唤醒补发 | ${row.trigger}]\n${row.summary || '请跟进本话题定时任务。'}`)
-      }
-      resent += 1
-    }
-    const result = { resent, settled, dropped }
-    if (resent || settled || dropped) noteLoop('wakeLedger', `补发 ${resent}，结算 ${settled}，放弃 ${dropped}`)
-    return result
-  }
-
-  // ---- gate / stall resweep (one path, two sources) ----
-  // Gate: a confirm/review card whose gate is the Chief's (or a review card waiting for a human merge), unchanged
-  // for gateResweepMs. Stall: a building/reviewing card the stall watchdog marked suspicious (its silence verdict,
-  // not a second detector). Both need: AUTO topic, idle Chief, no unsettled wake of the card. Key
-  // `<phase>:chiefresweep|resweep:<todoId>:<floor(now / ms)>` fires at most once; at most `max` per card and phase
-  // since the card last moved, then one timeline line and the loop leaves the card alone.
-  async function resweepCard(todo, { kind, now, ms, max, since, detail }) {
-    const topic = managingTopicOf(todo)
-    if (!topic || topic.archived || !topic.autopilot || !chiefIdle(topic)) return 'chief_busy_or_manual'
-    if (hasOpenWake(todo.id)) return 'wake_open'
-    const tag = kind === 'gate' ? 'chiefresweep' : 'resweep'
-    const prefix = `${todo.phase}:${tag}:${todo.id}:`
-    const used = db.countWakeKeys(prefix, since)
-    if (used >= max) {
-      const label = kind === 'gate' ? '关口重扫' : '停滞重扫'
-      noteOnce(todo.id, `autonomy.${tag}.limit`, `${label}已唤醒总管 ${used} 次，#${todo.number} 仍停在 ${todo.phase}，已达上限，停止自动重扫，需人工介入`, since)
-      return 'limit'
-    }
-    const key = `${prefix}${Math.floor(now / ms)}`
-    if (db.hasWakeKey(key)) return 'same_bucket'
-    const res = await wakeManagingTopic(todo, kind === 'gate' ? 'gate_resweep' : 'stall_resweep', detail, { wakeKey: key })
-    if (shuttingDown || !res || res.duplicate) return 'not_sent'
-    const minutes = Math.max(1, Math.round((now - since) / MINUTE_MS))
-    noteCard(
-      todo.id,
-      kind === 'gate'
-        ? `关口重扫：#${todo.number} 在 ${todo.phase} 关口停留约 ${minutes} 分钟且总管空闲，已重新唤醒总管（第 ${used + 1}/${max} 次）`
-        : `停滞重扫：#${todo.number} 在 ${todo.phase} 的执行会话静默约 ${minutes} 分钟（看门狗已判定疑似停滞），已唤醒总管处置（第 ${used + 1}/${max} 次）`,
-      { kind: `autonomy.${tag}`, wakeKey: key },
-    )
-    return 'sent'
-  }
-
-  // listTodos reads whole rows (diff / chat JSON); the gate scan runs at most once a minute (buckets are ≥ 1 min).
-  const GATE_SCAN_EVERY_MS = MINUTE_MS
-  let lastGateScanAt = 0
-  async function tickGateResweep(now, a) {
-    if (lastGateScanAt && now - lastGateScanAt < GATE_SCAN_EVERY_MS && now >= lastGateScanAt) return { sent: 0, throttled: true }
-    lastGateScanAt = now
-    let sent = 0
-    for (const phase of ['confirm', 'review', 'failed']) {
-      if (shuttingDown) break
-      for (const t of db.listTodos({ phase })) {
-        if (shuttingDown) break
-        const owner = gateOwnerFor(t)
-        if (phase === 'confirm' && owner !== 'chief') continue
-        if (phase === 'failed') {
-          const isGateFail = Boolean(t.testGate?.executed && t.testGate.exitCode !== 0)
-          if (!isGateFail || t.quotaBlockedAt || restartInterruption(t)) continue
-        }
-        if (t.question && !t.question.answeredAt) continue // waiting for the user's answer, not for the Chief
-        if (activeBuilds.has(t.id) || activeReviews.has(t.id) || inFlightMerges.has(t.id) || settlingRuns.has(t.id)) continue
-        const since = cardActivityAt(t)
-        if (now - since < a.gateResweepMs) continue
-        const detail = phase === 'failed'
-          ? `卡片因测试门禁失败（exitCode=${t.testGate.exitCode}）停留约 ${Math.round((now - since) / MINUTE_MS)} 分钟，请总管评估后安排修复重跑`
-          : owner === 'human'
-            ? `卡片停在待验收关口约 ${Math.round((now - since) / MINUTE_MS)} 分钟，需人工放行合入；请提醒用户或说明阻塞原因`
-            : `卡片停在${phase === 'confirm' ? '方案确认' : '待验收'}关口约 ${Math.round((now - since) / MINUTE_MS)} 分钟，请推进（确认方案 / 运行审查 / 合入 / 返工）`
-        if (await resweepCard(t, { kind: 'gate', now, ms: a.gateResweepMs, max: a.gateResweepMax, since, detail }) === 'sent') sent += 1
-      }
-    }
-    if (sent) noteLoop('gateResweep', `唤醒总管 ${sent} 次`)
-    return { sent }
-  }
-
-  async function tickStallResweep(now, a) {
-    let sent = 0
-    for (const [todoId, entry] of [...stallWatch.entries()]) {
-      if (shuttingDown) break
-      if (!entry.suspicious) continue // the watchdog's own verdict (soft threshold), nothing re-judged here
-      const t = db.getTodo(todoId)
-      if (!t || (t.phase !== 'building' && t.phase !== 'reviewing')) continue
-      if (gateOwnerFor(t) === 'human') continue
-      const since = Number(entry.lastActivityAt || 0)
-      if (now - since < a.stallResweepMs) continue
-      const detail = `${t.phase === 'reviewing' ? '审查' : '构建'}会话静默约 ${Math.round((now - since) / MINUTE_MS)} 分钟（看门狗软告警），请判断是否需要发指令、取消或重跑`
-      if (await resweepCard(t, { kind: 'stall', now, ms: a.stallResweepMs, max: a.stallResweepMax, since, detail }) === 'sent') sent += 1
-    }
-    if (sent) noteLoop('stallResweep', `唤醒总管 ${sent} 次`)
-    return { sent }
-  }
-
-  // ---- heal reopen ----
-  // Called by the watchdog's hard heal (returns todoId so the call sits in its `healed.push`).
-  function noteHealedForReopen(todoId, from, now) {
-    if (loopOn('healReopen')) pendingReopens.set(String(todoId), { from: from === 'reviewing' ? 'reviewing' : 'building', healedAt: now })
-    return todoId
-  }
-
-  function reviewerQuotaPaused(todo) {
-    const project = db.getProject(todo.projectId)
-    const reviewer = pickAgentByRole(todo.reviewerAgentId || project?.reviewerAgentId || '', 'reviewer')
-    if (!reviewer) return false
-    return quotaGateStatus({ agent: reviewer, cooldowns: db.listCooldownsForAgent(reviewer.id), nowMs: clock() }).paused
-  }
-
-  // A card the watchdog healed back to todo (from building) / review (from reviewing) is started again under a new
-  // handle: building → startBuild (continue the session the first time, a fresh session after that), reviewing →
-  // a new independent review. Admission, queue (enqueueTodoBuild / QUEUE_ROW_CONFLICT), deploy redline and
-  // quota_blocked all stay with startBuild. Not while the agent is quota-paused (not counted, retried next tick).
-  async function tickHealReopen(now, a) {
-    let reopened = 0
-    for (const [todoId, p] of [...pendingReopens.entries()]) {
-      if (shuttingDown) break
-      const t = db.getTodo(todoId)
-      const expected = p.from === 'reviewing' ? 'review' : 'todo'
-      if (!t || t.phase !== expected || activeBuilds.has(todoId) || activeReviews.has(todoId) || db.getTodoQueueItem(todoId)) {
-        pendingReopens.delete(todoId) // moved on by someone else
-        continue
-      }
-      const done = timelineKinds(t, 'autonomy.heal_reopen')
-      if (done.length >= a.healReopenMax) {
-        noteOnce(todoId, 'autonomy.heal_reopen.limit', `停滞自愈后已自动重开 ${done.length} 次，已达自动重试上限，需人工介入`, p.healedAt)
-        pendingReopens.delete(todoId)
-        continue
-      }
-      const lastAt = done.reduce((m, e) => Math.max(m, Number(e.at || 0)), 0)
-      if (lastAt && now - lastAt < a.healReopenCooldownMs) continue
-      if (p.retryAfter && now < p.retryAfter) continue
-      const paused = p.from === 'reviewing' ? reviewerQuotaPaused(t) : Boolean(quotaPauseForTodo(t))
-      if (paused) {
-        noteOnce(todoId, 'autonomy.heal_reopen.quota', '额度暂停中：停滞自愈后的自动重开推迟到暂停解除后', p.healedAt)
-        continue
-      }
-      const n = done.length + 1
-      const handle = newLaunchHandle()
-      noteCard(todoId, `停滞自愈后自动重开（第 ${n}/${a.healReopenMax} 次，新句柄 ${handle.id}）：${p.from === 'reviewing' ? '重新发起独立审查' : (n === 1 ? '沿用原会话继续' : '新会话重跑')}`, { kind: 'autonomy.heal_reopen', handleId: handle.id })
-      try {
-        if (p.from === 'reviewing') {
-          await runIndependentReview({ todoId })
-        } else {
-          await startBuild({
-            todoId,
-            fresh: n > 1 || isSessionUnsettled(t.sessionId),
-            caller: 'kernel',
-            auto: true,
-            extraPrompt: '[自动重开] 上一轮执行会话长时间静默，已被停滞看门狗停止。请先检查工作树当前状态，再继续完成任务；不要重复已完成的步骤。',
-          })
-        }
-        if (shuttingDown) break
-        pendingReopens.delete(todoId)
-        reopened += 1
-      } catch (err) {
-        if (shuttingDown) break
-        const msg = clampText(String(err?.message || err), 300)
-        noteCard(todoId, `停滞自愈后自动重开失败：${msg}`, { kind: 'autonomy.heal_reopen.failed' })
-        const permanent = err?.code === 'QUOTA_BLOCKED' || err?.code === 'AGENT_DISPATCH_FORBIDDEN' || /部署红线|not found/i.test(msg)
-        const nextFails = Number(p.failCount || 0) + 1
-        if (permanent || nextFails >= 2) pendingReopens.delete(todoId)
-        else pendingReopens.set(todoId, { ...p, failCount: nextFails, retryAfter: now + MINUTE_MS })
-      }
-    }
-    if (reopened) noteLoop('healReopen', `自动重开 ${reopened} 张`)
-    return { reopened, pending: pendingReopens.size }
-  }
-
-  // ---- restart resume ----
-  const RESTART_MERGE_STAGE = '中断于合入主分支阶段'
-
-  // The run.failed entry that put a card in `failed` because of a kernel restart, if that is still why it is failed.
-  function restartInterruption(todo) {
-    if (!todo || todo.phase !== 'failed') return null
-    const tl = todo.timeline || []
-    for (let i = tl.length - 1; i >= 0; i -= 1) {
-      const e = tl[i]
-      if (!e || e.kind !== 'run.failed') continue
-      if (e.errorCode !== RESTART_INTERRUPTION.code || e.error !== todo.lastError) return null
-      if (String(e.error || '').includes(RESTART_MERGE_STAGE)) return null // a cut merge is checked by hand (retry_merge)
-      return { entry: e, index: i }
-    }
-    return null
-  }
-
-  function scheduleRestartResume(todo, a, now) {
-    const found = restartInterruption(todo)
-    if (!found) return 'not_interrupted'
-    const { entry, index } = found
-    const at = Number(entry.at || 0)
-    if (now - at > a.restartResumeWindowMs) return 'too_old'
-    // Ordered by position, not time: a resume written after this interruption means it was already handled.
-    if ((todo.timeline || []).slice(index + 1).some(e => e && e.kind === 'autonomy.restart_resume')) return 'already_resumed'
-    const attempt = timelineKinds(todo, 'autonomy.restart_resume').length + 1
-    if (attempt > a.restartResumeMax) {
-      noteOnce(todo.id, 'autonomy.restart_resume.limit', `重启后自动续跑已达上限（${a.restartResumeMax} 次），不再自动续跑，需人工介入（继续重跑 / 全新重跑）`, at)
-      return 'limit'
-    }
-    const interruptedPhase = entry.interruptedPhase
-      || (String(entry.error || '').includes('中断于独立审查阶段') ? 'reviewing' : 'building')
-    restartResumes.set(todo.id, { interruptedAt: at, error: entry.error, interruptedPhase, attempt, dueAt: at + attempt * a.restartResumeBaseMs })
-    return 'scheduled'
-  }
-
-  async function tickRestartResume(now, a) {
-    let resumed = 0
-    for (const [todoId, s] of [...restartResumes.entries()]) {
-      if (shuttingDown) break
-      const t = db.getTodo(todoId)
-      if (!t || t.phase !== 'failed' || t.lastError !== s.error || activeBuilds.has(todoId) || activeReviews.has(todoId) || db.getTodoQueueItem(todoId)?.status === 'queued') {
-        restartResumes.delete(todoId) // continued / changed by someone else
-        continue
-      }
-      if (now < s.dueAt) continue
-      const paused = s.interruptedPhase === 'reviewing' ? reviewerQuotaPaused(t) : Boolean(quotaPauseForTodo(t))
-      if (paused) {
-        noteOnce(todoId, 'autonomy.restart_resume.quota', '额度暂停中：重启后的自动续跑推迟到暂停解除后', s.interruptedAt)
-        continue
-      }
-      const handle = newLaunchHandle()
-      if (s.interruptedPhase === 'reviewing') {
-        noteCard(todoId, `内核重启后自动续审（第 ${s.attempt}/${a.restartResumeMax} 次，退避 ${Math.round(s.attempt * a.restartResumeBaseMs / 1000)} 秒，新句柄 ${handle.id}）：重新发起独立审查`, { kind: 'autonomy.restart_resume', handleId: handle.id })
-        try {
-          await runIndependentReview({
-            todoId,
-            reviewerAgentId: t.reviewerAgentId || '',
-            caller: 'kernel',
-          })
-          if (shuttingDown) break
-          restartResumes.delete(todoId)
-          resumed += 1
-        } catch (err) {
-          if (shuttingDown) break
-          const msg = clampText(String(err?.message || err), 300)
-          noteCard(todoId, `重启后自动续审失败：${msg}`, { kind: 'autonomy.restart_resume.failed' })
-          const permanent = err?.code === 'QUOTA_BLOCKED' || err?.code === 'AGENT_DISPATCH_FORBIDDEN' || /部署红线|not found/i.test(msg)
-          const nextFails = Number(s.failCount || 0) + 1
-          if (permanent || nextFails >= 2) restartResumes.delete(todoId)
-          else restartResumes.set(todoId, { ...s, failCount: nextFails, dueAt: now + MINUTE_MS })
-        }
-        continue
-      }
-      noteCard(todoId, `内核重启后自动续跑（第 ${s.attempt}/${a.restartResumeMax} 次，退避 ${Math.round(s.attempt * a.restartResumeBaseMs / 1000)} 秒，新句柄 ${handle.id}）：沿用原会话 / 工作树 / 分支继续`, { kind: 'autonomy.restart_resume', handleId: handle.id })
-      try {
-        await startBuild({
-          todoId,
-          fresh: false,
-          caller: 'kernel',
-          auto: true,
-          restart: true,
-        })
-        if (shuttingDown) break
-        restartResumes.delete(todoId)
-        resumed += 1
-      } catch (err) {
-        if (shuttingDown) break
-        const msg = clampText(String(err?.message || err), 300)
-        noteCard(todoId, `重启后自动续跑失败：${msg}`, { kind: 'autonomy.restart_resume.failed' })
-        const permanent = err?.code === 'QUOTA_BLOCKED' || err?.code === 'AGENT_DISPATCH_FORBIDDEN' || /部署红线|not found/i.test(msg)
-        const nextFails = Number(s.failCount || 0) + 1
-        if (permanent || nextFails >= 2) restartResumes.delete(todoId)
-        else restartResumes.set(todoId, { ...s, failCount: nextFails, dueAt: now + MINUTE_MS })
-      }
-    }
-    if (resumed) noteLoop('restartResume', `自动续跑 ${resumed} 张`)
-    return { resumed, scheduled: restartResumes.size }
-  }
-
-  // ---- detached launch ----
-  function newLaunchHandle(signal = null) {
-    launchHandleSeq += 1
-    const startedAt = clock()
-    return { id: `lh-${startedAt.toString(36)}-${launchHandleSeq}`, startedAt, deadline: startedAt + RUN_TIMEOUT_MS, signal }
-  }
-
-  function launchHandleEnded(h) {
-    return Boolean(h?.signal?.aborted) || clock() >= Number(h?.deadline || 0)
-  }
-
-  // drainTodoQueue's loop: one handle per pass (the caller's, or a new one); null with the loop off.
-  function openDrainHandle(handle) {
-    return detachedLaunchActive() ? (handle || newLaunchHandle()) : null
-  }
-
-  function drainHandleEnded(launch) {
-    if (!launch || !launchHandleEnded(launch)) return false
-    noteDetachedRows(launch)
-    return true
-  }
-
-  function noteDetachedRows(handle) {
-    for (const row of db.listTodoQueue()) {
-      const t = db.getTodo(row.todoId)
-      if (!t || (t.phase !== 'queued' && !row.resume?.keepPhase)) continue
-      if (detachedRows.get(t.id)?.handleId === handle.id) continue
-      detachedRows.set(t.id, { handleId: handle.id, at: clock() })
-      noteCard(t.id, `发起本轮出队的调用句柄已结束（${handle.id}，${Math.round(RUN_TIMEOUT_MS / 1000)} 秒预算用尽），保持排队；下一轮由新句柄启动`, { kind: 'autonomy.detached', handleId: handle.id })
-    }
-    noteLoop('detachedLaunch', `句柄 ${handle.id} 已结束，${detachedRows.size} 张卡保持排队`)
-  }
-
-  async function tickDetachedLaunch() {
-    if (!detachedRows.size) return { started: 0, waiting: 0 }
-    const handle = newLaunchHandle()
-    const started = await drainTodoQueue({ handle })
-    if (shuttingDown) return { started: started.length, waiting: detachedRows.size }
-    for (const todoId of [...detachedRows.keys()]) {
-      if (!db.getTodoQueueItem(todoId)) detachedRows.delete(todoId)
-    }
-    noteLoop('detachedLaunch', `新句柄 ${handle.id} 启动 ${started.length} 张，仍排队 ${detachedRows.size} 张`)
-    return { started: started.length, waiting: detachedRows.size }
-  }
-
-  // ---- boot + tick ----
-  function reconcileAutonomyAtBoot() {
-    const a = getAutonomy()
-    if (!a.enabled) return null
-    const now = clock()
-    const out = { wakesRequeued: 0, resumesScheduled: 0, resumeLimitReached: 0 }
-    if (a.wakeLedger) out.wakesRequeued = db.requeueDeliveredWakes()
-    if (a.restartResume && launchCapable) {
-      for (const t of db.listTodos({ phase: 'failed' })) {
-        const r = scheduleRestartResume(t, a, now)
-        if (r === 'scheduled') out.resumesScheduled += 1
-        else if (r === 'limit') out.resumeLimitReached += 1
-      }
-    }
-    if (out.wakesRequeued || out.resumesScheduled || out.resumeLimitReached) {
-      log?.warn?.('[core] startup recovery: autonomy', out)
-    }
-    return out
-  }
-
-  async function tickAutonomy(now = clock()) {
-    const idle = { ran: false }
-    if (shuttingDown || !launchCapable || autonomyTickInFlight) return idle
-    const a = getAutonomy()
-    if (!a.enabled) return idle
-    autonomyTickInFlight = true
-    const out = { ran: true }
-    const step = async (name, fn) => {
-      if (shuttingDown) return
-      if (!a[name]) { out[name] = { skipped: 'off' }; return }
-      try {
-        out[name] = await fn()
-      } catch (err) {
-        out[name] = { error: String(err?.message || err) }
-        noteLoop(name, `出错：${String(err?.message || err)}`)
-        log?.warn?.(`[core] autonomy ${name} failed`, { error: String(err?.message || err) })
-      }
-    }
-    try {
-      await confirmInterruptedStops(now, a)
-      await step('restartResume', () => tickRestartResume(now, a))
-      await step('healReopen', () => tickHealReopen(now, a))
-      await step('detachedLaunch', () => tickDetachedLaunch())
-      await step('wakeLedger', () => tickWakeLedger(now, a))
-      await step('gateResweep', () => tickGateResweep(now, a))
-      await step('stallResweep', () => tickStallResweep(now, a))
-      return out
-    } finally {
-      autonomyTickInFlight = false
-    }
-  }
-
-  function autonomyDiagnostics() {
-    const a = getAutonomy()
-    const on = name => Boolean(a.enabled && a[name])
-    const card = id => {
-      const t = db.getTodo(id)
-      return t ? { todoId: t.id, number: t.number, title: t.title } : { todoId: id }
-    }
-    return {
-      enabled: a.enabled,
-      launchCapable,
-      settings: a,
-      loops: {
-        wakeLedger: {
-          on: on('wakeLedger'),
-          resendAfterMs: a.wakeResendMs,
-          maxAttempts: a.wakeMaxAttempts,
-          counts: db.countWakeStatuses(),
-          ...loopStats.wakeLedger,
-        },
-        gateResweep: { on: on('gateResweep'), bucketMs: a.gateResweepMs, maxPerGate: a.gateResweepMax, ...loopStats.gateResweep },
-        stallResweep: { on: on('stallResweep'), bucketMs: a.stallResweepMs, maxPerStall: a.stallResweepMax, ...loopStats.stallResweep },
-        healReopen: {
-          on: on('healReopen'),
-          max: a.healReopenMax,
-          cooldownMs: a.healReopenCooldownMs,
-          pending: [...pendingReopens.entries()].map(([id, p]) => {
-            const used = timelineKinds(db.getTodo(id), 'autonomy.heal_reopen').length
-            return { ...card(id), from: p.from, healedAt: p.healedAt, used, remaining: Math.max(0, a.healReopenMax - used) }
-          }),
-          ...loopStats.healReopen,
-        },
-        restartResume: {
-          on: on('restartResume'),
-          max: a.restartResumeMax,
-          baseMs: a.restartResumeBaseMs,
-          windowMs: a.restartResumeWindowMs,
-          scheduled: [...restartResumes.entries()].map(([id, s]) => ({ ...card(id), attempt: s.attempt, dueAt: s.dueAt, remaining: Math.max(0, a.restartResumeMax - s.attempt + 1) })),
-          ...loopStats.restartResume,
-        },
-        detachedLaunch: {
-          on: on('detachedLaunch') && launchCapable,
-          handleBudgetMs: RUN_TIMEOUT_MS,
-          waiting: [...detachedRows.entries()].map(([id, d]) => ({ ...card(id), handleId: d.handleId, at: d.at })),
-          ...loopStats.detachedLaunch,
-        },
-      },
-      quotaPausedAgents: quotaGateSnapshot().length,
-    }
-  }
-
-  // ---- #59 daily maintenance (rides the schedule poll timer; no thread / timer of its own) ----
-  // At most once per MAINTENANCE_EVERY_MS (persisted in kv_state, so restarts don't re-run it): topic auto-archive,
-  // then the retention cleanup.
-  const MAINTENANCE_EVERY_MS = 24 * 60 * 60 * 1000
-  const MAINTENANCE_KV = 'maintenance.daily'
+  // #59 size-based log rotation threshold for the hygiene sweep below.
   const LOG_ROTATE_BYTES = Math.max(1, Math.floor(Number(logRotateBytes)) || DEFAULT_LOG_ROTATE_BYTES)
-  let maintenanceInFlight = false
 
   // #150 hygiene: logs (rotation + hard cap), backups, orphan worktrees, owned temp dirs; per-card temp cleanup on
   // terminal transitions. Cards listed by activeTodoIds are never cleaned; `preparing` pauses the orphan worktree pass.
@@ -13881,141 +7780,20 @@ export function createOrchestrator({
       return { preparing: preparingRuns.size > 0 || reservingBuilds.size > 0, activeTodoIds: ids, activeWorktrees: worktrees }
     },
   })
-  const HYGIENE_STARTUP_MIN_GAP_MS = 60 * 60 * 1000
-  let hygieneStartupTimer = null
-  function scheduleStartupHygiene() {
-    const delay = Number(hygiene?.startupDelayMs)
-    if (!Number.isFinite(delay) || delay < 0 || shuttingDown) return
-    hygieneStartupTimer = setTimeout(() => {
-      hygieneStartupTimer = null
-      if (shuttingDown) return
-      // A restart loop must not turn into a sweep loop.
-      const lastAt = Number(db.getKv('hygiene.last', null)?.at || 0)
-      if (lastAt && clock() - lastAt < HYGIENE_STARTUP_MIN_GAP_MS) return
-      void hygieneService.sweep({ reason: 'startup' })
-        .catch(err => log?.warn?.('[core] startup hygiene failed', { error: String(err?.message || err) }))
-    }, delay)
-    hygieneStartupTimer.unref?.()
-  }
 
-  function runTopicAutoArchive({ now = clock(), dryRun = false, force = false } = {}) {
-    const s = db.getSettings()
-    const days = s.topicAutoArchiveDays
-    if (!s.topicAutoArchive && !force) return { enabled: false, days, dryRun, candidates: 0, archived: [] }
-    const candidates = db.selectTopicAutoArchiveCandidates({ days, now })
-    const archived = []
-    for (const c of candidates) {
-      if (activeTopicRuns.has(c.id)) continue // a turn started after the SQL read: leave it alone
-      if (!dryRun) {
-        db.setTopicArchived(c.id, true, {
-          actor: 'auto',
-          reason: `闲置超过 ${days} 天且无未完成任务卡，已自动归档`,
-          detail: { days, lastMessageAt: c.lastMessageAt, restoredAt: c.restoredAt },
-          now,
-        })
-      }
-      archived.push({ id: c.id, title: c.title, lastMessageAt: c.lastMessageAt })
-    }
-    if (!dryRun && archived.length) {
-      log?.info?.(`[core] topic auto-archive: ${archived.length} topic(s) idle > ${days}d archived`)
-      emit('core.topic.auto_archived', { topicIds: archived.map(a => a.id), days, at: now })
-    }
-    return { enabled: Boolean(s.topicAutoArchive), days, dryRun, candidates: candidates.length, archived }
-  }
-
-  async function tickMaintenance(now = clock()) {
-    if (shuttingDown || maintenanceInFlight) return { ran: false }
-    const last = db.getKv(MAINTENANCE_KV, null)
-    const lastAt = Number(last?.at || 0)
-    if (lastAt && now >= lastAt && now - lastAt < MAINTENANCE_EVERY_MS) return { ran: false, lastAt }
-    maintenanceInFlight = true
-    try {
-      const started = Date.now()
-      try {
-        syncWorkJournal()
-      } catch (err) {
-        log?.warn?.('[core] work_journal retry failed', { error: String(err?.message || err) })
-      }
-      let topicArchive
-      try {
-        topicArchive = runTopicAutoArchive({ now })
-      } catch (err) {
-        topicArchive = { error: String(err?.message || err) }
-      }
-      // The settings page has always promised a daily run of the retention cleanup (done cards past retentionDays →
-      // archived, expired wake_log / memory tokens, unreferenced expired attachments); it rides the same tick.
-      let retention
-      try {
-        retention = db.runRetentionCleanup({ now })
-      } catch (err) {
-        retention = { error: String(err?.message || err) }
-      }
-      // Kernel JSONL logs only ever grow (≈7 MB/day of ACP frames in production): rotate by size, one generation kept.
-      // #150: the rotation is the first step of the hygiene sweep (+ hard cap, backups, orphan worktrees, temp dirs).
-      let swept
-      try {
-        swept = compactHygieneReport(await hygieneService.sweep({ reason: 'daily', now }))
-      } catch (err) {
-        swept = { error: String(err?.message || err) }
-      }
-      // #150: another sweep (manual / startup) was still running, so the daily one did not happen. Recording the day as
-      // done would throttle it for 24 h: leave the record alone, the next poll runs maintenance again.
-      if (swept?.reason === 'in-flight') return { ran: false, reason: 'hygiene-in-flight', at: now }
-      // #142: lightweight read-only memory governance stats (never mutates memories or wakes the lead).
-      let memoryGovernance
-      try {
-        memoryGovernance = db.memoryGovernanceStats({ now })
-      } catch (err) {
-        memoryGovernance = { error: String(err?.message || err).slice(0, 200) }
-      }
-      const report = {
-        at: now,
-        ms: Date.now() - started,
-        topicArchive: { ...topicArchive, archived: (topicArchive.archived || []).length },
-        retention,
-        logs: swept?.logs || { skipped: swept?.reason || swept?.error || 'not-run' },
-        hygiene: swept?.ran
-          ? { reason: swept.reason, dryRun: swept.dryRun, totals: swept.totals, ms: swept.ms }
-          : { error: swept?.error || swept?.reason || 'not-run' },
-        memoryGovernance,
-      }
-      db.setKv(MAINTENANCE_KV, report)
-      return { ran: true, ...report }
-    } finally {
-      maintenanceInFlight = false
-    }
-  }
-
-  // #59 load view for diagnostics: process memory / handles and the size of every long-lived in-memory table.
-  function runtimeLoad() {
-    const mem = process.memoryUsage()
-    const resources = {}
-    for (const r of process.getActiveResourcesInfo?.() || []) resources[r] = (resources[r] || 0) + 1
-    return {
-      at: Date.now(),
-      uptimeSec: Math.round(process.uptime()),
-      rssBytes: mem.rss,
-      heapUsedBytes: mem.heapUsed,
-      externalBytes: mem.external,
-      activeResources: resources,
-      maps: {
-        activeTopicRuns: activeTopicRuns.size,
-        activeBuilds: activeBuilds.size,
-        activeReviews: activeReviews.size,
-        inFlightMerges: inFlightMerges.size,
-        stallWatch: stallWatch.size,
-        settlingRuns: settlingRuns.size,
-        parkedRuns: parkedRuns.size,
-        settledRuns: settledRuns.size,
-        pendingReopens: pendingReopens.size,
-        restartResumes: restartResumes.size,
-        detachedRows: detachedRows.size,
-        compactingSessions: compactingSessions.size,
-        lastQuotaProbeAt: lastQuotaProbeAt.size,
-      },
-      maintenance: db.getKv(MAINTENANCE_KV, null),
-    }
-  }
+  // #59 daily maintenance and the #150 startup hygiene sweep (src/core/entry-loops.mjs). Created before the poll
+  // timers that tick it; syncWorkJournal belongs to the merge settlement created later, so it is looked up per call.
+  // The timers and the wall clock are looked up per call as well, exactly as the inline code did (a test that mocks
+  // the global timers after the engine is built still drives the startup sweep).
+  const {
+    lastDailyRetention, scheduleStartupHygiene, cancelStartupHygiene, runTopicAutoArchive, tickMaintenance,
+  } = createDailyMaintenance({
+    db, clock, emit, log, isStopping, hygiene, hygieneService, activeTopicRuns,
+    wallClock: () => Date.now(),
+    setTimeout: (...a) => setTimeout(...a),
+    clearTimeout: (...a) => clearTimeout(...a),
+    syncWorkJournal: () => syncWorkJournal(),
+  })
 
   if (Number(schedulePollMs) > 0) {
     scheduleTimer = setInterval(() => {
@@ -14035,45 +7813,7 @@ export function createOrchestrator({
     watchdogTimer.unref?.()
   }
 
-  async function collectTeamSkills(projectId = '') {
-    const projects = projectId
-      ? [db.getProject(projectId)].filter(Boolean)
-      : db.listProjects()
-    const out = []
-    for (const p of projects) {
-      if (!p?.repoPath) continue
-      const branch = p.defaultBranch || 'main'
-      const res = await listTeamSkills(p.repoPath, branch)
-      out.push({
-        projectId: p.id,
-        projectName: p.displayName || p.name,
-        branch,
-        tipSha: res.tipSha || '',
-        cached: Boolean(res.cached),
-        skills: res.skills,
-        error: res.error,
-      })
-    }
-    return out
-  }
-
-  // ---- Config / Project / Diagnostics helpers ----
-  async function getSystemConfig() {
-    const settings = db.getSettings()
-    const chief = db.getAgent(settings.chiefAgentId) || pickAgentByRole('', 'chief')
-    const teamSkills = await collectTeamSkills()
-    return {
-      brand: BRAND_NAME,
-      version: VERSION,
-      mcpServerName: MCP_SERVER_NAME,
-      dbPath: db.dbPath,
-      settings,
-      chief,
-      harnesses: listAvailableHarnesses(),
-      teamSkills,
-    }
-  }
-
+  // ---- Config / Project writes ----
   async function configureChief(args = {}, { caller = 'user' } = {}) {
     const effectiveCaller = (caller === 'chief' || args?.caller === 'chief') ? 'chief' : 'user'
     const settings = db.getSettings()
@@ -14131,13 +7871,6 @@ export function createOrchestrator({
       ...(args.harness ? { defaultHarness: args.harness } : {}),
     })
     return { settings: updatedSettings, chief: updatedChief }
-  }
-
-  async function inspectProjectRepo({ projectId, repoPath = '' }) {
-    const project = projectId ? db.getProject(projectId) : null
-    const target = repoPath || project?.repoPath
-    if (!target) throw new Error('项目未配置 repoPath')
-    return inspectProjectRepoReadOnly(target)
   }
 
   // #60: one entry point for all four new-project paths. mode:
@@ -14267,262 +8000,6 @@ export function createOrchestrator({
       mode: 'repo',
     })
     return { project, repo: inspected, mode: importMode, ...(bound ? { bound: true } : {}) }
-  }
-
-  // ---- #59 get-state: paged view by default, legacy full snapshot on { full: true } ----
-  // Page view (what the workbench asks for): topics = one keyset page (pinned, updated_at, id) of live topics, the
-  // active topic carries its 40-message window, every other topic only its newest message (enough for the reply
-  // notifications); topics referenced by returned cards but outside the page come along as `outOfPage` rows without
-  // messages. Todos = every live card (not done/closed: the working set the board, counts and notifications run on)
-  // + a keyset page of done/closed cards (optionally one project) + done/closed cards of any project touched in the
-  // last 24 h. Counts for what is not sent are in `todoCounts` / `page`. { full: true } = the pre-#59 snapshot (all
-  // topics with windows, all cards) for export / search; both still pass fitSnapshotBudget.
-  // The view comes from the call's input or, for RPCs that return `state`, from the HTTP envelope (rpcView).
-  const STATE_TOPIC_PAGE = 100
-  const STATE_TODO_PAGE = 200
-  let lastStateStamp = 0 // #188: updatedAt never repeats
-  const LIVE_TODO_CAP = 2000
-  const RECENT_TERMINAL_MS = 24 * 60 * 60 * 1000
-  const LIVE_PHASES = Object.freeze(TODO_PHASES.filter(p => !isTerminalPhase(p)))
-  const TERMINAL_PHASES = Object.freeze(TODO_PHASES.filter(p => isTerminalPhase(p)))
-
-  function stateTodoView(t, { warnPercent, modelWindows, projectById }) {
-    const diag = t.phase === 'failed' ? resolveTodoLastErrorDiagnosis(t) : null
-    return todoCardStub({
-      ...t,
-      modelState: enrichModelStateWithContext(t.modelState, { warnPercent, modelWindows }),
-      reviewModelState: enrichModelStateWithContext(t.reviewModelState, { warnPercent, modelWindows }),
-      ...(diag?.remedy ? { lastErrorRemedy: diag.remedy, ...(diag.code ? { lastErrorCode: diag.code } : {}) } : {}),
-      gateOwner: gateOwnerFor(t, projectById.get(t.projectId)),
-      stall: stallView(t.id),
-      liveActivity: liveActivityView(t.id),
-    })
-  }
-
-  function getStateSnapshot(input = {}) {
-    const view = { ...(rpcView.getStore() || {}), ...(input && typeof input === 'object' ? input : {}) }
-    const settings = db.getSettings()
-    const warnPercent = settings.contextWarnPercent
-    const modelWindows = collectKnownModelWindows()
-    const projectsList = db.listProjects()
-    const projectById = new Map(projectsList.map(p => [p.id, p]))
-    const ctx = { warnPercent, modelWindows, projectById }
-    const queueOf = queue => ({ queueCount: queue.length, queue: queue.slice(0, MAX_QUEUED_ITEMS_IN_VIEW) })
-    const queueView = topicId => queueOf(db.listTopicQueue(topicId))
-    const executorState = id => {
-      const active = activeTopicRuns.get(id)
-      return active?.executor ? { executorRun: { ...active.executor, sessionId: active.sessionId, runId: active.runId } } : {}
-    }
-    // #130: present only while one of the topic's sessions holds an unconfirmed stop.
-    const stopState = t => {
-      const stopUnconfirmed = topicStopView(t)
-      return stopUnconfirmed ? { stopUnconfirmed } : {}
-    }
-    const withWindow = (t, limit) => {
-      const { messages, total } = db.listTopicMessages(t.id, { limit })
-      return {
-        ...t,
-        modelState: enrichModelStateWithContext(t.modelState, { warnPercent, modelWindows }),
-        messages,
-        messagesOmitted: Math.max(0, total - messages.length),
-        messagesWindow: 'full',
-        ...queueView(t.id), ...executorState(t.id), ...stopState(t),
-      }
-    }
-    const full = view.full === true
-    let topics
-    let todos
-    let page
-    if (full) {
-      const includeArchived = Boolean(view.includeArchived)
-      topics = db.listTopics({ includeArchived }).map(t => withWindow(t, MAX_TOPIC_MESSAGES_IN_VIEW))
-      todos = db.listTodos({ includeArchived }).map(t => stateTodoView(t, ctx))
-      page = { mode: 'full' }
-    } else {
-      const now = clock()
-      const projectId = String(view.projectId || '')
-      const phase = TODO_PHASES.includes(String(view.phase || '')) ? String(view.phase) : ''
-      const todoLimit = Math.max(1, Math.min(2000, Math.floor(Number(view.todoLimit)) || STATE_TODO_PAGE))
-      const seen = new Set()
-      const rows = []
-      const push = list => { for (const t of list) if (!seen.has(t.id)) { seen.add(t.id); rows.push(t) } }
-      let livePage = { hasMore: false }
-      let termPage
-      if (phase) {
-        termPage = db.listTodosPage({ projectId, phases: [phase], limit: todoLimit, cursor: view.todoCursor || '', projection: 'card' })
-        push(termPage.todos)
-      } else {
-        livePage = db.listTodosPage({ phases: LIVE_PHASES, limit: LIVE_TODO_CAP, projection: 'card' })
-        push(livePage.todos)
-        termPage = db.listTodosPage({ projectId, phases: TERMINAL_PHASES, limit: todoLimit, cursor: view.todoCursor || '', projection: 'card' })
-        push(termPage.todos)
-        if (projectId) {
-          push(db.listTodosPage({ phases: TERMINAL_PHASES, limit: 100, projection: 'card' }).todos.filter(t => now - Number(t.updatedAt || 0) <= RECENT_TERMINAL_MS))
-        }
-      }
-      todos = rows.map(t => stateTodoView(t, ctx))
-
-      const topicLimit = Math.max(1, Math.min(1000, Math.floor(Number(view.topicLimit)) || STATE_TOPIC_PAGE))
-      const includeArchivedTopics = Boolean(view.includeArchivedTopics ?? view.includeArchived)
-      // Live topics are one page; 「显示已归档」 adds a separate page of archived topics (an archived topic keeps its
-      // old updated_at, so mixing both in one ordering would push it out of the first page).
-      const tp = db.listTopicsPage({ limit: topicLimit, cursor: view.topicCursor || '' })
-      const ap = includeArchivedTopics ? db.listTopicsPage({ limit: topicLimit, archivedOnly: true }) : { topics: [], hasMore: false }
-      const activeTopicId = String(view.activeTopicId || '') || tp.topics[0]?.id || ''
-      const inPage = new Set([...tp.topics, ...ap.topics].map(t => t.id))
-      const extraIds = [activeTopicId, ...rows.map(t => t.topicId)].filter(id => id && !inPage.has(id))
-      // Referenced-only topics follow the archive filter (a card's badge reads a missing and an archived topic alike);
-      // the active topic always comes along so an archived topic opened from search still renders.
-      const extra = db.getTopicsByIds(extraIds).filter(t => includeArchivedTopics || !t.archived || t.id === activeTopicId)
-      // #185: newest message, message count and queue of every non-active topic of the page in three statements
-      // (was three per topic on every refresh).
-      const tails = db.listTopicTails(tp.topics.filter(t => t.id !== activeTopicId).map(t => t.id))
-      const tail = t => {
-        const { last, total, queue } = tails.get(t.id)
-        return {
-          ...t,
-          modelState: enrichModelStateWithContext(t.modelState, { warnPercent, modelWindows }),
-          messages: last ? [last] : [],
-          messagesOmitted: Math.max(0, total - (last ? 1 : 0)),
-          messagesWindow: 'tail',
-          ...queueOf(queue), ...executorState(t.id), ...stopState(t),
-        }
-      }
-      const slim = t => ({
-        id: t.id, number: t.number, lastError: t.lastError,
-        title: t.title, projectId: t.projectId, archived: t.archived, archivedAt: t.archivedAt, archivedBy: t.archivedBy,
-        pinned: t.pinned, running: t.running, autopilot: t.autopilot, lastMessageAt: t.lastMessageAt, createdAt: t.createdAt,
-        updatedAt: t.updatedAt, messages: [], messagesOmitted: 0, messagesWindow: 'none', queue: [],
-      })
-      topics = [
-        ...tp.topics.map(t => (t.id === activeTopicId ? withWindow(t, MAX_TOPIC_MESSAGES_IN_VIEW) : tail(t))),
-        ...ap.topics.map(t => (t.id === activeTopicId ? withWindow(t, MAX_TOPIC_MESSAGES_IN_VIEW) : slim(t))),
-        // Referenced-only rows are just what a card badge / lookup needs (no brief, messages or queue).
-        ...extra.map(t => (t.id === activeTopicId
-          ? { ...withWindow(t, MAX_TOPIC_MESSAGES_IN_VIEW), outOfPage: true }
-          : { ...slim(t), outOfPage: true })),
-      ]
-      const counts = db.countTopics()
-      page = {
-        mode: 'page',
-        topics: {
-          limit: topicLimit, returned: tp.topics.length, hasMore: tp.hasMore, nextCursor: tp.nextCursor,
-          archivedReturned: ap.topics.length, archivedHasMore: ap.hasMore,
-          live: counts.live, archived: counts.archived, byProject: counts.byProject, includeArchived: includeArchivedTopics, activeTopicId,
-        },
-        todos: {
-          limit: todoLimit, projectId, phase, returned: todos.length, hasMore: termPage.hasMore, nextCursor: termPage.nextCursor,
-          liveTruncated: Boolean(livePage.hasMore),
-        },
-      }
-    }
-    const snapshot = {
-      brand: BRAND_NAME,
-      version: VERSION,
-      settings,
-      modelWindows,
-      projects: projectsList,
-      agents: db.listAgents(),
-      topics,
-      todos,
-      todoCounts: db.todoCounts(),
-      page,
-      todoQueue: db.listTodoQueue(),
-      watches: db.listTodoWatches(),
-      schedules: db.listSchedules(),
-      quotaProviders: db.listQuotaProviders().map(sanitizeQuotaProviderForUi),
-      harnesses: listAvailableHarnesses(),
-      activeBuilds: [...activeBuilds.keys()],
-      activeReviews: [...activeReviews.keys()],
-      // #130: maintenance sessions (memory tidy-up, harness probes) whose engine turn is unconfirmed; [] when none.
-      maintenanceStopUnconfirmed: maintenanceStopView(),
-      // #75: live quota pauses (one per paused agent): reason, agent, pausedAt, untilMs (ETA), queuedCount.
-      quotaPauses: quotaGateSnapshot(),
-      // #188: strictly increasing within this kernel, so "built later" is decidable between any two answers.
-      updatedAt: (lastStateStamp = Math.max(Date.now(), lastStateStamp + 1)),
-    }
-    // #188 delta: the web client names the digests of the rows and sections it holds (input.delta.known, never the
-    // view of the HTTP envelope) and gets this very answer without them. What is compared is the snapshot after its
-    // budget cut, so the client's merge equals the full answer also when that one is trimmed. A request that is not
-    // well formed gets the full answer.
-    const known = readStateDeltaRequest(input?.delta)
-    if (!known) return fitSnapshotBudget(snapshot)
-    // Within the budget (the usual case) the snapshot is its own fit: only the small answer is copied.
-    const fitted = byteLen(snapshot) <= SNAPSHOT_BUDGET ? snapshot : fitSnapshotBudget(snapshot)
-    const delta = buildStateDelta(fitted, known)
-    return delta ? structuredClone(delta) : fitSnapshotBudget(snapshot)
-  }
-
-  async function getDiagnostics() {
-    const doctor = typeof doctorFn === 'function' ? await doctorFn() : null
-    const teamSkills = await collectTeamSkills()
-    const wd = currentWatchdogConfig()
-    return {
-      brand: BRAND_NAME,
-      version: VERSION,
-      mcpServerName: MCP_SERVER_NAME,
-      dbPath: db.dbPath,
-      tables: db.listTables(),
-      harnesses: listAvailableHarnesses(),
-      activeTopicRuns: activeTopicRuns.size,
-      activeBuilds: activeBuilds.size,
-      activeReviews: activeReviews.size,
-      mcpToolsCount: tools.size,
-      bridgePort: bridge?.port || null,
-      doctor,
-      recentWakes: db.listWakeLog(20),
-      // #73: per-reply length of recent Chief replies against the configured ceiling (soft limit, never truncated).
-      chiefReplies: db.chiefReplyStats({ limit: 50, replyLimit: db.getSettings()?.chiefReplyMaxChars }),
-      // #48: async failures the kernel survived (dropped rejections, failed event handlers); null = not wired.
-      runtimeFaults: typeof faults?.snapshot === 'function' ? faults.snapshot() : null,
-      teamSkills,
-      watchdog: {
-        ...wd,
-        watchedCount: stallWatch.size,
-        lastAutoHealAt,
-      },
-      quotaGate: quotaGateDiagnostics(),
-      // #52/#63: counts from this process's one-time boot reconciliation (null before it ran).
-      startupRecovery: summarizeStartupRecovery(bootRecoveryReport),
-      // #254 + #256 (OPT-5): dual-DB topic & task-card settlement outbox sync & conflict diagnostics.
-      settlementOutbox: (() => {
-        const allPending = typeof runtime?.listPendingOutbox === 'function' ? runtime.listPendingOutbox() : []
-        return {
-          pending: allPending.length,
-          pendingTopics: allPending.filter(e => e.topicId).length,
-          pendingTodos: allPending.filter(e => e.todoId && !e.topicId).length,
-          conflicts: [...outboxConflicts.values()],
-        }
-      })(),
-      // #64: autonomy loops — master switch, each loop's switch, limits (remaining per card), last run and result.
-      autonomy: autonomyDiagnostics(),
-      // #59: process load + in-memory table sizes, and the storage capacity view (rows / bytes per table).
-      load: runtimeLoad(),
-      storage: db.storageStats({ logDir }),
-    }
-  }
-
-  // #75: pause state + history for the diagnostics page.
-  function quotaGateDiagnostics() {
-    const settings = db.getSettings()
-    const active = quotaGateSnapshot()
-    const history = db.listQuotaPauseHistory(20).map(p => ({ ...p, agentName: db.getAgent(p.agentId)?.name || p.agentId }))
-    const lastResume = history.find(p => p.resumedAt > 0) || null
-    const blocked = db.listTodos({ includeArchived: false }).filter(t => t.quotaBlockedAt > 0)
-      .map(t => ({ id: t.id, number: t.number, title: t.title, quotaFailCount: t.quotaFailCount, quotaBlockedAt: t.quotaBlockedAt }))
-    return {
-      paused: active.length > 0,
-      active,
-      queuedCount: active.reduce((n, p) => n + p.queuedCount, 0),
-      lastResume: lastResume ? { agentId: lastResume.agentId, agentName: lastResume.agentName, at: lastResume.resumedAt, by: lastResume.resumedBy, note: lastResume.resumeNote } : null,
-      history,
-      blockedTodos: blocked,
-      settings: {
-        quotaFailLimit: settings.quotaFailLimit,
-        quotaAutoResume: settings.quotaAutoResume,
-        quotaProbeIntervalMs: settings.quotaProbeIntervalMs,
-      },
-    }
   }
 
   async function getModelCatalog(input = {}, manual = false) {
@@ -14682,10 +8159,15 @@ export function createOrchestrator({
   }
 
   // ---- Workbench RPC dispatcher ----
+  // Local workbench calls have no session. Only the host can bind an RPC to an agent.
+  function searchScopes(opts) {
+    return opts?.identity ? knowledgeReadScopes(orchestrator, opts.identity.sessionId) : {}
+  }
+
   async function dispatchRpc(name, input = {}, opts = {}) {
     // #59: the client's view (active topic, page sizes) rides the HTTP envelope so every `state` an RPC returns is
     // built for it; AsyncLocalStorage keeps concurrent RPCs from seeing each other's view.
-    if (opts?.view && typeof opts.view === 'object' && rpcView.getStore() === undefined) return rpcView.run(opts.view, () => dispatchRpc(name, input))
+    if (opts?.view && typeof opts.view === 'object' && rpcView.getStore() === undefined) return rpcView.run(opts.view, () => dispatchRpc(name, input, opts))
     const payload = input && typeof input === 'object' ? input : {}
     switch (String(name || '')) {
       case 'get-state':
@@ -14722,6 +8204,7 @@ export function createOrchestrator({
           wakeLogCount: db.listWakeLog(500).length,
           attachmentCount: db.countAttachments(),
           documentCount: db.countDocuments(),
+          lastDailyRetention: lastDailyRetention(),
           hygiene: hygieneService.status().last,
         }
       case 'run-retention-cleanup':
@@ -14901,28 +8384,10 @@ export function createOrchestrator({
         const sent = await sendTopicMessage(payload)
         return restored ? { ...sent, restored: true } : sent
       }
-      case 'cancel-topic-queue-item': {
-        const res = db.cancelTopicQueueItem(payload.id || payload.queueItemId)
-        if (res.deleted && res.item) {
-          for (const wid of collectMetaWakeIds(res.item.meta)) {
-            db.updateWakeLog(wid, { status: 'dropped' }, { from: ['pending', 'delivered'] })
-          }
-          const remaining = db.listTopicQueue(res.item.topicId)
-          const topic = db.getTopic(res.item.topicId)
-          if (topic?.queuePaused && remaining.length === 0) {
-            const updated = db.updateTopic(topic.id, { queuePaused: false })
-            emit('core.topic.queue.resumed', { topicId: topic.id, topic: updated, reason: 'queue_emptied' })
-            return { ...res, queuePaused: false, topic: updated }
-          }
-          if (topic) emit('core.topic.updated', { topicId: topic.id })
-        }
-        return res
-      }
-      case 'promote-topic-queue-item': {
-        const queue = db.promoteTopicQueueItem(payload.topicId, payload.id || payload.queueItemId)
-        emit('core.topic.updated', { topicId: payload.topicId })
-        return { queue }
-      }
+      case 'cancel-topic-queue-item':
+        return cancelTopicQueueItem(payload.id || payload.queueItemId)
+      case 'promote-topic-queue-item':
+        return promoteTopicQueueItem(payload.topicId, payload.id || payload.queueItemId)
       case 'stop-topic-run':
         return stopTopicRun(payload.topicId)
       case 'confirm-topic-stopped':
@@ -15101,8 +8566,11 @@ export function createOrchestrator({
       }
 
       // Memories
+      case 'get-injection-diagnostics':
+        // Only an in-process host can supply the caller. Never accept identity from payload or view.
+        return injectionDiagnostics(orchestrator, opts?.identity?.sessionId, payload, id => pickAgentByRole(id, 'chief'))
       case 'list-memories':
-        return { memories: db.listMemories(payload), homeBudget: resolveMemoryHomeBudget(null, process.env) }
+        return { memories: db.listMemories(payload, searchScopes(opts).memoryReadScope), homeBudget: resolveMemoryHomeBudget(null, process.env) }
       case 'save-memory':
         return db.saveMemoryWithFeedback(payload, { actor: 'user', actorKind: 'user', source: 'ui' })
       case 'get-memory-governance':
@@ -15121,16 +8589,21 @@ export function createOrchestrator({
         return { entries: db.listWorkJournal(payload || {}) }
       case 'tidy-memories':
         return await tidyMemories(payload || {})
+      case 'rebuild-memory-index':
+        // #298: the index is derived data. Refill it from the memories in force, also after it was given up on.
+        return { index: db.rebuildMemoryFts() }
 
       // Documents
       case 'list-artifacts':
-        return listArtifacts()
+        return listArtifacts(searchScopes(opts).documentReadScope)
       case 'list-documents': {
-        const documents = db.listDocuments(payload)
-        return { documents: payload?.includeContent ? documents.map(documentForPreview) : documents }
+        const limit = Number.isSafeInteger(payload.limit) && payload.limit > 0 ? Math.min(payload.limit, 100) : 20
+        const result = db.listDocumentsPage({ ...payload, limit }, searchScopes(opts).documentReadScope)
+        if (payload.includeContent) result.documents = result.documents.map(documentForPreview)
+        return result
       }
       case 'get-document':
-        return { document: documentForPreview(db.getDocument(payload.id || payload.documentId)) }
+        return { document: documentForPreview(db.getDocument(payload.id || payload.documentId, searchScopes(opts).documentReadScope)) }
       case 'save-document': {
         const existing = payload.id ? db.getDocument(payload.id) : null
         const artifactTopicId = (payload.kind ?? existing?.kind) === 'artifact' && (payload.topicId ?? existing?.topicId)
@@ -15229,7 +8702,7 @@ export function createOrchestrator({
 
       // Search
       case 'search-workspace': {
-        const dbHits = db.searchWorkspace(payload.query, { projectId: payload.projectId || '', limit: payload.limit })
+        const dbHits = db.searchWorkspace(payload.query, payload, searchScopes(opts))
         let codeHits = []
         if (payload.projectId) {
           const p = db.getProject(payload.projectId)
@@ -15666,10 +9139,7 @@ export function createOrchestrator({
       clearInterval(watchdogTimer)
       watchdogTimer = null
     }
-    if (hygieneStartupTimer) {
-      clearTimeout(hygieneStartupTimer)
-      hygieneStartupTimer = null
-    }
+    cancelStartupHygiene()
     if (outboxRetryTimer) {
       clearTimeout(outboxRetryTimer)
       outboxRetryTimer = null
@@ -16237,6 +9707,102 @@ export function createOrchestrator({
     if (changed) emit('core.topic.updated', { topicId: id, projectId: nextProjectId, previousProjectId })
     return { topic, project, changed, previousProjectId }
   }
+
+  const {
+    recordMergeStart, mergeBranch, settleMergedBranch, settleMergeFailure, settleNonGitCompletion,
+    consumeMergeSettlementSync, unlockDependentTodos, syncWorkJournal,
+  } = createMergeSettlement({
+    db, runtime, clock, emit, log, mergeWorktreeBranch, worktreesRoot, hygieneService,
+    scheduleOutboxRetry, readDurableOutbox, withSettlementTransaction, stampSettlement, emitCollectedEvents,
+    settleSupersededCardsForTodo, createAutoMergedSummaryCardSync,
+  })
+
+  // Pass tables by reference. Read late-bound and replaceable values at their original points in diagnostics.
+  const {
+    collectTeamSkills, getSystemConfig, inspectProjectRepo, getAgentLoadStats,
+    quotaPauseView, quotaGateSnapshot, quotaGateDiagnostics, runtimeLoad, getDiagnostics,
+  } = createSystemViews({
+    db, clock, logDir, MCP_SERVER_NAME, MAINTENANCE_KV,
+    runtime, bridge, doctorFn, faults, outboxConflicts,
+    pickAgentByRole, listAvailableHarnesses, queuedTodosForAgent, currentWatchdogConfig,
+    getAutonomy, launchCapable, loopStats, timelineKinds,
+    getMcpToolsCount: () => tools.size,
+    getLastAutoHealAt: () => lastAutoHealAt,
+    getBootRecoveryReport: () => getBootRecoveryReport(),
+    tables: {
+      activeTopicRuns, activeBuilds, activeReviews, inFlightMerges, stallWatch,
+      settlingRuns, parkedRuns, settledRuns, pendingReopens, restartResumes,
+      detachedRows, compactingSessions, lastQuotaProbeAt,
+    },
+  })
+  const {
+    getStateSnapshot, getTodoDetail, getTodoConversation, annotateTodosForListing,
+    collectKnownModelWindows, enrichModelStateWithContext, queuePositionMap,
+    liveActivityView, unconfirmedStopView, topicStopView, sanitizeQuotaProviderForUi,
+  } = createStateViews({
+    db, clock, rpcView, runtime, adapters,
+    activeTopicRuns, activeBuilds, activeReviews, sessionActivity, stallWatch,
+    gateOwnerFor, readTodoBaseDrift, topicSessionIds, maintenanceStopView, quotaGateSnapshot, listAvailableHarnesses,
+  })
+
+  // #304 Build, review and runtime-event settlement share the run tables and settlement chains above by reference.
+  const { consumeBuildSettlement, settleLiveBuildRun } = createBuildSettlement({
+    db, runtime, clock, emit, log, dataDir, drainOnStartup, isDisposed, isStopping,
+    git: { commitWorktreeChanges, captureWorktreeSnapshot, readReviewBinding }, runTrackedTestGate,
+    activeBuilds, activeReviews, parkedRuns, settledRuns, settlingRuns, settlingBuildMeta, pendingBuildGateCache,
+    readRunSettlement, stampSettlement, scheduleOutboxRetry, emitCollectedEvents, serializeTodoSettlement,
+    wakeManagingTopic, drainTodoQueue, startBuild, reviewConfirmedUi,
+    executionProject, ensureWorktreeDeps, readTodoBaseDrift, mergeDiffStatWithDrift, gateOwnerFor,
+    materializeRunText, materializeMarkdown, readLastAssistantReply, readLastTurnToolCalls,
+    buildHostDeliverySnapshotSync, syncTodoDeliveryCardWithSnapshot, syncTodoPlanCardSync,
+    attachUiChangeSinceConfirm, clearPendingUiConfirmation, reusableUiConfirmation,
+    releaseCooldownOnSuccess, countQuotaFailure, quotaFailureKind, syncQuotaPause, notePausedOnCard,
+    resolveEffectiveModelFailure, diagnoseRunFailure, discardStaleMidRunQueue, retryInstructions, holdBuildForRetry,
+    assertAdhocAgentUnchanged, requireAdhocAgent, recordTodoJournal, forgetStall, clearLiveActivity,
+  })
+  const { consumeReviewSettlement, executeApprovedAutoMerge, settleLiveReviewRun } = createReviewSettlement({
+    db, runtime, clock, emit, log, drainOnStartup, isDisposed, isStopping,
+    git: { readReviewBinding },
+    activeBuilds, activeReviews, settledRuns, settlingRuns, pendingReviewNudges,
+    readRunSettlement, stampSettlement, scheduleOutboxRetry, emitCollectedEvents, serializeTodoSettlement,
+    wakeManagingTopic, drainTodoQueue, runIndependentReview, mergeBuild, enqueueRepoAutoMerge, canonicalRepoKey,
+    readTodoBaseDrift, materializeRunText, readLastAssistantReply,
+    buildHostDeliverySnapshotSync, syncTodoDeliveryCardWithSnapshot, attachUiChangeSinceConfirm,
+    releaseCooldownOnSuccess, countQuotaFailure, quotaFailureKind, syncQuotaPause,
+    resolveEffectiveModelFailure, diagnoseRunFailure, resolveTodoBuildModelInfo,
+    holdBuildForRetry, recordTodoJournal, watchStall, forgetStall, clearLiveActivity,
+  })
+  const {
+    observeSessionActivity, recordModelApplied, recordUsageUpdated, holdForUnconfirmedStop, watchdogOwnsStop,
+    ownedPlanCritique, settlePlanCritique,
+  } = createRuntimeEventHandlers({
+    db, runtime, clock, emit, log, isDisposed, isStallHeartbeat,
+    stallWatch, topicStallWatch, sessionActivity, emitLiveActivityThrottled,
+    activeTopicRuns, activeBuilds, activeReviews, activePlanCritiques, watchdogStoppingRuns, rawCumulativeUsageStates,
+    collectKnownModelWindows, readLastAssistantReply, buildHostDeliverySnapshotForTodo, enrichCardForRead,
+    redeliver: handleRuntimeEvent,
+  })
+
+  // Restart and orphan recovery (src/core/startup-recovery.mjs). Created after the settlement factories it replays
+  // through; runStartupRecovery runs once below, after the MCP tools are registered. setImmediate is looked up per call,
+  // as the inline code did.
+  const {
+    isTrackedRun, isParkedForDeliverable, interruptOrphanedRun, confirmInterruptedStops, releaseInterruptedStop,
+    runStartupRecovery, getBootRecoveryReport,
+  } = createStartupRecovery({
+    db, runtime, clock, emit, log, startupRecovery, drainOnStartup, isStopping, isDisposed,
+    setImmediate: (...a) => setImmediate(...a),
+    INTERRUPTIBLE_PHASES, RESTART_INTERRUPTION,
+    activeTopicRuns, activeBuilds, activeReviews, activeGates, reservingBuilds, reservingReviews, cancellingTodos,
+    inFlightMerges, stallWatch, settlingRuns, todoOutboxInFlight, parkedRuns,
+    hasPendingTodoOutbox, acknowledgeAppliedOutbox, resolveTodoOutboxOwner, resolveTopicOutboxOwner, recordOutboxConflict,
+    recordSupersededOutbox, pendingOutboxStop, retryAfterStop, serializeTodoSettlement,
+    flushPendingTodoOutbox, flushPendingTopicOutbox, consumeTopicSettlementSync, consumeMergeSettlementSync,
+    consumeBuildSettlement, consumeReviewSettlement, executeApprovedAutoMerge, syncWorkJournal,
+    nextDispatchId, reviewDispatchId, holdBuildForRetry, holdInvalidAssignment, requireAdhocAgent, forgetStall,
+    drainTodoQueue, topicStopPending, settleTopicModelSelection,
+    getAutonomy, scheduleRestartResume, reconcileAutonomyAtBoot,
+  })
 
   const orchestrator = {
     mcpServerName: MCP_SERVER_NAME,

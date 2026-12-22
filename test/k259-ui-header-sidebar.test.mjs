@@ -5,6 +5,8 @@
 //      sidebar right-click "Assign" menu keeps full assign / unassign coverage.
 //   3. Desktop narrowest sidebar (196px) keeps all four .ic-topic-scope controls on ONE single row
 //      without overflow, clipping or wrapping across zh/en, light/dark, and three-digit topic counts.
+//      #309: the section title (「话题」 / 「Topics」) shares that row too: never wrapped above the switch, never
+//      truncated or overlapped; a count only ever drops out whole, and only when the row has no room left.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
@@ -17,6 +19,7 @@ import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
+import { openWithPreferences } from './helpers/render-matrix.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const REPO = fileURLToPath(new URL('../', import.meta.url))
@@ -65,6 +68,11 @@ test('#259 static contract: icon-only toggle, removed chat header pill, single-r
   assert.match(css, /\.ic-body\.has-sidebar-width \.ic-sidebar \.ic-topic-scope \{\s*flex-wrap: nowrap;/)
   assert.match(css, /@container sidebar \(min-width: 120px\) and \(max-width: 244px\)/)
   assert.doesNotMatch(css, /#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(/, 'app.css stays token-only')
+  // #309 Title and switch share one row on desktop: no rule wraps the topic head any more.
+  assert.match(css, /@media \(min-width: 861px\) \{\s*\.ic-sidebar \.ic-section-head\.ic-topic-section-head \{\s*flex-wrap: nowrap;/)
+  assert.doesNotMatch(css, /ic-topic-section-head \{[^}]*flex-wrap: wrap/)
+  assert.equal(zh['sidebar.leadTopics'], '话题')
+  assert.equal(en['sidebar.leadTopics'], 'Topics')
 })
 
 function silentAdapter() {
@@ -137,17 +145,9 @@ renderTest('#259 real render: icon-only chat toggle frees title width at 1280/14
     const wait = (expr, label) => waitFor(() => evaluate(expr), label)
     const openView = async ({ vw, vh, theme, locale, sidebarW }) => {
       await send('Emulation.setDeviceMetricsOverride', { width: vw, height: vh, deviceScaleFactor: 1, mobile: false })
-      await send('Page.navigate', { url: `${base}/?theme=${theme}&welcome=0&topic=${mainTopic.id}` })
-      await wait(`Boolean(document.querySelector('.ic-shell[data-ic-ready="true"] .ic-chat-header .ic-chat-title-text'))`, `ready ${vw}`)
-      await evaluate(`(() => {
-        localStorage.setItem('infinite-code:locale', ${JSON.stringify(locale)})
-        localStorage.setItem('infinite-code:sidebar-rail', '0')
-        localStorage.setItem('infinite-code:workbench-layout', 'split')
-        if (${JSON.stringify(sidebarW ?? null)} === null) localStorage.removeItem('infinite-code:sidebar-width')
-        else localStorage.setItem('infinite-code:sidebar-width', String(${JSON.stringify(sidebarW ?? null)}))
-        return true
-      })()`)
-      await send('Page.reload', {})
+      await openWithPreferences(page, `${base}/?theme=${theme}&welcome=0&topic=${mainTopic.id}`, {
+        locale, 'sidebar-rail': '0', 'workbench-layout': 'split', 'sidebar-width': sidebarW ?? null,
+      }, signal)
       await wait(`Boolean(
         document.querySelector('.ic-shell[data-ic-ready="true"] .ic-chat-header .ic-chat-title-text') &&
         document.documentElement.lang.startsWith(${JSON.stringify(locale)}) &&
@@ -237,6 +237,8 @@ renderTest('#259 real render: icon-only chat toggle frees title width at 1280/14
         const btns = [...scope.querySelectorAll('.ic-topic-scope-btn')].map(b => {
           const r = b.getBoundingClientRect()
           const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+          const word = b.querySelector('.ic-topic-scope-label')?.getBoundingClientRect()
+          const n = b.querySelector('.ic-topic-scope-n')?.getBoundingClientRect()
           const hasCornerBadge = Boolean(b.querySelector('.ic-topic-attn-count'))
           const svg = b.querySelector('svg')?.getBoundingClientRect()
           const text = document.createRange()
@@ -255,10 +257,22 @@ renderTest('#259 real render: icon-only chat toggle frees title width at 1280/14
               && r.left >= sbRect.left - 0.5 && r.right <= sbRect.right + 0.5,
             hit: Boolean(hit && b.contains(hit)),
             hasTitleOrAria: Boolean(b.title || b.getAttribute('aria-label')),
+            cy: Math.round((r.top + r.height / 2) * 10) / 10,
+            wordWhole: !word || (word.left >= r.left && word.right <= r.right + 0.5 && word.top >= r.top && word.bottom <= r.bottom),
+            count: !n ? 'none' : (n.top >= r.top && n.bottom <= r.bottom && n.left >= r.left && n.right <= r.right + 0.5)
+              ? 'shown' : n.top >= r.bottom - 1 ? 'hidden' : 'partial',
           }
         })
         const tops = btns.map(b => b.top)
+        const titleRange = document.createRange()
+        titleRange.selectNodeContents(headTitle)
+        const titleText = titleRange.getBoundingClientRect()
         return {
+          titleText: headTitle.textContent,
+          headH: Math.round(headRect.height),
+          rowSpread: Math.round((Math.max(titleRect.top + titleRect.height / 2, ...btns.map(b => b.cy)) - Math.min(titleRect.top + titleRect.height / 2, ...btns.map(b => b.cy))) * 10) / 10,
+          titleWhole: titleText.right <= titleRect.right + 0.5 && titleText.left >= titleRect.left - 0.5,
+          titleGap: Math.round((scopeRect.left - titleRect.right) * 10) / 10,
           sidebarW: Math.round(sbRect.width),
           docOverflow: document.documentElement.scrollWidth - window.innerWidth,
           sbOverflow: sb.scrollWidth > sb.clientWidth + 0.5,
@@ -285,6 +299,18 @@ renderTest('#259 real render: icon-only chat toggle frees title width at 1280/14
       for (const b of s.btns) {
         assert.ok(b.inside && !b.clipped && b.hit && b.hasTitleOrAria, `${label} ${b.id}: ${JSON.stringify(b)}`)
       }
+      // #309 The title sits on the same row as the switch: one head row, centres aligned, no overlap, no truncation.
+      assert.equal(s.titleText, (locale === 'zh' ? zh : en)['sidebar.leadTopics'], `${label}: title text`)
+      assert.ok(s.rowSpread <= 1, `${label}: title + 4 controls on one row (rowSpread=${s.rowSpread})`)
+      assert.ok(s.headH <= 30, `${label}: single-row head height ${s.headH}px`)
+      assert.ok(s.titleWhole && s.titleGap >= 2, `${label}: title whole and clear of the switch (gap ${s.titleGap}px)`)
+      for (const b of s.btns) {
+        assert.ok(b.wordWhole && b.count !== 'partial', `${label} ${b.id}: label whole, count whole or gone: ${JSON.stringify(b)}`)
+      }
+      assert.equal(s.btns.find(b => b.id === 'topic-scope-all').count, 'shown', `${label}: 「全部」 count always shown`)
+      // The 「本项目」 count may drop out only when the row really has no room left (wider fallback fonts).
+      const projectCount = s.btns.find(b => b.id === 'topic-scope-project').count
+      assert.ok(projectCount === 'shown' || s.titleGap <= 4.5, `${label}: project count ${projectCount} with ${s.titleGap}px spare`)
     }
 
     // 3. Sidebar right-click "Assign" menu works to reassign to projB and clear to unassigned.

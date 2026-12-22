@@ -11,7 +11,7 @@ import {
   normalizeContextWarnPercent,
   parseContextWindow,
 } from '../shared/context-window.mjs'
-import { DEFAULT_CHIEF_REPLY_MAX_CHARS, normalizeChiefReplyMaxChars } from '../shared/reply-length.mjs'
+import { countReplyChars, DEFAULT_CHIEF_REPLY_MAX_CHARS, normalizeChiefReplyMaxChars } from '../shared/reply-length.mjs'
 import { parseTopicNumberQuery } from '../shared/topic-code.mjs'
 import { redactText } from '../shared/redact.mjs'
 import { DEFAULT_TEST_GATE_TIMEOUT_SEC, clampTestGateTimeoutSec } from '../shared/limits.mjs'
@@ -56,8 +56,10 @@ import {
   normalizeCardStatus,
 } from './cards.mjs'
 import { duplicateGroups, memoryConflicts, similarMemories, staleCandidates, summarizeMemoryGovernance } from './memory-governance.mjs'
-import { buildDocumentIndex } from './document-index.mjs'
+import { buildDocumentIndex, documentInReadScope, summarizeDocumentContent } from './document-index.mjs'
+import { queryKnowledge } from './knowledge-search.mjs'
 import { buildMemoryHome, projectConvention } from './memory-home.mjs'
+import { createMemoryFts, memoryFtsTables, memoryRelevanceEnabled } from './memory-fts.mjs'
 import { normalizeTodoKind } from './text-deliverable.mjs'
 import { ensureAdhocWorkspace, normalizeProjectMode } from './project-setup.mjs'
 import {
@@ -549,6 +551,7 @@ function initSchema(db) {
       updated_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_documents_scope ON documents(project_id, topic_id, todo_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_documents_order ON documents(updated_at DESC, created_at DESC, id ASC);
 
     CREATE TABLE IF NOT EXISTS schedules (
       id TEXT PRIMARY KEY,
@@ -913,10 +916,12 @@ function initSchema(db) {
   ensureColumn(db, 'todos', 'ui_confirmed_sha', "TEXT NOT NULL DEFAULT ''")
   // #262: Optional project-level opt-in UI confirmation policy (off by default; UI edits never block auto-merge unless enabled).
   ensureColumn(db, 'projects', 'require_ui_confirm', 'INTEGER NOT NULL DEFAULT 0')
+  // #310: reviewer cross-family switch (default on; older rows read as on). Only role=reviewer agents use it.
+  ensureColumn(db, 'agents', 'cross_family_review', 'INTEGER NOT NULL DEFAULT 1')
   ensureTopicNumbers(db)
 }
 
-export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'hermes-acp' } = {}) {
+export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'hermes-acp', log = null } = {}) {
   if (!dataDir) throw new Error('openCoreDb: dataDir is required')
   mkdirSync(dataDir, { recursive: true })
   const dbPath = join(dataDir, DB_FILENAME)
@@ -1121,6 +1126,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       customModel: Boolean(row.custom_model),
       systemPrompt: row.system_prompt || '',
       autoFallback: Boolean(row.auto_fallback),
+      crossFamilyReview: row.cross_family_review === undefined || row.cross_family_review === null ? true : Boolean(row.cross_family_review),
       modelCooldownMinutes: normalizeCooldownMinutes(row.model_cooldown_minutes),
       quotaCooldownMinutes: normalizeQuotaCooldownMinutes(row.quota_cooldown_minutes),
       isBuiltin: Boolean(row.is_builtin),
@@ -1307,8 +1313,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     todoId: row.todo_id || '',
     title: row.title,
     kind: row.kind || 'note',
-    content: row.content || '',
-    meta: safeParseJson(row.meta_json, {}),
+    ...(row.content !== undefined && { content: row.content || '' }),
+    ...(row.meta_json !== undefined && { meta: safeParseJson(row.meta_json, {}) }),
     createdAt: Number(row.created_at || 0),
     updatedAt: Number(row.updated_at || 0),
   })
@@ -1750,6 +1756,9 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     const modelCooldownMinutes = normalizeCooldownMinutes(input.modelCooldownMinutes ?? existing?.modelCooldownMinutes)
     const quotaCooldownMinutes = normalizeQuotaCooldownMinutes(input.quotaCooldownMinutes ?? existing?.quotaCooldownMinutes)
     const autoFallback = input.autoFallback !== undefined ? Boolean(input.autoFallback) : (existing ? existing.autoFallback : true)
+    const crossFamilyReview = input.crossFamilyReview !== undefined && input.crossFamilyReview !== null
+      ? Boolean(input.crossFamilyReview)
+      : (existing ? existing.crossFamilyReview !== false : true)
 
     const fallbackPrimary = { harness, authMode, profile, provider, model, effort, sandbox, baseUrl, customModel }
     const sourceConfigs = input.modelConfigs !== undefined
@@ -1771,7 +1780,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
         UPDATE agents SET name = ?, role = ?, role_label = ?, avatar = ?, description = ?,
           harness = ?, auth_mode = ?, profile = ?, provider = ?, model = ?, effort = ?, sandbox = ?,
           approval_policy = ?, base_url = ?, custom_model = ?, system_prompt = ?, model_configs_json = ?,
-          auto_fallback = ?, model_cooldown_minutes = ?, quota_cooldown_minutes = ?, updated_at = ?
+          auto_fallback = ?, model_cooldown_minutes = ?, quota_cooldown_minutes = ?, cross_family_review = ?, updated_at = ?
         WHERE id = ?
       `).run(
         name,
@@ -1782,7 +1791,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
         primary.harness, primary.authMode, primary.profile, primary.provider, primary.model,
         primary.effort, primary.sandbox || sandbox, approvalPolicy, primary.baseUrl, primary.customModel ? 1 : 0,
         systemPrompt, JSON.stringify(modelConfigs), autoFallback ? 1 : 0,
-        modelCooldownMinutes, quotaCooldownMinutes, t, id,
+        modelCooldownMinutes, quotaCooldownMinutes, crossFamilyReview ? 1 : 0, t, id,
       )
     } else {
       db.prepare(`
@@ -1790,8 +1799,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
           id, name, role, role_label, avatar, description,
           harness, auth_mode, profile, provider, model, effort, sandbox, approval_policy, base_url, custom_model,
           system_prompt, model_configs_json, auto_fallback, model_cooldown_minutes, quota_cooldown_minutes, is_builtin,
-          created_at, updated_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          cross_family_review, created_at, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       `).run(
         id, name,
         String(input.role || 'builder'),
@@ -1801,7 +1810,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
         primary.harness, primary.authMode, primary.profile, primary.provider, primary.model,
         primary.effort, primary.sandbox || sandbox, approvalPolicy, primary.baseUrl, primary.customModel ? 1 : 0,
         systemPrompt, JSON.stringify(modelConfigs), autoFallback ? 1 : 0,
-        modelCooldownMinutes, quotaCooldownMinutes, input.isBuiltin ? 1 : 0, t, t,
+        modelCooldownMinutes, quotaCooldownMinutes, input.isBuiltin ? 1 : 0, crossFamilyReview ? 1 : 0, t, t,
       )
     }
     return getAgent(id)
@@ -1922,8 +1931,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return 'exclude'
   }
 
-  // Every filter is a SQL predicate (idx_memories_scope / idx_memories_inject), nothing is filtered in JS.
-  function memoryWhere({ scope = '', scopeId = '', category = '', status = '', query = '', archived = 'exclude' } = {}) {
+  // Structured filters stay in SQL. Text relevance needs the entire readable set before LIMIT.
+  function memoryWhere({ scope = '', scopeId = '', category = '', status = '', archived = 'exclude' } = {}) {
     if (status === 'active') status = 'approved'
     const clauses = []
     const params = []
@@ -1931,11 +1940,6 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     if (scopeId) { clauses.push('scope_id = ?'); params.push(String(scopeId)) }
     if (category) { clauses.push('category = ?'); params.push(String(category)) }
     if (status) { clauses.push('status = ?'); params.push(String(status)) }
-    if (query) {
-      clauses.push("(title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\')")
-      const like = `%${escapeLike(query)}%`
-      params.push(like, like)
-    }
     const a = normalizeArchivedFilter(archived)
     if (a === 'exclude') clauses.push('archived_at = 0')
     else if (a === 'only') clauses.push('archived_at > 0')
@@ -1950,15 +1954,27 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return { sql: ' LIMIT ? OFFSET ?', params: [lim, off], limit: lim, offset: off }
   }
 
-  /** Same shape as before #62 (an array); archived rows are excluded unless `archived: 'include' | 'only'`. */
-  function listMemories(filters = {}) {
+  function memoryRows(filters, page = pageArgs()) {
     const { where, params } = memoryWhere(filters || {})
-    const page = pageArgs(filters || {})
     return db.prepare(`SELECT * FROM memories ${where} ORDER BY updated_at DESC, created_at DESC${page.sql}`)
       .all(...params, ...page.params).map(mapMemory)
   }
 
+  function searchMemories(filters, readScope) {
+    const { limit, offset } = pageArgs(filters || {})
+    return queryKnowledge(memoryRows(filters), {
+      type: 'memory', query: filters?.query, ranking: filters?.ranking, readScope, getTodoNumber, limit, offset,
+    })
+  }
+
+  /** Same shape as before #62 (an array); archived rows are excluded unless `archived: 'include' | 'only'`. */
+  function listMemories(filters = {}, readScope) {
+    if (readScope || String(filters?.query || '').trim()) return searchMemories(filters, readScope).rows
+    return memoryRows(filters, pageArgs(filters || {}))
+  }
+
   function countMemories(filters = {}) {
+    if (String(filters?.query || '').trim()) return searchMemories(filters).total
     const { where, params } = memoryWhere(filters || {})
     return Number(db.prepare(`SELECT COUNT(*) AS n FROM memories ${where}`).get(...params)?.n || 0)
   }
@@ -1966,6 +1982,10 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
   /** Paged list with the total matching rows (before LIMIT). */
   function listMemoriesPage(filters = {}) {
     const page = pageArgs(filters || {})
+    if (String(filters?.query || '').trim()) {
+      const { rows, total } = searchMemories(filters)
+      return { memories: rows, total, limit: page.limit, offset: page.offset }
+    }
     return { memories: listMemories(filters), total: countMemories(filters), limit: page.limit, offset: page.offset }
   }
 
@@ -2011,23 +2031,40 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
 
   function homeCandidates(projectId, agentId, { seed = true, preview = false } = {}) {
     const rows = listInjectableMemories({ projectId, agentId })
+    let previewId = ''
     const project = projectId && (seed || preview) && getProject(projectId)
     const draft = project ? projectConvention(project) : null
     // An archived/rejected draft is an explicit choice. Never re-activate it on cold start.
     if (draft && !rows.some(m => m.scope === 'project' && m.category === 'convention')) {
       const id = conventionId(projectId)
       if (!getMemory(id)) {
+        if (preview) previewId = id
         rows.push(preview
           ? { ...draft, id, updatedAt: nowMs(), status: 'approved' }
           : saveMemory({ id, ...draft }, { source: 'project-settings' }))
       }
     }
-    return { rows, draft }
+    return { rows, draft, previewId }
   }
 
-  function selectMemoryHome({ projectId = '', agentId = '', seed = true, ...options } = {}) {
-    const { rows } = homeCandidates(projectId, agentId, { seed })
-    return buildMemoryHome(rows, { projectId, agentId, ...options })
+  // #298: taken into use at the end of openCoreDb. A failure there only turns the index off.
+  const memoryFts = createMemoryFts(db, { log })
+
+  /**
+   * `task` ({ title, body } of the caller's own card or topic) orders the rows after the conventions and
+   * kept guardrails by relevance. Ranking sees only `rows`, the caller's injectable set, and a preview ranks
+   * without writing. `ordering` says what decided the order: `task`, or why the previous order stands
+   * (`disabled`, `no_task`, `no_match`, `no_room` = matches withheld so no convention or guardrail loses room).
+   */
+  function selectMemoryHome({ projectId = '', agentId = '', seed = true, preview = false, task = null, ...options } = {}) {
+    const enabled = memoryRelevanceEnabled(options.env)
+    if (enabled && !preview) memoryFts.start() // also handles switching on after an opt-out at startup
+    const { rows, previewId } = homeCandidates(projectId, agentId, { seed, preview })
+    const relevance = task && enabled ? memoryFts.rank(rows, task, { readOnly: preview }) : null
+    const home = buildMemoryHome(rows, { projectId, agentId, ...options, relevance })
+    const { taskMatched, taskWithheld } = home.stats
+    home.stats.ordering = taskMatched ? 'task' : !enabled ? 'disabled' : !task ? 'no_task' : taskWithheld ? 'no_room' : 'no_match'
+    return preview ? { ...home, previewId } : home
   }
 
   /** Overview counts straight from SQL (GROUP BY), plus the injectable index size. */
@@ -3510,6 +3547,11 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return withRunLog(readTodoRow(id))
   }
 
+  const linkedTodoNumber = db.prepare('SELECT number FROM todos WHERE id = ? AND project_id = ?')
+  function getTodoNumber(id, projectId) {
+    return linkedTodoNumber.get(id, projectId)?.number
+  }
+
   function getTodoBySessionId(sessionId) {
     if (!sessionId) return null
     return withRunLog(mapTodo(db.prepare('SELECT * FROM todos WHERE session_id = ? OR review_session_id = ? LIMIT 1').get(String(sessionId), String(sessionId))))
@@ -4117,36 +4159,150 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return Number(db.prepare('SELECT COUNT(*) AS n FROM documents').get()?.n || 0)
   }
 
-  function listDocuments({ projectId = '', topicId = '', todoId = '', kind = '', query = '', limit = 0, includeContent = false } = {}) {
+  // Keep the host's read scope separate from caller-supplied filters, including in COUNT and LIMIT.
+  db.function('document_visible', { deterministic: true }, (id, projectId, topicId, todoId, kind, role, pid, tid, cid) =>
+    Number(documentInReadScope({ id, projectId, topicId, todoId, kind },
+      { role, projectId: pid, topicId: tid, todoId: cid }, { adhocProjectId: adhoc.id })))
+  db.function('document_lower', { deterministic: true }, text => text.toLowerCase())
+  const visibleDocument = 'document_visible(id, project_id, topic_id, todo_id, kind, ?, ?, ?, ?)'
+  const documentScopeArgs = scope => [scope.role || '', scope.projectId || '', scope.topicId || '', scope.todoId || '']
+
+  const documentFields = 'id, project_id, topic_id, todo_id, title, kind, created_at, updated_at'
+  // One character beyond the index's 600-character Markdown window preserves clipping diagnostics.
+  const documentPreview = `${documentFields}, substr(content, 1, 601) AS head, length(content) AS char_count`
+
+  function projectDocument({ content, ...doc }, charCount = countReplyChars(content)) {
+    return { ...doc, length: charCount, charCount, summary: summarizeDocumentContent(content) }
+  }
+
+  // Keep scope, count, ranking and later ID lookups on the same snapshot even with another
+  // SQLite connection writing. A read-only savepoint nests without requesting a write lock.
+  function readDocuments(read) {
+    db.exec('SAVEPOINT read_documents')
+    try { return read() } finally { db.exec('RELEASE read_documents') }
+  }
+
+  function documentsById(ids) {
+    if (!ids.length) return new Map()
+    const rows = db.prepare(`SELECT ${documentFields}, content, meta_json FROM documents WHERE id IN (SELECT value FROM json_each(?))`)
+      .all(JSON.stringify(ids))
+    return new Map(rows.map(row => [row.id, mapDocument(row)]))
+  }
+
+  function listDocumentsPage(filters, readScope) {
+    return readDocuments(() => readDocumentPage(filters, readScope))
+  }
+
+  function readDocumentPage({
+    projectId = '', topicId = '', todoId = '', kind = '', query = '', ranking, sort, matchKind = false,
+    limit = 20, offset = 0, page, includeContent = false,
+  } = {}, readScope) {
     const clauses = []
     const params = []
+    if (readScope) {
+      clauses.push(visibleDocument)
+      params.push(...documentScopeArgs(readScope))
+    }
     if (kind) { clauses.push('kind = ?'); params.push(String(kind)) }
     if (projectId) { clauses.push('project_id = ?'); params.push(String(projectId)) }
     if (topicId) { clauses.push('topic_id = ?'); params.push(String(topicId)) }
     if (todoId) { clauses.push('todo_id = ?'); params.push(String(todoId)) }
-    const q = String(query || '').trim()
-    if (q) {
-      const like = `%${escapeLike(q)}%`
-      clauses.push("(title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\')")
-      params.push(like, like)
-    }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
+    const count = () => db.prepare(`SELECT count(*) AS n FROM documents ${where}`).get(...params).n
+    const q = String(query || '').trim()
+    const order = `ORDER BY updated_at ${sort === 'updated-asc' ? 'ASC' : 'DESC'}, created_at DESC, id ASC`
     const lim = Number.isInteger(Number(limit)) && Number(limit) > 0 ? Math.min(1000, Number(limit)) : 0
-    const limitSql = lim ? ' LIMIT ?' : ''
-    if (lim) params.push(lim)
-    const rows = db.prepare(`SELECT * FROM documents ${where} ORDER BY updated_at DESC, created_at DESC, id ASC${limitSql}`).all(...params).map(mapDocument)
-    return includeContent ? rows : rows.map(({ content: _omit, ...rest }) => ({ ...rest, length: _omit.length }))
+    const start = lim && Number.isSafeInteger(Number(offset)) ? Math.max(0, Number(offset)) : 0
+    const numbered = lim && Number.isSafeInteger(Number(page)) && Number(page) > 0
+    const requested = numbered ? Math.min(Number.MAX_SAFE_INTEGER, (Number(page) - 1) * lim) : start
+    // Clamp numbered pages after deletions. An explicit offset beyond the end returns no rows.
+    const offsetFor = total => numbered ? Math.min(requested, Math.max(0, Math.ceil(total / lim) - 1) * lim) : start
+    const result = (documents, total) => ({
+      documents, total, limit: lim, offset: offsetFor(total), documentCount: numbered && q ? count() : total,
+    })
+    if (q && ranking !== 'literal') {
+      // #293 needs complete, *visible* fields for token frequencies. Never materialize the corpus.
+      const source = db.prepare(`SELECT ${documentFields}, content FROM documents ${where} ${order}`)
+      function* candidates() {
+        for (const row of source.iterate(...params)) yield mapDocument(row)
+      }
+      const { rows, total } = queryKnowledge(candidates(), {
+        type: 'document', query: q, ranking, getTodoNumber, limit: lim, offsetFor, loadMatches: documentsById,
+      })
+      return result(includeContent ? rows : rows.map(doc => projectDocument(doc)), total)
+    }
+
+    const fields = includeContent ? `${documentFields}, content` : documentPreview
+    const mapRow = row => {
+      if (includeContent) return mapDocument(row)
+      const doc = projectDocument(mapDocument({ ...row, content: row.head }), row.char_count)
+      if (row.position > 0) doc.snippet = (row.position > 29 ? '…' : '') + summarizeDocumentContent(row.hit)
+      return doc
+    }
+    const window = lim ? ' LIMIT ? OFFSET ?' : ''
+    if (!q) {
+      const total = count()
+      const sql = `SELECT ${fields}, meta_json FROM documents ${where} ${order}${window}`
+      const rows = db.prepare(sql).all(...params, ...(lim ? [lim, offsetFor(total)] : []))
+      return result(rows.map(mapRow), total)
+    }
+
+    // LIKE folds ASCII. Preserve the UI's Unicode case folding and literal %, _ and backslashes.
+    const nonAscii = q.replace(/[\x00-\x7f]/g, '')
+    const unicode = matchKind && nonAscii.toLowerCase() !== nonAscii.toUpperCase()
+    const lower = unicode ? 'document_lower' : 'lower'
+    const needle = unicode ? q.toLowerCase() : q.replace(/[A-Z]/g, c => c.toLowerCase())
+    const pattern = `%${escapeLike(q)}%`
+    const like = !unicode && Buffer.byteLength(pattern) < 50_000
+    const columns = matchKind ? ['title', 'content', 'kind'] : ['title', 'content']
+    const predicate = columns.map(col => like ? `${col} LIKE ? ESCAPE '\\'` : `instr(${lower}(${col}), ?)`).join(' OR ')
+    const matches = `FROM documents ${where} ${where ? 'AND' : 'WHERE'} (${predicate})`
+    const args = [...params, ...columns.map(() => like ? pattern : needle)]
+    // Count and select IDs in one pass. Only the requested page needs excerpts or metadata.
+    const hits = db.prepare(`SELECT id, count(*) OVER () AS total ${matches} ${order}${window}`)
+    const read = off => hits.all(...args, ...(lim ? [lim, off] : []))
+    let pageHits = read(requested)
+    const total = pageHits[0]?.total ?? (requested ? db.prepare(`SELECT count(*) AS n ${matches}`).get(...args).n : 0)
+    if (total && offsetFor(total) !== requested) pageHits = read(offsetFor(total))
+    if (!pageHits.length) return result([], total)
+    const hit = `instr(${lower}(content), ?)`
+    const snippet = matchKind ? `, ${hit} AS position, substr(content, max(1, ${hit} - 28), 76) AS hit` : ''
+    const sql = `SELECT ${fields}, meta_json${snippet} FROM documents WHERE id IN (SELECT value FROM json_each(?)) ${order}`
+    const rows = db.prepare(sql).all(...(matchKind ? [needle, needle] : []), JSON.stringify(pageHits.map(row => row.id)))
+    return result(rows.map(mapRow), total)
   }
 
-  function selectDocumentIndex({ projectId = '', topicId = '', todoId = '', chief = false, executor = false, budget = null, env = process.env } = {}) {
+  // Internal callers such as delivery evidence need all rows for a specific card.
+  function listDocuments(filters = {}, readScope) {
+    return listDocumentsPage({ limit: 0, ...filters }, readScope).documents
+  }
+
+  // The artifact center groups all topics next to their file manifests. It needs no body or summary.
+  function listArtifactDocuments(readScope) {
+    const scope = readScope ? ` AND ${visibleDocument}` : ''
+    return db.prepare(`SELECT ${documentFields} FROM documents WHERE kind = 'artifact'${scope}
+      ORDER BY updated_at DESC, created_at DESC, id ASC`)
+      .all(...(readScope ? documentScopeArgs(readScope) : []))
+      .map(mapDocument)
+  }
+
+  function selectDocumentIndex(options) {
+    return readDocuments(() => readDocumentIndex(options))
+  }
+
+  function readDocumentIndex({
+    projectId = '', topicId = '', todoId = '', chief = false, executor = false, budget = null, env = process.env,
+    canRead, onEntry,
+  } = {}) {
     const pid = String(projectId || '').trim()
     const tid = String(topicId || '').trim()
     const cid = String(todoId || '').trim()
+    const preview = row => ({ ...mapDocument(row), content: row.head, charCount: row.char_count })
     let rows = []
     if (executor) {
       if (tid) {
-        rows = db.prepare("SELECT * FROM documents WHERE project_id = '' AND todo_id = '' AND topic_id = ? AND kind = 'artifact' ORDER BY updated_at DESC, id ASC")
-          .all(tid).map(mapDocument)
+        rows = db.prepare(`SELECT ${documentPreview} FROM documents WHERE project_id = '' AND todo_id = '' AND topic_id = ? AND kind = 'artifact' ORDER BY updated_at DESC, id ASC`)
+          .all(tid).map(preview)
       }
     } else if (chief) {
       const parts = ["(project_id = '' AND topic_id = '' AND todo_id = '')"]
@@ -4154,21 +4310,31 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       if (pid) { parts.unshift('project_id = ?'); params.push(pid) }
       if (tid) { parts.push("(project_id = '' AND topic_id = ?)"); params.push(tid) }
       if (cid) { parts.push("(project_id = '' AND todo_id = ?)"); params.push(cid) }
-      rows = db.prepare(`SELECT * FROM documents WHERE ${parts.join(' OR ')} ORDER BY updated_at DESC, id ASC`)
-        .all(...params).map(mapDocument)
+      rows = db.prepare(`SELECT ${documentPreview} FROM documents WHERE ${parts.join(' OR ')} ORDER BY updated_at DESC, id ASC`)
+        .all(...params).map(preview)
     } else if (pid || cid) {
       const parts = []
       const params = []
       if (pid) { parts.push('project_id = ?'); params.push(pid) }
       if (cid) { parts.push("(project_id = '' AND todo_id = ?)"); params.push(cid) }
-      rows = db.prepare(`SELECT * FROM documents WHERE ${parts.join(' OR ')} ORDER BY updated_at DESC, id ASC`)
-        .all(...params).map(mapDocument)
+      rows = db.prepare(`SELECT ${documentPreview} FROM documents WHERE ${parts.join(' OR ')} ORDER BY updated_at DESC, id ASC`)
+        .all(...params).map(preview)
     }
-    return buildDocumentIndex(rows, { projectId: pid, topicId: tid, todoId: cid, chief, executor, budget, env })
+    if (canRead) rows = rows.filter(canRead)
+    if (!chief && pid === adhoc.id) {
+      const scope = { role: 'card', projectId: pid, topicId: tid, todoId: cid }
+      rows = rows.filter(doc => documentInReadScope(doc, scope, { adhocProjectId: adhoc.id }))
+    }
+    const index = buildDocumentIndex(rows, { projectId: pid, topicId: tid, todoId: cid, chief, executor, budget, env, onEntry })
+    // Only the budget winners need full text for known-item fingerprints and delta notices.
+    const full = documentsById(index.stats.injectedIds)
+    index.documents = index.stats.injectedIds.map(id => full.get(id))
+    return index
   }
 
-  function getDocument(id) {
-    return mapDocument(db.prepare('SELECT * FROM documents WHERE id = ?').get(String(id || '')))
+  function getDocument(id, readScope) {
+    const sql = 'SELECT * FROM documents WHERE id = ?' + (readScope ? ` AND ${visibleDocument}` : '')
+    return mapDocument(db.prepare(sql).get(String(id || ''), ...(readScope ? documentScopeArgs(readScope) : [])))
   }
 
   function getLatestTodoReport(todoId, titleSuffix) {
@@ -4184,7 +4350,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     const id = existing ? existing.id : String(input.id || genId('doc')).trim()
     const title = clampText(String(input.title ?? existing?.title ?? '未命名文档').trim() || '未命名文档', MAX_TITLE_CHARS)
     const content = clampText(String(input.content ?? existing?.content ?? ''), MAX_DOCUMENT_CONTENT_CHARS)
-    const t = nowMs()
+    // updatedAt doubles as the catalog version, including consecutive saves in one millisecond.
+    const t = Math.max(nowMs(), (existing?.updatedAt || 0) + 1)
     if (existing) {
       db.prepare(`
         UPDATE documents SET project_id = ?, topic_id = ?, todo_id = ?, title = ?, kind = ?, content = ?, meta_json = ?, updated_at = ?
@@ -4783,11 +4950,14 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
 
   // Schema-driven discovery of every table/text column in SQLite (excluding attachments itself; memory_history stays in: an undoable edit restores its image link)
   function listAttachmentReferenceColumns({ tables = null } = {}) {
+    // #298: the memory FTS index only repeats tokens of rows already scanned in «memories». Skipped by exact
+    // name and only while the tables verifiably are that index: any other table is scanned like before.
+    const derived = new Set(memoryFtsTables(db))
     const allTables = db
       .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC`)
       .all()
       .map(r => String(r.name || ''))
-      .filter(name => name !== 'attachments' && SAFE_SQL_IDENT_RE.test(name))
+      .filter(name => name !== 'attachments' && SAFE_SQL_IDENT_RE.test(name) && !derived.has(name))
 
     let targetTables = allTables
     if (Array.isArray(tables)) {
@@ -5277,7 +5447,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
   }
 
   // Workspace search across todos, topics, memories, documents
-  function searchWorkspace(query, { projectId = '', limit = 20 } = {}) {
+  function searchWorkspace(query, { projectId = '', limit = 20, ranking } = {}, { memoryReadScope, documentReadScope } = {}) {
     const q = String(query || '').trim()
     if (!q) return { todos: [], topics: [], memories: [], documents: [] }
     const like = `%${escapeLike(q)}%`
@@ -5294,12 +5464,11 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       ? db.prepare("SELECT * FROM topics WHERE project_id = ? AND title LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT ?").all(pid, like, lim)
       : db.prepare("SELECT * FROM topics WHERE title LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT ?").all(like, lim)
     const topics = [...numbered, ...titled.filter(row => !numbered.some(hit => hit.id === row.id))].slice(0, lim).map(mapTopic)
-    const memories = pid
-      ? db.prepare("SELECT * FROM memories WHERE archived_at = 0 AND (scope = 'global' OR (scope = 'project' AND scope_id = ?)) AND (title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\') ORDER BY updated_at DESC LIMIT ?").all(pid, like, like, lim).map(mapMemory)
-      : db.prepare("SELECT * FROM memories WHERE archived_at = 0 AND (title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\') ORDER BY updated_at DESC LIMIT ?").all(like, like, lim).map(mapMemory)
-    const documents = pid
-      ? db.prepare("SELECT * FROM documents WHERE project_id = ? AND (title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\') ORDER BY updated_at DESC LIMIT ?").all(pid, like, like, lim).map(mapDocument)
-      : db.prepare("SELECT * FROM documents WHERE title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT ?").all(like, like, lim).map(mapDocument)
+    const scoped = pid
+      ? db.prepare("SELECT * FROM memories WHERE archived_at = 0 AND (scope = 'global' OR (scope = 'project' AND scope_id = ?)) ORDER BY updated_at DESC").all(pid).map(mapMemory)
+      : memoryRows()
+    const memories = queryKnowledge(scoped, { type: 'memory', query: q, ranking, readScope: memoryReadScope, getTodoNumber, limit: lim }).rows
+    const documents = listDocuments({ projectId: pid, query: q, ranking, limit: lim }, documentReadScope)
     return { todos, topics, memories, documents }
   }
 
@@ -6051,6 +6220,10 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return db.prepare(`SELECT * FROM applied_settlements ${where} ORDER BY applied_at DESC, rowid DESC LIMIT ?`).all(...params, lim).map(mapAppliedSettlement)
   }
 
+  // #298: every memory in force is in the index from here on (rows seeded, migrated or imported before this
+  // open included). Switched off, an index that already exists is still kept up to date, none is created.
+  memoryFts.start({ create: memoryRelevanceEnabled() })
+
   return {
     db,
     dbPath,
@@ -6095,6 +6268,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     listInjectableMemories,
     selectMemoriesForInjection,
     selectMemoryHome,
+    memoryFtsStatus: () => memoryFts.status(),
+    rebuildMemoryFts: () => memoryFts.rebuild(),
     memoryOverview,
     setMemoryArchived,
     getMemory,
@@ -6141,6 +6316,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     listChiefTodos,
     listTopicCarryTodos,
     getTodo,
+    getTodoNumber,
     getTodoBySessionId,
     listTodosBySessionId,
     createTodo,
@@ -6171,6 +6347,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     removeTodoFromQueue,
     countDocuments,
     listDocuments,
+    listDocumentsPage,
+    listArtifactDocuments,
     selectDocumentIndex,
     getDocument,
     getLatestTodoReport,

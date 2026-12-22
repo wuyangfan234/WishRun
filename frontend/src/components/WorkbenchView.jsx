@@ -87,6 +87,8 @@ import { AssistantMessage, ChatHistory, LiveRunBlock } from './ChatStream.jsx'
 import ModelPicker from './ModelPicker.jsx'
 import { describeModelSwitch, effortChoicesForSelection, resolveTopicModelView } from '../lib/model-picker.js'
 import useTopicStream from './useTopicStream.js'
+import useTopicHistory from './useTopicHistory.js'
+import OlderMessagesLoader from './OlderMessagesLoader.jsx'
 import { formatDuration, resolveReplyDuration } from '../lib/chat-stream.js'
 import { formatComposerContextLabel, groupTopicMessages, isAutomatedWakeMessage, summarizeAutomatedWake } from '../lib/workbench-ui.js'
 import {
@@ -111,7 +113,7 @@ import {
 } from '../lib/context-ring.js'
 import {
   followAfterResize, followBehavior, hasPendingScroll, isNearBottom, jumpLabel,
-  releaseReplyRange, restoreMessageAnchor, visibleMessageAnchor,
+  readingAnchors, releaseReplyRange, restoreMessageAnchor, survivingAnchor, visibleMessageAnchor,
 } from '../lib/chat-scroll.js'
 import { doneLaneMore, serverProgress } from '../lib/state-view.js'
 import {
@@ -818,8 +820,16 @@ export default function WorkbenchView({
   // "回到底部" button with the count of items that arrived meanwhile.
   const [unread, setUnread] = useState(0)
   const followCountsRef = useRef({ topicId: '', messages: 0, tools: 0 })
-  const topicMessages = activeTopic?.messages || []
-  const messageCount = Number(activeTopic?.messagesOmitted || 0) + topicMessages.length
+  // #297: the snapshot window plus the earlier pages the reader asked for. `messageCount` stays the kernel's
+  // total, so paging back is never counted as new content.
+  const prependRef = useRef(null)
+  const notePrepend = useCallback(() => {
+    const el = messagesRef.current
+    prependRef.current = el?.clientHeight ? { height: el.scrollHeight, top: el.scrollTop, reading: readingAnchors(el) } : null
+  }, [])
+  const history = useTopicHistory(activeTopic, { onBeforePrepend: notePrepend })
+  const topicMessages = history.messages
+  const messageCount = Number(activeTopic?.messagesOmitted || 0) + (activeTopic?.messages?.length || 0)
   const showLiveBlock = Boolean(activeTopic && (liveRunning || live.tools.length > 0 || live.text || live.reasoning))
   const hasHistory = Boolean(topicMessages.length || showLiveBlock || handoffs.size)
 
@@ -863,6 +873,7 @@ export default function WorkbenchView({
   }, [handoffs, resumeFollowing])
 
   useLayoutEffect(() => {
+    prependRef.current = null
     setHandoffs(prev => prev.size ? new Map() : prev)
     resumeFollowing('auto')
   }, [activeTopic?.id, layoutMode, phonePanel, resumeFollowing])
@@ -892,6 +903,39 @@ export default function WorkbenchView({
     restoreMessageAnchor(el, anchor.current, historyRef.current)
     lastScrollTopRef.current = el.scrollTop
   }, [])
+
+  // #297: a page of earlier messages was put above the reader. Hold a message they had on screen where it was,
+  // and keep holding that same message afterwards: the page is still settling (a long reply folds right after it
+  // mounts), and what just landed above must never become the thing we keep still. Scrolling the reader did
+  // while the page was on its way stays theirs. If regrouping took away every message that was on screen, move
+  // by what the list grew instead. A reader following the bottom is left to the follow logic.
+  useLayoutEffect(() => {
+    const before = prependRef.current
+    prependRef.current = null
+    const el = messagesRef.current
+    if (!before || stickRef.current || !el?.clientHeight) return
+    const kept = anchor.current?.holding ? null : survivingAnchor(el, before.reading)
+    if (!kept) {
+      const grown = el.scrollHeight - before.height
+      if (!grown) return
+      el.scrollTop += grown
+      lastScrollTopRef.current += grown
+      if (!anchor.current?.holding && !hasPendingScroll(el, lastScrollTopRef.current)) anchor.current = visibleMessageAnchor(el)
+      return
+    }
+    const reading = { ...kept, top: kept.top - (el.scrollTop - before.top) }
+    const hold = () => {
+      if (messagesRef.current !== el || anchor.current !== reading) return
+      const from = el.scrollTop
+      restoreMessageAnchor(el, reading)
+      // Shift, don't overwrite: a scroll of the reader's that has not been delivered yet must still look pending.
+      lastScrollTopRef.current += el.scrollTop - from
+    }
+    anchor.current = reading
+    hold()
+    // Again once this commit's own re-layout is done, before the next scroll event can re-sample the anchor.
+    queueMicrotask(hold)
+  }, [history.pages])
 
   useLayoutEffect(() => {
     // Restore after mounting the successor and again when the saved reply
@@ -2309,6 +2353,7 @@ export default function WorkbenchView({
               </div>
             ) : (
               <ChatHistory historyRef={historyRef}>
+                <OlderMessagesLoader history={history} />
                 {groupedMessages.map(entry => {
                   if (entry.type === 'message') {
                     return renderTopicMessage(entry.msg, entry.index)

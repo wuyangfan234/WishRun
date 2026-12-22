@@ -194,7 +194,8 @@ test('#80 / #244 / #259 接线：侧栏有 全部/本项目 切换；归属入�
   const sb = read('frontend/src/components/Sidebar.jsx')
   assert.match(sb, /data-testid="topic-scope-all"/)
   assert.match(sb, /data-testid="topic-scope-project"/)
-  assert.match(sb, /本项目 \{projectScopeCount\}/)
+  // #309 Word and count are separate spans so a too-narrow head drops the count whole; the chip still reads 本项目 N.
+  assert.match(sb, /本项目<\/span>\{' '\}<span className="ic-topic-scope-n">\{projectScopeCount\}<\/span>/)
   assert.doesNotMatch(sb, /ic-topic-assign-btn|ic-topic-unassigned|ic-topic-auto/, '侧栏行不再常驻归属按钮、未归属标签与闪电图标')
   assert.match(sb, /data-testid="topic-ctx-assign"[\s\S]{0,300}openAssignAt\(/, '右键/操作菜单保留完整归属入口')
   assert.match(sb, /data-testid=\{`topic-more-\$\{tp\.id\}`\}[\s\S]{0,160}openTopicContextMenu\(tp, e\)/, '触屏/移动端经行尾 ⋯ 按钮打开操作菜单')

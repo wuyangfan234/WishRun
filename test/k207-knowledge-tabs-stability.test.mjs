@@ -26,6 +26,8 @@ import {
   stop,
   waitFor,
 } from './helpers/real-render.mjs'
+import { openWithPreferences } from './helpers/render-matrix.mjs'
+import { waitUntil } from './helpers/deterministic.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -352,7 +354,7 @@ renderTest('#207 真渲染：知识库主选项卡与动作区在多宽度/中�
     browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
     page = await openPage(debugPort)
     const { evaluate, send } = page
-    const wait = expr => waitFor(() => evaluate(expr), expr)
+    const wait = expr => waitUntil(() => evaluate(expr), { label: expr, timeoutMs: 25_000, signal })
 
     await send('Page.enable')
     await send('Runtime.enable')
@@ -388,14 +390,7 @@ renderTest('#207 真渲染：知识库主选项卡与动作区在多宽度/中�
 
     const openKnowledge = async ({ width, height, lang, theme }) => {
       await setViewport(width, height)
-      await send('Page.navigate', { url: `${kernel.base}/?theme=${theme}&welcome=0` })
-      await wait('Boolean(document.querySelector(".ic-topbar"))')
-      const curLang = await evaluate("localStorage.getItem('infinite-code:locale') || 'zh'")
-      if (curLang !== lang) {
-        await evaluate(`localStorage.setItem('infinite-code:locale', ${JSON.stringify(lang)}); true`)
-        await send('Page.navigate', { url: `${kernel.base}/?theme=${theme}&welcome=0` })
-        await wait(`document.documentElement.lang.startsWith(${JSON.stringify(lang)}) && Boolean(document.querySelector(".ic-topbar"))`)
-      }
+      await openWithPreferences(page, `${kernel.base}/?theme=${theme}&welcome=0`, { locale: lang }, signal)
       if (width <= 860) {
         await wait('Boolean(document.querySelector(".ic-mobile-menu-btn"))')
         await evaluate('document.querySelector(".ic-mobile-menu-btn").click(); true')
@@ -496,8 +491,8 @@ renderTest('#207 真渲染：知识库主选项卡与动作区在多宽度/中�
     // Measure 1-digit baseline on both configs before growing DB
     const growthBaselines = {}
     for (const cfg of growthConfigs) {
-      await openKnowledge(cfg)
-      growthBaselines[cfg.id] = await evaluate('window.__k207Measure()')
+      // 切页矩阵已在相同数据量、视口、主题和语言下量过首次记忆页。
+      growthBaselines[cfg.id] = report.scenarios[cfg.id].samples[0]
       report.countGrowth[cfg.id] = { baseline1Digit: growthBaselines[cfg.id], stages: {} }
     }
 

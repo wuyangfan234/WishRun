@@ -33,6 +33,20 @@ test('审查提示词仍要求在末尾独占一行给出裁决', () => {
   assert.match(prompt, /2\. 在回复末尾必须独占一行给出结构化裁决：\n   - 审查通过：`VERDICT: APPROVED`\n   - 需要返工：`VERDICT: CHANGES_REQUESTED`/)
 })
 
+test('#300 开启 UI 确认时主程门禁前请用户看图，门禁后总管和审查官不重复提问', () => {
+  const project = { id: 'proj-demo', name: 'demo', mode: 'repo', requireUiConfirm: true }
+  for (const build of [buildWorkerPrompt, buildFollowUpPrompt]) {
+    assert.match(build({ todo, project }), /先提交代码和截图.*门禁前.*ask_user.*before_after.*confirm_ui: true.*自动送独立审查/)
+    assert.doesNotMatch(build({ todo, project: { ...project, requireUiConfirm: false } }), /confirm_ui: true/)
+    assert.doesNotMatch(build({ todo, project: { ...project, mode: 'workspace' } }), /confirm_ui: true/)
+  }
+  for (const build of [buildChiefInstructions, buildChiefRulesUpdateNotice]) {
+    assert.match(build({ project }), /confirm_ui: true.*自动送独立审查.*uiConfirmPending.*勿重复提问/)
+  }
+  assert.match(buildAutomatedWakePrompt({ trigger: 'build_completed', todo, project }), /uiConfirmPending.*等用户.*尚未送审.*run_review/)
+  assert.match(buildReviewPrompt({ todo, project }), /before\/after 真渲染截图.*复用.*仍须独立只读审查/)
+})
+
 test('#233 主程提示词明确禁止裸跑 TMPDIR=$(mktemp -d) 并指引使用受管入口与带卡号前缀自删', () => {
   const prompt = buildWorkerPrompt({ todo: { ...todo, number: 233 } })
   assert.match(prompt, /禁止裸跑 `TMPDIR=\$\(mktemp -d\) \.\.\.`/)

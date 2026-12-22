@@ -9,7 +9,11 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { acquireRenderLock, renderLockDir, slotLockDir, sweepRenderLocks, waitFor } from './helpers/real-render.mjs'
+import { waitUntil } from './helpers/deterministic.mjs'
+import {
+  acquireRenderLock, defaultGlobalRenderSlots, renderLockDir, renderLockWaitMs, renderQuota, renderQuotaDir, renderQuotaRoot,
+  reserveProbeQuota, resolveGlobalRenderSlots, slotLockDir, sweepRenderLocks, waitFor,
+} from './helpers/real-render.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const helper = new URL('./helpers/real-render.mjs', import.meta.url)
@@ -39,7 +43,12 @@ test('render-lock 互斥等待可取消，超时包含持有者，迟到释放�
   const [owner] = readdirSync(dir)
   await assert.rejects(acquireRenderLock({ dir, slots: 1, timeoutMs: 20 }), err => {
     t.diagnostic(err.message)
+    // #318: besides the owner, the message names the holder's pid, liveness, slot, hold time and recent steps.
+    const [holder] = err.renderLock.holders
     return err.message.includes('20ms') && err.message.includes(owner) && err.message.includes(dir)
+      && err.message.includes(`slot0 holder owner=${owner} pid=${process.pid} alive held=`)
+      && err.message.includes('worktree=') && err.message.includes('steps: ') && err.message.includes('waiter steps: ')
+      && err.renderLock.stage === 'worktree' && holder.pid === process.pid && holder.alive && holder.heldMs >= 0
   })
   await assert.rejects(acquireRenderLock({ dir, slots: 1, signal: AbortSignal.abort() }), { name: 'AbortError' })
   release()
@@ -112,6 +121,9 @@ test('render-lock waitFor 取消后中断求值与轮询，不再调用条件', 
 })
 
 test('render-lock IC_RENDER_LOCK_WAIT_MS 覆盖排队上限并拒绝无效值', async t => {
+  // #318: the default budget is 90s (was 240s), so a wedged holder fails fast instead of stretching the gate.
+  assert.equal(renderLockWaitMs({ env: {} }), 90_000)
+  assert.equal(renderLockWaitMs({ env: { IC_RENDER_LOCK_WAIT_MS: '300000' } }), 300_000)
   const dir = isolatedLock(t)
   const original = process.env.IC_RENDER_LOCK_WAIT_MS
   const release = await acquireRenderLock({ dir, slots: 1 })
@@ -134,6 +146,9 @@ test('render-lock renderTest 透传 only 和 todo 选项', t => {
   mkdirSync(env.TMPDIR)
   if (process.platform === 'win32') env.TEMP = env.TMPDIR
   delete env.NODE_TEST_CONTEXT
+  delete env.IC_RENDER_GLOBAL_SLOTS
+  // #318: renderTest takes a machine-wide quota token; keep this child's quota inside its private root.
+  env.IC_RENDER_GLOBAL_DIR = env.TMPDIR
   const result = spawnSync(process.execPath, ['--test-reporter=tap', '--test-only', '--input-type=module', '-e', `
     import { renderTest } from '${helper}'
     renderTest('selected', { only: true, todo: 'option forwarded' }, async () => {})
@@ -150,10 +165,13 @@ test('render-lock renderTest 透传 only 和 todo 选项', t => {
 const CHILD = `
   import { appendFileSync, readdirSync } from 'node:fs'
   const o = JSON.parse(process.argv[1])
-  const { acquireRenderLock, renderLockDir } = await import(o.helper)
+  const { acquireRenderLock, renderLockDir, trace } = await import(o.helper)
   const dir = o.dir ?? renderLockDir()
   const say = event => process.stdout.write(JSON.stringify({ pid: process.pid, dir, ...event }) + '\\n')
-  const pending = acquireRenderLock({ dir, timeoutMs: o.timeoutMs, ...(o.slots !== undefined ? { slots: o.slots } : {}) })
+  // o.defaults takes the lock the way renderTest and the scripts do: default namespace plus the machine-wide quota (#318).
+  const pending = acquireRenderLock(o.defaults
+    ? { timeoutMs: o.timeoutMs, label: o.name }
+    : { dir, timeoutMs: o.timeoutMs, label: o.name, ...(o.slots !== undefined ? { slots: o.slots } : {}) })
   if (o.leave) {
     // The ticket is taken synchronously; leave the queue by exiting or by being killed.
     say({ event: 'queued', tickets: readdirSync(dir + '.queue') })
@@ -161,9 +179,10 @@ const CHILD = `
     await new Promise(() => {})
   }
   let release
-  try { release = await pending } catch (err) { say({ event: 'failed', message: err.message }); process.exit(2) }
+  try { release = await pending } catch (err) { say({ event: 'failed', message: err.message, stage: err.renderLock?.stage }); process.exit(2) }
   if (o.log) appendFileSync(o.log, o.name + '\\n')
-  say({ event: 'acquired', slot: release.slot, slots: release.slots, slotDir: release.slotDir, owner: release.owner })
+  for (const step of o.steps || []) trace(step)
+  say({ event: 'acquired', slot: release.slot, slots: release.slots, slotDir: release.slotDir, owner: release.owner, quota: release.quota })
   if (o.holdUntilStdinEnds) { process.stdin.resume(); await new Promise(r => process.stdin.once('end', r)) }
   else await new Promise(r => setTimeout(r, o.hold ?? 0))
   release()
@@ -178,7 +197,9 @@ function isolatedRoot(t) {
 function childEnv(tmp, extra = {}) {
   const env = { ...process.env, TMPDIR: tmp }
   if (process.platform === 'win32') env.TEMP = env.TMP = tmp
-  for (const key of ['NODE_TEST_CONTEXT', 'IC_RENDER_LOCK_KEY', 'IC_RENDER_LOCK_WAIT_MS', 'IC_RENDER_SLOTS']) delete env[key]
+  for (const key of ['NODE_TEST_CONTEXT', 'IC_RENDER_LOCK_KEY', 'IC_RENDER_LOCK_WAIT_MS', 'IC_RENDER_SLOTS', 'IC_RENDER_GLOBAL_SLOTS', 'IC_RENDER_TRACE']) delete env[key]
+  // #318: the machine-wide quota of these children lives in the private root, never in the real system temp root.
+  env.IC_RENDER_GLOBAL_DIR = tmp
   return { ...env, ...extra }
 }
 
@@ -259,6 +280,9 @@ test('render-lock 不同 worktree 可同时持锁，同一 worktree 的其他进
   assert.equal(failed.dir, held.dir)
   assert.match(failed.message, /after 300ms waiting for render lock/)
   assert.ok(failed.message.includes(`owner pid-timestamp-id=${held.pid}-`))
+  // #318: the holder in the other process is named by worktree and test, read from its claim marker.
+  assert.ok(failed.message.includes(`slot0 holder owner=${held.owner} pid=${held.pid} alive held=`), failed.message)
+  assert.ok(failed.message.includes('worktree=wt-a') && failed.message.includes('test="a"'), failed.message)
   assert.equal((await blocked.exit).code, 2)
 
   holder.proc.stdin.end()
@@ -310,6 +334,8 @@ test('render-lock 取消或超时的排队者立即撤票，其余等待者顺�
   await assert.rejects(w3, err => {
     t.diagnostic(err.message)
     return err.message.includes('after 300ms') && err.message.includes(owner) && err.message.includes(`1 queued ahead: ${t1}`)
+      && err.message.includes(`ahead#1 ticket=${t1} pid=${process.pid} alive waiting=`)
+      && err.renderLock.queuedAhead.length === 1 && err.renderLock.queuedAhead[0].info?.stage === 'worktree'
   })
   assert.deepEqual(tickets(dir), [t1, t4])
   assert.ok(t2 && t3)
@@ -444,4 +470,325 @@ test('render-lock 清扫已死的锁命名空间，保留存活持有者、等�
   assert.deepEqual(readdirSync(root).sort(), [liveHolder, liveSlot1, liveWaiter, ...unrelated].sort())
   assert.equal(slotLockDir(join(root, 'x.lock'), 0), join(root, 'x.lock'))
   assert.equal(slotLockDir(join(root, 'x.lock'), 2), join(root, 'x.lock.slot-2'))
+})
+
+// ---- #318: machine-wide (cross-worktree) Chromium quota, lock-wait diagnostics ---------------------------------
+
+test('render-lock #318 配额默认按核数与内存保守推导，IC_RENDER_GLOBAL_SLOTS 覆盖、off/0 关闭、非法值拒绝', () => {
+  const GiB = 2 ** 30
+  assert.equal(defaultGlobalRenderSlots({ cpus: 10, memBytes: 24 * GiB }), 4, '10 cores / 24 GiB -> 4')
+  assert.equal(defaultGlobalRenderSlots({ cpus: 16, memBytes: 64 * GiB }), 4, 'capped at 4')
+  assert.equal(defaultGlobalRenderSlots({ cpus: 4, memBytes: 16 * GiB }), 2, '4-core CI runner -> 2')
+  assert.equal(defaultGlobalRenderSlots({ cpus: 10, memBytes: 8 * GiB }), 2, 'memory bound')
+  assert.equal(defaultGlobalRenderSlots({ cpus: 2, memBytes: 8 * GiB }), 1)
+  assert.equal(defaultGlobalRenderSlots({ cpus: 1, memBytes: 2 * GiB }), 1, 'never below 1')
+  for (const cpus of [0, -4, Number.NaN, 1.5]) assert.equal(defaultGlobalRenderSlots({ cpus, memBytes: 64 * GiB }), 1)
+  assert.equal(defaultGlobalRenderSlots({ cpus: 10, memBytes: Number.NaN }), 1)
+
+  assert.equal(resolveGlobalRenderSlots({ env: {}, cpus: 10, memBytes: 24 * GiB }), 4)
+  assert.equal(resolveGlobalRenderSlots({ env: { IC_RENDER_GLOBAL_SLOTS: '1' } }), 1)
+  assert.equal(resolveGlobalRenderSlots({ env: { IC_RENDER_GLOBAL_SLOTS: ' 6 ' } }), 6)
+  assert.equal(resolveGlobalRenderSlots({ env: { IC_RENDER_GLOBAL_SLOTS: '16' } }), 16)
+  for (const off of ['0', 'off', 'OFF', ' off ']) assert.equal(resolveGlobalRenderSlots({ env: { IC_RENDER_GLOBAL_SLOTS: off } }), 0)
+  for (const bad of ['', ' ', '-1', '1.5', '17', 'NaN', 'on', '2px', '+2', '0x2']) {
+    assert.throws(() => resolveGlobalRenderSlots({ env: { IC_RENDER_GLOBAL_SLOTS: bad } }), /IC_RENDER_GLOBAL_SLOTS/, JSON.stringify(bad))
+  }
+
+  const root = join(tmpdir(), 'k318-quota-root')
+  assert.deepEqual(renderQuota({ env: { IC_RENDER_GLOBAL_DIR: root, IC_RENDER_GLOBAL_SLOTS: '3' } }), { dir: renderQuotaDir({ root }), slots: 3 })
+  assert.equal(renderQuota({ env: { IC_RENDER_GLOBAL_DIR: root, IC_RENDER_GLOBAL_SLOTS: 'off' } }), false)
+  assert.match(basename(renderQuotaDir({ root })), /^infinite-code-render-[^-]+-global\.lock$/)
+  assert.equal(renderQuotaRoot({ env: { IC_RENDER_GLOBAL_DIR: root } }), root)
+  if (process.platform !== 'win32') {
+    for (const platform of ['linux', 'darwin']) assert.equal(renderQuotaRoot({ env: {}, platform }), realpathSync('/tmp'))
+  }
+})
+
+test('render-lock #318 配额根取机器级临时目录，不随门禁给每次运行设的 TMPDIR 变化', t => {
+  const tmp = isolatedRoot(t)
+  const env = childEnv(tmp)
+  delete env.IC_RENDER_GLOBAL_DIR
+  const probe = `import { renderQuotaRoot } from ${JSON.stringify(helper.href)}; process.stdout.write(renderQuotaRoot())`
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { env, encoding: 'utf8', timeout: 10_000 })
+  assert.equal(r.status, 0, r.stderr)
+  const parent = renderQuotaRoot({ env: {} })
+  assert.equal(r.stdout, parent, 'a run with its own TMPDIR still meets every other run in the same quota root')
+  assert.notEqual(realpathSync(tmp), parent)
+})
+
+test('render-lock #318 跨 worktree 配额封顶同时持有数，按到达顺序交接、不饿死、不残留', async t => {
+  const root = isolatedRoot(t)
+  const tmp = join(root, 'tmp')
+  mkdirSync(tmp)
+  // Three worktrees x 2 slots want 6 Chromium at once; the machine allows 3.
+  const env = childEnv(tmp, { IC_RENDER_SLOTS: '2', IC_RENDER_GLOBAL_SLOTS: '3' })
+  const quotaDir = renderQuotaDir({ root: tmp })
+  const helpers = { a: fakeWorktree(root, 'wt-a'), b: fakeWorktree(root, 'wt-b'), c: fakeWorktree(root, 'wt-c') }
+  const kids = {}
+  const start = name => {
+    kids[name] = child(t, { helper: helpers[name[0]], name, defaults: true, holdUntilStdinEnds: true, timeoutMs: 30_000 }, env)
+    return kids[name]
+  }
+  const holding = () => readdirSync(tmp).filter(n => n === basename(quotaDir) || n.startsWith(`${basename(quotaDir)}.slot-`)).length
+  const firstWave = {}
+  for (const name of ['a1', 'b1', 'c1']) firstWave[name] = await start(name).event('acquired')
+  assert.deepEqual(Object.values(firstWave).map(e => e.quota.slot).sort(), [0, 1, 2])
+  assert.equal(holding(), 3)
+  for (const [i, name] of ['a2', 'b2', 'c2'].entries()) {
+    start(name)
+    await waitUntil(() => tickets(quotaDir).length === i + 1, { timeoutMs: 15_000, label: `${name} queued for a token` })
+  }
+  // The late arrivals hold their worktree's slot 1 and wait, in arrival order, for a token.
+  const queued = tickets(quotaDir)
+  assert.deepEqual(queued.map(name => Number(name.split('-')[1])), ['a2', 'b2', 'c2'].map(n => kids[n].proc.pid))
+  for (const name of ['a2', 'b2', 'c2']) {
+    const owner = readdirSync(`${firstWave[`${name[0]}1`].dir}.slot-1`)[0]
+    assert.ok(owner.startsWith(`${kids[name].proc.pid}-`), `${name} holds its worktree slot 1 while queued`)
+  }
+  const info = JSON.parse(readFileSync(join(`${quotaDir}.queue`, queued[0]), 'utf8'))
+  assert.equal(info.worktree, 'wt-a')
+  assert.equal(info.test, 'a2')
+  assert.equal(info.stage, 'quota')
+  assert.equal(holding(), 3, 'never more than 3 tokens held')
+
+  // b1 frees a token: the queue head a2 takes it, not b2 whose own worktree just freed a slot.
+  const order = []
+  for (const [done, next] of [['b1', 'a2'], ['a1', 'b2'], ['c1', 'c2']]) {
+    kids[done].proc.stdin.end()
+    assert.equal((await kids[done].exit).code, 0, kids[done].stderr())
+    const got = await kids[next].event('acquired')
+    order.push(next)
+    assert.equal(holding(), 3, `${next} took the freed token; still 3 held`)
+    assert.ok(Number.isInteger(got.quota.slot))
+    for (const later of ['a2', 'b2', 'c2'].filter(n => !order.includes(n))) {
+      assert.equal(kids[later].proc.exitCode, null)
+      assert.ok(tickets(quotaDir).some(name => Number(name.split('-')[1]) === kids[later].proc.pid), `${later} still queued`)
+    }
+  }
+  assert.deepEqual(order, ['a2', 'b2', 'c2'])
+  for (const name of ['a2', 'b2', 'c2']) {
+    kids[name].proc.stdin.end()
+    assert.equal((await kids[name].exit).code, 0, kids[name].stderr())
+  }
+  assert.deepEqual(readdirSync(tmp), [], 'no worktree lock, queue, token or staging dir left')
+})
+
+test('render-lock #318 单 worktree 默认并发不变：配额充足时 2 槽并行，IC_RENDER_SLOTS=1 仍严格单槽', async t => {
+  const root = isolatedRoot(t)
+  const tmp = join(root, 'tmp')
+  mkdirSync(tmp)
+  const a = fakeWorktree(root, 'wt-a')
+  for (const [slotsEnv, expectHeld] of [['2', 2], ['1', 1]]) {
+    const env = childEnv(tmp, { IC_RENDER_SLOTS: slotsEnv, IC_RENDER_GLOBAL_SLOTS: '4' })
+    const holders = []
+    for (let i = 0; i < expectHeld; i++) {
+      const kid = child(t, { helper: a, name: `h${slotsEnv}-${i}`, defaults: true, holdUntilStdinEnds: true, timeoutMs: 10_000 }, env)
+      holders.push({ kid, held: await kid.event('acquired') })
+    }
+    assert.deepEqual(holders.map(h => h.held.slot), expectHeld === 2 ? [0, 1] : [0])
+    assert.ok(holders.every(h => h.held.quota && h.held.quota.slots === 4))
+    const blocked = child(t, { helper: a, name: `x${slotsEnv}`, defaults: true, timeoutMs: 300 }, env)
+    const failed = await blocked.event('failed')
+    t.diagnostic(failed.message.split('\n')[0])
+    assert.equal(failed.stage, 'worktree', 'the worktree semaphore, not the quota, is what blocks')
+    if (slotsEnv === '1') assert.ok(failed.message.includes(`owner pid-timestamp-id=${holders[0].held.owner}`))
+    else assert.ok(failed.message.includes(`owners(slots=2)=slot0:${holders[0].held.owner}, slot1:${holders[1].held.owner}`))
+    assert.equal((await blocked.exit).code, 2)
+    for (const { kid } of holders) {
+      kid.proc.stdin.end()
+      assert.equal((await kid.exit).code, 0, kid.stderr())
+    }
+    assert.deepEqual(readdirSync(tmp), [])
+  }
+})
+
+test('render-lock #318 配额有空位时后到者不能插队，超时只撤自己的票', async t => {
+  const root = isolatedRoot(t)
+  const quota = { dir: renderQuotaDir({ root }), slots: 2 }
+  const queue = `${quota.dir}.queue`
+  const head = `000000000001-${process.pid}-${Date.now()}-aaaaaa`
+  mkdirSync(queue)
+  writeFileSync(join(queue, head), '{}')
+  const dir = join(root, 'late.lock')
+  await assert.rejects(acquireRenderLock({ dir, slots: 1, quota, timeoutMs: 40, signal: t.signal }), err =>
+    err.renderLock?.stage === 'quota' && err.renderLock.queuedAhead[0]?.ticket === head)
+  assert.deepEqual(tickets(quota.dir), [head])
+  assert.equal(existsSync(dir), false)
+  rmSync(join(queue, head))
+  const release = await acquireRenderLock({ dir, slots: 1, quota, signal: t.signal })
+  release()
+  assert.deepEqual(readdirSync(root), [])
+})
+
+test('render-lock #318 多槽屏障只占一张 FIFO 票，取消时归还已经预留的槽位', async t => {
+  const root = isolatedRoot(t)
+  const overrides = { IC_RENDER_GLOBAL_DIR: root, IC_RENDER_GLOBAL_SLOTS: '3' }
+  const prior = new Map(Object.keys(overrides).map(k => [k, process.env[k]]))
+  t.after(() => {
+    for (const [k, v] of prior) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  })
+  Object.assign(process.env, overrides)
+  const { dir } = renderQuota()
+  const first = await reserveProbeQuota(2, { label: 'first', signal: t.signal })
+  assert.ok(existsSync(dir) && existsSync(slotLockDir(dir, 1)), 'both slots reserved before starting the probe')
+  const cancel = new AbortController()
+  const partial = reserveProbeQuota(3, { label: 'partial', signal: cancel.signal })
+  const lastSlot = slotLockDir(dir, 2)
+  await waitUntil(() => existsSync(lastSlot) && tickets(dir).length === 1, { label: 'partial reservation', signal: t.signal })
+  cancel.abort()
+  await assert.rejects(partial, { name: 'AbortError' })
+  assert.equal(existsSync(lastSlot), false)
+  assert.deepEqual(tickets(dir), [])
+
+  const batch = reserveProbeQuota(3, { label: 'batch', signal: t.signal })
+  const [head] = tickets(dir)
+  const late = reserveProbeQuota(1, { label: 'late', signal: t.signal })
+  assert.equal(tickets(dir).length, 2)
+  assert.equal(tickets(dir)[0], head)
+  first()
+  const release = await batch
+  assert.ok([0, 1, 2].every(i => existsSync(slotLockDir(dir, i))))
+  assert.equal(tickets(dir).length, 1)
+  release()
+  ;(await late)()
+  assert.deepEqual(readdirSync(root), [])
+})
+
+test('render-lock #318 等配额超时报出持有者、令牌、时长、排队与步骤，并退还本 worktree 槽位', async t => {
+  const root = isolatedRoot(t)
+  const tmp = join(root, 'tmp')
+  mkdirSync(tmp)
+  const env = childEnv(tmp, { IC_RENDER_SLOTS: '1', IC_RENDER_GLOBAL_SLOTS: '1' })
+  const quotaDir = renderQuotaDir({ root: tmp })
+  const holder = child(t, {
+    helper: fakeWorktree(root, 'wt-a'), name: 'holder-case', defaults: true, holdUntilStdinEnds: true,
+    steps: ['wait k318 board ready', 'cdp Page.navigate'],
+  }, env)
+  const held = await holder.event('acquired')
+  const infoFile = join(held.quota.dir, held.quota.owner, 'holder.json')
+  await waitUntil(() => JSON.parse(readFileSync(infoFile, 'utf8')).steps.some(s => s.msg === 'cdp Page.navigate'), {
+    timeoutMs: 5_000, label: 'published holder steps with tracing disabled', signal: t.signal,
+  })
+  const queuedKid = child(t, { helper: fakeWorktree(root, 'wt-b'), name: 'queued-case', defaults: true, timeoutMs: 30_000 }, env)
+  await waitUntil(() => tickets(quotaDir).length === 1, { timeoutMs: 15_000, label: 'wt-b queued for the token' })
+  const [ahead] = tickets(quotaDir)
+
+  const dir = join(root, 'wt-c.lock')
+  await assert.rejects(
+    acquireRenderLock({ dir, slots: 1, quota: { dir: quotaDir, slots: 1 }, timeoutMs: 400, label: 'waiter-case', signal: t.signal }),
+    err => {
+      t.diagnostic(err.message)
+      const m = err.message
+      const checks = {
+        head: m.startsWith(`timed out after 400ms waiting for render lock ${quotaDir} (machine-wide quota across worktrees; owners(tokens=1)=token0:${held.quota.owner}; 1 queued ahead: ${ahead})`),
+        stage: m.includes('render lock diagnostics: stage=quota tokens=1 waited=') && err.renderLock.stage === 'quota'
+          && m.includes('file=render-lock.test.mjs test="waiter-case"'),
+        holder: m.includes(`token0 holder owner=${held.quota.owner} pid=${held.pid} alive held=`),
+        who: m.includes('worktree=wt-a test="holder-case" worktreeSlot=0'),
+        holderSteps: m.includes('wait k318 board ready') && m.includes('cdp Page.navigate'),
+        aheadTicket: m.includes(`ahead#1 ticket=${ahead} pid=${queuedKid.proc.pid} alive waiting=`) && m.includes('worktree=wt-b test="queued-case"'),
+        holding: m.includes('waiter holds worktree slot0/1 of wt-c.lock for '),
+        waiterSteps: /waiter steps: .*lock quota enqueued/.test(m),
+        structured: err.renderLock.holders[0].pid === held.pid && err.renderLock.holders[0].info.test === 'holder-case'
+          && err.renderLock.queuedAhead[0].pid === queuedKid.proc.pid,
+      }
+      assert.deepEqual(Object.entries(checks).filter(([, ok]) => !ok).map(([k]) => k), [], m)
+      return true
+    },
+  )
+  // The waiter gave back its worktree slot and its quota ticket; the queued wt-b ticket is untouched.
+  assert.equal(existsSync(dir), false)
+  assert.deepEqual(tickets(quotaDir), [ahead])
+  holder.proc.stdin.end()
+  assert.equal((await holder.exit).code, 0, holder.stderr())
+  assert.ok((await queuedKid.event('acquired')).quota)
+  assert.equal((await queuedKid.exit).code, 0, queuedKid.stderr())
+  assert.deepEqual(readdirSync(tmp), [])
+})
+
+test('render-lock #318 等配额期间续期 worktree 槽位，取到令牌时重新计时；槽位被回收、取消都清理干净', async t => {
+  const root = isolatedRoot(t)
+  const quota = { dir: join(root, 'quota.lock'), slots: 1 }
+  const blocker = await acquireRenderLock({ dir: join(root, 'blocker.lock'), slots: 1, quota })
+  const dir = join(root, 'waiter.lock')
+  const pending = acquireRenderLock({ dir, slots: 1, quota, timeoutMs: 20_000, restampMs: 40, signal: t.signal })
+  const seen = new Set()
+  await waitUntil(() => {
+    for (const owner of existsSync(dir) ? readdirSync(dir) : []) seen.add(owner)
+    return seen.size >= 3
+  }, { timeoutMs: 10_000, label: 'worktree claim re-stamped while queued for the quota' })
+  const pid = [...seen].map(owner => owner.split('-')[0])
+  assert.ok(pid.every(p => p === String(process.pid)), 'the same holder re-stamps its own claim')
+  const freedAt = Date.now()
+  blocker()
+  const release = await pending
+  assert.deepEqual(readdirSync(dir), [release.owner])
+  assert.ok(Number(release.owner.split('-')[1]) >= freedAt, 'the body lifetime starts when the token is taken')
+  assert.ok(existsSync(join(dir, release.owner, 'holder.json')))
+  release()
+
+  // Separate the final stamp from the heartbeat. Advance only the claim clock, well below the 30s
+  // renewal interval, so an incidental heartbeat on the winning poll can't satisfy this assertion.
+  const busy = await acquireRenderLock({ dir: join(root, 'blocker.lock'), slots: 1, quota })
+  const shortWait = acquireRenderLock({ dir, slots: 1, quota, timeoutMs: 10_000, signal: t.signal })
+  await waitUntil(() => tickets(quota.dir).length === 1, { label: 'short quota wait', signal: t.signal })
+  const grantTime = Number(readdirSync(dir)[0].split('-')[1]) + 5_000
+  const clock = t.mock.method(Date, 'now', () => grantTime)
+  try {
+    busy()
+    const granted = await shortWait
+    try { assert.equal(Number(granted.owner.split('-')[1]), grantTime, 'fresh lifetime even before first heartbeat') }
+    finally { granted() }
+  } finally {
+    clock.mock.restore()
+  }
+
+  // A peer reclaimed the waiting slot: the waiter fails at once and withdraws its quota ticket.
+  const holdAgain = await acquireRenderLock({ dir: join(root, 'blocker.lock'), slots: 1, quota })
+  const lost = acquireRenderLock({ dir, slots: 1, quota, timeoutMs: 20_000, restampMs: 40, signal: t.signal })
+  await waitUntil(() => existsSync(dir) && tickets(quota.dir).length === 1, { timeoutMs: 10_000, label: 'waiter queued for the token' })
+  rmSync(dir, { recursive: true, force: true })
+  await assert.rejects(lost, /was reclaimed while queued for the machine-wide quota/)
+  assert.deepEqual(tickets(quota.dir), [])
+
+  // Cancelled while queued for the quota: worktree slot and ticket both go.
+  const cancel = new AbortController()
+  const aborted = acquireRenderLock({ dir, slots: 1, quota, timeoutMs: 20_000, signal: cancel.signal })
+  await waitUntil(() => tickets(quota.dir).length === 1, { timeoutMs: 10_000, label: 'cancellable waiter queued' })
+  assert.equal(existsSync(dir), true)
+  cancel.abort()
+  await assert.rejects(aborted, { name: 'AbortError' })
+  assert.equal(existsSync(dir), false)
+  assert.deepEqual(tickets(quota.dir), [])
+  holdAgain()
+  assert.deepEqual(readdirSync(root), [])
+})
+
+test('render-lock #318 清扫机器级配额的死令牌、死票与暂存目录，保留存活持有者', t => {
+  const root = isolatedRoot(t)
+  const quota = basename(renderQuotaDir({ root }))
+  const dead = deadPid()
+  const now = Date.now()
+  const mk = (name, inner) => {
+    mkdirSync(join(root, name, ...(inner ? [inner] : [])), { recursive: true })
+    return name
+  }
+  mk(quota, `${dead}-${now}-aaaaaa`)
+  writeFileSync(join(root, quota, `${dead}-${now}-aaaaaa`, 'holder.json'), '{}')
+  mk(`${quota}.slot-2`, `${dead}-${now}-bbbbbb`)
+  mk(`${quota}.slot-2.host`, `${dead}-${now}-bbbbbb`)
+  mk(`${quota}.slot-3.host-Ab12Cd`, `${dead}-${now}-Ab12Cd`)
+  mk(`${quota}.slot-1-Ab12Cd`, `${dead}-${now}-Ab12Cd`)
+  mk(`${quota}.queue`)
+  writeFileSync(join(root, `${quota}.queue`, `000000000001-${dead}-${now}-abcdef`), '{}')
+  const keep = [
+    mk(`${quota}.slot-1`, `${process.pid}-${now}-cccccc`), mk(`${quota}.bak`, `${dead}-${now}-dddddd`),
+    mk(`${quota}.host`, `${process.pid}-${now - 180_000}-warm`), mk(`${quota}.slot-1.host`, `${dead}-${now}-orphan`),
+  ]
+  writeFileSync(join(root, `${quota}.slot-1.host`, `${dead}-${now}-orphan`, 'holder.json'), JSON.stringify({ browserPid: process.pid }))
+  sweepRenderLocks(root)
+  assert.deepEqual(readdirSync(root).sort(), keep.sort())
 })

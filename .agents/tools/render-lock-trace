@@ -1,5 +1,5 @@
 #!/bin/sh
-# 汇总 IC_RENDER_TRACE=lock|1 的 npm test 日志：通过/失败数、锁超时、多槽并发度/槽内重叠/同工作树并行持锁秒数、各命名空间取锁与等锁/持锁分布、跨日志并行持锁秒数、浏览器强杀升级数。
+# 汇总 IC_RENDER_TRACE=lock|1 的 npm test 日志：通过/失败数、锁超时、多槽并发度/槽内重叠/同工作树并行持锁秒数、各命名空间取锁与等锁/持锁分布、跨日志并行持锁秒数、浏览器强杀升级数，以及机器级配额（#318）的令牌数、等待分布、超时与单日志/跨日志最大同时持有数。
 # usage: .agents/tools/render-lock-trace <npm-test.log>...
 exec node --input-type=module - "$@" <<'EOF'
 import { readFileSync } from 'node:fs'
@@ -38,13 +38,29 @@ const runs = files.map(file => {
   const spaces = new Set()
   const slotsUsed = new Set()
   let slotsObserved = 1
+  const quotaAcquired = []
+  const quotaReleased = new Map()
+  let quotaTokens = 0
   for (const line of lines) {
     const m = LINE.exec(line)
     if (!m) continue
     const [, iso, pid, source, kind, rest] = m
     // render-lock.test.mjs and its child processes only exercise private probe locks.
     if (source === 'render-lock.test.mjs' || !source.endsWith('.test.mjs') || rest.includes('ns=render.lock')) continue
+    // The #249 suite reserves its real capacity once. Its inner test quota and worktree are private fixtures.
+    if (source === 'k249-shared-chromium.test.mjs'
+      && !(kind === 'quota' && (rest.includes('reservation=probe') || rest.startsWith('released ')))) continue
     pids.add(pid)
+    if (kind === 'quota') {
+      // #318 machine-wide quota: `lock quota acquired|released owner=… token=i/K …`
+      const [, event, detail] = /^(\w+) (.*)$/.exec(rest) || []
+      const owner = /owner=(\S+)/.exec(detail || '')?.[1]
+      const tokens = Number(/token=\d+\/(\d+)/.exec(detail || '')?.[1] ?? /tokens=(\d+)/.exec(detail || '')?.[1] ?? 0)
+      quotaTokens = Math.max(quotaTokens, tokens)
+      if (event === 'acquired' && owner) quotaAcquired.push({ t: Date.parse(iso), owner, waited: Number(/waited=(\d+)ms/.exec(detail)?.[1] ?? 0) })
+      else if (event === 'released' && owner) quotaReleased.set(owner, Date.parse(iso))
+      continue
+    }
     const space = /ns=(\S+)/.exec(rest)?.[1] ?? 'legacy-global'
     const owner = /owner=(\S+)/.exec(rest)?.[1]
     const slotMatch = /slot=(\d+)(?:\/(\d+))?/.exec(rest)
@@ -100,11 +116,20 @@ const runs = files.map(file => {
   }
   const waited = acquired.map(a => a.waited).sort((a, b) => a - b)
   const held = [...released.values()].map(r => r.held)
+  const quotaSpans = quotaAcquired.filter(a => quotaReleased.has(a.owner)).map(a => [a.t, quotaReleased.get(a.owner)])
+  const quotaWaited = quotaAcquired.map(a => a.waited).sort((a, b) => a - b)
   return {
     log: basename(file),
     tests: tap.tests, pass: tap.pass, fail: tap.fail, skipped: tap.skipped, durationS: seconds(tap.duration_ms ?? 0),
     notOk: lines.filter(l => /^not ok \d+ /.test(l)).map(l => l.replace(/^not ok \d+ - /, '')),
     lockTimeouts: lines.filter(l => l.includes('waiting for render lock') && !l.includes('ic-lock-test-')).length,
+    quota: {
+      tokens: quotaTokens,
+      acquisitions: quotaAcquired.length,
+      timeouts: lines.filter(l => l.includes('waiting for render lock') && l.includes('-global.lock') && !l.includes('ic-lock-test-')).length,
+      waitedS: { max: seconds(quotaWaited.at(-1) ?? 0), median: seconds(quotaWaited[Math.floor(quotaWaited.length / 2)] ?? 0) },
+      maxConcurrency: maxOverlap(quotaSpans),
+    },
     acquisitions: acquired.length,
     slotsObserved,
     slotsUsed: [...slotsUsed].sort((a, b) => a - b),
@@ -122,8 +147,21 @@ const runs = files.map(file => {
     sharedBrowserReuses: lines.filter(l => /\.test\.mjs\] shared reuse /.test(l) && !l.includes('real-render-stop.test.mjs')).length,
     cleanupSigkills: lines.filter(l => /\.test\.mjs\] cleanup SIGKILL /.test(l) && !l.includes('real-render-stop.test.mjs')).length,
     activeSpans: mergeIntervals(intervals.map(i => [i.start, i.end])),
+    quotaSpans,
   }
 })
+
+// Peak number of simultaneously open [start, end] spans (an end and a start at the same instant do not overlap).
+function maxOverlap(spans) {
+  const events = spans.flatMap(([s, e]) => [[s, 1], [e, -1]]).sort((a, b) => a[0] - b[0] || a[1] - b[1])
+  let active = 0
+  let peak = 0
+  for (const [, delta] of events) {
+    active += delta
+    peak = Math.max(peak, active)
+  }
+  return peak
+}
 
 const crossOverlapS = {}
 for (let i = 0; i < runs.length; i++) {
@@ -133,6 +171,8 @@ for (let i = 0; i < runs.length; i++) {
     crossOverlapS[`${runs[i].log}~${runs[j].log}`] = seconds(ms)
   }
 }
-for (const run of runs) delete run.activeSpans
-console.log(JSON.stringify({ runs, crossOverlapS }, null, 1))
+// #318: tokens held at once across every log, i.e. across the worktrees that shared one machine-wide quota.
+const quotaAcrossLogs = { tokens: Math.max(0, ...runs.map(r => r.quota.tokens)), maxConcurrency: maxOverlap(runs.flatMap(r => r.quotaSpans)) }
+for (const run of runs) { delete run.activeSpans; delete run.quotaSpans }
+console.log(JSON.stringify({ runs, crossOverlapS, quotaAcrossLogs }, null, 1))
 EOF

@@ -31,6 +31,7 @@ import {
   runChromeSingletonOutsideProbe, runChromeSingletonProbe, runChromeSingletonRemoveFailureProbe, runChromeSymlinkTempRootsProbe,
 } from './helpers/real-render-chromium-probe.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
+import { createFileGate, waitUntil } from './helpers/deterministic.mjs'
 
 const HOUR = 60 * 60 * 1000
 const DAY = 24 * HOUR
@@ -76,15 +77,6 @@ function registeredOld(p, files = {}, extra = {}) {
   dir(p, files, 3 * DAY)
   assert.ok(registerTemp({ path: p, kind: 'test-temp', pid: deadPid(), now: Date.now() - DAY, ...extra }), `register ${p}`)
   return p
-}
-
-async function waitUntil(fn, ms = 10_000) {
-  const deadline = Date.now() + ms
-  while (!fn()) {
-    if (Date.now() > deadline) return false
-    await new Promise(r => setTimeout(r, 20))
-  }
-  return true
 }
 
 // ── 安全删除原语 ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -245,10 +237,12 @@ test('#150 a process-group holder keeps its dir while any process of the group r
   const root = mkRoot(t)
   const temp = dir(join(root, 'tmp'))
   // Like Chromium whose main process is gone while a helper of its group still runs.
-  const leader = spawn('/bin/sh', ['-c', 'sleep 60 & exit 0'], { detached: true, stdio: 'ignore' })
+  const member = createFileGate(root, 'group-member')
+  const leader = spawn('/bin/sh', ['-c', `${member.nodeWaitCommand()} & exit 0`], { detached: true, stdio: 'ignore' })
   const pgid = leader.pid
   t.after(() => { try { process.kill(-pgid, 'SIGKILL') } catch {} })
   await new Promise(r => leader.once('exit', r))
+  await member.waitReady()
   assert.ok(await waitUntil(() => !isProcessAlive(pgid)), 'the leader is gone')
   assert.equal(processGroupAlive(pgid), true, 'its group still has a member')
   const p = dir(join(temp, 'ic-group-AbC123'), { f: 'x' }, 3 * DAY)
@@ -1105,9 +1099,7 @@ test('#150 startup sweep runs once after start-up reconciliation; concurrent swe
   registeredOld(join(temp, 'ic-boot-AbC123'), { a: '1' })
   const core = hygieneCore(t, root, { tempRoots: [temp], startupDelayMs: 0 })
   await core.orchestrator.startupRecovery
-  const deadline = Date.now() + 10_000
-  while (!core.db.getKv('hygiene.last', null) && Date.now() < deadline) await new Promise(r => setTimeout(r, 20))
-  const last = core.db.getKv('hygiene.last', null)
+  const last = await waitUntil(() => core.db.getKv('hygiene.last', null), 'startup sweep recorded')
   assert.equal(last?.reason, 'startup')
   assert.equal(existsSync(join(temp, 'ic-boot-AbC123')), false)
 
@@ -1120,9 +1112,11 @@ test('#150 startup sweep runs once after start-up reconciliation; concurrent swe
 
   // Without startupDelayMs (tests, scripts, --rpc) no startup sweep is scheduled.
   const root2 = mkRoot(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   const quietCore = hygieneCore(t, root2, { tempRoots: [temp] })
   await quietCore.orchestrator.startupRecovery
-  await new Promise(r => setTimeout(r, 100))
+  t.mock.timers.tick(60_000)
+  assert.equal((await quietCore.dispatchRpc('get-hygiene-status', {})).running, false)
   assert.equal(quietCore.db.getKv('hygiene.last', null), null)
 })
 
@@ -1215,8 +1209,7 @@ test('#150 startup, daily and manual sweeps never remove temp dirs registered to
   }
   const d1 = finished(1)
   await core.orchestrator.startupRecovery
-  const deadline = Date.now() + 10_000
-  while (!db.getKv('hygiene.last', null) && Date.now() < deadline) await new Promise(r => setTimeout(r, 20))
+  await waitUntil(() => db.getKv('hygiene.last', null), 'startup sweep with active cards recorded')
   assert.equal(db.getKv('hygiene.last', null)?.reason, 'startup')
   check(db.getKv('hygiene.last', null), d1, 'startup')
 
@@ -1300,8 +1293,7 @@ test('#150 end to end: the real helpers (ACP temp root, render root, Chromium si
   held.child.kill('SIGKILL')
   await held.exit
   try { process.kill(-held.made.browserPid, 'SIGKILL') } catch {}
-  const deadline = Date.now() + 10_000
-  while (!gone(held.made.browserPid) && Date.now() < deadline) await new Promise(r => setTimeout(r, 20))
+  await waitUntil(() => gone(held.made.browserPid), 'killed browser exited')
   for (const p of [held.made.acp, held.made.render, singleton]) assert.ok(existsSync(p), `${p} left behind by the kill`)
 
   const core = hygieneCore(t, join(root, 'kernel'), { tempRoots: [tmp] })
@@ -1624,6 +1616,23 @@ test('#233 buildCardTempPrefix, inferCardNumberFromPath & makeRegisteredTemp: ca
   assert.deepEqual(readTempRegistry(base), [])
 })
 
+// Publish the actual child TMPDIR atomically. Pass cases release the gate, signal/timeout
+// cases keep it closed until the runner terminates the child.
+function tempProbe(root, name, setup = '') {
+  const file = join(root, `${name}.mjs`)
+  writeFileSync(file, [
+    `import { createFileGate } from ${JSON.stringify(new URL('./helpers/deterministic.mjs', import.meta.url).href)}`,
+    "import { writeFileSync } from 'node:fs'",
+    "import { join } from 'node:path'",
+    `const gate = createFileGate(${JSON.stringify(root)}, ${JSON.stringify(name)})`,
+    setup,
+    'gate.markReady(process.env.TMPDIR)',
+    'await gate.waitReleased({ timeoutMs: 30_000 })',
+    "console.log('pass-ok')",
+  ].join('\n'))
+  return { gate: createFileGate(root, name), file, command: `node ${JSON.stringify(file)}` }
+}
+
 test('#233 gate temp lifecycle: card-prefixed TMPDIR registered during run, cleaned on pass/fail/timeout/abort/concurrent runs, bystanders untouched, cleanup failure kept & reclaimed', async t => {
   const root = mkRoot(t)
   const tempBase = dir(join(root, 'tmp'))
@@ -1640,38 +1649,29 @@ test('#233 gate temp lifecycle: card-prefixed TMPDIR registered during run, clea
   const gateEntries = () => readdirSync(tempBase).filter(n => n.startsWith('ic-k233-') || n.startsWith('ic-td-'))
 
   // 1) Pass: inspect live registration while gate is still running (deterministic file barrier, no wall-clock race).
-  const readyFile = join(root, 'pass.ready')
-  const goFile = join(root, 'pass.go')
-  const passScript = join(wt, 'pass.mjs')
-  writeFileSync(passScript, [
-    "import { existsSync, renameSync, writeFileSync } from 'node:fs'",
-    "import { join } from 'node:path'",
-    "writeFileSync(join(process.env.TMPDIR, 'probe.txt'), 'ok')",
-    `writeFileSync(${JSON.stringify(`${readyFile}.tmp`)}, JSON.stringify({ tmp: process.env.TMPDIR }))`,
-    `renameSync(${JSON.stringify(`${readyFile}.tmp`)}, ${JSON.stringify(readyFile)})`,
-    `while (!existsSync(${JSON.stringify(goFile)})) await new Promise(r => setTimeout(r, 20))`,
-    "console.log('pass-ok')",
-  ].join('\n'))
+  const probe = tempProbe(wt, 'pass', "writeFileSync(join(process.env.TMPDIR, 'probe.txt'), 'ok')")
   const passPromise = runDeterministicTestGate({
-    command: `node ${JSON.stringify(passScript)}`,
+    command: probe.command,
     cwd: wt,
     tempBase,
     todoId: 'td-233',
     todoNumber: 233,
     timeoutMs: 15_000,
   })
-  assert.ok(await waitUntil(() => existsSync(readyFile), 10_000), 'pass gate reached barrier')
-  const { tmp: passTmp } = JSON.parse(readFileSync(readyFile, 'utf8'))
-  assert.equal(canonicalPath(dirname(passTmp)), tempBase, 'gate TMPDIR lives under tempBase')
-  assert.match(basename(passTmp), /^ic-k233-gate-[A-Za-z0-9]{6}$/)
-  const liveReg = readTempRegistry(tempBase)
-  assert.equal(liveReg.length, 1)
-  assert.equal(liveReg[0].valid, true)
-  assert.deepEqual(
-    [liveReg[0].entry.kind, liveReg[0].entry.todoId, liveReg[0].entry.worktree, liveReg[0].entry.holders[0].group],
-    ['test-temp', 'td-233', canonicalPath(wt), process.platform !== 'win32'],
-  )
-  writeFileSync(goFile, '1')
+  let passTmp
+  try {
+    await probe.gate.waitReady({ timeoutMs: 10_000 })
+    passTmp = probe.gate.readReady()
+    assert.equal(canonicalPath(dirname(passTmp)), tempBase, 'gate TMPDIR lives under tempBase')
+    assert.match(basename(passTmp), /^ic-k233-gate-[A-Za-z0-9]{6}$/)
+    const liveReg = readTempRegistry(tempBase)
+    assert.equal(liveReg.length, 1)
+    assert.equal(liveReg[0].valid, true)
+    assert.deepEqual(
+      [liveReg[0].entry.kind, liveReg[0].entry.todoId, liveReg[0].entry.worktree, liveReg[0].entry.holders[0].group],
+      ['test-temp', 'td-233', canonicalPath(wt), process.platform !== 'win32'],
+    )
+  } finally { probe.gate.release() }
   const pass = await passPromise
   assert.deepEqual([pass.exitCode, pass.tempCleanup], [0, undefined], pass.summary)
   assert.equal(existsSync(passTmp), false, 'cleaned on pass')
@@ -1703,50 +1703,34 @@ test('#233 gate temp lifecycle: card-prefixed TMPDIR registered during run, clea
   assert.deepEqual([gateEntries(), readTempRegistry(tempBase)], [[], []])
 
   // 3) Timeout (rc=124): temp dir cleaned and unregistered after timeout kill.
-  const toMarker = join(root, 'timeout.txt')
-  const toScript = join(wt, 'timeout.mjs')
-  writeFileSync(toScript, [
-    "import { writeFileSync } from 'node:fs'",
-    "import { join } from 'node:path'",
-    "writeFileSync(join(process.env.TMPDIR, 't'), '1')",
-    `writeFileSync(${JSON.stringify(toMarker)}, process.env.TMPDIR)`,
-    'setTimeout(() => {}, 30000)',
-  ].join('\n'))
+  const timeoutProbe = tempProbe(wt, 'timeout', "writeFileSync(join(process.env.TMPDIR, 't'), '1')")
   const timed = await runDeterministicTestGate({
-    command: `node ${JSON.stringify(toScript)}`,
+    command: timeoutProbe.command,
     cwd: wt,
     tempBase,
     todoId: 'td-233',
     todoNumber: 233,
     timeoutMs: 350,
   })
-  const timedTmp = readFileSync(toMarker, 'utf8')
+  const timedTmp = timeoutProbe.gate.readReady()
   assert.deepEqual([timed.timedOut, timed.exitCode], [true, 124])
   assert.match(basename(timedTmp), /^ic-k233-gate-[A-Za-z0-9]{6}$/)
   assert.equal(existsSync(timedTmp), false, 'cleaned on timeout')
   assert.deepEqual([gateEntries(), readTempRegistry(tempBase)], [[], []])
 
   // 4) Abort (rc=130) with todoId-only tag (no todoNumber).
-  const abReady = join(root, 'abort.ready')
-  const abScript = join(wt, 'abort.mjs')
-  writeFileSync(abScript, [
-    "import { renameSync, writeFileSync } from 'node:fs'",
-    `writeFileSync(${JSON.stringify(`${abReady}.tmp`)}, process.env.TMPDIR)`,
-    `renameSync(${JSON.stringify(`${abReady}.tmp`)}, ${JSON.stringify(abReady)})`,
-    'setTimeout(() => {}, 30000)',
-  ].join('\n'))
+  const abortProbe = tempProbe(wt, 'abort')
   const controller = new AbortController()
   const abPromise = runDeterministicTestGate({
-    command: `node ${JSON.stringify(abScript)}`,
+    command: abortProbe.command,
     cwd: wt,
     tempBase,
     todoId: 'td-ab12',
     signal: controller.signal,
     timeoutMs: 15_000,
   })
-  assert.ok(await waitUntil(() => existsSync(abReady), 10_000), 'abort gate started')
-  const abortTmp = readFileSync(abReady, 'utf8')
-  controller.abort()
+  try { await abortProbe.gate.waitReady({ timeoutMs: 10_000 }) } finally { controller.abort() }
+  const abortTmp = abortProbe.gate.readReady()
   const aborted = await abPromise
   assert.deepEqual([aborted.aborted, aborted.exitCode], [true, 130])
   assert.match(basename(abortTmp), /^ic-td-ab12-gate-[A-Za-z0-9]{6}$/)
@@ -1754,29 +1738,17 @@ test('#233 gate temp lifecycle: card-prefixed TMPDIR registered during run, clea
   assert.deepEqual([gateEntries(), readTempRegistry(tempBase)], [[], []])
 
   // 5) Concurrent same-card runs never collide on temp root name and both clean up cleanly.
-  const c1Ready = join(root, 'c1.ready')
-  const c2Ready = join(root, 'c2.ready')
-  const cGo = join(root, 'c.go')
-  const writeConcScript = (name, ready) => {
-    const file = join(wt, name)
-    writeFileSync(file, [
-      "import { existsSync, renameSync, writeFileSync } from 'node:fs'",
-      `writeFileSync(${JSON.stringify(`${ready}.tmp`)}, process.env.TMPDIR)`,
-      `renameSync(${JSON.stringify(`${ready}.tmp`)}, ${JSON.stringify(ready)})`,
-      `while (!existsSync(${JSON.stringify(cGo)})) await new Promise(r => setTimeout(r, 20))`,
-    ].join('\n'))
-    return `node ${JSON.stringify(file)}`
-  }
-  const [p1, p2] = [
-    runDeterministicTestGate({ command: writeConcScript('c1.mjs', c1Ready), cwd: wt, tempBase, todoId: 'td-233', todoNumber: 233, timeoutMs: 15_000 }),
-    runDeterministicTestGate({ command: writeConcScript('c2.mjs', c2Ready), cwd: wt, tempBase, todoId: 'td-233', todoNumber: 233, timeoutMs: 15_000 }),
-  ]
-  assert.ok(await waitUntil(() => existsSync(c1Ready) && existsSync(c2Ready), 10_000), 'both concurrent gates running')
-  const [t1, t2] = [readFileSync(c1Ready, 'utf8'), readFileSync(c2Ready, 'utf8')]
-  assert.notEqual(t1, t2, 'same-card concurrent runs get distinct temp roots')
-  assert.equal(readTempRegistry(tempBase).length, 2, 'both concurrent runs registered')
-  writeFileSync(cGo, '1')
-  const [r1, r2] = await Promise.all([p1, p2])
+  const probes = [tempProbe(wt, 'c1'), tempProbe(wt, 'c2')]
+  const runs = probes.map(({ command }) => runDeterministicTestGate({
+    command, cwd: wt, tempBase, todoId: 'td-233', todoNumber: 233, timeoutMs: 15_000,
+  }))
+  try {
+    await Promise.all(probes.map(({ gate }) => gate.waitReady({ timeoutMs: 10_000 })))
+    const [t1, t2] = probes.map(({ gate }) => gate.readReady())
+    assert.notEqual(t1, t2, 'same-card concurrent runs get distinct temp roots')
+    assert.equal(readTempRegistry(tempBase).length, 2, 'both concurrent runs registered')
+  } finally { for (const { gate } of probes) gate.release() }
+  const [r1, r2] = await Promise.all(runs)
   assert.deepEqual([r1.exitCode, r2.exitCode], [0, 0])
   assert.deepEqual([gateEntries(), readTempRegistry(tempBase)], [[], []])
   assertBystandersIntact('after concurrent runs')
@@ -1812,10 +1784,11 @@ test('#233 gate parent SIGKILLed mid-run: child process group keeps card-prefixe
   const tmp = dir(join(root, 'tmp'))
   const wt = dir(join(root, 'wt'))
   const marker = join(root, 'gate-sigkill.json')
+  const member = createFileGate(root, 'gate-member')
   const runner = join(root, 'run-gate.mjs')
   writeFileSync(runner, [
     `import { runDeterministicTestGate } from ${JSON.stringify(new URL('../src/core/gate-runner.mjs', import.meta.url).href)}`,
-    `const cmd = ${JSON.stringify(`sleep 60 & echo "$TMPDIR|$$" > ${marker}.tmp && mv ${marker}.tmp ${marker} && wait`)}`,
+    `const cmd = ${JSON.stringify(`${member.nodeWaitCommand()} & echo "$TMPDIR|$$" > "${marker}.tmp" && mv "${marker}.tmp" "${marker}" && wait`)}`,
     `await runDeterministicTestGate({ command: cmd, cwd: ${JSON.stringify(wt)}, tempBase: ${JSON.stringify(tmp)}, todoId: 'td-kill233', todoNumber: 233, timeoutMs: 30000 })`,
   ].join('\n'))
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('INFINITE_CODE_') && k !== 'NODE_TEST_CONTEXT'))
@@ -1831,6 +1804,7 @@ test('#233 gate parent SIGKILLed mid-run: child process group keeps card-prefixe
   gatePgid = Number(pgidStr)
   assert.match(basename(gateTmp), /^ic-k233-gate-[A-Za-z0-9]{6}$/)
   assert.ok(Number.isInteger(gatePgid) && gatePgid > 0)
+  await member.waitReady()
 
   // Simulate abrupt kernel death (SIGKILL) before gate-runner's finish() can run.
   parent.kill('SIGKILL')
@@ -1959,15 +1933,15 @@ test('#233 run-with-temp helper: auto-detects card from worktree/flag, cleans on
 
   if (process.platform !== 'win32') {
     // 4) SIGTERM to wrapper: forwards to child process group, cleans temp dir & unregisters.
-    const termMarker = join(root, 'term.txt')
+    const termProbe = tempProbe(root, 'term')
     const termProc = spawn(process.execPath, [
       scriptBin, '--card', '233', '--',
-      process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(`${termMarker}.tmp`)},process.env.TMPDIR);require('node:fs').renameSync(${JSON.stringify(`${termMarker}.tmp`)},${JSON.stringify(termMarker)});setTimeout(()=>{},30000)`,
+      process.execPath, termProbe.file,
     ], { cwd: root, env, stdio: 'ignore' })
     t.after(() => { try { termProc.kill('SIGKILL') } catch {} })
     const termExit = new Promise(r => termProc.once('exit', code => r(code)))
-    assert.ok(await waitUntil(() => existsSync(termMarker), 10_000), 'SIGTERM child started')
-    const termDir = readFileSync(termMarker, 'utf8')
+    await termProbe.gate.waitReady({ timeoutMs: 10_000 })
+    const termDir = termProbe.gate.readReady()
     termProc.kill('SIGTERM')
     const code = await termExit
     assert.equal(code, 143)
@@ -1977,9 +1951,10 @@ test('#233 run-with-temp helper: auto-detects card from worktree/flag, cleans on
 
     // 5) SIGKILL to wrapper while child runs: child group holder keeps dir alive; once child killed, sweep reclaims it.
     const killMarker = join(root, 'kill.txt')
+    const member = createFileGate(root, 'wrapper-member')
     const killProc = spawn(process.execPath, [
       scriptBin, '--card', '233', '--todo-id', 'td-rwt233', '--',
-      '/bin/sh', '-c', `sleep 60 & echo "$TMPDIR|$$" > ${killMarker}.tmp && mv ${killMarker}.tmp ${killMarker} && wait`,
+      '/bin/sh', '-c', `${member.nodeWaitCommand()} & echo "$TMPDIR|$$" > "${killMarker}.tmp" && mv "${killMarker}.tmp" "${killMarker}" && wait`,
     ], { cwd: fakeWt, env, stdio: 'ignore' })
     let childPgid = 0
     t.after(() => {
@@ -1991,6 +1966,7 @@ test('#233 run-with-temp helper: auto-detects card from worktree/flag, cleans on
     const [killDir, pidStr] = readFileSync(killMarker, 'utf8').trim().split('|')
     childPgid = Number(pidStr)
     assert.match(basename(killDir), /^ic-k233-test-[A-Za-z0-9]{6}$/)
+    await member.waitReady()
 
     killProc.kill('SIGKILL')
     await killExit

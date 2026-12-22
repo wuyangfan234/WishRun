@@ -28,6 +28,7 @@ import {
   stop,
   waitFor,
 } from './helpers/real-render.mjs'
+import { openWithPreferences } from './helpers/render-matrix.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -177,10 +178,7 @@ renderTest('#198 真渲染（PR #22）：桌面 1440 与手机 390 明暗双语�
     }
     const openApp = async ({ width, height, mobile, locale, theme }) => {
       await setViewport(width, height, mobile)
-      await send('Page.navigate', { url: `${kernel.base}/?theme=${theme}&welcome=0` })
-      await wait('Boolean(document.querySelector(".ic-topbar"))', 'topbar')
-      await evaluate(`localStorage.setItem('infinite-code:locale', '${locale}'); true`)
-      await send('Page.navigate', { url: `${kernel.base}/?theme=${theme}&welcome=0` })
+      await openWithPreferences(page, `${kernel.base}/?theme=${theme}&welcome=0`, { locale }, signal)
       await wait(`document.documentElement.dataset.theme === '${theme}' && document.documentElement.lang.startsWith('${locale}')`, 'theme+locale')
       await wait('Boolean(document.querySelector(".ic-sb-foot"))', 'sb-foot')
       await raf2()

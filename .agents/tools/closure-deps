@@ -1,0 +1,129 @@
+#!/usr/bin/env node
+// 拆分工厂闭包（如 createOrchestrator）时列出待搬行区间引用的外层作用域标识符（注入清单），并核对新模块是否漏注入宿主作用域名；启发式词法扫描，结论须以测试为准。
+// usage:
+//   .agents/tools/closure-deps scan  <host.mjs> <from> <to> [<from> <to> ...] [--factory createOrchestrator]
+//   .agents/tools/closure-deps check <module.mjs> <host.mjs> [--factory createOrchestrator]
+// scan  : identifiers used inside the line ranges that the host defines outside them (factory params, two-space
+//         declarations and destructures, module scope, imports), with kind and defining line. A `destructured` or
+//         `binding` entry defined after the place where the new factory will be created must be passed late-bound
+//         (`x: (...a) => x(...a)`), or the factory must move after it.
+// check : identifiers used in <module> that the host defines but <module> neither declares, imports nor receives as
+//         a factory parameter (MISSING), and global timers (setTimeout, setImmediate, clear*, setInterval) or clocks
+//         (Date.now, performance.now) the module uses without receiving them (GLOBAL). Prints "no host-scope free
+//         identifiers, no global timers or clocks" when clean; exit code 1 otherwise.
+// Limits: regex tokenizer. Comments, string bodies and template text are stripped (template ${} kept); shadowing by
+// nested locals is approximated, and a name one factory receives counts as declared for every factory in the file.
+// Treat the output as a checklist, then run the tests.
+import { readFileSync } from 'node:fs'
+
+const TIMER_GLOBALS = new Set(['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'setImmediate', 'clearImmediate'])
+
+const argv = process.argv.slice(2)
+const flag = name => { const i = argv.indexOf(name); if (i < 0) return ''; const v = argv[i + 1]; argv.splice(i, 2); return v }
+const factory = flag('--factory') || 'createOrchestrator'
+const [cmd, ...rest] = argv
+
+const strip = text => text
+  .replace(/\/\/[^\n]*/g, '')
+  .replace(/'(?:[^'\\\n]|\\.)*'/g, "''")
+  .replace(/"(?:[^"\\\n]|\\.)*"/g, '""')
+  .replace(/`(?:[^`\\]|\\.)*`/g, t => (t.match(/\$\{[^}]*\}/g) || []).join(' '))
+  .replace(/\.\.\./g, ' ')
+const IDENT = /(?<![.\w$])([A-Za-z_$][\w$]*)\b(?!\s*:(?!:))/g
+
+function hostDefinitions(file) {
+  const lines = readFileSync(file, 'utf8').split('\n')
+  const defs = new Map()
+  const put = (name, kind, line) => { if (name && !defs.has(name)) defs.set(name, { kind, line }) }
+  const text = lines.join('\n')
+  for (const m of text.matchAll(/import \{([^}]*)\} from '([^']+)'/g)) {
+    for (const p of m[1].split(',')) put(p.trim().split(/\s+as\s+/).pop(), `import:${m[2]}`, 0)
+  }
+  for (const m of text.matchAll(/import ([A-Za-z_$][\w$]*) from '([^']+)'/g)) put(m[1], `import:${m[2]}`, 0)
+  const start = lines.findIndex(l => new RegExp(`^export (?:async )?function ${factory}\\(\\{`).test(l))
+  let i = start + 1
+  if (start >= 0) {
+    for (; i < lines.length && !/^\}(?: = \{\})?\) \{/.test(lines[i]); i++) {
+      const m = /^  ([A-Za-z_$][\w$]*)\s*[=,]/.exec(lines[i]) || /^  ([A-Za-z_$][\w$]*)$/.exec(lines[i])
+      if (m) put(m[1], 'param', i + 1)
+    }
+  }
+  for (let n = 0; n < lines.length; n++) {
+    const l = lines[n]
+    let m
+    // Two-space declarations belong to the factory only after its parameter block (module helpers indent too).
+    if (n < i && /^  \S/.test(l)) continue
+    if ((m = /^  (?:async )?function\*? ?([A-Za-z_$][\w$]*)/.exec(l))) put(m[1], 'fn', n + 1)
+    else if ((m = /^  (?:const|let|var) ([A-Za-z_$][\w$]*)/.exec(l))) put(m[1], 'binding', n + 1)
+    else if (/^  (?:const|let) \{/.test(l)) {
+      let j = n
+      let block = ''
+      while (j < lines.length) { block += `${lines[j]}\n`; if (/\} = /.test(lines[j])) break; j++ }
+      const inner = block.replace(/^  (?:const|let) \{/, '').replace(/\} = [\s\S]*/, '')
+      for (const p of inner.split(',')) put(p.trim().split(':').pop().trim(), 'destructured', n + 1)
+    } else if ((m = /^(?:export )?(?:async )?(?:const|let|function\*?) ?([A-Za-z_$][\w$]*)/.exec(l))) put(m[1], 'module', n + 1)
+  }
+  return { lines, defs }
+}
+
+function scan(host, ranges) {
+  const { lines, defs } = hostDefinitions(host)
+  const pairs = []
+  for (let i = 0; i < ranges.length; i += 2) pairs.push([Number(ranges[i]), Number(ranges[i + 1])])
+  if (!pairs.length || pairs.some(([a, b]) => !(a > 0 && b >= a))) throw new Error('scan needs <from> <to> line pairs')
+  const inside = n => pairs.some(([a, b]) => n >= a && n <= b)
+  const body = strip(lines.filter((_, i) => inside(i + 1)).join('\n'))
+  const used = new Map()
+  for (const m of body.matchAll(IDENT)) {
+    const d = defs.get(m[1])
+    if (!d || (d.line && inside(d.line))) continue
+    used.set(m[1], d)
+  }
+  const rows = [...used.entries()].sort((a, b) => a[1].kind.localeCompare(b[1].kind) || a[1].line - b[1].line)
+  for (const [name, d] of rows) console.log(`${d.kind.padEnd(36)} ${String(d.line).padStart(6)}  ${name}`)
+  console.log(`# ${rows.length} outer identifiers used by ${pairs.map(([a, b]) => `${a}-${b}`).join(', ')}`)
+}
+
+function check(mod, host) {
+  const { defs } = hostDefinitions(host)
+  const src = readFileSync(mod, 'utf8')
+  const declared = new Set()
+  const add = text => { for (const n of String(text).matchAll(/[A-Za-z_$][\w$]*/g)) declared.add(n[0]) }
+  for (const m of src.matchAll(/import \{([^}]*)\} from/g)) for (const p of m[1].split(',')) declared.add(p.trim().split(/\s+as\s+/).pop())
+  for (const m of src.matchAll(/import ([A-Za-z_$][\w$]*) from/g)) declared.add(m[1])
+  for (const m of src.matchAll(/(?:function\*?|const|let|var|class)\s+([A-Za-z_$][\w$]*)/g)) declared.add(m[1])
+  for (const m of src.matchAll(/export (?:async )?function \w+\(\{([\s\S]*?)\}(?: = \{\})?\)\s*\{/g)) {
+    for (const p of m[1].replace(/\/\/[^\n]*/g, '').split(',')) declared.add(p.trim().split(/[:=]/)[0].trim())
+  }
+  for (const m of src.matchAll(/(?:const|let)\s*\{([^}]*)\}\s*=/g)) for (const p of m[1].split(',')) declared.add(p.trim().split(':').pop().split('=')[0].trim())
+  for (const m of src.matchAll(/(?:const|let)\s*\[([^\]]*)\]\s*=/g)) add(m[1])
+  for (const m of src.matchAll(/function\s*\w*\s*\(([^)]*)\)/g)) add(m[1])
+  for (const m of src.matchAll(/\(([^()]*)\)\s*=>/g)) add(m[1])
+  for (const m of src.matchAll(/([A-Za-z_$][\w$]*)\s*=>/g)) declared.add(m[1])
+  for (const m of src.matchAll(/for \((?:const|let) (?:\[([^\]]*)\]|\{([^}]*)\}|([A-Za-z_$][\w$]*))/g)) add(m[1] || m[2] || m[3])
+  for (const m of src.matchAll(/catch \((\w+)\)/g)) declared.add(m[1])
+  const missing = new Set()
+  const globals = new Set()
+  const code = strip(src)
+  for (const m of code.matchAll(IDENT)) {
+    if (!declared.has(m[1]) && defs.has(m[1])) missing.add(m[1])
+    if (!declared.has(m[1]) && TIMER_GLOBALS.has(m[1])) globals.add(m[1])
+  }
+  for (const m of code.matchAll(/(?<![.\w$])(Date|performance)\.now\s*\(/g)) if (!declared.has(m[1])) globals.add(`${m[1]}.now`)
+  if (!missing.size && !globals.size) { console.log('no host-scope free identifiers, no global timers or clocks'); return 0 }
+  for (const name of missing) { const d = defs.get(name); console.log(`MISSING ${name} (${d.kind}, ${host}:${d.line})`) }
+  for (const name of globals) console.log(`GLOBAL ${name} (inject it from the host instead)`)
+  return 1
+}
+
+try {
+  if (cmd === 'scan' && rest.length >= 3) scan(rest[0], rest.slice(1))
+  else if (cmd === 'check' && rest.length === 2) process.exitCode = check(rest[0], rest[1])
+  else {
+    console.error('usage: closure-deps scan <host.mjs> <from> <to> [...] | check <module.mjs> <host.mjs> [--factory name]')
+    process.exitCode = 2
+  }
+} catch (err) {
+  console.error(`closure-deps: ${err.message}`)
+  process.exitCode = 2
+}

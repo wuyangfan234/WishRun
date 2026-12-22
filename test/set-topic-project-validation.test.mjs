@@ -83,12 +83,14 @@ test('binding a topic writes the project, pushes core.topic.updated and returns 
   }
 })
 
-test('re-binding the same project is idempotent: no write, no event, same summary', async () => {
+test('re-binding the same project is idempotent: no write, no event, same summary', async t => {
   const ctx = await setup()
   try {
+    // A spurious updateTopic must change updatedAt even when both calls fit in one millisecond.
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
     const topic = ctx.db.createTopic({ title: 'bound', projectId: ctx.alpha.id, autopilot: true })
     const before = ctx.db.getTopic(topic.id)
-    await new Promise(r => setTimeout(r, 5))
+    t.mock.timers.tick(1)
     const res = await ctx.call({ topic_id: topic.id, project_id: `  ${ctx.alpha.id}  ` })
     assert.equal(res.ok, true, res.error)
     assert.equal(res.data.changed, false)
@@ -99,7 +101,7 @@ test('re-binding the same project is idempotent: no write, no event, same summar
 
     const loose = ctx.db.createTopic({ title: 'loose', projectId: '', autopilot: true })
     const looseBefore = ctx.db.getTopic(loose.id)
-    await new Promise(r => setTimeout(r, 5))
+    t.mock.timers.tick(1)
     const again = await ctx.call({ topic_id: loose.id, project_id: '' })
     assert.equal(again.ok, true, again.error)
     assert.equal(again.data.changed, false)
@@ -127,12 +129,13 @@ test("project_id '' explicitly unbinds the topic and pushes the change", async (
   }
 })
 
-test('bad input fails with an explicit error and changes nothing', async () => {
+test('bad input fails with an explicit error and changes nothing', async t => {
   const ctx = await setup()
   try {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
     const topic = ctx.db.createTopic({ title: 'bound', projectId: ctx.alpha.id, autopilot: true })
     const before = ctx.db.getTopic(topic.id)
-    await new Promise(r => setTimeout(r, 5))
+    t.mock.timers.tick(1)
     const cases = [
       [{ project_id: ctx.beta.id }, /需要 topic_id/],
       [{ topic_id: '   ', project_id: ctx.beta.id }, /需要 topic_id/],

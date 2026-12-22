@@ -25,7 +25,10 @@ test('README、现役 docs 与 CHANGELOG 对外品牌为 WishRun，Slogan 与界
   const key = name => zh.match(new RegExp("'brand\\." + name + "': \"([^\"]+)\""))?.[1]
   assert.equal(key('name'), 'WishRun')
   assert.equal(readme.split('\n', 1)[0], '# ' + key('name'))
-  for (const name of ['slogan', 'tagline', 'pitch']) assert.ok(readme.includes(key(name)), 'README 缺少 brand.' + name)
+  assert.equal(key('slogan'), '念起，即行。')
+  assert.ok(readme.includes(key('slogan')), 'README 缺少中文 Slogan')
+  assert.match(readme, /从想法到项目，一个 WishRun 就可以完成。/)
+  assert.match(sections.get('品牌与视觉'), /许愿式入口，30 年大厂工程交付/)
   assert.ok(readme.includes('Wish it. Run it.'), 'README 缺少英文 Slogan')
   const legacy = /无限工作台|Infinite Code|Infinite-Code|让想法自己运行/
   const docs = new URL('docs/', source)
@@ -173,12 +176,14 @@ const slug = title => title.trim().toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, 
 test('README.en.md 标题、英文 Slogan、i18n 英文文案与旧品牌名', () => {
   const en = readFileSync(new URL('frontend/src/lib/i18n/en.js', source), 'utf8')
   const key = name => en.match(new RegExp("'brand\\." + name + "': \"([^\"]+)\""))?.[1]
-  assert.equal(readmeEn.split('\n', 1)[0], '# WishRun')
+  assert.equal(key('name'), 'WishRun')
+  assert.equal(readmeEn.split('\n', 1)[0], '# ' + key('name'))
   assert.equal(key('slogan'), 'Wish it. Run it.')
-  for (const name of ['slogan', 'tagline', 'pitch', 'personaFounder', 'personaDev', 'personaMaintainer']) {
-    assert.ok(key(name), 'en.js 缺少 brand.' + name)
-    // Personas bold their role prefix ("**AI founders**: ..."), so compare without the emphasis marks.
-    assert.ok(readmeEn.replaceAll('**', '').includes(key(name)), 'README.en.md 缺少 brand.' + name)
+  assert.ok(readmeEn.includes(key('slogan')), 'README.en.md 缺少英文 Slogan')
+  assert.match(readmeEn, /From idea to project, one WishRun does it\./)
+  assert.match(enSections.get('Brand and visuals'), /Wish-first entry with 30 years of big-tech engineering delivery/)
+  for (const role of ['AI founders', 'Solo developers', 'Maintainers']) {
+    assert.ok(readmeEn.includes('**' + role + '**: '), 'README.en.md 缺少适用人群 ' + role)
   }
   assert.ok(readmeEn.includes('念起，即行。'), 'README.en.md 缺少中文副标')
   assert.doesNotMatch(readmeEn, /无限工作台|Infinite Code|Infinite-Code|让想法自己运行/, 'README.en.md 仍有旧品牌名')

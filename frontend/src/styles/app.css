@@ -929,6 +929,25 @@ code, pre, .ic-mono {
   background: var(--surface-control-hover);
 }
 
+/* k309 A project row already starts with its square avatar, and the 3px bar sat right on the avatar's edge. A selected
+ * project row (expanded list and rail flyout) drops the bar and reads as a tinted row with a thin accent outline;
+ * hovering keeps the tint. Topic rows and every other nav row keep the bar. */
+.ic-sb-section--projects .ic-nav-item.active,
+.ic-rail-pop .ic-nav-item.active:has(.ic-project-avatar) {
+  border-color: var(--accent-border);
+}
+
+.ic-sb-section--projects .ic-nav-item.active::before,
+.ic-rail-pop .ic-nav-item.active:has(.ic-project-avatar)::before {
+  content: none;
+}
+
+.ic-sb-section--projects .ic-nav-item.active:hover,
+.ic-rail-pop .ic-nav-item.active:has(.ic-project-avatar):hover {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent-border) 55%, var(--accent-block-deep));
+}
+
 .ic-nav-item.active .ic-hint {
   color: var(--text-secondary);
 }
@@ -2282,6 +2301,111 @@ code, pre, .ic-mono {
   flex: none;
   font-size: 10.5px;
   color: var(--text-muted);
+}
+
+/* k297 Entry above the oldest message on screen: 「查看更早消息（还有 N 条）」. One row height in every state
+ * (idle / loading / failed + retry / start-of-conversation marker) so the list below never shifts. */
+.ic-history-loader {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  min-height: 28px;
+  color: var(--text-muted);
+}
+
+.ic-history-loader-line {
+  flex: 1 1 20px;
+  min-width: 12px;
+  height: 1px;
+  background: var(--border-subtle);
+}
+
+.ic-history-loader-body {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ic-history-loader-btn {
+  appearance: none;
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-full);
+  background: var(--surface-raised);
+  color: var(--text-secondary);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
+}
+
+.ic-history-loader-btn svg {
+  flex-shrink: 0;
+}
+
+.ic-history-loader-btn:hover {
+  background: var(--surface-control-hover);
+  border-color: var(--accent-border);
+  color: var(--text-heading);
+}
+
+.ic-history-loader-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.ic-history-loader-btn[aria-disabled="true"] {
+  cursor: progress;
+  color: var(--text-muted);
+  background: var(--surface-row);
+  border-color: var(--border-subtle);
+}
+
+.ic-history-loader-error {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--status-danger);
+  font-size: var(--fs-xs);
+  line-height: 1.4;
+}
+
+.ic-history-loader-end {
+  flex: none;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+@media (max-width: 860px) {
+  /* Bordered pill: drawn size unchanged, 40px tap area (same convention as the #81 block). */
+  .ic-history-loader-btn::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 50%;
+    height: 40px;
+    transform: translateY(-50%);
+  }
+
+  .ic-history-loader {
+    gap: 6px;
+    min-height: 40px;
+  }
 }
 
 /* Chief stream: inline tool pills (last 6 + "+N"), collapsible live run, reply clamp & action bar.
@@ -6662,6 +6786,64 @@ code, pre, .ic-mono {
   flex-shrink: 1;
 }
 
+.ic-retention {
+  color: var(--text-secondary);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.ic-retention-head,
+.ic-retention dl > div,
+.ic-retention-summary dd {
+  display: flex;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.ic-retention-head { flex-wrap: wrap; justify-content: space-between; }
+
+.ic-retention dl {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px var(--space-6);
+  margin: 0;
+}
+
+.ic-retention dd {
+  margin: 0;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.ic-retention-summary {
+  position: relative;
+  padding: 10px var(--space-3);
+  background: var(--surface-control);
+  border-radius: var(--radius-sm);
+}
+
+.ic-retention .ic-retention-summary > div {
+  justify-content: center;
+  flex-wrap: wrap;
+}
+
+.ic-retention-summary dd { font-size: var(--fs-md); gap: 4px; }
+.ic-retention-summary .ic-field-hint { position: static; }
+.ic-retention-summary .ic-field-hint-pop {
+  left: 50%;
+  translate: -50% 0;
+  max-width: 100%;
+}
+
+@media (max-width: 600px) {
+  .ic-retention dl { column-gap: var(--space-3); }
+  .ic-retention .ic-retention-reasons { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ic-retention .ic-retention-summary { grid-template-columns: 1fr 1.5fr 1fr; }
+  .ic-retention-summary dt { width: 100%; text-align: center; }
+  .ic-retention-summary dd { font-size: var(--fs-sm); }
+}
+
 .ic-set-select {
   width: 220px;
   max-width: 100%;
@@ -8094,6 +8276,67 @@ code, pre, .ic-mono {
   gap: var(--space-3);
 }
 
+/* k310 Reviewer cross-family switch with a short explanation (role=reviewer only). */
+.ic-agent-cross-family {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.ic-agent-cross-family .ic-switch {
+  flex-wrap: wrap;
+}
+
+.ic-agent-cross-family .ic-switch input[type="checkbox"]:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.ic-agent-cross-family-hint {
+  margin: 0;
+  padding-left: 24px;
+  max-width: 72ch;
+}
+
+/* k310 Review routing notice: drawer model box, verdict card and timeline share one line format. */
+.ic-review-routing {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  margin-top: var(--space-1);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.ic-review-routing-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--text-muted);
+}
+
+.ic-review-routing[data-kind="cross"] .ic-review-routing-icon {
+  color: var(--text-accent);
+}
+
+.ic-review-routing-detail {
+  color: var(--text-muted);
+}
+
+/* Timeline lines say whether they are the plan made at review start or the model the engine actually ran. */
+.ic-review-routing-stage {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.ic-review-routing[data-kind="cross-missed"] .ic-review-routing-icon {
+  color: var(--status-warn);
+}
+
 .ic-agent-chain-list {
   display: flex;
   flex-direction: column;
@@ -8965,6 +9208,11 @@ button.ic-drawer-dependency-chip:hover {
   transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
 }
 
+/* Word and count are separate spans (the source space between them is not rendered inside the flex chip). */
+.ic-topic-scope-n {
+  margin-left: 0.28em;
+}
+
 .ic-topic-section-head > .ic-btn.icon.sm {
   flex: 0 0 auto;
   width: 24px;
@@ -9745,53 +9993,6 @@ button.ic-drawer-dependency-chip:hover {
   font-size: 22px;
   font-weight: 600;
   color: var(--text-heading);
-}
-
-.ic-login-desc {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.6;
-  color: var(--text-secondary);
-}
-
-/* #79 WishRun brand copy under the slogan: tagline, pitch and three persona lines. */
-.ic-login-pitch {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  min-width: 0;
-}
-
-.ic-login-tagline {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 600;
-  line-height: 1.5;
-  color: var(--text-heading);
-  overflow-wrap: anywhere;
-  text-wrap: pretty;
-}
-
-.ic-login-pitch-text {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.6;
-  color: var(--text-secondary);
-  overflow-wrap: anywhere;
-  text-wrap: pretty;
-}
-
-.ic-login-personas {
-  margin: 0;
-  padding: 0 0 0 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-size: 12.5px;
-  line-height: 1.55;
-  color: var(--text-secondary);
-  overflow-wrap: anywhere;
-  text-wrap: pretty;
 }
 
 .ic-login-card .ic-input {
@@ -14582,7 +14783,6 @@ html[data-card-dragging="true"] .ic-composer-box {
 }
 
 html:lang(en) .ic-sidebar .ic-section-head.ic-topic-section-head {
-  flex-wrap: wrap;
   letter-spacing: 0.04em;
 }
 
@@ -14596,10 +14796,6 @@ html:lang(en) .ic-board-pane > .ic-subtabs .ic-tab-btn {
 }
 
 @media (max-width: 860px) {
-  html:lang(en) .ic-sidebar .ic-section-head.ic-topic-section-head {
-    flex-wrap: nowrap;
-  }
-
   .ic-topbar-right .ic-btn.icon,
   .ic-topbar-right .ic-search-pill {
     width: 40px;
@@ -19109,12 +19305,14 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   transition: none;
 }
 
-/* A dragged sidebar may be narrower than 252px: the topic head wraps its scope switch under the title (as the
- * English head always does) instead of clipping it, and keeps that height so a long topic list never squeezes it
- * back and covers the switch. The four scope controls stay on one single line down to the 196px floor by tightening
- * sidebar horizontal padding and chip spacing via a desktop container query. */
+/* k309 The topic head is one row at every desktop width, 196px floor included: title, then the four scope controls
+ * pinned right, never wrapping, clipping or overlapping. The head reaches the list rows' right edge (its own padding
+ * still holds the attention badge's overhang), chips sit flush (their transparent borders keep them apart), the icon
+ * toggles are 18px, and the sidebar container query tightens the chips further below 245px. If a wider fallback font
+ * still runs out of room, only the 「本项目 N」 count drops out whole (wrapped onto a hidden second line) while the
+ * word stays complete; the head keeps its height so a long topic list never squeezes it. */
 .ic-body.has-sidebar-width .ic-sidebar .ic-section-head.ic-topic-section-head {
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   flex-shrink: 0;
 }
 
@@ -19124,6 +19322,36 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 }
 
 @media (min-width: 861px) {
+  .ic-sidebar .ic-section-head.ic-topic-section-head {
+    margin-right: -6px;
+  }
+
+  .ic-sidebar .ic-topic-scope {
+    flex: 0 1 auto;
+    gap: 0;
+  }
+
+  .ic-sidebar .ic-topic-scope .ic-topic-scope-btn {
+    flex-shrink: 0;
+  }
+
+  .ic-sidebar .ic-topic-scope .ic-topic-scope-btn.ic-topic-archived-toggle,
+  .ic-sidebar .ic-topic-scope .ic-topic-scope-btn.ic-topic-attn-toggle {
+    padding: 2px;
+  }
+
+  .ic-sidebar .ic-topic-scope .ic-topic-scope-btn.ic-topic-scope-fit {
+    flex: 0 1 auto;
+    min-width: min-content;
+    height: 20px;
+    padding-block: 0;
+    line-height: 18px;
+    flex-wrap: wrap;
+    align-content: flex-start;
+    row-gap: 2px;
+    overflow: hidden;
+  }
+
   .ic-body.has-sidebar-width .ic-sidebar:not(.is-rail) {
     container: sidebar / inline-size;
   }
@@ -19137,38 +19365,43 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
       --sidebar-row-pad: 6px;
     }
 
-    .ic-section-head.ic-topic-section-head {
+    .ic-sidebar .ic-section-head.ic-topic-section-head {
       padding-left: 0;
-      padding-right: 5px;
+      gap: 3px;
     }
 
     .ic-section-head.ic-topic-section-head > :first-child {
       padding-left: var(--sidebar-row-pad);
     }
 
+    html:lang(en) .ic-sidebar .ic-section-head.ic-topic-section-head {
+      letter-spacing: 0;
+    }
+
+    .ic-topic-scope-n {
+      margin-left: 0.25em;
+    }
+
     .ic-topic-scope {
       padding: 1px;
-      gap: 1px;
     }
 
     .ic-topic-scope .ic-topic-scope-btn {
-      padding: 2px 4px;
+      padding-inline: 3px;
       font-size: 10px;
     }
 
     html:lang(en) .ic-topic-scope .ic-topic-scope-btn:not(.ic-topic-archived-toggle):not(.ic-topic-attn-toggle) {
-      /* Let wide English labels use the padding before pushing the fixed icon buttons out. */
-      min-width: 0;
-      padding: 2px 3px;
+      padding-inline: 2px;
       font-size: 9.5px;
       letter-spacing: -0.015em;
     }
 
-    .ic-topic-scope .ic-topic-scope-btn.ic-topic-archived-toggle,
-    .ic-topic-scope .ic-topic-scope-btn.ic-topic-attn-toggle {
-      padding: 2px;
-      width: 18px;
-      min-width: 18px;
+    .ic-sidebar .ic-topic-scope .ic-topic-scope-btn.ic-topic-archived-toggle,
+    .ic-sidebar .ic-topic-scope .ic-topic-scope-btn.ic-topic-attn-toggle {
+      padding: 1px;
+      width: 16px;
+      min-width: 16px;
     }
   }
 }
@@ -19320,12 +19553,12 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   pointer-events: none;
 }
 
-/* With three-digit counts the four segments no longer fit beside the title in the 252px column: the switch wraps
- * under the title instead of overflowing it, and the head keeps that height (a long topic list below would
- * otherwise squeeze it back to 28px and cover the switch). Phones keep one line. */
+/* k309 Three-digit counts and the attention badge still fit beside the short 「话题」 / 「Topics」 title, so the head is
+ * one row at every desktop width (see the resizable-pane block for the metrics) and keeps its height (a long topic
+ * list below would otherwise squeeze it back and cover the switch). Phones keep their own one-line head. */
 @media (min-width: 861px) {
   .ic-sidebar .ic-section-head.ic-topic-section-head {
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     flex-shrink: 0;
   }
 }
