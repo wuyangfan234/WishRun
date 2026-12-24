@@ -12,7 +12,7 @@ import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { buildCountedFrontend } from './helpers/counted-frontend.mjs'
 import { createDeferredGate, settleFrames, waitUntil } from './helpers/deterministic.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const binary = findChromium()
@@ -69,7 +69,6 @@ const CLOCK = `
 
 function pageTest(title, { seed, script = '' }, body) {
   renderTest(title, options, async (signal, t) => {
-    const [debugPort] = await freePorts(1)
     const root = makeTempRoot('ic-k352-')
     let web, browser, page
     const turns = []
@@ -102,8 +101,8 @@ function pageTest(title, { seed, script = '' }, body) {
       await buildCountedFrontend(dist, PROBES)
       web = createStandaloneServer({ core, runtime, webDistDir: dist })
       const { port } = await web.listen(0)
-      browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-      page = await openPage(debugPort)
+      browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+      page = await openPage(browser.debugPort)
       const { evaluate, send } = page
       await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, mobile: false, deviceScaleFactor: 1 })
       await send('Page.enable')

@@ -263,7 +263,8 @@ export function createMergeTrain({
     }
     if (failure) {
       const first = clipChars(failure.summary, MAX_SUMMARY_CHARS / 2 - 40)
-      gate.firstFailure = { exitCode: failure.exitCode, summary: first }
+      // The rerun replaces the record, and with it the only copy of why the first run failed.
+      gate.firstFailure = { exitCode: failure.exitCode, summary: first, ...(failure.outputTail ? { outputTail: failure.outputTail } : {}) }
       gate.summary = passed
         ? `${clipChars(gate.summary, MAX_SUMMARY_CHARS / 2)} | 首次未通过，原地重跑后通过。首次：${first}`
         : `${clipChars(gate.summary, MAX_SUMMARY_CHARS / 2)} | 已原地重跑 1 次仍未通过。首次：${first}`

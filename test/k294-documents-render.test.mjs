@@ -49,15 +49,15 @@ for (const count of capture ? [300, 3000] : [43]) {
     skip: !binary && !capture && '未找到 Chromium 或 Chrome',
   }, async signal => {
     const root = makeTempRoot('ic-k294-render-')
-    const [port, mcpPort, debugPort] = await freePorts(3)
+    const [port, mcpPort] = await freePorts(2)
     let kernel, browser, page
     const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
     try {
       seedDocuments(root, count)
       kernel = startKernel({ repo: REPO_ROOT, root, port, mcpPort })
       await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
-      browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-      page = await openPage(debugPort)
+      browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+      page = await openPage(browser.debugPort)
       const { evaluate, send } = page
       const wait = expr => waitFor(() => evaluate(`Boolean(${expr})`), expr)
       const click = selector => evaluate(`one('${selector}').click()`)

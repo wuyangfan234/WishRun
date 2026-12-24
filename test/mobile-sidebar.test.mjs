@@ -88,7 +88,7 @@ function measure() {
 renderTest('#109 手机抽屉优先展示话题，项目可折叠，分页与全部导航可触达', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 90000,
 }, async signal => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-sidebar-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
@@ -96,8 +96,8 @@ renderTest('#109 手机抽屉优先展示话题，项目可折叠，分页与全
     seed(root)
     kernel = startKernel({ repo: REPO_ROOT, root, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { send, evaluate } = page
     const report = { browser: (await send('Browser.getVersion')).product, projects: 10, liveTopics: total, desktop: [], phones: [] }
     const wait = expr => waitFor(() => evaluate(expr), expr)

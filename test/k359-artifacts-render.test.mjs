@@ -13,7 +13,7 @@ import { ensureTopicWorkspace } from '../src/core/project-setup.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const binary = findChromium()
@@ -98,7 +98,6 @@ function writeTree(root, files) {
 
 function artifactTest(name, body) {
   renderTest(name, { skip: !binary && '未找到 Chromium 或 Chrome', timeout: 90_000 }, async signal => {
-    const [debugPort] = await freePorts(1)
     const root = makeTempRoot('ic-k359-')
     const hits = []
     const probeDir = join(root, 'probe')
@@ -130,7 +129,7 @@ function artifactTest(name, body) {
       web = createStandaloneServer({ core })
       const { port } = await web.listen(0)
       const base = `http://127.0.0.1:${port}`
-      browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
+      browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
 
       const service = createArtifactService({ db: core.db, dataDir: core.dataDir })
       let n = 0
@@ -143,7 +142,7 @@ function artifactTest(name, body) {
           return artifact
         },
         tab: async (path, { width = 1440, height = 900, locale = 'zh' } = {}) => {
-          const page = await openPage(debugPort, { newTab: pages.length > 0 })
+          const page = await openPage(browser.debugPort, { newTab: pages.length > 0 })
           pages.push(page)
           const { send, evaluate } = page
           const wait = expr => waitFor(() => evaluate(expr), expr)

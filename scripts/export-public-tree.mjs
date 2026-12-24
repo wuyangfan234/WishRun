@@ -32,6 +32,9 @@ export const SITE_TOOLING = Object.freeze([
 ])
 const underSiteTooling = p => SITE_TOOLING.some(x => (x.endsWith('/') ? p.startsWith(x) : p === x || p.startsWith(`${x}/`)))
 
+/** Release tooling only the maintainer runs (#383), and its test. They stay in the dev repo. */
+export const RELEASE_TOOLING = Object.freeze(['scripts/publish-public-release.mjs', 'test/public-release-gate.test.mjs'])
+
 /**
  * Ordered exclusion rules; the first match wins. `paths: true` lists every excluded path in the manifest. `dirs` are the
  * directories a rule removes as a whole, so Markdown links to the directory itself are unlinked too.
@@ -53,6 +56,10 @@ export const EXCLUDE_RULES = Object.freeze([
   {
     id: 'site-tooling', reason: '官网专用测试、素材脚本、技能与性能探针：读取 site/，随官网源码只保留本机',
     match: underSiteTooling, paths: true, dirs: SITE_TOOLING.filter(x => x.endsWith('/')),
+  },
+  {
+    id: 'release-tooling', reason: '维护者专用的公开发布脚本及其测试，只保留本机',
+    match: p => RELEASE_TOOLING.includes(p), paths: true,
   },
 ])
 

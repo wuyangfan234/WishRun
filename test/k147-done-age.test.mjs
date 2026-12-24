@@ -238,7 +238,7 @@ const clockFixture = T => `(() => {
 renderTest('#147 真渲染：已完成卡右下角显示完成时长，中英文 × 桌面/手机，分钟 tick 刷新，未完成卡无此元素', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 120000,
 }, async signal => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-k147-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
@@ -247,8 +247,8 @@ renderTest('#147 真渲染：已完成卡右下角显示完成时长，中英文
     seed(join(root, 'data'), T)
     kernel = startKernel({ repo, root, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { evaluate, send } = page
     await send('Page.enable')
     await send('Page.addScriptToEvaluateOnNewDocument', { source: clockFixture(T) })

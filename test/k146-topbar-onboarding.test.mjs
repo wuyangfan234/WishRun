@@ -212,7 +212,7 @@ function settingsWriteSpy() {
 renderTest('#146 首启与设置引导、完成后的手机顶栏与工具托盘', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 120000,
 }, async (signal, t) => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = tempRoot('ic-k320-topbar-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
@@ -220,8 +220,8 @@ renderTest('#146 首启与设置引导、完成后的手机顶栏与工具托盘
     kernel = startKernel({ repo, root, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
     await rpc(kernel.base, 'create-topic', { title: 'Guide fixture topic' })
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { send, evaluate } = page
     await send('Page.enable')
     // 引导从空库开始。完成后沿用同一话题和页面，拥挤顶栏的拦截器仅在带 counts 的文档启用。

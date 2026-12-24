@@ -19,7 +19,7 @@ import { buildReplyLengthMeta, countReplyChars } from '../src/shared/reply-lengt
 import { PALETTES } from '../frontend/src/lib/theme.js'
 import { settleFrames } from './helpers/deterministic.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { openWithPreferences } from './helpers/render-matrix.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
@@ -258,7 +258,6 @@ renderTest('k333 real render: visual blocks, fallback and prose-only badge at 12
   skip: !binary && 'Chromium / Chrome not found',
   timeout: 110_000,
 }, async signal => {
-  const [debugPort] = await freePorts(1)
   const root = makeTempRoot('ic-k333-')
   let web, oldWeb, browser, page, core, runtime
   const unwatch = killOnAbort(signal, () => [browser?.proc])
@@ -289,8 +288,8 @@ renderTest('k333 real render: visual blocks, fallback and prose-only badge at 12
       legacy: await addTopic('示例：旧消息', [{ id: 'l-line', content: SCENES.charts[1].content }], legacyMeta),
     }
 
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { send, evaluate } = page
     await send('Page.enable')
     await send('Page.addScriptToEvaluateOnNewDocument', { source: `(${pageHelpers})();` })

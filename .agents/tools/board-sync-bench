@@ -21,7 +21,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { performance } from 'node:perf_hooks'
 import { makeRegisteredTemp } from '../../src/shared/temp-registry.mjs'
-import { findChromium, freePorts, launchChromium, openPage, sleep, stop, waitFor } from '../../test/helpers/real-render.mjs'
+import { findChromium, launchChromium, openPage, sleep, stop, waitFor } from '../../test/helpers/real-render.mjs'
 
 for (const key of ['INFINITE_CODE_DATA_DIR', 'INFINITE_CODE_HOME', 'INFINITE_CODE_WORKSPACE']) delete process.env[key]
 const self = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
@@ -170,9 +170,8 @@ try {
     }
   }
 
-  const [debugPort] = await freePorts(1)
-  browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-  const page = await openPage(debugPort)
+  browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+  const page = await openPage(browser.debugPort)
   const metrics = async () => Object.fromEntries((await page.send('Performance.getMetrics')).metrics.map(m => [m.name, m.value]))
   await page.send('Page.enable')
   await page.send('Performance.enable')

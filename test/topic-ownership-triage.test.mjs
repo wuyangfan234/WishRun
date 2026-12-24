@@ -31,7 +31,7 @@ import { createOrchestrator } from '../src/core/index.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { waitCssSettled } from './helpers/deterministic.mjs'
 import { makeTempRoot, removeTempRoot, tempDir } from './helpers/temp-dir.mjs'
 
@@ -287,7 +287,6 @@ const PROBE = `(() => {
 renderTest('E 真渲染：新建话题独立 → 总管 set_topic_project 实时推送归属 → 看板跟随 → 聊天头无归属胶囊，侧栏右键「归属」可改绑与取消归属；1440 与 390 / 360 手机零溢出', {
   skip: !binary && !evidenceDir && '未找到 Chromium 或 Chrome', timeout: 110000,
 }, async (signal, t) => {
-  const [debugPort] = await freePorts(1)
   const root = makeTempRoot('ic-topic-owner-')
   let web, browser, page, core, runtime
   const unwatch = killOnAbort(signal, () => [browser?.proc])
@@ -304,8 +303,8 @@ renderTest('E 真渲染：新建话题独立 → 总管 set_topic_project 实时
     const { port } = await web.listen(0)
     const base = `http://127.0.0.1:${port}`
 
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { send, evaluate } = page
     const wait = (expr, what = expr) => waitFor(() => evaluate(expr), what)
     const probe = async () => JSON.parse(await evaluate(PROBE))

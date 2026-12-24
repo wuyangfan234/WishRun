@@ -25,7 +25,7 @@ import { createOrchestrator } from '../src/core/index.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { DESKTOP_MOUSE_ARGS, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { DESKTOP_MOUSE_ARGS, findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
@@ -420,7 +420,6 @@ const metaOk = list => ({ oneLine: list.every(k => k.rects === 1 && (k.tag.start
 renderTest('D 真渲染：侧栏/归档/flyout 编号默认无感、悬停与键盘聚焦零跳动显现、tooltip/右键/无障碍仍可查找；总管聊天头以话题名称为主无编号徽标；排障/⌘K/故障弹窗/降级/移动端零溢出', {
   skip: !binary && '未找到 Chromium 或 Chrome', timeout: 110000,
 }, async (signal, t) => {
-  const [debugPort] = await freePorts(1)
   const root = makeTempRoot('ic-topic-locator-')
   let web, browser, page, core, runtime
   const unwatch = killOnAbort(signal, () => [browser?.proc])
@@ -472,8 +471,8 @@ renderTest('D 真渲染：侧栏/归档/flyout 编号默认无感、悬停与键
     const { port } = await web.listen(0)
     const base = `http://127.0.0.1:${port}`
 
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome'), extraArgs: DESKTOP_MOUSE_ARGS })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome'), extraArgs: DESKTOP_MOUSE_ARGS })
+    page = await openPage(browser.debugPort)
     const { send, evaluate } = page
     const wait = (expr, what = expr) => waitFor(() => evaluate(expr), what)
     const sel = s => JSON.stringify(s)

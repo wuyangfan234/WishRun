@@ -20,6 +20,7 @@ import {
 } from './shared/context-window.mjs'
 import { effortFailure } from './shared/reasoning-effort.mjs'
 import { classifyHarnessFailure } from './shared/failure-classifier.mjs'
+import { iterateRows } from './shared/sqlite-rows.mjs'
 import {
   USAGE_SCOPES,
   extractTokenCounts,
@@ -1533,16 +1534,16 @@ export function createSessionRuntime({
 
   // 结算要读完整回复与真实调用数，不能从已裁剪的展示页推断。倒序迭代到最近的用户消息即停。
   function settlementMessages(sessionId, limit) {
-    return db.prepare(`SELECT role, CASE WHEN role = 'assistant' THEN content END AS content,
+    return iterateRows(db.prepare(`SELECT role, CASE WHEN role = 'assistant' THEN content END AS content,
       CASE WHEN json_valid(tool_calls) THEN json_array_length(tool_calls) ELSE 0 END AS toolCallsCount
-      FROM messages WHERE session_id = ? ORDER BY seq DESC LIMIT ?`).iterate(String(sessionId), limit)
+      FROM messages WHERE session_id = ? ORDER BY seq DESC LIMIT ?`), String(sessionId), limit)
   }
 
   function* messageRows(sid, lim, off, tail) {
     const rows = db.prepare(tail
       ? 'SELECT * FROM messages WHERE session_id = ? ORDER BY seq DESC LIMIT ? OFFSET ?'
       : 'SELECT * FROM messages WHERE session_id = ? ORDER BY seq ASC LIMIT ? OFFSET ?')
-    for (const r of rows.iterate(sid, lim, off)) {
+    for (const r of iterateRows(rows, sid, lim, off)) {
       const toolCalls = r.tool_calls ? safeParseJson(r.tool_calls) : null
       yield {
         id: r.id, role: r.role, content: r.content,

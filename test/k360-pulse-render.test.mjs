@@ -11,7 +11,7 @@ import { createCoreEngine } from '../src/core/index.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { settleFrames } from './helpers/deterministic.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { closePageServer, openWithPreferences } from './helpers/render-matrix.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
@@ -59,9 +59,8 @@ renderTest('#360 诊断页显示上次退出与近期卡顿：各状态、中英
   let browser
   const unwatch = killOnAbort(signal, () => [browser?.proc])
   try {
-    const [debugPort] = await freePorts(1)
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    const page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    const page = await openPage(browser.debugPort)
     const { send, evaluate } = page
     await send('Page.enable')
     await send('Page.addScriptToEvaluateOnNewDocument', { source: `window.__errors = []

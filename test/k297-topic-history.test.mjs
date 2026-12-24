@@ -29,7 +29,7 @@ import zh from '../frontend/src/lib/i18n/zh.js'
 import en from '../frontend/src/lib/i18n/en.js'
 import { createDeferredGate, settleFrames } from './helpers/deterministic.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const repo = fileURLToPath(new URL('../', import.meta.url))
@@ -475,7 +475,6 @@ renderTest('#297 真渲染：入口、加载中/失败重试/加载完、滚动�
   skip: !binary && 'Chromium / Chrome not found',
   timeout: 120_000,
 }, async signal => {
-  const [debugPort] = await freePorts(1)
   const root = makeTempRoot('ic-k297-')
   let web, oldWeb, prefixWeb, browser, page, core, runtime
   const unwatch = killOnAbort(signal, () => [browser?.proc])
@@ -526,8 +525,8 @@ renderTest('#297 真渲染：入口、加载中/失败重试/加载完、滚动�
       return dispatch.call(core, name, payload, ...rest)
     }
 
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { send, evaluate } = page
     const wait = (expr, what = expr) => waitFor(() => evaluate(expr), 20_000, what)
     await send('Page.enable')

@@ -24,7 +24,7 @@ import { createOrchestrator } from '../src/core/index.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { DESKTOP_MOUSE_ARGS, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { DESKTOP_MOUSE_ARGS, findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { settleFrames } from './helpers/deterministic.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
@@ -367,9 +367,8 @@ renderTest('real page: dot on new replies, filter, read only on a visible workbe
     const ids = seed(core.db)
     const { port } = await web.listen(0)
     const base = `http://127.0.0.1:${port}`
-    const [debugPort] = await freePorts(1)
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome'), extraArgs: DESKTOP_MOUSE_ARGS })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome'), extraArgs: DESKTOP_MOUSE_ARGS })
+    page = await openPage(browser.debugPort)
     const { send, evaluate } = page
     await send('Page.enable')
     await send('Page.addScriptToEvaluateOnNewDocument', {

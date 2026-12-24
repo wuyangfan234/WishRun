@@ -54,7 +54,7 @@ function observeFlight() {
 renderTest('#49 待开始 → 执行中连续跨列飞行与收尾', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome',
 }, async signal => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-flight-')
   const db = openCoreDb({ dataDir: join(root, 'data') })
   let kernel, browser, page
@@ -68,8 +68,8 @@ renderTest('#49 待开始 → 执行中连续跨列飞行与收尾', {
     db.createTodo({ projectId: 'board', id: 'flight', title: '验证卡片跨列移动' })
     kernel = startKernel({ repo, root, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { evaluate, send } = page
     const wait = expr => waitFor(() => evaluate(expr), expr)
     let archived = false

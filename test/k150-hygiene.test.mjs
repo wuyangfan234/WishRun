@@ -28,7 +28,6 @@ import {
 } from '../src/shared/temp-registry.mjs'
 import { parseRunWithTempArgs, resolveCardIdentity } from '../scripts/run-with-temp.mjs'
 import { copyWithImports } from './helpers/fake-worktree.mjs'
-import { freePorts } from './helpers/real-render.mjs'
 import {
   runChromeSingletonOutsideProbe, runChromeSingletonProbe, runChromeSingletonRemoveFailureProbe, runChromeSymlinkTempRootsProbe,
 } from './helpers/real-render-chromium-probe.mjs'
@@ -1232,11 +1231,10 @@ const fakeWorktree = (root, name) => realpathSync(copyWithImports(join(root, nam
 
 async function runProducer(t, { wt, tmp, binary, mode }) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('INFINITE_CODE_') && k !== 'NODE_TEST_CONTEXT'))
-  const [port] = await freePorts(1)
   const child = spawn(process.execPath, [fileURLToPath(new URL('./helpers/k150-producer.mjs', import.meta.url)), JSON.stringify({
     tempDir: pathToFileURL(join(wt, 'test/helpers/temp-dir.mjs')).href,
     realRender: pathToFileURL(join(wt, 'test/helpers/real-render.mjs')).href,
-    binary, port, mode,
+    binary, mode,
   })], { env: { ...env, TMPDIR: tmp }, stdio: ['ignore', 'pipe', 'pipe'] })
   t.after(() => { try { child.kill('SIGKILL') } catch {} })
   let err = ''
@@ -1926,6 +1924,10 @@ test('#233 run-with-temp helper: auto-detects card from worktree/flag, cleans on
   rmSync(keptDir, { recursive: true, force: true })
 
   if (process.platform !== 'win32') {
+    // #396 The wrapper registers the command's process group and takes over the signals right after it has started the
+    // command. On a busy machine the command is up first, so its own ready mark says nothing about the wrapper.
+    const wrapperReady = () => waitUntil(() => readTempRegistry(tmp)[0]?.entry?.holders?.some(h => h.group), 'wrapper registered the command')
+
     // 4) SIGTERM to wrapper: forwards to child process group, cleans temp dir & unregisters.
     const termProbe = tempProbe(root, 'term')
     const termProc = spawn(process.execPath, [
@@ -1936,6 +1938,7 @@ test('#233 run-with-temp helper: auto-detects card from worktree/flag, cleans on
     const termExit = new Promise(r => termProc.once('exit', code => r(code)))
     await termProbe.gate.waitReady({ timeoutMs: 10_000 })
     const termDir = termProbe.gate.readReady()
+    await wrapperReady()
     termProc.kill('SIGTERM')
     const code = await termExit
     assert.equal(code, 143)
@@ -1961,6 +1964,7 @@ test('#233 run-with-temp helper: auto-detects card from worktree/flag, cleans on
     childPgid = Number(pidStr)
     assert.match(basename(killDir), /^ic-k233-test-[A-Za-z0-9]{6}$/)
     await member.waitReady()
+    await wrapperReady()
 
     killProc.kill('SIGKILL')
     await killExit

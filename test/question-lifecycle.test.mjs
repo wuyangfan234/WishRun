@@ -7,7 +7,7 @@ import { createOrchestrator } from '../src/core/index.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const binary = findChromium()
@@ -16,7 +16,6 @@ const evidence = process.env.IC_QUESTION_EVIDENCE === '1' && evidenceOut('k120-q
 renderTest('#120 真渲染：总管续跑和许愿台拍板均清除待拍板、看板徽标和详情里的决策摘要；修订后旧选择不带过去', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 60000,
 }, async (signal, t) => {
-  const [debugPort] = await freePorts(1)
   const root = makeTempRoot('ic-question-')
   let web, browser, page, dropDeleteEvent = false
   // Hold the resumed turn in building. SQLite, RPC, SSE and the browser use the real implementation.
@@ -49,8 +48,8 @@ renderTest('#120 真渲染：总管续跑和许愿台拍板均清除待拍板、
     const ask = () => core.askUser({ todoId: id, title: '保留收藏？', options: ['保留收藏'] })
     web = createStandaloneServer({ core, runtime })
     const { port } = await web.listen(0)
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { evaluate, send } = page
     const wait = expr => waitFor(() => evaluate(expr), expr)
     const capture = async name => {

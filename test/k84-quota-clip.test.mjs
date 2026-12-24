@@ -29,7 +29,7 @@ renderTest('#84/#172 quota strip: pinned chrome unclipped, single-row horizontal
   { skip: CHROMIUM ? false : 'no Chromium/Chrome binary found (set INFINITE_CODE_CHROMIUM)', timeout: 90000 },
   async signal => {
     const root = makeTempRoot('ic-k84-')
-    const [port, mcpPort, debugPort] = await freePorts(3)
+    const [port, mcpPort] = await freePorts(2)
     const { proc: kernel, dataDir, base } = startKernel({ repo: REPO, root, port, mcpPort })
     let browser = null
     let page = null
@@ -51,8 +51,8 @@ renderTest('#84/#172 quota strip: pinned chrome unclipped, single-row horizontal
       rows.forEach(([id, label, st], i) => ins.run(id, id, label, JSON.stringify(st), now, now + i, now + i))
       db.close()
 
-      browser = await launchChromium({ binary: CHROMIUM, debugPort, userDataDir: join(root, 'chrome') })
-      page = await openPage(debugPort)
+      browser = await launchChromium({ binary: CHROMIUM, userDataDir: join(root, 'chrome') })
+      page = await openPage(browser.debugPort)
 
       const results = {}
       const scrollChecks = {}

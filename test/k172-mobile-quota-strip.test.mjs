@@ -13,6 +13,8 @@
 //        scroll to middle & end with dynamic edge fades, touch swipe & keyboard ArrowRight scroll,
 //        pinned lead/refresh/detail actions, preserved click behaviors, zero page horizontal overflow.
 //      - Boundaries: 1 normal provider, 0 enabled providers, and 1 ultra-long-name provider at 390/360.
+//   4. #394 `scrollTrackTo` against a track that is still scrolling: a swipe keeps its momentum after touchend, and
+//      those frames land on top of a scroll position the test has just set.
 //
 // Run `IC_K172_EVIDENCE=1 node --test test/k172-mobile-quota-strip.test.mjs` to save screenshots and
 // `report.json` into `evidence/k172-mobile-quota-strip/`.
@@ -277,11 +279,134 @@ const MEASURE_EXPR = `(() => {
   }
 })()`
 
+const TRACK = '[data-testid="quota-strip-chips"]'
+
+/**
+ * Put the chip track at `target` and return once it rests there. A swipe goes on scrolling by momentum after touchend
+ * (up to about a second), and a position set meanwhile is only a new origin for the remaining momentum: set once, the
+ * track ends up elsewhere for good (#394). So wait until the track rests, set the position, and wait until it rests
+ * again; if late momentum moved it, start over. At rest = unchanged for 4 frames and 150ms, whichever is later: real
+ * momentum never paused for more than 1 frame, also with frames as slow as 150ms.
+ * `scrollend` cannot tell: setting the position fires one while the momentum goes on.
+ */
+async function scrollTrackTo(evaluate, target, timeoutMs = 25_000) {
+  let state = null
+  try {
+    await waitFor(async () => {
+      state = await evaluate(`new Promise(resolve => {
+        const startedAt = performance.now()
+        // A round is shorter than the CDP timeout; the next one carries on from where this one stopped.
+        let { scrollLeft: left, resets, movedAfterReset } = ${JSON.stringify(state ?? { scrollLeft: null, resets: 0, movedAfterReset: 0 })}
+        let restFrames = 0, restSince = startedAt
+        const next = () => { if (document.hidden) setTimeout(step, 16); else requestAnimationFrame(step) }
+        const step = () => {
+          const el = document.querySelector(${JSON.stringify(TRACK)})
+          const now = performance.now()
+          const maxScrollLeft = el ? Math.max(0, el.scrollWidth - el.clientWidth) : null
+          const clamped = Math.min(Math.max(0, ${target}), maxScrollLeft)
+          const finish = ok => resolve({
+            ok, target: ${target}, scrollLeft: el ? el.scrollLeft : null, maxScrollLeft, moving: restFrames === 0, restFrames,
+            restMs: Math.round(now - restSince), resets, movedAfterReset, hidden: document.hidden,
+            reduced: matchMedia('(prefers-reduced-motion: reduce)').matches,
+          })
+          // Checked before any write, so a round abandoned by the caller never moves the track later on.
+          if (!el || now - startedAt > ${Math.min(3000, timeoutMs)}) return finish(false)
+          if (el.scrollLeft === left) restFrames++
+          else {
+            if (resets) movedAfterReset++
+            left = el.scrollLeft; restFrames = 0; restSince = now
+          }
+          if (restFrames >= 4 && now - restSince >= 150) {
+            if (Math.abs(left - clamped) <= 1.5) return finish(true)
+            el.scrollTo({ left: clamped, behavior: 'instant' })
+            el.dispatchEvent(new Event('scroll'))
+            resets++; left = el.scrollLeft; restFrames = 0; restSince = now
+          }
+          next()
+        }
+        next()
+      })`)
+      return state.ok
+    }, timeoutMs, `scrollTrackTo ${target}`)
+  } catch (err) {
+    err.message += ` | scrollTrackTo=${JSON.stringify(state)}`
+    throw err
+  }
+  return state
+}
+
+renderTest('k172 #394 回归：轨道仍在滚动或复位后又被惯性推走时，scrollTrackTo 等停稳再复位；一直停不下来则超时并带现场',
+  { skip: !CHROMIUM ? 'no Chromium/Chrome binary found (set INFINITE_CODE_CHROMIUM)' : false, timeout: 60000 },
+  async signal => {
+    const root = makeTempRoot('ic-k172-')
+    let browser = null
+    let page = null
+    const unwatch = killOnAbort(signal, () => [browser?.proc])
+    try {
+      browser = await launchChromium({ binary: CHROMIUM, userDataDir: join(root, 'chrome') })
+      page = await openPage(browser.debugPort)
+      const { evaluate } = page
+      await evaluate(`(() => {
+        document.body.innerHTML = '<div data-testid="quota-strip-chips" style="display:flex;width:200px;overflow-x:auto"><div style="flex:0 0 700px;height:20px"></div></div>'
+        const el = document.querySelector(${JSON.stringify(TRACK)})
+        // Stand-in for momentum: scrolls by dx in each frame where when(scrollLeft) holds, \`moves\` times in all.
+        window.drift = ({ dx, moves, when = () => true }) => {
+          window.drifted = 0
+          const f = () => { if (when(el.scrollLeft)) { el.scrollBy(dx, 0); window.drifted++ } if (window.drifted < moves) requestAnimationFrame(f) }
+          requestAnimationFrame(f)
+        }
+        return true
+      })()`)
+      const setLeft = left => evaluate(`document.querySelector(${JSON.stringify(TRACK)}).scrollLeft = ${left}; true`)
+      // Runs `expr` in the same task as the helper's first look at the track, so the drift is always under way by then.
+      const startingWith = expr => {
+        let first = true
+        return e => { const run = first ? `(${expr}, ${e})` : e; first = false; return evaluate(run) }
+      }
+      const after = async () => {
+        await settleFrames(evaluate, 10)
+        return evaluate(`({ left: document.querySelector(${JSON.stringify(TRACK)}).scrollLeft, drifted: window.drifted })`)
+      }
+
+      // Still scrolling when called: waits for the end, then one reset is enough.
+      await setLeft(100)
+      const busy = await scrollTrackTo(startingWith('drift({ dx: 6, moves: 40 })'), 0)
+      assert.deepEqual(await after(), { left: 0, drifted: 40 })
+      assert.deepEqual({ resets: busy.resets, movedAfterReset: busy.movedAfterReset }, { resets: 1, movedAfterReset: 0 }, 'must not touch a moving track')
+
+      // At rest when called, momentum frames arrive only after the reset: notices and resets again.
+      for (const [from, target, dx] of [[200, 0, 30], [0, 250, -30], [0, 500, -30]]) {
+        await setLeft(from)
+        const late = await scrollTrackTo(startingWith(`drift({ dx: ${dx}, moves: 4, when: left => window.drifted > 0 || left === ${target} })`), target)
+        assert.deepEqual(await after(), { left: target, drifted: 4 }, `late momentum, target ${target}`)
+        assert.ok(late.resets >= 2 && late.movedAfterReset >= 1, `late momentum, target ${target}: ${JSON.stringify(late)}`)
+      }
+
+      // Never at rest: fails, and says where the track was.
+      await setLeft(0)
+      await assert.rejects(scrollTrackTo(startingWith('drift({ dx: 1, moves: Infinity })'), 0, 1000), err => {
+        assert.match(err.message, /^timed out after 1000ms waiting for scrollTrackTo 0; last result=false \| scrollTrackTo=\{/)
+        const state = JSON.parse(err.message.slice(err.message.indexOf('scrollTrackTo={') + 'scrollTrackTo='.length))
+        assert.equal(state.ok, false)
+        assert.equal(state.target, 0)
+        assert.equal(state.maxScrollLeft, 500)
+        assert.ok(state.scrollLeft > 0, `scrollLeft=${state.scrollLeft}`)
+        assert.equal(state.resets, 0)
+        return true
+      })
+    } finally {
+      unwatch()
+      page?.close()
+      await stop(browser?.proc)
+      removeTempRoot(root)
+    }
+  })
+
 renderTest('k172 真渲染：手机竖屏 390/360 多凭据单行横向滑动、长名省略、动态渐隐、触控/键盘滑动、交互保持、边界与桌面 1440 无回归',
   { skip: !CHROMIUM && !EVIDENCE ? 'no Chromium/Chrome binary found (set INFINITE_CODE_CHROMIUM)' : false, timeout: 120000 },
   async signal => {
     const root = makeTempRoot('ic-k172-')
-    const [port, mcpPort, debugPort] = await freePorts(3)
+    const [port, mcpPort] = await freePorts(2)
     const dataDir = join(root, 'data')
     const now = Date.now()
     seedBase(dataDir)
@@ -293,8 +418,8 @@ renderTest('k172 真渲染：手机竖屏 390/360 多凭据单行横向滑动、
     const unwatch = killOnAbort(signal, () => [browser?.proc, kernel])
     try {
       await waitFor(async () => (await fetchBounded(`${base}/api/system/info`, {}, 3000)).ok, 'kernel')
-      browser = await launchChromium({ binary: CHROMIUM, debugPort, userDataDir: join(root, 'chrome') })
-      page = await openPage(debugPort)
+      browser = await launchChromium({ binary: CHROMIUM, userDataDir: join(root, 'chrome') })
+      page = await openPage(browser.debugPort)
       const { send, evaluate } = page
       await send('Page.enable')
       if (EVIDENCE) mkdirSync(EVIDENCE, { recursive: true })
@@ -342,22 +467,6 @@ renderTest('k172 真渲染：手机竖屏 390/360 多凭据单行横向滑动、
         if (!EVIDENCE) return
         const { data } = await send('Page.captureScreenshot', { format: 'png' })
         writeFileSync(join(EVIDENCE, `${name}.png`), Buffer.from(data, 'base64'))
-      }
-
-      const scrollTrackTo = async target => {
-        await evaluate(`(() => {
-          const el = document.querySelector('[data-testid="quota-strip-chips"]')
-          el.scrollLeft = ${target}
-          el.dispatchEvent(new Event('scroll'))
-          return true
-        })()`)
-        await waitFor(() => evaluate(`(() => {
-          const el = document.querySelector('[data-testid="quota-strip-chips"]')
-          const maxS = Math.max(0, el.scrollWidth - el.clientWidth)
-          const clamped = Math.min(Math.max(0, ${target}), maxS)
-          return Math.abs(el.scrollLeft - clamped) <= 1.5
-        })()`), `scrollTrackTo ${target}`)
-        await settleFrames(evaluate, 2)
       }
 
       // 1) Multi-provider matrix: phone portrait 390/360 + desktop 1440 × zh-light / en-dark
@@ -422,14 +531,14 @@ renderTest('k172 真渲染：手机竖屏 390/360 多凭据单行横向滑动、
 
           // Scroll to middle: both fades on
           const midTarget = Math.max(8, Math.round(startM.track.maxScroll / 2))
-          await scrollTrackTo(midTarget)
+          await scrollTrackTo(evaluate, midTarget)
           const midM = await evaluate(MEASURE_EXPR)
           assert.ok(midM.track.scrollLeft > 0, `${c.name}: mid scrollLeft must advance`)
           assert.equal(midM.track.hasFadeLeft, true, `${c.name}: mid scroll must show left fade`)
           assert.equal(midM.track.hasFadeRight, true, `${c.name}: mid scroll must show right fade`)
 
           // Scroll to end: right fade disappears so last chip (+1) is crisp, fully inside track, and clickable
-          await scrollTrackTo(startM.track.maxScroll)
+          await scrollTrackTo(evaluate, startM.track.maxScroll)
           const endM = await evaluate(MEASURE_EXPR)
           assert.ok(Math.abs(endM.track.scrollLeft - endM.track.maxScroll) <= 1.5,
             `${c.name}: must reach scroll end (${endM.track.scrollLeft} vs ${endM.track.maxScroll})`)
@@ -481,11 +590,13 @@ renderTest('k172 真渲染：手机竖屏 390/360 多凭据单行横向滑动、
       const afterTouchScrollLeft = await evaluate(`document.querySelector('[data-testid="quota-strip-chips"]').scrollLeft`)
       assert.ok(afterTouchScrollLeft > 0, `touch swipe must scroll .ic-quota-chips horizontally (got scrollLeft=${afterTouchScrollLeft})`)
 
-      // Keyboard scroll: reset scrollLeft=0, focus track, send ArrowRight
-      await scrollTrackTo(0)
+      // Keyboard scroll: reset scrollLeft=0, focus track, send ArrowRight. The swipe may still have momentum here.
+      await scrollTrackTo(evaluate, 0)
       await send('Page.bringToFront')
       await evaluate(`document.querySelector('[data-testid="quota-strip-chips"]').focus(); true`)
       await waitFor(() => evaluate(`document.activeElement === document.querySelector('[data-testid="quota-strip-chips"]')`), 'focus track')
+      const beforeKeyScrollLeft = await evaluate(`document.querySelector('[data-testid="quota-strip-chips"]').scrollLeft`)
+      assert.ok(beforeKeyScrollLeft <= 1.5, `track must rest at 0 before the keys, or leftover momentum passes for a key scroll (got scrollLeft=${beforeKeyScrollLeft})`)
       for (let i = 0; i < 2; i++) {
         await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 })
         await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 })
@@ -506,7 +617,7 @@ renderTest('k172 真渲染：手机竖屏 390/360 多凭据单行横向滑动、
       const clickOpensQuota = async (selector, scrollEnd = false) => {
         if (scrollEnd) {
           const maxS = await evaluate(`(() => { const el = document.querySelector('[data-testid="quota-strip-chips"]'); return Math.max(0, el.scrollWidth - el.clientWidth) })()`)
-          await scrollTrackTo(maxS)
+          await scrollTrackTo(evaluate, maxS)
         }
         await evaluate(`document.querySelector(${JSON.stringify(selector)}).click(); true`)
         await waitFor(() => evaluate(`!!document.querySelector('[data-testid="quota-view"]')`), `${selector} opens quota-view`)

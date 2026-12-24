@@ -499,7 +499,7 @@ function pageTools({ send, evaluate }) {
 renderTest('桌面分隔条拖动、键盘、持久化和手机回退', {
   skip: !binary && !evidenceDir && 'Chromium or Chrome not found', timeout: 120000,
 }, async (signal, t) => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-k320-panes-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
@@ -507,8 +507,8 @@ renderTest('桌面分隔条拖动、键盘、持久化和手机回退', {
     const { topicId, todoId } = seed(join(root, 'data'))
     kernel = startKernel({ repo, root, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { send } = page
     await send('Page.enable')
     const tools = pageTools(page)

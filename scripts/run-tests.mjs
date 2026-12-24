@@ -34,7 +34,9 @@ import { makeRegisteredTemp, unregisterTemp } from '../src/shared/temp-registry.
 import { renderLockDir, renderQuotaRoot, shutdownSharedBrowser, sweepRenderLocks } from '../test/helpers/real-render.mjs'
 import { TRACE_URL, VERIFY_HITS, openTestCache, sample } from './test-cache.mjs'
 import { SMOKE_TESTS, TIERS, tierOfSource } from './test-tiers.mjs'
-import { cacheLines, fullRunRenderSlots, planTracks, problemLines, readTrack, runLine, runsInParallel, trackLine, withEvents } from './test-tracks.mjs'
+import {
+  cacheLines, detailLines, fullRunRenderSlots, planTracks, problemLines, readTrack, runLine, runsInParallel, trackLine, trackProblems, withEvents,
+} from './test-tracks.mjs'
 
 export const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const SHUTDOWN_SIGNALS = process.platform === 'win32' ? ['SIGINT', 'SIGTERM'] : ['SIGINT', 'SIGTERM', 'SIGHUP']
@@ -580,7 +582,11 @@ export async function runTestPlan(plan, {
     for (const { track, exit } of done) if (track !== front && exit.output.length) process.stdout.write(exit.output)
     if (eventsPath) writeFileSync(eventsPath, done.map(({ events }) => { try { return readFileSync(events, 'utf8') } catch { return '' } }).join(''))
     // On the stream of the test output, so that they are its last lines for whoever reads it through a pipe.
-    for (const line of [...done.flatMap(problemLines), ...(kept ? cacheLines(kept) : []), runLine(tracks, done, performance.now() - started)]) say(process.stdout, line)
+    // The reasons of the failures come last of all (#391): a gate keeps only the end, and theirs may be minutes back.
+    for (const line of [
+      ...done.flatMap(problemLines), ...(kept ? cacheLines(kept) : []), runLine(tracks, done, performance.now() - started),
+      ...detailLines(done.flatMap(trackProblems)),
+    ]) say(process.stdout, line)
     return done.find(({ exit }) => exit.code !== 0)?.exit ?? { code: 0, signal: null }
   }
 

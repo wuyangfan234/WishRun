@@ -5,7 +5,7 @@ import { createOrchestrator } from '../src/core/index.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { waitFor } from './contracts/helpers.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop } from './helpers/real-render.mjs'
 import { closePageServer } from './helpers/render-matrix.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
 import { armInPageObserver, createDeferredGate, settleFrames, waitUntil } from './helpers/deterministic.mjs'
@@ -66,12 +66,11 @@ function browserGroup(title) {
     skip: binary ? false : 'Chromium unavailable', timeout: 60_000,
   }, async (signal, t) => {
     const { root } = tempDir(t, 'ic-k320-chief-page-')
-    const [debugPort] = await freePorts(1)
     let browser, page
     const unwatch = killOnAbort(signal, () => [browser?.proc])
     try {
-      browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'browser') })
-      page = await openPage(debugPort)
+      browser = await launchChromium({ binary, userDataDir: join(root, 'browser') })
+      page = await openPage(browser.debugPort)
       await page.send('Page.enable')
       await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
       await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `
@@ -273,22 +272,25 @@ composerCase('双流丢失结束事件后快照解锁，跳转清除未读，刷
   await wait('window.probes > 0')
   await read('window.probes = 0')
   assert.equal(f.topic().running, true)
+  // 会话快照先把运行块换成同文字的占位，全局快照带回正式回复时才计入未读。
+  // 因此恢复完成须等到角标出现，只等文字会停在占位阶段（#386）。角标的值留给下面断言。
   const obs = await armInPageObserver(read, {
     key: '__icDualLoss',
-    readyExpr: "!byId('live-run-block') && !!byId('btn-send-chat') && chat().textContent.includes('末尾内容')",
+    readyExpr: "!byId('live-run-block') && !!byId('btn-send-chat') && chat().textContent.includes('末尾内容') && !!byId('jump-to-bottom-count')",
+    captureExpr: "({ live: !!byId('live-run-block'), send: !!byId('btn-send-chat'), reply: chat().textContent.includes('末尾内容'), unread: byId('jump-to-bottom-count')?.textContent ?? null, probes: window.probes })",
     timeoutMs: 2500,
   })
   f.finish()
   const observed = await obs.wait()
   const elapsed = Math.round(observed.elapsedMs)
-  assert.equal(observed.ok, true, '双流断开后应通过快照恢复发送')
+  assert.equal(observed.ok, true, `双流断开后应通过快照恢复发送并计入未读：${JSON.stringify(observed.data)}`)
   assert.ok(elapsed < 2000, `dual-stream recovery took ${elapsed}ms`)
   assert.ok(await read('window.probes > 0'), '必须通过会话快照恢复')
   assert.equal(await read("byId('jump-to-bottom-count')?.textContent"), '1')
   assert.equal(await read('chat().scrollTop'), 0)
   await read("byId('jump-to-bottom').click()")
   await wait("gap() <= 1 && !byId('jump-to-bottom')")
-  console.log('双流断开到恢复发送', elapsed, 'ms，回到底部后间距', await read('gap()'), 'px')
+  console.log('双流断开到恢复发送并计入未读', elapsed, 'ms，回到底部后间距', await read('gap()'), 'px')
 
   await page.send('Page.reload')
   await wait("!!byId('btn-send-chat') && !byId('live-run-block') && streams.some(s => s.url.endsWith('/stream') && s.readyState === 1)")

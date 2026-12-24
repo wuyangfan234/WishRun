@@ -14,7 +14,7 @@ import { createStandaloneServer } from '../src/server.mjs'
 import { zh } from '../frontend/src/lib/i18n/zh.js'
 import { en } from '../frontend/src/lib/i18n/en.js'
 import { quotaPolicyNotice } from '../frontend/src/lib/quota-view.js'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, rpc, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, rpc, stop, waitFor } from './helpers/real-render.mjs'
 
 const homeKey = process.platform === 'win32' ? 'USERPROFILE' : 'HOME'
 const ext = process.platform === 'win32' ? '.cmd' : ''
@@ -168,9 +168,8 @@ renderTest('#74 Chromium 真渲染：检测行、已添加卡片与立即探测�
   const unwatch = killOnAbort(signal, () => [browser?.proc])
   try {
     await ws.call('save-settings', { onboardingCompleted: true })
-    const [debugPort] = await freePorts(1)
-    browser = await launchChromium({ binary: chromium, debugPort, userDataDir: join(fixture.home, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary: chromium, userDataDir: join(fixture.home, 'chrome') })
+    page = await openPage(browser.debugPort)
     const run = page.evaluate
     const wait = expr => waitFor(() => run(expr), 15000, expr)
     const el = id => `document.querySelector('[data-testid="${id}"]')`

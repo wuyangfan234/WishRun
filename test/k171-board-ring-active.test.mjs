@@ -302,7 +302,7 @@ renderTest('#171 真渲染：未完成三态圆环占比、单类/全完成/空�
   skip: !binary && '未找到 Chromium 或 Chrome',
   timeout: 90000,
 }, async (signal, t) => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-k171-test-')
   const dataDir = join(root, 'data')
   let kernel, browser, page
@@ -328,11 +328,10 @@ renderTest('#171 真渲染：未完成三态圆环占比、单类/全完成/空�
 
     browser = await launchChromium({
       binary,
-      debugPort,
       userDataDir: join(root, 'chrome'),
       extraArgs: ['--blink-settings=primaryPointerType=4,availablePointerTypes=4,primaryHoverType=2,availableHoverTypes=2'],
     })
-    page = await openPage(debugPort)
+    page = await openPage(browser.debugPort)
     const { evaluate, send } = page
     await send('Page.enable')
     await send('Runtime.enable')

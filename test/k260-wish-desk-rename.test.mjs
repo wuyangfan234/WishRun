@@ -18,7 +18,7 @@ import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import { settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url))
@@ -112,7 +112,6 @@ renderTest('#260-2 真渲染：中/英全入口与舞台展示「许愿台」/�
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome',
   timeout: 120000,
 }, async signal => {
-  const [debugPort] = await freePorts(1)
   const root = makeTempRoot('ic-k260-render-')
   const dataDir = join(root, 'data')
   mkdirSync(dataDir, { recursive: true })
@@ -189,8 +188,8 @@ renderTest('#260-2 真渲染：中/英全入口与舞台展示「许愿台」/�
     web = createStandaloneServer({ core, runtime })
     const { port } = await web.listen(0)
     const base = `http://127.0.0.1:${port}`
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
 
     await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, mobile: false, deviceScaleFactor: 2 })
     await page.send('Page.enable')

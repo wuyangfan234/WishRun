@@ -205,7 +205,7 @@ renderTest('k160 真渲染：桌面与窄屏抽屉子页签、顶层视图统一
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome',
   timeout: 120_000,
 }, async (signal, t) => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-k160-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
@@ -213,8 +213,8 @@ renderTest('k160 真渲染：桌面与窄屏抽屉子页签、顶层视图统一
     const { todoId } = seed(join(root, 'data'))
     kernel = startKernel({ repo: ROOT, root, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { evaluate, send } = page
     const wait = expr => waitUntil(() => evaluate(expr), { label: expr, timeoutMs: 25_000, signal })
 

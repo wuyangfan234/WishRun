@@ -355,7 +355,7 @@ renderTest('#142 真渲染：诊断页与设置存储页展示每日记忆治理
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome',
   timeout: 120000,
 }, async signal => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-k142-ui-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
@@ -403,8 +403,8 @@ renderTest('#142 真渲染：诊断页与设置存储页展示每日记忆治理
 
     kernel = startKernel({ repo, root, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 10000, 'kernel')
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { evaluate, send } = page
     await send('Page.enable')
     await send('Page.addScriptToEvaluateOnNewDocument', {

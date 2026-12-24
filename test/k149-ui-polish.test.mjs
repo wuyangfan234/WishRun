@@ -527,7 +527,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome',
   timeout: 120000,
 }, async (signal, t) => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-k149-render-')
   const dataDir = join(root, 'data')
   let kernel, browser, page, page2
@@ -545,11 +545,10 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     }
     browser = await launchChromium({
       binary,
-      debugPort,
       userDataDir: join(root, 'chrome'),
       extraArgs: ['--blink-settings=primaryPointerType=4,availablePointerTypes=4,primaryHoverType=2,availableHoverTypes=2'],
     })
-    page = await openPage(debugPort)
+    page = await openPage(browser.debugPort)
     const { evaluate, send } = page
     const wait = expr => waitUntil(() => evaluate(expr), { label: expr, timeoutMs: 25_000, signal })
     sharedEvidenceReport.browser = (await send('Browser.getVersion')).product
@@ -1583,7 +1582,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await wait("document.querySelector('.ic-topbar-title')?.textContent?.includes('极光观测') && !document.querySelector('[data-testid=todo-card-td-scope-a]')")
 
     // Open Tab 2 fresh directly on default Project A ('atlas') with boardScope='project' (Project B 'td-scope-b' NEVER in initial get-state!)
-    page2 = await openPage(debugPort, { newTab: true })
+    page2 = await openPage(browser.debugPort, { newTab: true })
     await page2.send('Page.enable')
     await page2.send('Page.addScriptToEvaluateOnNewDocument', {
       source: '(() => { const ES = window.EventSource; window.__sseOpen = false; window.EventSource = function(...a) { const es = new ES(...a); es.addEventListener("open", () => { window.__sseOpen = true }); return es }; window.EventSource.prototype = ES.prototype })()',

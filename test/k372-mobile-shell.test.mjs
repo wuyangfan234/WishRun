@@ -315,7 +315,7 @@ renderTest('#372 topic chat is a detail screen: no tab bar, a way back to where 
 
 // Below the tests on purpose: render-lock.test.mjs wants a renderTest() registration ahead of every browser launch.
 async function withPage(signal, body) {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const dir = makeTempRoot('ic-k372-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
@@ -323,8 +323,8 @@ async function withPage(signal, body) {
     seed(join(dir, 'data'))
     kernel = startKernel({ repo: REPO_ROOT, root: dir, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(dir, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(dir, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { send, evaluate } = page
     await send('Page.enable')
     await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + fixture + ')()' })

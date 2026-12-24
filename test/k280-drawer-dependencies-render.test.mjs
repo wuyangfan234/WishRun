@@ -8,7 +8,7 @@ import { createStandaloneServer } from '../src/server.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
 
 const capture = process.env.IC_K280_CAPTURE || ''
@@ -19,7 +19,6 @@ renderTest('#280 详情抽屉 · 分叉与等待、中英亮暗、窄屏、双�
   skip: !binary && !capture && '未找到 Chromium 或 Chrome',
 }, async (signal, t) => {
   const { root, defer } = tempDir(t, 'ic-k280-drawer-')
-  const [debugPort] = await freePorts(1)
   let web, browser
   const runtime = createSessionRuntime({ dataDir: root, log: {}, adapter: { onUpdate: () => () => {} } })
   defer(() => runtime.close())
@@ -49,9 +48,9 @@ renderTest('#280 详情抽屉 · 分叉与等待、中英亮暗、窄屏、双�
   const { port } = await web.listen(0)
   const unwatch = killOnAbort(signal, () => [browser?.proc])
   defer(unwatch)
-  browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
+  browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
   defer(() => stop(browser.proc))
-  const page = await openPage(debugPort)
+  const page = await openPage(browser.debugPort)
   defer(() => page.close())
   const { send, evaluate } = page
   await send('Page.enable')

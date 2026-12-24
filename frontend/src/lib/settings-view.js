@@ -69,6 +69,31 @@ export function computeAdvNavScrollLeft({
   return clamp(desiredRight - clientWidth)
 }
 
+/** #390 A section jump stays pinned at most this long; user input ends it sooner. */
+export const ADV_JUMP_HOLD_MS = 10_000
+/** #390 Longest a jump may still be moving. Being off target later means something else scrolled the page. */
+export const ADV_JUMP_FLIGHT_MS = 1_500
+const ADV_JUMP_TOLERANCE_PX = 2
+
+/** #390 Scroll offset that puts a section at its resting place (`targetTop` is measured in scroll content). */
+export function computeAdvJumpTop({ targetTop = 0, marginTop = 0, maxScroll = 0 } = {}) {
+  return Math.max(0, Math.min(Math.max(0, maxScroll), targetTop - marginTop))
+}
+
+/**
+ * #390 Next step for a pinned section jump. Scrolling never changes `wantTop`; only layout does (for example
+ * storage stats arriving above the target). So a changed `wantTop` asks for a realign, while being off an
+ * unchanged `wantTop` after landing means the page was scrolled by someone else and the pin has to go.
+ * @returns {'hold' | 'landed' | 'realign' | 'release'}
+ */
+export function stepAdvJump(jump, { now = 0, scrollTop = 0, wantTop = 0 } = {}) {
+  if (now >= jump.until) return 'release'
+  if (jump.wantTop == null) return 'hold'
+  if (Math.abs(wantTop - jump.wantTop) > ADV_JUMP_TOLERANCE_PX) return 'realign'
+  if (Math.abs(scrollTop - wantTop) <= ADV_JUMP_TOLERANCE_PX) return 'landed'
+  return jump.landed || now >= jump.flightUntil ? 'release' : 'hold'
+}
+
 const ALL_TABS = Object.freeze([...SETTINGS_TABS, SETTINGS_ADVANCED_TAB])
 const TAB_IDS = ALL_TABS.map(t => t.id)
 const TAB_ALIASES = {

@@ -155,7 +155,7 @@ test('编辑已有文档沿用关联卡目录，普通项目忽略交付对象�
 renderTest('临时卡详情点击交付相对链接，预览卡号目录中的同名文件', {
   skip: !binary && '未找到 Chromium 或 Chrome',
 }, async signal => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = realpathSync(makeTempRoot('ic-adhoc-preview-'))
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
@@ -163,8 +163,8 @@ renderTest('临时卡详情点击交付相对链接，预览卡号目录中的�
     const { todo } = await prepareDelivery(root)
     kernel = startKernel({ repo, root, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     await page.send('Page.navigate', { url: kernel.base + '/?todo=' + todo.id })
     const click = async selector => {
       const el = `document.querySelector('${selector}')`

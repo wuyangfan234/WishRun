@@ -91,7 +91,7 @@ renderTest('#71 engineless machine: first-launch wizard → demo project → boa
   { skip: CHROMIUM ? false : 'no Chromium/Chrome binary found (set INFINITE_CODE_CHROMIUM)', timeout: 90000 },
   async signal => {
     const root = makeTempRoot('ic-k71-render-')
-    const [port, mcpPort, debugPort] = await freePorts(3)
+    const [port, mcpPort] = await freePorts(2)
     const { proc: kernel, base } = startEnginelessKernel(root, port, mcpPort)
     let browser = null
     let page = null
@@ -108,8 +108,8 @@ renderTest('#71 engineless machine: first-launch wizard → demo project → boa
       const states = [...new Set(diag.harnesses.map(h => h.status?.state))]
       assert.deepEqual(states, ['not-installed'], 'fixture: every registered engine is really not installed')
 
-      browser = await launchChromium({ binary: CHROMIUM, debugPort, userDataDir: join(root, 'chrome') })
-      page = await openPage(debugPort)
+      browser = await launchChromium({ binary: CHROMIUM, userDataDir: join(root, 'chrome') })
+      page = await openPage(browser.debugPort)
       await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
       const errors = []
       await page.send('Runtime.enable')

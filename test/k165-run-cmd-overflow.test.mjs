@@ -465,7 +465,7 @@ const COMBOS = [['zh', 'light'], ['en', 'dark']]
 renderTest('k165 真渲染：运行页长命令/无空格路径不遮挡耗时、同类抽屉页签/审批角标/知识库时间/工具条在 360/390/1440 × 中英明暗均无溢出遮挡，展开与折叠交互正常', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 120000,
 }, async signal => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-k165-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
@@ -485,8 +485,8 @@ renderTest('k165 真渲染：运行页长命令/无空格路径不遮挡耗时�
       }
     }
 
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { evaluate, send } = page
     await send('Page.enable')
     await send('Page.addScriptToEvaluateOnNewDocument', { source: measureScript })

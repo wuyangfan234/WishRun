@@ -17,7 +17,7 @@ import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import { settleFrames, waitCssSettled, waitUntil } from './helpers/deterministic.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const binary = findChromium()
@@ -117,7 +117,6 @@ renderTest('#261 真渲染：工作树自动挂载 before/after 对比图与流�
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome',
   timeout: 120000,
 }, async signal => {
-  const [debugPort] = await freePorts(1)
   const root = makeTempRoot('ic-k261-render-')
   const dataDir = join(root, 'data')
   mkdirSync(dataDir, { recursive: true })
@@ -230,8 +229,8 @@ renderTest('#261 真渲染：工作树自动挂载 before/after 对比图与流�
     assert.equal(visualCard.evidence.filter(e => e.kind === 'before_after').length, 1)
     assert.equal(visualCard.evidence.filter(e => e.kind === 'repo_image').length, 1)
 
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     await page.send('Page.enable')
     await page.send('Page.addScriptToEvaluateOnNewDocument', {
       source: `

@@ -11,7 +11,7 @@ import { createStandaloneServer } from '../src/server.mjs'
 import { COMPOSER_DRAFT_STORAGE_KEY, writeComposerDraft } from '../frontend/src/lib/composer-draft.js'
 import { buildCountedFrontend } from './helpers/counted-frontend.mjs'
 import { createDeferredGate, settleFrames, waitUntil } from './helpers/deterministic.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const binary = findChromium()
@@ -88,7 +88,6 @@ function workbenchTest(title, setup, body) {
 }
 
 async function withWorkbench(signal, t, { seed, storage = () => ({}) }, body) {
-  const [debugPort] = await freePorts(1)
   const root = makeTempRoot('ic-k349-')
   let web, browser, page
   const turns = []
@@ -128,8 +127,8 @@ async function withWorkbench(signal, t, { seed, storage = () => ({}) }, body) {
     await buildCountedFrontend(dist, COUNT_CARDS)
     web = createStandaloneServer({ core, runtime, webDistDir: dist })
     const { port } = await web.listen(0)
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { evaluate, send } = page
     await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, mobile: false, deviceScaleFactor: 1 })
     await send('Page.enable')

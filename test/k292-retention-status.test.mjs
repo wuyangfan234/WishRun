@@ -8,7 +8,7 @@ import { createCoreEngine } from '../src/core/index.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { settleFrames, waitCssSettled, waitUntil } from './helpers/deterministic.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop } from './helpers/real-render.mjs'
+import { fetchBounded, findChromium, killOnAbort, launchChromium, openPage, renderTest, stop } from './helpers/real-render.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
 
 const at = Date.UTC(2026, 11, 19, 19, 20)
@@ -91,11 +91,10 @@ renderTest('#292 Chromium · daily document retention in Settings, read-only acr
   const web = createStandaloneServer({ core })
   defer(() => web.close())
   const { port } = await web.listen(0)
-  const [debugPort] = await freePorts(1)
-  const browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
+  const browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
   defer(killOnAbort(signal, () => [browser.proc]))
   defer(() => stop(browser.proc))
-  const page = await openPage(debugPort)
+  const page = await openPage(browser.debugPort)
   defer(() => page.close())
   const { evaluate, send } = page
   await send('Page.enable')

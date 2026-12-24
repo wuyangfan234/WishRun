@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { VERSION } from '../src/shared/version.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { fetchUpdateCheck } from '../frontend/src/lib/api.js'
 import { waitUntil } from './helpers/deterministic.mjs'
 import { closePageServer } from './helpers/render-matrix.mjs'
@@ -54,9 +54,8 @@ renderTest('#108 saving new-topic AUTO during manual refresh preserves the resul
       await core.dispatchRpc('save-settings', { onboardingCompleted: true, newTopicAutopilotDefault: true })
       await core.updateChecker.checkNow()
       const { port } = await server.listen(0)
-      const [debugPort] = await freePorts(1)
-      browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-      page = await openPage(debugPort)
+      browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+      page = await openPage(browser.debugPort)
       const element = id => `document.querySelector('[data-testid="${id}"]')`
       const click = id => page.evaluate(`${element(id)}.click()`)
       const text = id => page.evaluate(`${element(id)}?.innerText`)
@@ -190,9 +189,10 @@ renderTest('#108 two-client update and settings synchronization',
       for (const page of pages) page.close()
       await Promise.all(browsers.map(b => stop(b.proc)))
     })
-    for (const debugPort of await freePorts(2)) {
-      browsers.push(await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome-' + debugPort) }))
-      const page = await openPage(debugPort)
+    for (const name of ['chrome-a', 'chrome-b']) {
+      const browser = await launchChromium({ binary, userDataDir: join(root, name) })
+      browsers.push(browser)
+      const page = await openPage(browser) // both have the port of the Chromium they share
       pages.push(page)
       await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false })
     }

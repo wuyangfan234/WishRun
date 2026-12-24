@@ -156,7 +156,7 @@ renderTest('#78 real render: every strip target, the rail, the mobile drawer and
   { skip: CHROMIUM ? false : 'no Chromium/Chrome binary found (set INFINITE_CODE_CHROMIUM)', timeout: 120000 },
   async signal => {
     const root = makeTempRoot('ic-k78-')
-    const [port, mcpPort, debugPort] = await freePorts(3)
+    const [port, mcpPort] = await freePorts(2)
     const { proc: kernel, dataDir, base } = startKernel({ repo: REPO, root, port, mcpPort })
     let browser = null
     let page = null
@@ -178,8 +178,8 @@ renderTest('#78 real render: every strip target, the rail, the mobile drawer and
       rows.forEach(([id, label, en, st], i) => ins.run(id, id, label, en, JSON.stringify(st), now, now + i, now + i))
       db.close()
 
-      browser = await launchChromium({ binary: CHROMIUM, debugPort, userDataDir: join(root, 'chrome') })
-      page = await openPage(debugPort)
+      browser = await launchChromium({ binary: CHROMIUM, userDataDir: join(root, 'chrome') })
+      page = await openPage(browser.debugPort)
 
       const openWorkbench = async (width, rail = '0') => {
         await page.send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false })

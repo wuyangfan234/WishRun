@@ -61,7 +61,7 @@ async function measure() {
 renderTest('#86 / #346 聊天区的等待卡只放摘要与去许愿台的入口：长文本不撑破；暂搁后不再催，拍板后消失', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 60000,
 }, async signal => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-waiting-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
@@ -69,8 +69,8 @@ renderTest('#86 / #346 聊天区的等待卡只放摘要与去许愿台的入口
     await seed(root)
     kernel = startKernel({ repo: REPO_ROOT, root, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { send, evaluate } = page
     const checks = []
     for (const [width, height] of [[1440, 900], [1280, 720], [390, 844]]) {

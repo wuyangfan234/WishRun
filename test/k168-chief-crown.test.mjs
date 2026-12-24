@@ -266,7 +266,7 @@ renderTest('k168 真渲染：桌面1440与手机390/360 × 中英 × 明暗下�
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome',
   timeout: 120_000,
 }, async signal => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-k168-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
@@ -279,8 +279,8 @@ renderTest('k168 真渲染：桌面1440与手机390/360 × 中英 × 明暗下�
     }
     kernel = startKernel({ repo: ROOT, root, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { evaluate, send } = page
     await send('Page.enable')
     if (evidence) mkdirSync(evidence, { recursive: true })

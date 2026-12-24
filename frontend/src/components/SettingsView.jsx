@@ -40,15 +40,19 @@ import ProjectGithubBadge from './ProjectGithubBadge.jsx'
 import { PALETTES, normalizePalette } from '../lib/theme.js'
 import { MAX_CHIEF_REPLY_MAX_CHARS, MIN_CHIEF_REPLY_MAX_CHARS } from '../../../src/shared/reply-length.mjs'
 import {
+  ADV_JUMP_FLIGHT_MS,
+  ADV_JUMP_HOLD_MS,
   SETTINGS_ADV_SECTIONS,
   SETTINGS_ADVANCED_TAB,
   SETTINGS_TABS,
   buildSettingsPatch,
+  computeAdvJumpTop,
   computeAdvNavEdges,
   computeAdvNavScrollLeft,
   diffDraftKeys,
   draftsFromSettings,
   rollbackDrafts,
+  stepAdvJump,
   syncDraftsAfterSave,
   normalizeSettingsTab,
   projectDeleteGuard,
@@ -1520,6 +1524,19 @@ export default function SettingsView({
     syncAdvNavEdges()
   }, [syncAdvNavEdges])
 
+  const measureAdvJump = useCallback(anchorId => {
+    const scroller = scrollRef.current
+    const target = document.getElementById(anchorId)
+    if (!scroller || !target) return null
+    const { scrollTop } = scroller
+    const wantTop = computeAdvJumpTop({
+      targetTop: target.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scrollTop,
+      marginTop: parseFloat(getComputedStyle(target).scrollMarginTop) || 0,
+      maxScroll: scroller.scrollHeight - scroller.clientHeight,
+    })
+    return { scrollTop, wantTop }
+  }, [])
+
   useEffect(() => {
     if (!isAdvanced) return undefined
     setActiveAdvSection('overview')
@@ -1527,8 +1544,35 @@ export default function SettingsView({
     const scroller = scrollRef.current
     if (!scroller) return undefined
     let raf = 0
+    let flightTimer = 0
+    // #390 Keep the clicked section in place and highlighted while late data above it (storage stats) changes
+    // the layout. Returns false once nothing is pinned, so the highlight follows the scroll position again.
+    const holdJump = () => {
+      const jump = jumpLockRef.current
+      if (!jump) return false
+      window.clearTimeout(flightTimer)
+      const now = performance.now()
+      const at = measureAdvJump(jump.anchor)
+      const step = at ? stepAdvJump(jump, { now, ...at }) : 'release'
+      if (step === 'release') {
+        jumpLockRef.current = null
+        return false
+      }
+      if (step === 'landed') {
+        jump.landed = true
+        return true
+      }
+      if (step === 'realign') {
+        jump.wantTop = at.wantTop
+        jump.flightUntil = now + ADV_JUMP_FLIGHT_MS
+        scroller.scrollTo({ top: at.wantTop, behavior: jump.landed || jump.reduced ? 'auto' : 'smooth' })
+      }
+      // Something else may stop the animation without a further scroll event, so look once more afterwards.
+      if (jump.wantTop != null) flightTimer = window.setTimeout(syncActive, Math.max(0, jump.flightUntil - now))
+      return true
+    }
     const syncActive = () => {
-      raf = 0
+      if (holdJump()) return
       const scrollerRect = scroller.getBoundingClientRect()
       const navBottom = advNavRef.current ? advNavRef.current.getBoundingClientRect().bottom : scrollerRect.top + 56
       const topOffset = navBottom + 40
@@ -1546,51 +1590,34 @@ export default function SettingsView({
           current = lastSec.id
         }
       }
-      const lock = jumpLockRef.current
-      if (lock) {
-        if (current === lock.id) {
-          jumpLockRef.current = null
-        } else if (Date.now() < lock.until) {
-          return
-        } else {
-          jumpLockRef.current = null
-        }
-      }
       setActiveAdvSection(prev => (prev === current ? prev : current))
     }
     const onScroll = () => {
-      if (!raf) raf = window.requestAnimationFrame(syncActive)
+      if (!raf) raf = window.requestAnimationFrame(() => { raf = 0; syncActive() })
     }
     const releaseJumpLock = () => {
       jumpLockRef.current = null
     }
-    const onScrollEnd = () => {
-      const lock = jumpLockRef.current
-      if (lock) {
-        jumpLockRef.current = null
-        const target = document.getElementById(lock.anchor)
-        const scrollerRect = scroller.getBoundingClientRect()
-        const navBottom = advNavRef.current ? advNavRef.current.getBoundingClientRect().bottom : scrollerRect.top + 56
-        const atBottom = scroller.scrollTop > 0 && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2
-        if (target && atBottom && target.getBoundingClientRect().top >= navBottom && target.getBoundingClientRect().top < scrollerRect.bottom) {
-          setActiveAdvSection(lock.id)
-          return
-        }
-      }
-      syncActive()
+    // Runs after layout and before paint, so a realign is never visible as a jump.
+    let ro = null
+    if (typeof ResizeObserver === 'function' && scroller.firstElementChild) {
+      ro = new ResizeObserver(() => { if (jumpLockRef.current) syncActive() })
+      ro.observe(scroller.firstElementChild)
     }
     scroller.addEventListener('scroll', onScroll, { passive: true })
-    scroller.addEventListener('scrollend', onScrollEnd, { passive: true })
-    scroller.addEventListener('wheel', releaseJumpLock, { passive: true })
-    scroller.addEventListener('touchstart', releaseJumpLock, { passive: true })
+    scroller.addEventListener('scrollend', syncActive, { passive: true })
+    for (const type of ['wheel', 'touchstart', 'pointerdown']) scroller.addEventListener(type, releaseJumpLock, { passive: true })
+    window.addEventListener('keydown', releaseJumpLock)
     return () => {
+      ro?.disconnect()
       scroller.removeEventListener('scroll', onScroll)
-      scroller.removeEventListener('scrollend', onScrollEnd)
-      scroller.removeEventListener('wheel', releaseJumpLock)
-      scroller.removeEventListener('touchstart', releaseJumpLock)
+      scroller.removeEventListener('scrollend', syncActive)
+      for (const type of ['wheel', 'touchstart', 'pointerdown']) scroller.removeEventListener(type, releaseJumpLock)
+      window.removeEventListener('keydown', releaseJumpLock)
+      window.clearTimeout(flightTimer)
       if (raf) window.cancelAnimationFrame(raf)
     }
-  }, [isAdvanced])
+  }, [isAdvanced, measureAdvJump])
 
   useEffect(() => {
     if (!isAdvanced) return undefined
@@ -1624,17 +1651,20 @@ export default function SettingsView({
 
   const jumpAdvSection = useCallback((secId, anchorId) => {
     const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
-    jumpLockRef.current = { id: secId, anchor: anchorId, until: Date.now() + (reduced ? 150 : 700) }
+    const jump = { anchor: anchorId, reduced, wantTop: null, landed: false, flightUntil: 0, until: performance.now() + ADV_JUMP_HOLD_MS }
+    jumpLockRef.current = jump
     setActiveAdvSection(secId)
     revealAdvNavItem(secId)
     if (secId === 'config' && !thresholdsOpen && !matrixOpen) setThresholdsOpen(true)
     if (secId === 'storage') setStorageOpen(true)
     const scrollToTarget = () => {
       const target = document.getElementById(anchorId)
+      jump.wantTop = measureAdvJump(anchorId)?.wantTop ?? null
+      jump.flightUntil = performance.now() + ADV_JUMP_FLIGHT_MS
       target?.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' })
     }
     window.requestAnimationFrame(scrollToTarget)
-  }, [thresholdsOpen, matrixOpen, revealAdvNavItem])
+  }, [thresholdsOpen, matrixOpen, revealAdvNavItem, measureAdvJump])
 
   useEffect(() => {
     if (!isAdvanced) return undefined

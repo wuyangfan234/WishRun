@@ -147,6 +147,40 @@ test('k58 status: classification of the agents\' real failure messages (evidence
   assert.deepEqual([...HARNESS_STATES], ['available', 'not-installed', 'needs-auth', 'error', 'unknown'])
 })
 
+test('#401 status: 401 is an HTTP status only when it stands alone, not in the path, command or card number of a failed start', () => {
+  const worktree = '/Users/alice/.infinite-code/data/worktrees/proj-00000000-401-1508'
+  const states = messages => messages.map(message => [message, classifyHarnessAvailability({ message }).state])
+  const expect = (state, messages) => assert.deepEqual(states(messages), messages.map(message => [message, state]))
+  expect('error', [
+    `mock-stream: ${worktree}/test/fixtures/stream-json-mock.mjs --version exited (code=2 signal=null): mock: cannot start`,
+    `mock-stream: "${worktree}" is not a directory`,
+    'mock: /srv/401/cli.mjs exited (code=1 signal=null)',
+    'mock: /srv/builds/401 exited (code=1 signal=null)',
+    'mock: C:\\builds\\401\\cli.exe exited (code=1 signal=null)',
+    'mock: /srv/401.mjs exited (code=1 signal=null)',
+    'mock 1.0.401 exited (code=1 signal=null)',
+    '/srv/cli.mjs:401\n    throw err',
+    'at start (/srv/cli.mjs:12:401)',
+    'mock --port 401 exited (code=1 signal=null)',
+    'mock --port=401 -n 401 exited (code=1 signal=null)',
+    'the worktree of card #401 is gone',
+  ])
+  expect('needs-auth', [
+    'HTTP 401', 'HTTP/1.1 401', 'HTTP/401', 'HTTP-401', '401-denied', 'http 401: denied', 'API Error: 401', 'unexpected status 401 from the provider',
+    '401 Invalid API key', '401 Unauthorized', '401: denied', '401', 'request failed (401)', 'request failed [401].', 'the provider answered 401.',
+    'HTTP 401/403 from the provider', 'code -32000 401 denied', 'status=401', '{"status":401}', '{"status":"401"}', '状态码401，请重新登录',
+    `mock-stream: ${worktree}/mock.mjs exited (code=1 signal=null): HTTP 401`,
+    `mock-stream: ${worktree}/mock.mjs exited (code=1 signal=null): not logged in`,
+  ])
+  // A credential file is known by its name alone, so the words still count inside a path.
+  expect('needs-auth', ['cannot read /Users/alice/.mock/oauth_creds.json', 'cannot read /Users/alice/.mock/.credentials.json'])
+  // `data` is searched as JSON, where a line break or a quote after the status is a backslash.
+  for (const data of [{ status: 401 }, { details: 'HTTP 401\nasked for /v1/models' }, { details: '{"status":"401"}' }]) {
+    assert.equal(classifyHarnessAvailability({ message: 'Internal error', data }).state, 'needs-auth', JSON.stringify(data))
+  }
+  assert.equal(classifyHarnessAvailability({ message: `spawn ${worktree}/mock.mjs ENOENT` }).state, 'not-installed')
+})
+
 test('k58 status: launch command off PATH → not-installed with the manifest install command; never "available" without a session', () => {
   const bin = tempDir('ic-k58-bin-')
   try {

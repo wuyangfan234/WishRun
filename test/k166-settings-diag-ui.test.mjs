@@ -269,7 +269,7 @@ renderTest('k166 真渲染：桌面 1440 与手机 390/360（中英 × 明暗）
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome',
   timeout: 120_000,
 }, async signal => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-k166-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
@@ -277,8 +277,8 @@ renderTest('k166 真渲染：桌面 1440 与手机 390/360（中英 × 明暗）
     await seedDemoData(join(root, 'data'), join(root, 'ws'))
     kernel = startKernel({ repo: ROOT, root, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 10_000, 'kernel')
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { evaluate, send } = page
     await send('Page.enable')
     await send('Page.addScriptToEvaluateOnNewDocument', {

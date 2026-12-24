@@ -791,6 +791,17 @@ function coreDeliveryFactsSignature(facts) {
   })
 }
 
+/**
+ * Whether the card on screen may stay the version it was opened in, now that `latest` is known. A revision keeps it: the
+ * reader is told (`hasOfferDrifted`) and nothing changes under the pointer. What happened to the card itself is always
+ * shown: it was handled or reopened, filed away or brought back, or its answer did or did not reach the topic.
+ */
+export function keepsPinnedCard(pinned, latest) {
+  return pinned.status === latest.status
+    && pinned.archivedAt === latest.archivedAt
+    && pinned.resolution?.replyDelivered === latest.resolution?.replyDelivered
+}
+
 /** Detects stale offer / delivery fact drift between mounted card snapshot and latest kernel version. */
 export function hasOfferDrifted(mountedCard, latestCard, liveSnapshot = null) {
   if (!mountedCard) return { drifted: false, reason: '' }

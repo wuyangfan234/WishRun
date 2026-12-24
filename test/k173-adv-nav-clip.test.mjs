@@ -9,6 +9,9 @@
 //     anchor click, and keyboard focus
 //   * Edge fade appearance matches theme surface token without blocking clicks or active text
 //   * Anchor click scrolls target section to 0-40px below sticky nav and highlights clicked section
+// - #390 Controlled timing (in-page fetch gate on get-storage-stats): storage stats that arrive after the jump
+//   neither push the clicked section away nor move the highlight, and the page never fights user input
+// - Every wait on several conditions goes through waitState(), so a timeout names the value that is off
 // Set IC_K173_EVIDENCE=1 to write screenshots + report.json to evidence/k173-adv-nav-clip/.
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -18,9 +21,14 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createCoreEngine } from '../src/core/index.mjs'
 import {
+  ADV_JUMP_FLIGHT_MS,
+  ADV_JUMP_HOLD_MS,
+  computeAdvJumpTop,
   computeAdvNavEdges,
   computeAdvNavScrollLeft,
+  stepAdvJump,
 } from '../frontend/src/lib/settings-view.js'
+import { settleFrames } from './helpers/deterministic.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import {
   fetchBounded,
@@ -89,6 +97,35 @@ test('k173 纯函数：横向溢出渐隐判定与高亮项自动滚入计算（
   assert.equal(computeAdvNavScrollLeft({ scrollLeft: 0, clientWidth: 100, scrollWidth: 300, itemLeft: 120, itemWidth: 140 }), 120)
 })
 
+test('#390 纯函数：跳转落点计算与下一步判定（布局变了才对齐，被人滚走就放手，时间有上限）', () => {
+  assert.equal(computeAdvJumpTop({ targetTop: 1214, marginTop: 74, maxScroll: 2060 }), 1140)
+  assert.equal(computeAdvJumpTop({ targetTop: 1214, marginTop: 74, maxScroll: 428 }), 428, 'page end')
+  assert.equal(computeAdvJumpTop({ targetTop: 40, marginTop: 74, maxScroll: 428 }), 0, 'page start')
+  assert.equal(computeAdvJumpTop({ targetTop: 900, marginTop: 74, maxScroll: -3 }), 0, 'nothing to scroll')
+
+  const jump = { wantTop: 1140, landed: false, flightUntil: ADV_JUMP_FLIGHT_MS, until: ADV_JUMP_HOLD_MS }
+  const landed = { ...jump, landed: true }
+  const step = (j, now, scrollTop, wantTop = 1140) => stepAdvJump(j, { now, scrollTop, wantTop })
+  assert.equal(step({ ...jump, wantTop: null }, 16, 0), 'hold', 'clicked, scroll not started yet')
+  assert.equal(step(jump, 100, 400), 'hold', 'still moving')
+  assert.equal(step(jump, 100, 1139), 'landed')
+  assert.equal(step(jump, ADV_JUMP_FLIGHT_MS, 400), 'release', 'the animation was cut short by something else')
+  assert.equal(step(landed, 100, 1140), 'landed')
+  assert.equal(step(landed, 100, 900), 'release', 'scrolled away: layout unchanged, position changed')
+  assert.equal(step(landed, 5000, 1906, 2006), 'realign', 'content above grew')
+  assert.equal(step(jump, 100, 400, 2006), 'realign', 'content above grew during the animation')
+  assert.equal(step(landed, ADV_JUMP_HOLD_MS, 1906, 2006), 'release', 'upper bound')
+})
+
+test('#390 等待辅助：ok 为假的现场对象不算通过，超时信息带上每一项现场值', async () => {
+  const seen = [{ ok: false, dy: 117 }, { ok: true, dy: 17 }]
+  assert.deepEqual(await waitState(async () => seen.shift(), 'x', 'lands', 2000), { ok: true, dy: 17 })
+  await assert.rejects(waitState(async () => ({ ok: false, activeTestId: 'adv-nav-storage', dy: 117 }), 'x', 'lands', 1), err => {
+    assert.match(err.message, /^timed out after 1ms waiting for lands; .* \| state=\{"ok":false,"activeTestId":"adv-nav-storage","dy":117\}$/s)
+    return true
+  })
+})
+
 test('k173 静态守卫：渐隐提示 100% token 驱动、零循环动画、reduced-motion 覆盖、dist 同步且组件接线完整', () => {
   const css = read('frontend/src/styles/app.css')
   const distCss = read('web/dist/app.css')
@@ -128,6 +165,23 @@ test('k173 静态守卫：渐隐提示 100% token 驱动、零循环动画、red
   assert.match(jsx, /onFocus=\{[^}]*revealAdvNavItem\(sec\.id\)/)
   assert.match(jsx, /jumpLockRef/)
 })
+
+/**
+ * Waits for a page probe that returns `{ ok, ...values }`. waitFor() passes on any truthy result, so only `ok` may
+ * reach it (the object itself is always truthy); the last values seen are added to the timeout message.
+ */
+async function waitState(evaluate, probeExpr, label, timeoutMs) {
+  let state
+  try {
+    await waitFor(async () => {
+      state = await evaluate(probeExpr)
+      return state.ok
+    }, timeoutMs, label)
+  } catch (err) {
+    throw new Error(`${err.message} | state=${JSON.stringify(state)}`, { cause: err })
+  }
+  return state
+}
 
 const binary = findChromium()
 const evidence = process.env.IC_K173_EVIDENCE === '1' && evidenceOut('k173-adv-nav-clip')
@@ -230,11 +284,39 @@ const measureNavExpr = `(() => {
   }
 })()`
 
+/** Probe for waitState(): `okExpr` sees the measured nav `m`, the focused link `d` and, with `sec`, the distance `dy`. */
+const navProbe = (okExpr, { sec = '', link = '' } = {}) => `(() => {
+  const m = ${measureNavExpr}
+  const d = m.links.find(l => l.testid === 'adv-nav-${link}') || null
+  const navBottom = document.querySelector('[data-testid="settings-adv-nav"]').getBoundingClientRect().bottom
+  const secTop = document.getElementById('adv-${sec}')?.getBoundingClientRect().top ?? null
+  const dy = secTop === null ? null : Math.round(secTop - navBottom)
+  const scroller = document.querySelector('.ic-page-scroll')
+  return {
+    ok: Boolean(${okExpr}),
+    activeTestId: m.activeTestId, ariaCurrent: document.querySelector('[data-testid="settings-adv-nav"] a.is-active')?.getAttribute('aria-current') || null,
+    activeVisibleRatio: m.activeVisibleRatio, activeClipped: m.activeClipped, activeClickable: m.activeClickable,
+    dy, navBottom, secTop, link: d && { visibleRatio: d.visibleRatio, clipped: d.clipped, clickable: d.clickable },
+    trackScrollLeft: m.trackScrollLeft, trackClientWidth: m.trackClientWidth, trackScrollWidth: m.trackScrollWidth,
+    hasMoreLeft: m.hasMoreLeft, hasMoreRight: m.hasMoreRight,
+    scrollTop: scroller.scrollTop, maxScroll: scroller.scrollHeight - scroller.clientHeight,
+    storageHeight: document.getElementById('adv-storage').getBoundingClientRect().height,
+    storageLoaded: Boolean(document.querySelector('[data-testid="storage-table"]')),
+    reduced: matchMedia('(prefers-reduced-motion: reduce)').matches,
+  }
+})()`
+const landsExpr = sec => `m.activeTestId === 'adv-nav-${sec}'
+            && m.activeVisibleRatio >= 0.9
+            && !m.activeClipped
+            && m.activeClickable
+            && dy >= 0
+            && dy <= 40`
+
 renderTest('k173 真渲染：中英文 360/390/1440（明暗一致）导航渐隐提示、高亮自动滚入可见、焦点露出与点击滚到位', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome',
   timeout: 120_000,
 }, async signal => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-k173-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
@@ -242,8 +324,8 @@ renderTest('k173 真渲染：中英文 360/390/1440（明暗一致）导航渐�
     await seedDemoData(join(root, 'data'), join(root, 'ws'))
     kernel = startKernel({ repo: ROOT, root, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 10_000, 'kernel')
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { evaluate, send } = page
     await send('Page.enable')
     await send('Page.addScriptToEvaluateOnNewDocument', {
@@ -302,7 +384,10 @@ renderTest('k173 真渲染：中英文 360/390/1440（明暗一致）导航渐�
       await waitFor(() => evaluate('!!document.querySelector(".ic-topbar")'), 10_000, 'shell')
       await evaluate(`localStorage.setItem('infinite-code:locale', '${c.locale}'); true`)
       await send('Page.navigate', { url: `${kernel.base}/?theme=${c.theme}&welcome=0` })
-      await waitFor(() => evaluate(`document.documentElement.dataset.theme === '${c.theme}' && document.documentElement.lang.startsWith('${c.locale}')`), 10_000, 'theme/locale')
+      await waitState(evaluate, `(() => {
+        const { lang, dataset: { theme } } = document.documentElement
+        return { ok: theme === '${c.theme}' && lang.startsWith('${c.locale}'), theme, lang }
+      })()`, 'theme/locale', 10_000)
 
       const navLabel = c.locale === 'zh' ? '设置' : 'Settings'
       if (c.width <= 860) {
@@ -314,15 +399,24 @@ renderTest('k173 真渲染：中英文 360/390/1440（明暗一致）导航渐�
       await evaluate(`document.querySelector('nav.ic-sb-foot button[aria-label="${navLabel}"]').click(); true`)
       await waitFor(() => evaluate('!!document.querySelector(".ic-settings-adv-tab")'), 10_000, 'adv tab')
       await evaluate('document.querySelector(".ic-settings-adv-tab").click(); true')
-      await waitFor(() => evaluate(`
-        !!document.querySelector('[data-testid="settings-adv-nav-track"]')
-        && !!document.querySelector('[data-testid="diagnostics-view"]')
-        && !!document.querySelector('[data-testid="settings-quota-summary-row"]')
-        && !document.querySelector('[data-testid="settings-quota-summary-row"]').innerText.includes('加载')
-        && !document.querySelector('[data-testid="settings-quota-summary-row"]').innerText.includes('Loading')
-        && (${c.width > 860} || (document.querySelector('.ic-sidebar')?.getBoundingClientRect().right ?? 0) <= 1)
-        && (${!c.expectOverflow} || (document.querySelector('[data-testid="settings-adv-nav"]').classList.contains('has-more-right') && Number(getComputedStyle(document.querySelector('[data-testid="settings-adv-nav"]'), '::after').opacity) >= 0.95))
-      `), 10_000, `adv ready ${c.name}`)
+      await waitState(evaluate, `(() => {
+        const nav = document.querySelector('[data-testid="settings-adv-nav"]')
+        return {
+          ok: !!document.querySelector('[data-testid="settings-adv-nav-track"]')
+            && !!document.querySelector('[data-testid="diagnostics-view"]')
+            && !!document.querySelector('[data-testid="settings-quota-summary-row"]')
+            && !document.querySelector('[data-testid="settings-quota-summary-row"]').innerText.includes('加载')
+            && !document.querySelector('[data-testid="settings-quota-summary-row"]').innerText.includes('Loading')
+            && (${c.width > 860} || (document.querySelector('.ic-sidebar')?.getBoundingClientRect().right ?? 0) <= 1)
+            && (${!c.expectOverflow} || (document.querySelector('[data-testid="settings-adv-nav"]').classList.contains('has-more-right') && Number(getComputedStyle(document.querySelector('[data-testid="settings-adv-nav"]'), '::after').opacity) >= 0.95)),
+          track: !!document.querySelector('[data-testid="settings-adv-nav-track"]'),
+          diagnostics: !!document.querySelector('[data-testid="diagnostics-view"]'),
+          quotaRow: document.querySelector('[data-testid="settings-quota-summary-row"]')?.innerText ?? null,
+          sidebarRight: document.querySelector('.ic-sidebar')?.getBoundingClientRect().right ?? null,
+          hasMoreRight: nav?.classList.contains('has-more-right') ?? null,
+          rightFadeOpacity: nav && getComputedStyle(nav, '::after').opacity,
+        }
+      })()`, `adv ready ${c.name}`, 10_000)
 
       const topNav = await evaluate(measureNavExpr)
       assert.deepEqual(topNav.errors, [], `${c.name} top runtime errors`)
@@ -359,11 +453,7 @@ renderTest('k173 真渲染：中英文 360/390/1440（明暗一致）导航渐�
       if (c.name === 'mobile-360-en-dark') {
         await send('Page.bringToFront')
         await evaluate('document.querySelector("[data-testid=adv-nav-diagnostics]").focus(); true')
-        await waitFor(() => evaluate(`(() => {
-          const m = ${measureNavExpr}
-          const d = m.links.find(l => l.testid === 'adv-nav-diagnostics')
-          return Boolean(d && d.visibleRatio >= 0.9 && !d.clipped && d.clickable)
-        })()`), 5_000, 'focus reveal diagnostics')
+        await waitState(evaluate, navProbe('d && d.visibleRatio >= 0.9 && !d.clipped && d.clickable', { link: 'diagnostics' }), 'focus reveal diagnostics', 5_000)
         report.focusReveal = await evaluate(`(() => {
           const m = ${measureNavExpr}
           const d = m.links.find(l => l.testid === 'adv-nav-diagnostics')
@@ -371,21 +461,15 @@ renderTest('k173 真渲染：中英文 360/390/1440（明暗一致）导航渐�
         })()`)
         // Return track to left edge before testing scroll-driven auto-reveal
         await evaluate('document.querySelector("[data-testid=adv-nav-overview]").focus(); true')
-        await waitFor(() => evaluate('document.querySelector("[data-testid=settings-adv-nav-track]").scrollLeft <= 2'), 5_000, 'focus back overview')
+        await waitState(evaluate, navProbe('document.querySelector("[data-testid=settings-adv-nav-track]").scrollLeft <= 2'), 'focus back overview', 5_000)
       }
 
       // Scroll page to diagnostics -> active nav auto-reveals >=90%, unclipped, clickable
       await evaluate('document.getElementById("adv-diagnostics")?.scrollIntoView({ block: "start", behavior: "instant" }); true')
-      await waitFor(() => evaluate(`(() => {
-        const m = ${measureNavExpr}
-        return m.activeTestId === 'adv-nav-diagnostics' && m.activeVisibleRatio >= 0.9 && !m.activeClipped && m.activeClickable
-      })()`), 5_000, `${c.name} scroll to diagnostics auto-reveal`)
+      await waitState(evaluate, navProbe("m.activeTestId === 'adv-nav-diagnostics' && m.activeVisibleRatio >= 0.9 && !m.activeClipped && m.activeClickable", { sec: 'diagnostics' }), `${c.name} scroll to diagnostics auto-reveal`, 5_000)
       // Wait for edge fades to settle after smooth nav scroll completes
       if (c.expectOverflow) {
-        await waitFor(() => evaluate(`(() => {
-          const nav = document.querySelector('[data-testid="settings-adv-nav"]')
-          return nav.classList.contains('has-more-left') && !nav.classList.contains('has-more-right')
-        })()`), 5_000, `${c.name} edge fades flipped at diagnostics`)
+        await waitState(evaluate, navProbe('m.hasMoreLeft && !m.hasMoreRight', { sec: 'diagnostics' }), `${c.name} edge fades flipped at diagnostics`, 5_000)
       }
       const diagNav = await evaluate(measureNavExpr)
       assert.equal(diagNav.activeTestId, 'adv-nav-diagnostics', `${c.name} diag active`)
@@ -398,30 +482,16 @@ renderTest('k173 真渲染：中英文 360/390/1440（明暗一致）导航渐�
       // scroll back to top first, verify overview auto-reveals, then click diagnostics and confirm smooth scroll lands cleanly.
       if (c.name === 'mobile-360-en-dark') {
         await evaluate('document.querySelector(".ic-page-scroll").scrollTop = 0; true')
-        await waitFor(() => evaluate(`(() => {
-          const m = ${measureNavExpr}
-          return m.activeTestId === 'adv-nav-overview' && m.activeVisibleRatio >= 0.9 && !m.activeClipped && m.activeClickable && m.trackScrollLeft <= 2
-        })()`), 5_000, 'scroll back to top reveals overview')
+        await waitState(evaluate, navProbe("m.activeTestId === 'adv-nav-overview' && m.activeVisibleRatio >= 0.9 && !m.activeClipped && m.activeClickable && m.trackScrollLeft <= 2", { sec: 'overview' }), 'scroll back to top reveals overview', 5_000)
         await evaluate('document.querySelector("[data-testid=adv-nav-diagnostics]").click(); true')
-        await waitFor(() => evaluate(`(() => {
-          const nav = document.querySelector('[data-testid="settings-adv-nav"]')
-          const target = document.getElementById('adv-diagnostics')
-          const m = ${measureNavExpr}
-          const dy = Math.round(target.getBoundingClientRect().top - nav.getBoundingClientRect().bottom)
-          return m.activeTestId === 'adv-nav-diagnostics' && m.activeVisibleRatio >= 0.9 && !m.activeClipped && m.activeClickable && dy >= 0 && dy <= 40
-        })()`), 6_000, 'smooth click diagnostics lands cleanly')
-        report.smoothClick = await evaluate(`(() => {
-          const nav = document.querySelector('[data-testid="settings-adv-nav"]')
-          const target = document.getElementById('adv-diagnostics')
-          const m = ${measureNavExpr}
-          return {
-            activeTestId: m.activeTestId,
-            activeVisibleRatio: m.activeVisibleRatio,
-            activeClickable: m.activeClickable,
-            secTopMinusNavBottom: Math.round(target.getBoundingClientRect().top - nav.getBoundingClientRect().bottom),
-            trackScrollLeft: m.trackScrollLeft,
-          }
-        })()`)
+        const m = await waitState(evaluate, navProbe(landsExpr('diagnostics'), { sec: 'diagnostics' }), 'smooth click diagnostics lands cleanly', 6_000)
+        report.smoothClick = {
+          activeTestId: m.activeTestId,
+          activeVisibleRatio: m.activeVisibleRatio,
+          activeClickable: m.activeClickable,
+          secTopMinusNavBottom: m.dy,
+          trackScrollLeft: m.trackScrollLeft,
+        }
       }
 
       // Click every anchor link and verify:
@@ -430,42 +500,26 @@ renderTest('k173 真渲染：中英文 360/390/1440（明暗一致）导航渐�
       // 3) highlighted nav link is >=90% visible, unclipped & clickable
       await setReducedMotion(true)
       await evaluate('document.querySelector(".ic-page-scroll").scrollTop = 0; true')
-      await waitFor(() => evaluate(`(${measureNavExpr}).activeTestId === 'adv-nav-overview'`), 5_000, `${c.name} reset overview`)
+      await waitState(evaluate, navProbe("m.activeTestId === 'adv-nav-overview'", { sec: 'overview' }), `${c.name} reset overview`, 5_000)
 
       const clicks = []
       for (const sec of ['config', 'storage', 'diagnostics', 'overview']) {
         await evaluate(`document.querySelector('[data-testid="adv-nav-${sec}"]').click(); true`)
-        await waitFor(() => evaluate(`(() => {
-          const nav = document.querySelector('[data-testid="settings-adv-nav"]')
-          const target = document.getElementById('adv-${sec}')
-          const m = ${measureNavExpr}
-          const dy = Math.round(target.getBoundingClientRect().top - nav.getBoundingClientRect().bottom)
-          return m.activeTestId === 'adv-nav-${sec}'
-            && m.activeVisibleRatio >= 0.9
-            && !m.activeClipped
-            && m.activeClickable
-            && dy >= 0
-            && dy <= 40
-        })()`), 5_000, `${c.name} click ${sec} lands & reveals`)
-
-        const snapClick = await evaluate(`(() => {
-          const nav = document.querySelector('[data-testid="settings-adv-nav"]')
-          const target = document.getElementById('adv-${sec}')
-          const active = nav.querySelector('a.is-active')
-          const m = ${measureNavExpr}
-          return {
-            clicked: '${sec}',
-            activeTestId: m.activeTestId,
-            ariaCurrent: active?.getAttribute('aria-current') || null,
-            secTopMinusNavBottom: Math.round(target.getBoundingClientRect().top - nav.getBoundingClientRect().bottom),
-            trackScrollLeft: m.trackScrollLeft,
-            hasMoreLeft: m.hasMoreLeft,
-            hasMoreRight: m.hasMoreRight,
-            activeVisibleRatio: m.activeVisibleRatio,
-            activeClipped: m.activeClipped,
-            activeClickable: m.activeClickable,
-          }
-        })()`)
+        // Assert on the very reading that ended the wait. A second read can fall between a React commit and the frame
+        // that realigns the section, a state that is never painted.
+        const m = await waitState(evaluate, navProbe(landsExpr(sec), { sec }), `${c.name} click ${sec} lands & reveals`, 5_000)
+        const snapClick = {
+          clicked: sec,
+          activeTestId: m.activeTestId,
+          ariaCurrent: m.ariaCurrent,
+          secTopMinusNavBottom: m.dy,
+          trackScrollLeft: m.trackScrollLeft,
+          hasMoreLeft: m.hasMoreLeft,
+          hasMoreRight: m.hasMoreRight,
+          activeVisibleRatio: m.activeVisibleRatio,
+          activeClipped: m.activeClipped,
+          activeClickable: m.activeClickable,
+        }
         assert.equal(snapClick.activeTestId, `adv-nav-${sec}`, `${c.name} click ${sec} active match`)
         assert.equal(snapClick.ariaCurrent, 'location', `${c.name} click ${sec} aria-current`)
         assert.ok(snapClick.secTopMinusNavBottom >= 0 && snapClick.secTopMinusNavBottom <= 40, `${c.name} click ${sec} delta=${snapClick.secTopMinusNavBottom}`)
@@ -508,6 +562,157 @@ renderTest('k173 真渲染：中英文 360/390/1440（明暗一致）导航渐�
 
     if (evidence) {
       writeFileSync(join(evidence, 'report.json'), JSON.stringify(report, null, 2) + '\n')
+    }
+  } finally {
+    unwatch()
+    if (page) page.close()
+    await Promise.allSettled([
+      browser?.proc ? stop(browser.proc) : Promise.resolve(),
+      kernel?.proc ? stop(kernel.proc) : Promise.resolve(),
+    ])
+    removeTempRoot(root)
+  }
+})
+
+// Holds the reply of get-storage-stats inside the page until the test opens the gate, counts every programmatic scroll
+// of the page, and runs `onJump` right after a jump has started to scroll. Installed from outside; the product has no
+// test hook.
+const STORAGE_GATE = `(() => {
+  const gate = window.__k390 = { asked: 0, scrolls: 0 }
+  gate.opened = new Promise(resolve => { gate.open = resolve })
+  const realFetch = window.fetch.bind(window)
+  window.fetch = async (url, init) => {
+    const res = await realFetch(url, init)
+    if (String(url).includes('/api/rpc/get-storage-stats')) { gate.asked++; await gate.opened }
+    return res
+  }
+  for (const name of ['scrollTo', 'scrollIntoView']) {
+    const real = Element.prototype[name]
+    Element.prototype[name] = function (...args) {
+      if (this.matches('.ic-page-scroll, .ic-adv-group')) gate.scrolls++
+      real.apply(this, args)
+      if (name === 'scrollIntoView' && gate.onJump) { const run = gate.onJump; gate.onJump = null; run() }
+    }
+  }
+})()`
+
+renderTest('#390 受控时序：存储统计在跳到「诊断」之后才返回，仍停在诊断区且高亮不回跳；用户接手后不再对齐', {
+  skip: !binary && '未找到 Chromium 或 Chrome',
+  timeout: 90_000,
+}, async signal => {
+  const [port, mcpPort] = await freePorts(2)
+  const root = makeTempRoot('ic-k390-')
+  let kernel, browser, page
+  const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
+  try {
+    await seedDemoData(join(root, 'data'), join(root, 'ws'))
+    kernel = startKernel({ repo: ROOT, root, port, mcpPort })
+    await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 10_000, 'kernel')
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
+    const { evaluate, send } = page
+    await send('Page.enable')
+    await send('Page.addScriptToEvaluateOnNewDocument', { source: `localStorage.setItem('infinite-code:locale', 'en');${STORAGE_GATE}` })
+    await send('Emulation.setTouchEmulationEnabled', { enabled: true })
+
+    const click = sec => `document.querySelector('[data-testid="adv-nav-${sec}"]').click()`
+    const lands = (sec, label) => waitState(evaluate, navProbe(landsExpr(sec), { sec }), label, 5_000)
+    let run = 0
+    const openAdvanced = async ({ width, height, reduce }) => {
+      await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile: true })
+      await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: reduce ? 'reduce' : 'no-preference' }] })
+      await send('Page.navigate', { url: `${kernel.base}/?theme=light&welcome=0&run=${++run}` })
+      await waitFor(() => evaluate(`location.search.endsWith('run=${run}') && !!window.__k390`), 10_000, 'new document')
+      for (const selector of ['.ic-mobile-menu-btn', '.ic-sidebar.open nav.ic-sb-foot button[aria-label="Settings"]', '.ic-settings-adv-tab']) {
+        await waitFor(() => evaluate(`!!document.querySelector('${selector}')`), 10_000, selector)
+        await evaluate(`document.querySelector('${selector}').click(); true`)
+      }
+      await waitState(evaluate, `(() => {
+        const doctor = !!document.querySelector('[data-testid="doctor-checks"]')
+        const quotaRow = document.querySelector('[data-testid="settings-quota-summary-row"]')?.innerText ?? 'Loading'
+        const sidebarRight = document.querySelector('.ic-sidebar')?.getBoundingClientRect().right ?? 0
+        return { ok: doctor && !quotaRow.includes('Loading') && sidebarRight <= 1, doctor, quotaRow, sidebarRight }
+      })()`, 'everything but the storage stats has loaded', 10_000)
+    }
+    const statsHeld = async () => {
+      await waitFor(() => evaluate('window.__k390.asked === 1'), 10_000, 'storage stats asked for')
+      assert.equal(await evaluate('!!document.querySelector("[data-testid=storage-table]")'), false, 'stats are still on their way')
+    }
+    // The table and the maintenance row under it are in the page, and the frames that react to them have run.
+    const deliverStats = async () => {
+      await evaluate('window.__k390.open(); true')
+      await waitState(evaluate, `(() => {
+        const table = !!document.querySelector('[data-testid="storage-table"]')
+        const maintenance = !!document.querySelector('[data-testid="storage-memory-governance"]')
+        return { ok: table && maintenance, table, maintenance }
+      })()`, 'storage stats shown', 10_000)
+      await settleFrames(evaluate, 4)
+    }
+
+    // Without scroll anchoring no scroll event follows the late stats, so only the size change can tell the page.
+    for (const view of [
+      { width: 360, height: 740, reduce: true },
+      { width: 390, height: 844, reduce: true, anchoring: 'none' },
+      { width: 390, height: 844, reduce: false },
+    ]) {
+      const name = `${view.width} ${view.reduce ? 'reduced' : 'smooth'}`
+      await openAdvanced(view)
+      await evaluate(`document.querySelector('.ic-page-scroll').style.overflowAnchor = '${view.anchoring || 'auto'}'; true`)
+      await evaluate(`${click('storage')}; true`)
+      await lands('storage', `${name}: storage`)
+      await evaluate(`${click('diagnostics')}; true`)
+      await lands('diagnostics', `${name}: diagnostics before the stats`)
+      await statsHeld()
+      // At rest: no scroll event of the jump itself is left that could hide a missing reaction to the new layout.
+      await waitFor(async () => {
+        const top = await evaluate('document.querySelector(".ic-page-scroll").scrollTop')
+        await settleFrames(evaluate, 6)
+        return await evaluate('document.querySelector(".ic-page-scroll").scrollTop') === top
+      }, 5_000, `${name}: page at rest`)
+      const heightBefore = (await evaluate(navProbe('true'))).storageHeight
+      await deliverStats()
+      const after = await evaluate(navProbe(landsExpr('diagnostics'), { sec: 'diagnostics' }))
+      assert.ok(after.ok, `${name}: diagnostics stays put after late storage stats | state=${JSON.stringify(after)}`)
+      assert.ok(after.storageHeight > heightBefore + 300, `${name}: the section above really grew (${heightBefore} -> ${after.storageHeight})`)
+    }
+
+    // Something happens while the page is still travelling.
+    await openAdvanced({ width: 390, height: 844, reduce: false })
+    await evaluate(`${click('storage')}; true`)
+    await lands('storage', 'in flight: storage')
+    await statsHeld()
+    // The jump is cut short: the highlight goes back to following the page.
+    await evaluate(`window.__k390.onJump = () => { document.querySelector('.ic-page-scroll').scrollTop = 0 }; ${click('diagnostics')}; true`)
+    await waitState(evaluate, navProbe("m.activeTestId === 'adv-nav-overview' && scroller.scrollTop === 0", { sec: 'overview' }), 'in flight: a cut-short jump gives the highlight back', 5_000)
+    // The stats arrive: the page still ends up at the clicked section.
+    await evaluate(`window.__k390.onJump = window.__k390.open; ${click('diagnostics')}; true`)
+    await waitFor(() => evaluate('!!document.querySelector("[data-testid=storage-table]")'), 10_000, 'in flight: storage stats shown')
+    await lands('diagnostics', 'in flight: diagnostics')
+
+    // Any user input takes over at once: whatever loads later must not move the page again.
+    const inputs = {
+      wheel: () => send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: 180, y: 500, deltaX: 0, deltaY: 1 }),
+      touch: () => send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 180, y: 500 }] }),
+      pointer: () => send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 180, y: 500, button: 'left', clickCount: 1 }),
+      key: () => send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Shift', code: 'ShiftLeft', windowsVirtualKeyCode: 16 }),
+    }
+    const events = { wheel: 'wheel', touch: 'touchstart', pointer: 'mousedown', key: 'keydown' }
+    for (const [kind, act] of Object.entries(inputs)) {
+      await openAdvanced({ width: 360, height: 740, reduce: true })
+      await evaluate(`${click('storage')}; true`)
+      await lands('storage', `${kind}: storage`)
+      await evaluate(`${click('diagnostics')}; true`)
+      await lands('diagnostics', `${kind}: diagnostics`)
+      await statsHeld()
+      await evaluate(`window.__k390.input = false; window.addEventListener('${events[kind]}', () => { window.__k390.input = true }, { once: true, passive: true }); true`)
+      await act()
+      await waitFor(() => evaluate('window.__k390.input'), 5_000, `${kind} reached the page`)
+      const scrolls = await evaluate('window.__k390.scrolls')
+      await deliverStats()
+      assert.equal(await evaluate('window.__k390.scrolls'), scrolls, `${kind}: the page is left where the user holds it`)
+      if (kind === 'touch') await send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      if (kind === 'pointer') await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 180, y: 500, button: 'left', clickCount: 1 })
+      if (kind === 'key') await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Shift', code: 'ShiftLeft', windowsVirtualKeyCode: 16 })
     }
   } finally {
     unwatch()

@@ -28,7 +28,8 @@ import {
   waitFor,
 } from './helpers/real-render.mjs'
 import { openWithPreferences } from './helpers/render-matrix.mjs'
-import { waitUntil } from './helpers/deterministic.mjs'
+import { detailLines } from '../scripts/test-tracks.mjs'
+import { waitCssSettled, waitUntil } from './helpers/deterministic.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -243,6 +244,12 @@ function maxAbsDelta(diff) {
   return Math.max(...Object.values(diff).map(v => Math.abs(v)))
 }
 
+/** Only the sides that moved: a report shows the first 120 characters of a failure or so. */
+const moved = diff => JSON.stringify(Object.fromEntries(Object.entries(diff).filter(([, delta]) => delta !== 0)))
+
+/** The runner prints a failure as one short line at the end of a run (#391), so the count and the first culprit lead. */
+const failureMessage = failures => `failures=${failures.length}: ${failures.join(' || ')}`
+
 function auditScenario(name, samples) {
   const failures = []
   const byTab = Object.fromEntries(samples.map(s => [s.activeTab, s]))
@@ -277,14 +284,14 @@ function auditScenario(name, samples) {
     for (const key of ['memories', 'documents', 'artifacts']) {
       const diff = rectDiff(base.tabs[key].rect, s.tabs[key].rect)
       if (maxAbsDelta(diff) > 0) {
-        failures.push(`${tag}: tab "${key}" shifted vs baseline: delta=${JSON.stringify(diff)} (base=${JSON.stringify(base.tabs[key].rect)} now=${JSON.stringify(s.tabs[key].rect)})`)
+        failures.push(`${tag}: tab "${key}" shifted vs baseline: delta=${moved(diff)} (base=${JSON.stringify(base.tabs[key].rect)} now=${JSON.stringify(s.tabs[key].rect)})`)
       }
     }
 
     // Refresh button stays fixed across all tabs & refreshes
     const refDiff = rectDiff(base.actions.refresh.rect, s.actions.refresh.rect)
     if (!s.actions.refresh.visible || maxAbsDelta(refDiff) > 0) {
-      failures.push(`${tag}: refresh button shifted vs baseline: delta=${JSON.stringify(refDiff)}`)
+      failures.push(`${tag}: refresh button shifted vs baseline: delta=${moved(refDiff)}`)
     }
 
     // Touch targets stay >= 40px on mobile/tablet breakpoints (<= 860px)
@@ -311,10 +318,10 @@ function auditScenario(name, samples) {
   } else {
     const pDiff = rectDiff(memPrim.rect, docPrim.rect)
     if (Math.abs(pDiff.top) > 0 || Math.abs(pDiff.bottom) > 0 || Math.abs(pDiff.right) > 0) {
-      failures.push(`${name}: primary CTA ("新建文档" vs "新增记忆") slot shifted: delta=${JSON.stringify(pDiff)} (mem=${JSON.stringify(memPrim.rect)} doc=${JSON.stringify(docPrim.rect)})`)
+      failures.push(`${name}: primary CTA ("新建文档" vs "新增记忆") slot shifted: delta=${moved(pDiff)} (mem=${JSON.stringify(memPrim.rect)} doc=${JSON.stringify(docPrim.rect)})`)
     }
     if (Math.abs(pDiff.left) > 0 || Math.abs(pDiff.width) > 0) {
-      failures.push(`${name}: primary CTA box size/left drifted ("新建文档" vs "新增记忆"): delta=${JSON.stringify(pDiff)} (mem=${JSON.stringify(memPrim.rect)} doc=${JSON.stringify(docPrim.rect)})`)
+      failures.push(`${name}: primary CTA box size/left drifted ("新建文档" vs "新增记忆"): delta=${moved(pDiff)} (mem=${JSON.stringify(memPrim.rect)} doc=${JSON.stringify(docPrim.rect)})`)
     }
   }
 
@@ -325,6 +332,30 @@ function auditScenario(name, samples) {
 
   return failures
 }
+
+test('#207 #396 the layout audit reports a drift of 0.01px, and the count and the first culprit lead the message', () => {
+  const rect = (left, top = 0) => ({ left, right: left + 80, top, bottom: top + 40, width: 80, height: 40 })
+  const sample = (activeTab, { tabsTop = 0, occludedButtons = [] } = {}) => ({
+    activeTab, vw: 390, docOverflowX: 0, scrollOverflowX: 0, tabGroupOverflowX: 0, overlapPairs: [], clippedButtons: [], occludedButtons,
+    tabs: { memories: { rect: rect(0, tabsTop) }, documents: { rect: rect(80, tabsTop) }, artifacts: { rect: rect(160, tabsTop) } },
+    actions: { refresh: { visible: true, rect: rect(300, 50) }, primary: { visible: activeTab !== 'artifacts', rect: rect(200, 50) } },
+  })
+  const audit = changes => auditScenario('390-zh-light', ['memories', 'documents', 'artifacts'].map(tab => sample(tab, changes[tab])))
+  assert.deepEqual(audit({}), [])
+
+  const shifted = audit({ documents: { tabsTop: 0.01 } })
+  assert.equal(shifted.length, 3)
+  const covered = audit({ memories: { occludedButtons: ['记忆 3'] } })
+  for (const [failures, start] of [
+    [shifted, 'failures=3: 390-zh-light [documents]: tab "memories" shifted vs baseline: delta={"top":0.01,"bottom":0.01}'],
+    [covered, 'failures=1: 390-zh-light [memories]: occluded header buttons ["记忆 3"]'],
+  ]) {
+    const message = failureMessage(failures)
+    assert.ok(message.slice(0, 120).startsWith(start), message)
+    const [, line] = detailLines([{ file: 'test/k207.test.mjs', what: '#207', message }])
+    assert.ok(line.includes(`| ${start}`), line)
+  }
+})
 
 const SCENARIOS = [
   { id: '1440-zh-light', width: 1440, height: 900, lang: 'zh', theme: 'light', captureTabs: ['memories', 'documents', 'artifacts'] },
@@ -344,7 +375,7 @@ renderTest('#207 真渲染：知识库主选项卡与动作区在多宽度/中�
   skip: !binary && !evidenceDir && '未找到 Chromium 或 Chrome',
   timeout: 120_000,
 }, async (signal, t) => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-k207-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
@@ -352,8 +383,8 @@ renderTest('#207 真渲染：知识库主选项卡与动作区在多宽度/中�
     seedKnowledgeBase(join(root, 'data'))
     kernel = startKernel({ repo: ROOT, root, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { evaluate, send } = page
     const wait = expr => waitUntil(() => evaluate(expr), { label: expr, timeoutMs: 25_000, signal })
 
@@ -399,7 +430,12 @@ renderTest('#207 真渲染：知识库主选项卡与动作区在多宽度/中�
       }
       await wait(`Boolean(document.querySelector('.ic-sb-foot [aria-label="知识库"], .ic-sb-foot [aria-label="Knowledge"]'))`)
       await evaluate(`document.querySelector('.ic-sb-foot [aria-label="知识库"], .ic-sb-foot [aria-label="Knowledge"]').click(); true`)
-      if (width <= 860) await wait('!document.querySelector(".ic-sidebar.open")')
+      if (width <= 860) {
+        await wait('!document.querySelector(".ic-sidebar.open")')
+        // #396 The class is gone before the drawer is. Even with reduced motion the slide has to wait for the compositor,
+        // on a busy machine for several frames, and until it starts the open drawer covers the header.
+        await waitCssSettled(evaluate, '.ic-sidebar', { extraExpr: 'el.getBoundingClientRect().right <= 0', label: 'sidebar off the page', signal })
+      }
       await wait('Boolean(document.querySelector("[data-testid=kb-artifacts]")) && Boolean(document.querySelector("[data-testid=kb-memory-list]"))')
       await waitSettled()
       await settleFrame()
@@ -549,12 +585,12 @@ renderTest('#207 真渲染：知识库主选项卡与动作区在多宽度/中�
           for (const key of ['memories', 'documents', 'artifacts']) {
             const diff = rectDiff(base.tabs[key].rect, sample.tabs[key].rect)
             if (maxAbsDelta(diff) > 0) {
-              stageFailures.push(`count-growth ${cfg.id} ${stage.label} [${subTag}] tab "${key}" shifted: ${JSON.stringify(diff)} (base=${JSON.stringify(base.tabs[key].rect)} now=${JSON.stringify(sample.tabs[key].rect)})`)
+              stageFailures.push(`count-growth ${cfg.id} ${stage.label} [${subTag}] tab "${key}" shifted: ${moved(diff)} (base=${JSON.stringify(base.tabs[key].rect)} now=${JSON.stringify(sample.tabs[key].rect)})`)
             }
           }
           const refDiff = rectDiff(base.actions.refresh.rect, sample.actions.refresh.rect)
           if (maxAbsDelta(refDiff) > 0) {
-            stageFailures.push(`count-growth ${cfg.id} ${stage.label} [${subTag}] refresh shifted: ${JSON.stringify(refDiff)}`)
+            stageFailures.push(`count-growth ${cfg.id} ${stage.label} [${subTag}] refresh shifted: ${moved(refDiff)}`)
           }
           if (sample.docOverflowX > 0 || sample.scrollOverflowX > 0 || sample.tabGroupOverflowX > 0) {
             stageFailures.push(`count-growth ${cfg.id} ${stage.label} [${subTag}] overflow: doc=${sample.docOverflowX} scroll=${sample.scrollOverflowX} tabs=${sample.tabGroupOverflowX}`)
@@ -612,7 +648,7 @@ renderTest('#207 真渲染：知识库主选项卡与动作区在多宽度/中�
       writeFileSync(join(evidenceDir, 'report.json'), JSON.stringify(report, null, 2) + '\n')
     }
 
-    assert.deepEqual(report.failures, [], `Knowledge Base layout stability failures:\n- ${report.failures.join('\n- ')}`)
+    assert.deepEqual(report.failures, [], failureMessage(report.failures))
   } finally {
     unwatch()
     page?.close()

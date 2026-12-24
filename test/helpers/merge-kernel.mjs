@@ -32,8 +32,8 @@ process.exit(Number(read('affected.rc', '0')))
 `
 
 // The project's full testCommand; its arguments go into the log too. While ctl/full.hold exists it
-// waits; ctl/full.commit names a repo to commit a new file into; ctl/full.fails is how many more runs fail. Each line of
-// ctl/full.bad is a comma-separated list of files: a tree that has all files of one line fails.
+// waits; ctl/full.commit names a repo to commit a new file into; ctl/full.fails is how many more runs fail, printing
+// ctl/full.says. Each line of ctl/full.bad is a comma-separated list of files: a tree that has all files of one line fails.
 const FULL_SCRIPT = `
 const fs = require('node:fs'), { join } = require('node:path'), { execFileSync } = require('node:child_process')
 const ctl = fs.readFileSync(join(__dirname, 'ctl.path'), 'utf8')
@@ -54,6 +54,7 @@ const timer = setInterval(() => {
   const fails = Number(read('full.fails', '0'))
   if (fails) {
     fs.writeFileSync(join(ctl, 'full.fails'), String(fails - 1))
+    fs.writeSync(1, read('full.says', ''))
     process.exit(9)
   }
   const bad = read('full.bad', '').split('\\n').filter(Boolean)

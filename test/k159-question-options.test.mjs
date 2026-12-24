@@ -201,7 +201,7 @@ function judge(m, { phone, key }) {
 renderTest('k159 真渲染：任务卡详情的决策摘要 360/390/430 手机与 1280/1440 桌面不撑破，中英 × 明暗；同屏方案确认/部署放行/未审合入卡不溢出；真点击「去许愿台处理」定位同一张卡并答复', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 120000,
 }, async signal => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-k159-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
@@ -209,8 +209,8 @@ renderTest('k159 真渲染：任务卡详情的决策摘要 360/390/430 手机�
     const ids = seed(join(root, 'data'))
     kernel = startKernel({ repo, root, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { evaluate, send } = page
     await send('Page.enable')
     await send('Page.addScriptToEvaluateOnNewDocument', { source: measureFixture })

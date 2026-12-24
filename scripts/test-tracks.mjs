@@ -7,9 +7,10 @@
 // the run passes only when all tracks do.
 //
 // IC_TEST_TRACKS=0 goes back to a single `node --test`.
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { availableParallelism } from 'node:os'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
+import { stripVTControlCharacters } from 'node:util'
 import { resolveGlobalRenderSlots, resolveRenderSlots } from '../test/helpers/real-render.mjs'
 import { TIERS, UNIT_FILE_BUDGET_MS } from './test-tiers.mjs'
 
@@ -88,14 +89,22 @@ export function planTracks(plan, tierOf, { env = process.env, cores = availableP
 
 export const runsInParallel = (cores = availableParallelism()) => cores >= PARALLEL_TRACKS_MIN_CORES
 
+/** Relative to the repository. A file elsewhere gets its real path: Node lists its tests under that, but the file itself
+ *  under the path as it was passed, which on macOS leads through a link for everything in the temp directory. */
 const repoPath = (file, roots) => {
   const paths = roots.map(root => relative(resolve(root), file)).filter(path => path && !path.startsWith('..') && !isAbsolute(path))
-  return paths.length ? paths[0].split(sep).join('/') : file
+  if (paths.length) return paths[0].split(sep).join('/')
+  try { return realpathSync(file) } catch { return file }
 }
 
-/** What the events of one track say: counts, failed tests by file, time per file, and files that never reported. */
+/**
+ * What the events of one track say: counts, failed tests, time per file, and files that never reported. `failedTests` has
+ * the number of failed tests of every file that ran to its end, `exits` how the process of a failed file ended.
+ */
 export function readTrack(eventsPath, { files, roots }) {
-  const seen = { tests: 0, failed: 0, skipped: 0, fileMs: {}, failures: [], failedFiles: [], unreported: [], clean: {} }
+  const seen = {
+    tests: 0, failed: 0, skipped: 0, fileMs: {}, failures: [], failedFiles: [], unreported: [], clean: {}, failedTests: {}, exits: {}, stderr: {},
+  }
   const text = existsSync(eventsPath) ? readFileSync(eventsPath, 'utf8') : ''
   for (const line of text.split('\n')) {
     let event
@@ -106,15 +115,25 @@ export function readTrack(eventsPath, { files, roots }) {
       seen.tests += tests
       seen.failed += failed + cancelled
       seen.skipped += skipped
+      seen.failedTests[file] = failed + cancelled
       if (tests > 0 && failed + cancelled + skipped + (event.counts.todo ?? 0) === 0) seen.clean[file] = tests
     } else if (event.type === 'file') {
       seen.fileMs[file] = Math.round(event.durationMs)
-      if (!event.passed) seen.failedFiles.push(file)
-    } else if (event.type === 'fail') seen.failures.push({ file, name: event.name })
+      if (event.passed) continue
+      seen.failedFiles.push(file)
+      seen.exits[file] = event.signal ? `信号 ${event.signal}` : Number.isInteger(event.exitCode) ? `退出码 ${event.exitCode}` : event.message
+    } else if (event.type === 'fail') {
+      const frames = (event.frames ?? []).map(frame => repoPath(frame, roots))
+      seen.failures.push({ file, name: event.name, at: `${file}:${event.line}:${event.column}`, message: event.message, frames })
+    } else if (event.type === 'stderr') seen.stderr[file] = event.text
   }
   // An explicit argument may lie outside the repository or be spelled through a link.
   const reported = new Set(Object.keys(seen.fileMs))
-  seen.unreported = files.filter(file => !reported.has(repoPath(resolve(roots[0], file), roots)))
+  const asked = files.map(file => [file, repoPath(resolve(roots[0], file), roots)])
+  seen.unreported = asked.filter(([, path]) => !reported.has(path)).map(([file]) => file)
+  // Tests that a helper registered: Node lists them under the helper, not under the file that ran them.
+  const own = new Set(asked.map(([, path]) => path))
+  seen.helpers = [...new Set(seen.failures.map(({ file }) => file).filter(file => !own.has(file)))]
   // `clean`: every test of the file ran and passed, and its process ended well. Number of tests by file.
   const failed = new Set([...seen.failedFiles, ...seen.failures.map(({ file }) => file)])
   for (const file of Object.keys(seen.clean)) if (!reported.has(file) || failed.has(file)) delete seen.clean[file]
@@ -124,6 +143,9 @@ export function readTrack(eventsPath, { files, roots }) {
 const seconds = ms => (ms / 1000).toFixed(1)
 const TIER_NAMES = { unit: '单元', integration: '集成', render: '渲染' }
 const SHOWN_PROBLEMS = 30
+const SHOWN_DETAILS = 20
+// Leaves room for the heading and for what npm prints after a failed script.
+const DETAIL_ROOM = 2600
 
 /** One line when a track ends. */
 export function trackLine({ track, exit, seen }, ms) {
@@ -141,14 +163,41 @@ export function cacheLines({ refused, broken }) {
   ]
 }
 
-/** What went wrong in a track, by file, and unit files over their budget (reported only: a busy machine is no fault). */
-export function problemLines({ track, exit, seen }) {
-  const named = new Set(seen.failures.map(({ file }) => file))
-  const failed = exit.code === 0 ? [] : [
-    ...seen.failures.map(({ file, name }) => `${file}：${name}`),
-    ...seen.failedFiles.filter(file => !named.has(file)).map(file => `${file}：测试进程异常退出`),
-    ...seen.unreported.map(file => `${file}：没有运行结果`),
+/**
+ * Everything that failed in a track: { file, what }, plus `message`, `at` and `frames` where they are known. Failed tests
+ * come first, then the files whose failure they do not explain (`elsewhere`: they do, but under the name of a helper).
+ * Only a file that never reported its counts ended early: its process crashed, was killed or called process.exit(), and
+ * the rest of its tests did not run (#391).
+ */
+export function trackProblems({ exit, seen }) {
+  if (exit.code === 0) return []
+  const listed = new Set(seen.failures.map(({ file }) => file))
+  const files = seen.failedFiles.flatMap(file => {
+    const failedTests = seen.failedTests[file]
+    const how = seen.exits[file]
+    const message = lastWords(seen.stderr[file])
+    if (failedTests === undefined) return [{ file, what: `测试进程异常退出${how ? `（${how}）` : ''}`, message }]
+    if (failedTests === 0) return [{ file, what: `用例都已通过，但测试进程没有正常结束${how ? `（${how}）` : ''}`, message }]
+    if (listed.has(file)) return []
+    return [{ file, what: `${failedTests} 条失败用例登记在 ${seen.helpers.join('、') || '其他文件'} 名下`, elsewhere: true }]
+  })
+  return [
+    ...seen.failures.map(({ name, ...failure }) => ({ ...failure, what: name })),
+    ...files,
+    ...seen.unreported.map(file => ({ file, what: '没有运行结果' })),
   ]
+}
+
+/** The line of a crashed process that names its error, or else the last one it printed. */
+function lastWords(stderr = '') {
+  const lines = stripVTControlCharacters(stderr).split('\n').filter(line => line.trim() && !/^Node\.js v\d/.test(line))
+  return lines.findLast(line => /^(?:Uncaught )?\w*Error\b/.test(line)) ?? lines.at(-1)
+}
+
+/** What went wrong in a track, by file, and unit files over their budget (reported only: a busy machine is no fault). */
+export function problemLines(done) {
+  const { track, seen } = done
+  const failed = trackProblems(done).map(({ file, what }) => `${file}：${what}`)
   const more = failed.length - SHOWN_PROBLEMS
   const slow = track.tier === 'unit' ? Object.entries(seen.fileMs).filter(([, ms]) => ms > UNIT_FILE_BUDGET_MS) : []
   return [
@@ -158,7 +207,35 @@ export function problemLines({ track, exit, seen }) {
   ]
 }
 
-/** The last line of a run. A gate keeps it in its record. Tests are counted only where they really ran. */
+const clip = (text, max) => (text.length > max ? `${text.slice(0, max - 1)}…` : text)
+const oneLine = text => stripVTControlCharacters(String(text)).replace(/\s+/g, ' ').trim()
+
+/**
+ * The reason of every failure, one line each. A gate keeps the last 3000 characters of the output, so this is the very
+ * end of a failed run and always fits in there: the more failures, the shorter each line.
+ */
+export function detailLines(problems) {
+  const failures = problems.filter(({ elsewhere }) => !elsewhere)
+  if (!failures.length) return []
+  const shown = failures.slice(0, SHOWN_DETAILS)
+  const room = Math.floor(DETAIL_ROOM / shown.length) - '[run-tests] \n'.length
+  return [
+    `失败详情（${failures.length} 条${failures.length > shown.length ? `，列出前 ${shown.length} 条` : ''}）：`,
+    ...shown.map(({ file, what, message, at = file, frames = [] }) => {
+      // The line of the test file that led to the error, then the way down through the helpers.
+      const inTest = frames.findIndex(frame => /\.test\.mjs:\d+:\d+$/.test(frame))
+      const place = frames[inTest] ?? at
+      const way = room < 400 ? [] : inTest < 0 ? frames.slice(0, 2) : frames.slice(0, inTest).reverse().slice(0, 2)
+      const via = way.length ? ` | 经由 ${way.join(' → ')}` : ''
+      const left = room - place.length - via.length - '   ::  | '.length
+      const name = clip(oneLine(what), Math.min(120, Math.max(24, Math.floor(left / 3))))
+      const reason = message ? ` | ${clip(oneLine(message), Math.min(300, Math.max(40, left - name.length)))}` : ''
+      return clip(`  ${place} :: ${name}${reason}${via}`, room)
+    }),
+  ]
+}
+
+/** The totals, the last line of a run that passed. A gate keeps it in its record. Tests are counted only where they really ran. */
 export function runLine(tracks, done, ms) {
   const sum = key => done.reduce((total, { seen }) => total + seen[key], 0)
   const covered = track => track.files.length + (track.cached?.length ?? 0)

@@ -373,7 +373,7 @@ renderTest('k167 真渲染：全站空态图形清晰、无虚线违和边框、
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome',
   timeout: 120000,
 }, async signal => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-k167-render-')
   const dataDir = join(root, 'data')
   let kernel, browser, page
@@ -400,8 +400,8 @@ renderTest('k167 真渲染：全站空态图形清晰、无虚线违和边框、
 
     kernel = startKernel({ repo: ROOT, root, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { evaluate, send } = page
     await send('Page.enable')
     await send('Page.addScriptToEvaluateOnNewDocument', { source: MEASURE_HELPER })

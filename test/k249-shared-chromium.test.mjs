@@ -22,7 +22,7 @@ import {
   startSharedProbeSuite,
 } from './helpers/k249-shared-probe.mjs'
 import {
-  fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderLockDir, renderTest,
+  fetchBounded, findChromium, killOnAbort, launchChromium, openPage, renderLockDir, renderTest,
   shouldUseSharedBrowser, stop, sweepRenderLocks, waitFor,
 } from './helpers/real-render.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
@@ -216,25 +216,24 @@ renderTest('#249 shared BrowserContext: same-context newTab & Target.createTarge
 }, async signal => {
   const origin = await ensureTestOrigin()
   const root = makeTempRoot('ic-k249-ctx1-')
-  const [port1, port2] = await freePorts(2)
   let b1, b2, p1, p1Tab2, p2
   const unwatch = killOnAbort(signal, () => [b1?.proc, b2?.proc])
   try {
-    b1 = await launchChromium({ binary, debugPort: port1, userDataDir: join(root, 'chrome-1') })
+    b1 = await launchChromium({ binary, userDataDir: join(root, 'chrome-1') })
     assert.equal(b1.shared, true)
     assert.ok(b1.browserContextId, 'shared launch returns anonymous browserContextId')
     observedBySlot.set(b1.slot ?? 0, { pid: b1.proc.pid, port: b1.debugPort })
     observedAllPids.add(b1.proc.pid)
     observedCtx1 = b1.browserContextId
 
-    p1 = await openPage(port1)
+    p1 = await openPage(b1.debugPort)
     await p1.send('Page.navigate', { url: `${origin}/ctx1` })
     await waitFor(() => p1.evaluate("document.getElementById('ok')?.textContent === 'ready'"), 'ctx1 loaded')
     await p1.evaluate("localStorage.setItem('ic_k249_secret', 'from-ctx-1'); document.cookie = 'ic_k249_ck=ctx1; path=/'")
     assert.equal(await p1.evaluate("localStorage.getItem('ic_k249_secret')"), 'from-ctx-1')
 
     // newTab: true shares storage within the same BrowserContext.
-    p1Tab2 = await openPage(port1, { newTab: true })
+    p1Tab2 = await openPage(b1.debugPort, { newTab: true })
     await p1Tab2.send('Page.navigate', { url: `${origin}/ctx1-tab2` })
     await waitFor(() => p1Tab2.evaluate("document.getElementById('ok')?.textContent === 'ready'"), 'ctx1 tab2 loaded')
     assert.equal(await p1Tab2.evaluate("localStorage.getItem('ic_k249_secret')"), 'from-ctx-1', 'newTab shares localStorage in same BrowserContext')
@@ -255,11 +254,14 @@ renderTest('#249 shared BrowserContext: same-context newTab & Target.createTarge
     }
 
     // Second simultaneous client in the same test gets a separate BrowserContext on the same Chromium process.
-    b2 = await launchChromium({ binary, debugPort: port2, userDataDir: join(root, 'chrome-2') })
+    b2 = await launchChromium({ binary, userDataDir: join(root, 'chrome-2') })
     assert.equal(b2.shared, true)
     assert.equal(b2.proc.pid, b1.proc.pid, 'second client reuses the same shared Chromium')
     assert.notEqual(b2.browserContextId, b1.browserContextId, 'second client gets its own BrowserContext')
-    p2 = await openPage(port2)
+    // One Chromium, one port: it no longer says which of the two is meant, only the browser itself does (#395).
+    assert.equal(b2.debugPort, b1.debugPort)
+    await assert.rejects(openPage(b1.debugPort), /2 browsers of this process share that port/)
+    p2 = await openPage(b2)
     await p2.send('Page.navigate', { url: `${origin}/ctx2` })
     await waitFor(() => p2.evaluate("document.getElementById('ok')?.textContent === 'ready'"), 'ctx2 loaded')
     assert.equal(await p2.evaluate("localStorage.getItem('ic_k249_secret')"), null, 'simultaneous BrowserContext has isolated localStorage')
@@ -271,6 +273,8 @@ renderTest('#249 shared BrowserContext: same-context newTab & Target.createTarge
     p1.close(); p1 = null
     p2.close(); p2 = null
     await Promise.all([stop(b1.proc), stop(b2.proc)])
+    await assert.rejects(openPage(b1.debugPort), /has been stopped/, 'the port alone must not lead to the context all tests share')
+    await assert.rejects(openPage(b1), /has been stopped/)
     const remaining = await listBrowserContexts(b1.debugPort)
     assert.equal(remaining.includes(b1.browserContextId), false, 'b1 BrowserContext disposed on stop()')
     assert.equal(remaining.includes(b2.browserContextId), false, 'b2 BrowserContext disposed on stop()')
@@ -290,11 +294,10 @@ renderTest('#249 shared BrowserContext: subsequent renderTest reuses Chromium PI
 }, async signal => {
   const origin = await ensureTestOrigin()
   const root = makeTempRoot('ic-k249-ctx2-')
-  const [port1] = await freePorts(1)
   let browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc])
   try {
-    browser = await launchChromium({ binary, debugPort: port1, userDataDir: join(root, 'chrome') })
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
     assert.equal(browser.shared, true)
     const slotKey = browser.slot ?? 0
     const prevSlot = observedBySlot.get(slotKey)
@@ -304,7 +307,7 @@ renderTest('#249 shared BrowserContext: subsequent renderTest reuses Chromium PI
     observedBySlot.set(slotKey, { pid: browser.proc.pid, port: browser.debugPort })
     observedAllPids.add(browser.proc.pid)
     assert.notEqual(browser.browserContextId, observedCtx1)
-    page = await openPage(port1)
+    page = await openPage(browser.debugPort)
     await page.send('Page.navigate', { url: `${origin}/next` })
     await waitFor(() => page.evaluate("document.getElementById('ok')?.textContent === 'ready'"), 'next ctx loaded')
     assert.equal(await page.evaluate("localStorage.getItem('ic_k249_secret')"), null, 'no localStorage leak from prior renderTest')
@@ -336,14 +339,13 @@ renderTest('#249 isolatedBrowser: renderTest option forces cold dedicated Chromi
   isolatedBrowser: true,
 }, async signal => {
   const root = makeTempRoot('ic-k249-iso-rt-')
-  const [debugPort] = await freePorts(1)
   let browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc])
   try {
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
     assert.equal(browser.shared, false)
     assert.equal(observedAllPids.has(browser.proc.pid), false, 'isolatedBrowser must launch a distinct Chromium process')
-    page = await openPage(debugPort)
+    page = await openPage(browser.debugPort)
     assert.ok((await page.send('Browser.getVersion')).product)
   } finally {
     unwatch()
@@ -358,24 +360,22 @@ renderTest('#249 isolatedBrowser: launchChromium option, extraArgs and IC_RENDER
   timeout: 60_000,
 }, async signal => {
   const root = makeTempRoot('ic-k249-iso-call-')
-  const [p0, p1, p2, p3, p4] = await freePorts(5)
   const prevEnv = process.env.IC_RENDER_ISOLATED_BROWSER
   let b0, b1, b2, b3, b4
   const unwatch = killOnAbort(signal, () => [b0?.proc, b1?.proc, b2?.proc, b3?.proc, b4?.proc])
   try {
-    b0 = await launchChromium({ binary, debugPort: p0, userDataDir: join(root, 'c0') })
+    b0 = await launchChromium({ binary, userDataDir: join(root, 'c0') })
     assert.equal(b0.shared, true)
     const slotSharedPid = b0.proc.pid
     await stop(b0.proc); b0 = null
 
-    b1 = await launchChromium({ binary, debugPort: p1, userDataDir: join(root, 'c1'), isolatedBrowser: true })
+    b1 = await launchChromium({ binary, userDataDir: join(root, 'c1'), isolatedBrowser: true })
     assert.equal(b1.shared, false)
     assert.notEqual(b1.proc.pid, slotSharedPid)
     await stop(b1.proc); b1 = null
 
     b2 = await launchChromium({
       binary,
-      debugPort: p2,
       userDataDir: join(root, 'c2'),
       extraArgs: ['--blink-settings=primaryPointerType=4,availablePointerTypes=4,primaryHoverType=2,availableHoverTypes=2'],
     })
@@ -384,7 +384,7 @@ renderTest('#249 isolatedBrowser: launchChromium option, extraArgs and IC_RENDER
     await stop(b2.proc); b2 = null
 
     process.env.IC_RENDER_ISOLATED_BROWSER = '1'
-    b3 = await launchChromium({ binary, debugPort: p3, userDataDir: join(root, 'c3') })
+    b3 = await launchChromium({ binary, userDataDir: join(root, 'c3') })
     assert.equal(b3.shared, false)
     assert.notEqual(b3.proc.pid, slotSharedPid)
     await stop(b3.proc); b3 = null
@@ -393,7 +393,7 @@ renderTest('#249 isolatedBrowser: launchChromium option, extraArgs and IC_RENDER
     else process.env.IC_RENDER_ISOLATED_BROWSER = prevEnv
 
     // Shared Chromium remained intact throughout isolated launches.
-    b4 = await launchChromium({ binary, debugPort: p4, userDataDir: join(root, 'c4') })
+    b4 = await launchChromium({ binary, userDataDir: join(root, 'c4') })
     assert.equal(b4.shared, true)
     assert.equal(b4.proc.pid, slotSharedPid, 'shared Chromium stays warm and reusable after isolated launches')
   } finally {

@@ -10,7 +10,7 @@ const binary = findChromium()
 renderTest('#126 Chromium: workbench timer, silent errors, manual controls and out-of-order probes',
   { skip: !binary && 'Chromium unavailable' }, async signal => {
     const root = makeTempRoot('ic-render-126-')
-    const [port, mcpPort, debugPort] = await freePorts(3)
+    const [port, mcpPort] = await freePorts(2)
     const db = openCoreDb({ dataDir: join(root, 'data') })
     db.saveQuotaProvider({ id: 'meter', provider: 'meter', enabled: true, label: 'Demo', lastCheckedAt: 1 })
     db.close()
@@ -19,8 +19,8 @@ renderTest('#126 Chromium: workbench timer, silent errors, manual controls and o
     const unwatch = killOnAbort(signal, () => [proc, browser?.proc])
     try {
       await waitFor(() => rpc(base, 'save-settings', { onboardingCompleted: true }), 'kernel')
-      browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-      page = await openPage(debugPort)
+      browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+      page = await openPage(browser.debugPort)
       const { send, evaluate } = page
       const wait = expr => waitFor(() => evaluate(expr), 10000, expr)
       // Drive only the quota clock. Real settings, list, navigation and snapshots use the isolated kernel.

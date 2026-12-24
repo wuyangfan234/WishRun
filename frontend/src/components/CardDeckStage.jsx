@@ -52,6 +52,7 @@ import {
   isReadNote,
   isReadOnlySummaryCard,
   isStaleOfferError,
+  keepsPinnedCard,
   listPendingCards,
   reconcileActiveCardId,
   resolveCardActionButtons,
@@ -187,6 +188,7 @@ export default function CardDeckStage({
 
   // Live host details (observations + live delivery snapshot) & in-card thread state
   const [detailByCardId, setDetailByCardId] = useState({})
+  const detailReadsRef = useRef({ asked: 0, shown: {} }) // reads are numbered; `shown` has the number on screen per card
   const [threadOpen, setThreadOpen] = useState(false)
   const [threadSubtab, setThreadSubtab] = useState('chat') // 'chat' | 'audit'
   const [threadShowAll, setThreadShowAll] = useState(false)
@@ -376,24 +378,22 @@ export default function CardDeckStage({
 
   // Pin the viewed snapshot when a card is first opened so backend revisions show a clear stale prompt
   // instead of silently swapping offerId underneath the user's cursor.
-  // Sync whenever card status transitions (e.g. open <-> put_aside, -> resolved/declined) so action controls stay truthful.
+  // Sync whenever something happened to the card itself (status, archive, answer delivered) so what is said and offered
+  // about it stays truthful.
   useEffect(() => {
     if (!latestActiveCard) return
     setMountedByCardId(prev => {
       const existing = prev[latestActiveCard.id]
-      if (existing && existing.status === latestActiveCard.status && existing.archivedAt === latestActiveCard.archivedAt) return prev
+      if (existing && keepsPinnedCard(existing, latestActiveCard)) return prev
       return { ...prev, [latestActiveCard.id]: latestActiveCard }
     })
   }, [latestActiveCard])
 
-  // Keep pinned snapshot synced when card lifecycle status changes (open <-> put_aside / resolved / declined),
-  // while pinning same-status revisions so offerId drift stays visible.
+  // The same rule while rendering, so the pinned version is never shown for a frame after the card has moved on.
   const mountedCard = useMemo(() => {
     if (!latestActiveCard) return null
     const pinned = mountedByCardId[latestActiveCard.id]
-    if (!pinned) return latestActiveCard
-    if (pinned.status !== latestActiveCard.status || pinned.archivedAt !== latestActiveCard.archivedAt) return latestActiveCard
-    return pinned
+    return pinned && keepsPinnedCard(pinned, latestActiveCard) ? pinned : latestActiveCard
   }, [latestActiveCard, mountedByCardId])
 
   const openCard = useCallback(id => {
@@ -500,16 +500,20 @@ export default function CardDeckStage({
     setLightboxIndex(idx >= 0 ? idx : 0)
   }, [galleryImages])
 
-  // Fetch card detail (observations + live host facts when bound to a todo)
+  // Fetch card detail (observations + live host facts when bound to a todo). An answer that arrives after one to a later
+  // request does not replace it.
   const loadCardDetail = useCallback(async card => {
     if (!card?.id) return null
+    const reads = detailReadsRef.current
+    const asked = ++reads.asked
     try {
       const res = await rpc('get-card', {
         cardId: card.id,
         includeObservations: true,
         includeLiveFacts: Boolean(card.todoId),
       })
-      if (res?.card) {
+      if (res?.card && asked > (reads.shown[card.id] || 0)) {
+        reads.shown[card.id] = asked
         setDetailByCardId(prev => ({
           ...prev,
           [card.id]: {

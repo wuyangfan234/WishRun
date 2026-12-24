@@ -5,12 +5,14 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import {
-  appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync,
+  appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync,
 } from 'node:fs'
 import { basename, join } from 'node:path'
 import { test } from 'node:test'
 import { createFileGate, waitUntil } from './helpers/deterministic.mjs'
 import {
+  launchesOf,
+  removeProbe,
   runCrossWorktreeQuotaProbe,
   runMultiSlotConcurrentProbe,
   runMultiSlotSigtermProbe,
@@ -18,6 +20,8 @@ import {
   runPerSlotCrashIsolationProbe,
   runSaturatedMachineProbe,
   runKilledWorkerQuotaProbe,
+  spawnCollect,
+  standInChromium,
 } from './helpers/k253-slots-probe.mjs'
 import {
   PROBE_QUOTA_WAIT_MS, acquireRenderLock, defaultRenderSlots, findChromium, renderLockDir, requestRetirement, resolveRenderSlots,
@@ -458,6 +462,192 @@ test('#253 multi-slot SIGTERM teardown: scripts/run-tests.mjs reaps all concurre
   timeout: PROBE_QUOTA_WAIT_MS + 90_000,
 }, async t => {
   await runMultiSlotSigtermProbe(t)
+})
+
+// #391 The probe above used to wait out its 25 seconds for a slot that had already failed, and dropped the reason.
+const squat = `const { writeFileSync, renameSync } = require('fs')
+const server = require('http').createServer((q, r) => { r.statusCode = 404; r.end() }).listen(0, '127.0.0.1', () => {
+  const [profile, taken] = process.argv.slice(1), { port } = server.address()
+  writeFileSync(profile, port + '\\n/devtools/browser/stranger')
+  writeFileSync(taken + '.tmp', String(port))
+  renameSync(taken + '.tmp', taken)
+})`
+for (const [fault, fails, readyMs, reason] of [
+  ['its Chromium exits', () => "echo 'no usable display' >&2; exit 7", undefined,
+    /^slot [01] failed while waiting for both slots to hold Chromium: Error: Chromium exited before DevTools came up \(code=7 signal=null\)\n.*\nno usable display/],
+  ['its Chromium never opens a DevTools port', () => `for arg in "$@"; do shift; case "$arg" in --remote-debugging-port=*) ;; *) set -- "$@" "$arg";; esac; done`, 4000,
+    /^timed out after 4000ms .*\nslot [01] is not ready\n.*\.host: Chromium pid \d+ runs, but has not reported a DevTools port\n[^]*\nslot [01] is ready: \{/],
+  // Chromium binds a free port itself now, so nothing real does this any more: the profile names the port of a stranger.
+  ['another process has its DevTools port', root => `for arg in "$@"; do case "$arg" in --user-data-dir=*) profile="\${arg#*=}";; esac; done
+mkdir -p "$profile"
+'${process.execPath}' -e "${squat}" "$profile/DevToolsActivePort" '${root}/taken' </dev/null >/dev/null 2>&1 &
+until [ -f '${root}/taken' ]; do sleep 0.05; done
+for arg in "$@"; do shift; case "$arg" in --remote-debugging-port=*) arg="--remote-debugging-port=$(cat '${root}/taken')";; esac; set -- "$@" "$arg"; done`, 4000,
+    /^timed out after 4000ms .*\nslot [01] is not ready\n.*\.host: Chromium pid \d+ runs, DevTools port \d+: 127\.0\.0\.1 is something else \(HTTP 404\), \[::1\] (?:is Chromium|does not answer).*\n[^]*\nslot [01] is ready: \{/],
+]) {
+  test(`#391 a slot that cannot get ready because ${fault} is reported with that reason`, {
+    skip: (!binary && 'Chromium unavailable') || (process.platform === 'win32' && 'POSIX shell'),
+    timeout: PROBE_QUOTA_WAIT_MS + 90_000,
+  }, async t => {
+    // The first launch is the real one, the second goes wrong. The stand-in writes into the probe's own directory, which
+    // stays until all its processes have ended (#397).
+    const env = root => ({ INFINITE_CODE_CHROMIUM: standInChromium(root, { binary, fails: fails(root) }) })
+    await assert.rejects(runMultiSlotSigtermProbe(t, { env, readyMs }), { message: reason })
+  })
+}
+
+test('#401 of two launches at the same moment only one is the real Chromium, and each is on record', {
+  skip: process.platform === 'win32' && 'POSIX shell',
+  timeout: 30_000,
+}, async t => {
+  const root = realpathSync(lockRoot(t, 'ic-k401-'))
+  // The mkdir of Ubuntu 26.04 (uutils 0.10) at its worst: both launches have looked before either creates.
+  const bin = join(root, 'bin')
+  mkdirSync(bin)
+  writeFileSync(join(bin, 'mkdir'), `#!/bin/sh
+[ -e "$1" ] && exit 1
+: > '${root}/looked.'$$
+n=0; while set -- "$1" '${root}/looked.'*; [ $# -lt 3 ] && [ $n -lt 500 ]; do sleep 0.02; n=$((n+1)); done
+/bin/mkdir "$1" 2>/dev/null || [ -d "$1" ]
+`, { mode: 0o755 })
+  const launcher = standInChromium(root, { binary: '/bin/echo', fails: 'exit 7' })
+  const launches = [0, 1].map(slot => spawnCollect(launcher, ['--user-data-dir=/profile', '--other'], {
+    env: { PATH: `${bin}:${process.env.PATH}`, IC_SHARED_BROWSER_CONFIG: JSON.stringify({ host: { slot: 9 }, slot, metaFile: 'secret' }) },
+  }))
+  await Promise.all(launches.map(run => run.closed))
+  assert.deepEqual(launches.map(run => run.proc.exitCode).sort(), [0, 7], launches.map(run => run.stderr()).join(''))
+  const real = launches.findIndex(run => run.proc.exitCode === 0)
+  assert.equal(launches[real].stdout(), '--user-data-dir=/profile --other\n')
+  const line = (slot, way) => new RegExp(`^launch pid ${launches[slot].proc.pid} slot ${slot} at \\d\\d:\\d\\d:\\d\\dZ, ${way}: --user-data-dir=/profile; now `)
+  const records = launchesOf(root).sort((a, b) => a.includes('goes wrong') - b.includes('goes wrong'))
+  assert.equal(records.length, 2, records.join('\n'))
+  assert.match(records[0], line(real, 'the real one'))
+  assert.match(records[1], line(1 - real, 'goes wrong'))
+})
+
+test('#401 a probe whose slots both get ready against expectation reports every launch, slot and Chromium', {
+  skip: (!binary && 'Chromium unavailable') || (process.platform === 'win32' && 'POSIX shell'),
+  timeout: PROBE_QUOTA_WAIT_MS + 90_000,
+}, async t => {
+  // Nothing goes wrong with the second launch either.
+  const env = root => ({ INFINITE_CODE_CHROMIUM: standInChromium(root, { binary, fails: '' }) })
+  await assert.rejects(runMultiSlotSigtermProbe(t, { env }), ({ message }) => {
+    assert.match(message, /^both slots hold Chromium, but one of its launches should have gone wrong\nlaunch pid /)
+    const launches = [...message.matchAll(/^launch pid (\d+) slot ([01]) at \S+Z, (.+?): --remote-debugging-port=0 --user-data-dir=\S+; now [A-Z]\S* \S/gm)]
+    assert.deepEqual(launches.map(([, , slot]) => slot).sort(), ['0', '1'], message)
+    assert.deepEqual(launches.map(([, , , way]) => way).sort(), ['goes wrong', 'the real one'], message)
+    const ready = [...message.matchAll(/^slot [01] is ready: (\{.*\})$/gm)].map(([, info]) => JSON.parse(info))
+    assert.deepEqual(ready.map(({ slot, browserPid }) => `${browserPid} ${slot}`).sort(), launches.map(([, pid, slot]) => `${pid} ${slot}`).sort(), message)
+    for (const { browserPid } of ready) assert.match(message, new RegExp(`\\.host: Chromium pid ${browserPid} runs, DevTools port \\d+: 127\\.0\\.0\\.1 is Chromium`))
+    return true
+  })
+})
+
+// #397 How these probes clean up, without a Chromium. An empty claim directory used to count as the end of all processes.
+const posixProcesses = { skip: process.platform === 'win32' && 'POSIX processes', timeout: 60_000 }
+const idle = 'setInterval(() => {}, 1000)'
+
+function probeRoot() {
+  const root = realpathSync(makeTempRoot('ic-k397-probe-'))
+  const tmp = join(root, 'tmp')
+  mkdirSync(tmp)
+  return { root, tmp }
+}
+
+/** A process group of its own, like a shared browser host. */
+function background(t, command, args, options) {
+  const proc = spawn(command, args, { ...options, stdio: 'ignore', detached: true })
+  t.after(() => { try { process.kill(-proc.pid, 'SIGKILL') } catch {} })
+  return { pid: proc.pid, exit: new Promise(resolve => proc.once('exit', (code, signal) => resolve({ code, signal }))) }
+}
+
+test('#397 a probe directory outlives a host that still writes into it after its claim is gone', posixProcesses, async t => {
+  const { root, tmp } = probeRoot()
+  const run = spawnCollect(process.execPath, ['-e', idle])
+  // Like the real one, only its environment names the directory. When the run has ended it drops its claim, writes on
+  // for a while and ends by itself.
+  const host = background(t, process.execPath, ['--input-type=module', '-e', `
+    import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+    const dir = process.env.TMPDIR
+    const claim = dir + '/infinite-code-render-k397.lock.host'
+    const owner = claim + '/' + process.pid + '-1-abcdef'
+    process.on('SIGTERM', () => {})
+    mkdirSync(owner, { recursive: true })
+    writeFileSync(owner + '/holder.json', '{}')
+    writeFileSync(dir + '/ready.tmp', '')
+    renameSync(dir + '/ready.tmp', dir + '/ready')
+    for (;;) {
+      try { process.kill(Number(process.argv[1]), 0) } catch { break }
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    rmSync(claim, { recursive: true })
+    for (let i = 0, until = Date.now() + 800; Date.now() < until; i++) {
+      writeFileSync(dir + '/' + i + '.browser.json.init', '')
+      await new Promise(resolve => setTimeout(resolve, 1))
+    }
+  `, String(run.proc.pid), '--shared-browser-host'], { env: { ...process.env, TMPDIR: tmp } })
+  await waitUntil(() => existsSync(join(tmp, 'ready')), { label: 'the host to hold its claim', signal: t.signal })
+  await removeProbe(root, [run])
+  assert.equal(existsSync(root), false)
+  assert.deepEqual(await host.exit, { code: 0, signal: null }, 'the directory was there for every write of the host')
+})
+
+test('#397 the cleanup of a probe ends what its runs started and what works in its directory, and nothing else', posixProcesses, async t => {
+  const { root, tmp } = probeRoot()
+  // Neither the arguments nor the environment of these two say where they belong. The first one ignores SIGTERM and
+  // outlives the run that started it, the second only has its working directory there.
+  const pidFile = join(root, 'stubborn')
+  const run = spawnCollect(process.execPath, ['-e', `
+    const { renameSync, writeFileSync } = require('fs')
+    const child = require('child_process').spawn('/bin/sh', ['-c', 'trap "" TERM; while :; do /bin/sleep 0.1; done'], { detached: true, stdio: 'ignore', env: {}, cwd: '/' })
+    writeFileSync(process.argv[1] + '.tmp', String(child.pid))
+    renameSync(process.argv[1] + '.tmp', process.argv[1])
+    ${idle}
+  `, pidFile])
+  const worker = background(t, '/bin/sleep', ['600'], { env: {}, cwd: tmp })
+  // The name of its directory only begins like that of the probe.
+  const stranger = background(t, process.execPath, ['-e', idle, `${root}-2/file`], { env: { ...process.env, TMPDIR: `${root}2/tmp` } })
+  await waitUntil(() => existsSync(pidFile), { label: 'the run to start its child', signal: t.signal })
+  const stubborn = Number(readFileSync(pidFile, 'utf8'))
+  t.after(() => { try { process.kill(-stubborn, 'SIGKILL') } catch {} })
+  await removeProbe(root, [run], { steps: [{ signal: 'SIGTERM', ms: 500 }, { signal: 'SIGKILL', ms: 10_000 }] })
+  assert.equal(existsSync(root), false)
+  assert.equal(run.ended(), true)
+  assert.deepEqual(await worker.exit, { code: null, signal: 'SIGTERM' })
+  // Dead, only its new parent may still have to collect it.
+  await waitUntil(() => pidGone(stubborn), { timeoutMs: 5000, label: 'the child that ignored SIGTERM to be gone', signal: t.signal })
+  assert.equal(pidGone(stranger.pid), false, 'a process of somebody else is left alone')
+})
+
+test('#397 a probe that cannot be cleaned up says which processes and files are left', posixProcesses, async t => {
+  const { root, tmp } = probeRoot()
+  const host = background(t, process.execPath, ['-e', idle, '--', '--shared-browser-host'], { env: { ...process.env, TMPDIR: tmp, K397: 'not for the log' } })
+  // Signal 0 ends nobody.
+  await assert.rejects(removeProbe(root, [], { steps: [{ signal: 0, ms: 300 }] }), ({ message }) => {
+    assert.match(message, /^the probe has not ended, .* stays:\n {2}pid \d+ ppid \d+ pgid \d+ \S+ .* --shared-browser-host$/)
+    assert.ok(message.includes(`${root} stays:\n  pid ${host.pid} `), message)
+    return true
+  })
+  assert.equal(existsSync(tmp), true, 'the directory of a live process stays')
+
+  const locked = join(tmp, 'locked')
+  mkdirSync(locked)
+  writeFileSync(join(locked, 'late.init'), '')
+  chmodSync(locked, 0o500)
+  t.after(() => { try { chmodSync(locked, 0o700) } catch {} })
+  if (process.getuid() === 0) t.diagnostic('root may remove anything')
+  else {
+    await assert.rejects(removeProbe(root), err => {
+      assert.ok(err.message.startsWith(`${err.cause.message}\nleft in ${root}: 3\n`), err.message)
+      assert.match(err.message, /\n {2}tmp\/locked\/late\.init\n(?: {2}.*\n)*processes that use it: none$/)
+      assert.equal(err.code, err.cause.code)
+      return true
+    })
+    assert.deepEqual(await host.exit, { code: null, signal: 'SIGTERM' })
+  }
+  chmodSync(locked, 0o700)
+  await removeProbe(root)
+  assert.equal(existsSync(root), false)
 })
 
 test('#253 multi-worktree x multi-slot isolation: 2 concurrent worktrees with IC_RENDER_SLOTS=2 under shared TMPDIR stay isolated with 0 leftovers', {

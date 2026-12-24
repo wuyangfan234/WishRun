@@ -66,7 +66,7 @@ async function phoneLabelFonts(page) {
 renderTest('#39 / #41 compact composer, queue, and board progress at touch and mouse breakpoints',
   { skip: binary ? false : 'no Chromium/Chrome binary found', timeout: 90000 },
   async signal => {
-    const [port, mcpPort, debugPort] = await freePorts(3)
+    const [port, mcpPort] = await freePorts(2)
     const root = makeTempRoot('ic-mobile-chat-')
     // Feed the isolated kernel a catalog with multiple efforts so the real selector is rendered.
     mkdirSync(join(root, 'data'))
@@ -84,11 +84,11 @@ renderTest('#39 / #41 compact composer, queue, and board progress at touch and m
         id: 'narrow', running: true, activeConfigId: 'catalog:codex-acp:gpt-5.4:high', brief: { goal: 'Review' },
       })
       browser = await launchChromium({
-        binary, debugPort, userDataDir: join(root, 'chrome'),
+        binary, userDataDir: join(root, 'chrome'),
         // Headless Linux can report no mouse even after CDP mouse events. Blink uses fine=4, hover=2.
         extraArgs: ['--blink-settings=primaryPointerType=4,availablePointerTypes=4,primaryHoverType=2,availableHoverTypes=2'],
       })
-      page = await openPage(debugPort)
+      page = await openPage(browser.debugPort)
       const viewport = (height, width = 320) => page.send('Emulation.setDeviceMetricsOverride', {
         width, height, deviceScaleFactor: 1, mobile: width <= 860,
       })

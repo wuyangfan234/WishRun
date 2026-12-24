@@ -14,7 +14,7 @@ import * as locator from '../frontend/src/lib/topic-locator.js'
 import { topicAttentionCounts } from '../frontend/src/lib/topic-unread.js'
 import { settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
 
 test('#272 总管当前话题沿用永久编号格式，缺号保持原文，编号不改变规则签名', () => {
@@ -81,11 +81,10 @@ renderTest('#272 待看真渲染 · 故障与待决去重、运行优先、清�
   let streams = 0
   web.server.on('request', req => { if (req.url.startsWith('/api/messages')) streams++ })
   const { port } = await web.listen(0)
-  const [debugPort] = await freePorts(1)
-  const browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
+  const browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
   defer(() => stop(browser.proc))
   defer(killOnAbort(signal, () => [browser.proc]))
-  const page = await openPage(debugPort)
+  const page = await openPage(browser.debugPort)
   defer(() => page.close())
   const { send, evaluate } = page
   await send('Page.enable')

@@ -24,7 +24,7 @@ import zh from '../frontend/src/lib/i18n/zh.js'
 import en from '../frontend/src/lib/i18n/en.js'
 import { settleFrames } from './helpers/deterministic.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { openWithPreferences } from './helpers/render-matrix.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
@@ -105,7 +105,6 @@ renderTest('#310 真渲染：审查详情/时间线路由说明与审查官跨�
   skip: !binary && '未找到 Chromium 或 Chrome',
   timeout: 145_000,
 }, async signal => {
-  const [debugPort] = await freePorts(1)
   const root = makeTempRoot('ic-k310-render-')
   let web, oldWeb, driftWeb, browser, page, engine
   const unwatch = killOnAbort(signal, () => [browser?.proc])
@@ -199,8 +198,8 @@ renderTest('#310 真渲染：审查详情/时间线路由说明与审查官跨�
     const driftBase = driftWeb ? `http://127.0.0.1:${(await driftWeb.listen(0)).port}` : ''
 
     // ── browser helpers ────────────────────────────────────────────────────────────────────────
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { send, evaluate } = page
     await send('Page.enable')
     await send('Page.addScriptToEvaluateOnNewDocument', { source: PAGE_HELPERS })

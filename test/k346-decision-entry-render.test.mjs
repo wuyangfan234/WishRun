@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { createOrchestrator } from '../src/core/index.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const binary = findChromium()
@@ -16,7 +16,6 @@ const q = JSON.stringify
 renderTest('#346 真渲染：发指令先确认再关卡、无话题卡不显示提问、说明卡不挤掉也不计入待拍板、答案没送达可重发', {
   skip: !binary && '未找到 Chromium 或 Chrome', timeout: 60000,
 }, async (signal, t) => {
-  const [debugPort] = await freePorts(1)
   const root = makeTempRoot('ic-k346-')
   let web, browser, page, turn
   const runtime = createSessionRuntime({
@@ -48,8 +47,8 @@ renderTest('#346 真渲染：发指令先确认再关卡、无话题卡不显示
 
     web = createStandaloneServer({ core, runtime })
     const { port } = await web.listen(0)
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { evaluate, send } = page
     const wait = expr => waitFor(() => evaluate(expr), expr)
     const click = async id => {

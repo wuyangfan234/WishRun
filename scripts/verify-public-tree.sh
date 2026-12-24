@@ -10,6 +10,7 @@
 # 不联网、不 push、不改远端；前端依赖软链开发树的 frontend/node_modules（等价于 CI 的 npm ci）。
 # 可选：PRIVACY_DENYLIST=<仓库外文件> 让 privacy-scan 步骤额外加载本机 denylist。该变量只传给 privacy-scan 一步，
 # 其余步骤（含 npm test 里的公开面门禁用例）一律不带 denylist，与 CI 口径一致。denylist 是否加载写进 00-denylist 日志。
+# 每一步都不带 Agent 会话注入的变量（见 clear_session_env）。出错或被中断时也会删除临时目录，--keep 除外。
 # 退出码：0 全绿；1 有一步失败（看 SUMMARY）；2 用法或环境错误。
 set -u
 
@@ -46,6 +47,16 @@ SHA=$(git -C "$REPO" rev-parse --verify "$REF^{commit}") || exit 2
 BASE="${TMPDIR:-/tmp}"
 BASE="${BASE%/}"
 WORK=$(mktemp -d "$BASE/ic-public-tree.XXXXXX") || exit 2
+# Every way out removes $WORK unless --keep was given. The normal path below lists and deletes it first; this covers
+# the rest. Bash runs a signal trap once the current step has ended, and Ctrl-C ends that step too.
+remove_work() {
+  [ "$KEEP" -eq 0 ] && [ -d "$WORK" ] || return 0
+  cd "$BASE" && rm -rf "$WORK"
+}
+trap remove_work EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 TREE="$WORK/tree"
 LOG="$WORK/logs"
 mkdir -p "$LOG"
@@ -59,6 +70,10 @@ printf 'step\texit\tseconds\tlog\n' > "$SUMMARY"
 FAILED=0
 N=0
 
+# An agent session exports its own CLI path, endpoint and token. Tests that probe engines would pick them up, and CI has
+# none of them.
+clear_session_env() { unset ${!CLAUDE@} ${!ANTHROPIC@} CODEX_PATH; }
+
 # step <name> <command...>: run inside the export tree, full output to logs/NN-name.log.
 step() {
   local name=$1; shift
@@ -69,7 +84,7 @@ step() {
   echo "== [$N] $name: $*"
   {
     echo "\$ $*"
-    (cd "$TREE" && "$@")
+    (clear_session_env; cd "$TREE" && "$@")
   } > "$LOG/$file" 2>&1
   local rc=$?
   printf '%s\t%s\t%s\t%s\n' "$name" "$rc" "$((SECONDS - t0))" "$file" >> "$SUMMARY"
@@ -146,8 +161,8 @@ step git-commit git -c user.email=dev@invalid -c user.name=dev -c commit.gpgsign
 step git-log git log --format='%H %an <%ae> %s' --name-only -1 --stat=200
 step manifest-verify node scripts/export-public-tree.mjs --verify . --repo "$REPO"
 step blob-count /bin/sh -c 'echo "git ls-tree blobs: $(git ls-tree -r HEAD | grep -c " blob ")"; echo "find files: $(find . -path ./.git -prune -o -type f -print | wc -l | tr -d " ")"'
-# site/ and the site-only tooling (#152) stay in the dev repo, like the internal files.
-step internal-absent assert_absent evidence .local docs/evidence-redaction-report.md docs/oss-pre-public-audit.md docs/public-export.md .privacy-denylist site test/site.test.mjs test/site-render.test.mjs scripts/site-assets.mjs scripts/site-assets.json .agents/skills/site-assets .agents/tools/site-perf-probe
+# site/ and the site-only tooling (#152) and the release tooling (#383) stay in the dev repo, like the internal files.
+step internal-absent assert_absent evidence .local docs/evidence-redaction-report.md docs/oss-pre-public-audit.md docs/public-export.md .privacy-denylist site test/site.test.mjs test/site-render.test.mjs scripts/site-assets.mjs scripts/site-assets.json .agents/skills/site-assets .agents/tools/site-perf-probe scripts/publish-public-release.mjs test/public-release-gate.test.mjs
 step link-node-modules ln -s "$NM" frontend/node_modules
 # .github/workflows/ci.yml order: node --version, node --check main.mjs, npm ci (symlink above), build, npm test.
 step node-version node --version

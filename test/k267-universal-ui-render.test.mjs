@@ -9,7 +9,7 @@ import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import { settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const binary = findChromium()
@@ -111,7 +111,6 @@ renderTest('#267 真渲染：decision/plan 通用证据、交互对比、项目 
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome',
   timeout: 140000,
 }, async signal => {
-  const [debugPort] = await freePorts(1)
   const root = makeTempRoot('ic-k267-render-')
   const dataDir = join(root, 'data')
   mkdirSync(dataDir, { recursive: true })
@@ -204,8 +203,8 @@ renderTest('#267 真渲染：decision/plan 通用证据、交互对比、项目 
     web = createStandaloneServer({ core, runtime, log: quiet })
     const { port } = await web.listen(0)
     const base = `http://127.0.0.1:${port}`
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     await page.send('Page.enable')
     await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `
       if (!localStorage.getItem('infinite-code:locale')) localStorage.setItem('infinite-code:locale', 'zh');

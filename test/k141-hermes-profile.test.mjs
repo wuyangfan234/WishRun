@@ -798,7 +798,7 @@ renderTest('#141e 真渲染：Agent 配置页中英文明暗主题清晰显示 h
   skip: !CHROMIUM_BIN && 'no Chromium/Chrome installed',
   timeout: 120_000,
 }, async signal => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-k141-ui-')
   const shotDir = process.env.IC_K141_SHOT_DIR || ''
   let kernel, browser, page
@@ -826,8 +826,8 @@ renderTest('#141e 真渲染：Agent 配置页中英文明暗主题清晰显示 h
       modelConfigs: [{ id: 'cfg-c', harness: 'codex-acp', authMode: 'native', profile: 'ignored', model: '', effort: '' }],
     })
 
-    browser = await launchChromium({ binary: CHROMIUM_BIN, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary: CHROMIUM_BIN, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { evaluate, send } = page
     await send('Page.enable')
     await send('Runtime.enable')

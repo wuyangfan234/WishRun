@@ -61,7 +61,7 @@ function workbenchTest(name, body) {
     skip: !binary && '未找到 Chromium 或 Chrome',
     timeout: 90_000,
   }, async signal => {
-    const [port, mcpPort, debugPort] = await freePorts(3)
+    const [port, mcpPort] = await freePorts(2)
     const root = makeTempRoot('ic-k329-render-')
     let kernel, browser, page
     const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
@@ -69,8 +69,8 @@ function workbenchTest(name, body) {
       seed(join(root, 'data'))
       kernel = startKernel({ repo: ROOT, root, port, mcpPort })
       await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
-      browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-      page = await openPage(debugPort)
+      browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+      page = await openPage(browser.debugPort)
       const { evaluate, send } = page
       const wait = (expr, label = expr) => waitUntil(() => evaluate(expr), { label, signal })
       const click = sel => evaluate(`document.querySelector(${JSON.stringify(sel)}).click()`)

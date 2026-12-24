@@ -11,7 +11,7 @@ import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { armInPageObserver, createDeferredGate, settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { DESKTOP_MOUSE_ARGS, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { DESKTOP_MOUSE_ARGS, findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const binary = findChromium()
@@ -60,7 +60,6 @@ const PAGE_SETUP = `
 // nothing here can launch it without the render lock. The engine accepts a prompt and never answers.
 function deskTest(name, body, { extraArgs } = {}) {
   renderTest(name, { skip: !binary && '未找到 Chromium 或 Chrome', timeout: 90000 }, async (signal, t) => {
-    const [debugPort] = await freePorts(1)
     const root = makeTempRoot('ic-k350-')
     let web, browser, page
     const runtime = createSessionRuntime({
@@ -79,8 +78,8 @@ function deskTest(name, body, { extraArgs } = {}) {
       core.db.updateSettings({ onboardingCompleted: true })
       web = createStandaloneServer({ core, runtime })
       const { port } = await web.listen(0)
-      browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome'), extraArgs })
-      page = await openPage(debugPort)
+      browser = await launchChromium({ binary, userDataDir: join(root, 'chrome'), extraArgs })
+      page = await openPage(browser.debugPort)
       const { evaluate, send } = page
       const wait = expr => waitFor(() => evaluate(expr), expr)
       await send('Page.enable')
@@ -89,7 +88,7 @@ function deskTest(name, body, { extraArgs } = {}) {
         t, root, core, runtime, page, evaluate, send, wait,
         // Another tab of the same browser, on the same workbench.
         openTab: async query => {
-          const tab = await openPage(debugPort, { newTab: true })
+          const tab = await openPage(browser.debugPort, { newTab: true })
           await tab.send('Page.enable')
           await tab.send('Page.addScriptToEvaluateOnNewDocument', { source: PAGE_SETUP })
           await tab.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, mobile: false, deviceScaleFactor: 1 })

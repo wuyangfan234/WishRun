@@ -1,10 +1,10 @@
 // Run from the repository root after building web/dist. All traffic stays on loopback.
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { findChromium, freePorts, launchChromium, openPage, rpc, sleep, startKernel, stop, waitFor } from '../test/helpers/real-render.mjs'
+import { startWebhookReceiver } from '../test/helpers/webhook-receiver.mjs'
 
 const binary = findChromium()
 assert.ok(binary, 'Set INFINITE_CODE_CHROMIUM to the Chromium executable')
@@ -14,24 +14,20 @@ mkdirSync(out, { recursive: true })
 const root = mkdtempSync(join(tmpdir(), 'ic-push-ui-'))
 process.env.INFINITE_CODE_HOME = root
 process.env.INFINITE_CODE_HOST = '127.0.0.1'
-const [port, mcpPort, debugPort, receiverPort] = await freePorts(4)
-process.env.INFINITE_CODE_SERVERCHAN_BASE = 'http://127.0.0.1:' + receiverPort
-const { proc, base } = startKernel({ repo: process.cwd(), root, port, mcpPort })
-const requests = []
 // Loopback stand-in for sctapi.ftqq.com; the kernel child inherits INFINITE_CODE_SERVERCHAN_BASE.
 const sendKey = 'SCT' + '000000fakekey'
-const receiver = createServer(async (req, res) => {
-  let body = ''
-  for await (const part of req) body += part
-  requests.push({ url: req.url, ...JSON.parse(body) })
-  res.end(JSON.stringify({ code: 0, message: '', data: { pushid: '1', readkey: 'r' } }))
+const { hits: requests, ...receiver } = await startWebhookReceiver({
+  path: `/${sendKey}.send`,
+  respond: res => res.end(JSON.stringify({ code: 0, message: '', data: { pushid: '1', readkey: 'r' } })),
 })
+process.env.INFINITE_CODE_SERVERCHAN_BASE = receiver.url
+const [port, mcpPort] = await freePorts(2)
+const { proc, base } = startKernel({ repo: process.cwd(), root, port, mcpPort })
 let browser, page
 try {
-  await new Promise((ok, fail) => receiver.once('error', fail).listen(receiverPort, '127.0.0.1', ok))
   await waitFor(() => rpc(base, 'save-settings', { onboardingCompleted: true }), 15000, 'kernel')
-  browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-  page = await openPage(debugPort)
+  browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+  page = await openPage(browser.debugPort)
   const { evaluate, send } = page
   await send('Page.enable')
   const wait = expr => waitFor(() => evaluate(expr), 10000, expr)
@@ -99,25 +95,24 @@ try {
       assert.equal(await evaluate(`document.querySelector('[data-testid="push-serverchan-signup"]').getAttribute('href')`), 'https://sct.ftqq.com/r/1000083')
       await click('push-test-serverchan')
       await wait(`document.querySelector('[data-testid="push-history"]').innerText.includes('200')`)
-      assert.deepEqual(requests.map(r => [r.url, r.title]), [['/' + sendKey + '.send', '测试通知 · WishRun']])
+      assert.deepEqual(requests.map(r => [r.url, r.body.title]), [['/' + sendKey + '.send', '测试通知 · WishRun']])
     }
   }
 
   const { project } = (await rpc(base, 'add-project', { name: 'Preview', requireHumanForDeploy: true })).result
   const { todo } = (await rpc(base, 'create-todo', { title: 'Verify board link', projectId: project.id, kind: 'deploy' })).result
   await waitFor(() => requests.length === 2, 5000, 'deploy_pending')
-  const link = /\[打开看板\]\(([^)]+)\)/.exec(requests[1].desp)?.[1]
+  const link = /\[打开看板\]\(([^)]+)\)/.exec(requests[1].body.desp)?.[1]
   assert.equal(link, base + '/?todo=' + todo.id)
   await send('Page.navigate', { url: link })
   await wait(`document.querySelector('.ic-drawer')?.innerText.includes('Verify board link')`)
-  const report = { results, requests: requests.map(r => r.title), openedCard: link.endsWith(todo.id) }
+  const report = { results, requests: requests.map(r => r.body.title), openedCard: link.endsWith(todo.id) }
   console.log(JSON.stringify(report))
   writeFileSync(join(out, 'render.json'), JSON.stringify(report, null, 2) + '\n')
 } finally {
   page?.close()
   await stop(browser?.proc)
   await stop(proc)
-  receiver.closeAllConnections()
   receiver.close()
   rmSync(root, { recursive: true, force: true, maxRetries: 3 })
 }

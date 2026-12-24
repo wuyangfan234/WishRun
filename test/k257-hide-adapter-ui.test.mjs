@@ -188,7 +188,7 @@ renderTest('k257 real render: primary Settings engine list & HarnessMatrix hide 
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome',
   timeout: 120_000,
 }, async signal => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-k257-render-')
   const bin = join(root, 'bin')
   const home = join(root, 'home')
@@ -264,8 +264,8 @@ renderTest('k257 real render: primary Settings engine list & HarnessMatrix hide 
         && !('adapterVersion' in kimi)
     }, { timeoutMs: 15_000, intervalMs: 50, label: 'cli versions populated', signal })
 
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { evaluate, send } = page
     await send('Page.enable')
     await send('Page.addScriptToEvaluateOnNewDocument', {

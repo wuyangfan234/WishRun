@@ -31,7 +31,8 @@ import { availableParallelism, homedir, tmpdir, totalmem } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { inspect } from 'node:util'
+import { getCallSites, inspect } from 'node:util'
+import { compileFunction } from 'node:vm'
 import { isInstalledBrowser, tierForbidsBrowser } from './tier-guard.mjs'
 
 const T0 = Date.now()
@@ -932,6 +933,18 @@ function ensureInProcessAfterHook() {
   try { after(() => closeInProcessSharedBrowser()) } catch {}
 }
 
+/** test() for a helper. Node books a test under the file whose code calls test(), and offers no option to name another
+ *  one, so every failed render test was listed under this helper and its real file as a crashed process (#391). The call
+ *  is made from a frame that carries the position of the `*.test.mjs` line which registered the test. */
+function testAtCaller(...args) {
+  const site = getCallSites().find(({ scriptName }) => scriptName.endsWith('.test.mjs'))
+  if (!site) return test(...args)
+  const indent = ' '.repeat((site.columnNumber ?? site.column) - 1)
+  return compileFunction(`return (\n${indent}test(...args))`, ['test', 'args'], {
+    filename: site.scriptName, lineOffset: site.lineNumber - 2,
+  })(test, args)
+}
+
 /** Acquire before ports, kernel or in-process server. Keep the original active
  *  budget for killOnAbort, and hold the lock through the body's entire finally. */
 export function renderTest(name, { timeout = 120_000, isolatedBrowser = false, ...options } = {}, body) {
@@ -941,7 +954,7 @@ export function renderTest(name, { timeout = 120_000, isolatedBrowser = false, .
   const slots = resolveRenderSlots()
   // #318: renderTest always applies the machine-wide quota (unless IC_RENDER_GLOBAL_SLOTS=off) on top of the
   // worktree slot; the wait for both shares waitMs, so the Node timeout stays waitMs + timeout.
-  return test(name, { ...options, timeout: waitMs + timeout }, async t => {
+  return testAtCaller(name, { ...options, timeout: waitMs + timeout }, async t => {
     const quota = renderQuota()
     const lockDir = renderLockDir()
     const release = await acquireRenderLock({
@@ -1000,7 +1013,12 @@ export function findChromium() {
   return candidates.find(p => p && existsSync(p)) || null
 }
 
-/** n distinct free ports (all listeners stay open until every port is assigned, so none repeats). */
+/**
+ * n distinct ports that were free a moment ago (all listeners stay open until every port is assigned, so none repeats).
+ * Only for a kernel started with fixed --port / --mcp-port arguments: the ports are released again before this returns,
+ * so any other process can take one before the kernel binds it. Never for a Chromium, which binds port 0 itself (see
+ * launchChromiumDirect), and not for a server of the test's own, which can listen(0) and read server.address().port.
+ */
 export async function freePorts(n) {
   const servers = []
   try {
@@ -1339,7 +1357,8 @@ export function startKernel({ repo, root, port, mcpPort }) {
 // IC_RENDER_ISOLATED_BROWSER=1.
 const SHARED_LEASE = Symbol('shared-chromium-lease')
 const activeSharedLeases = new Set()
-const virtualPortLeases = new Map()
+// DevTools ports of the shared browsers this process ever leased, so that a port can never lead to their common context.
+const sharedDevToolsPorts = new Set()
 const inProcessSharedBySlot = new Map()
 const inProcessClosingBySlot = new Map()
 let inProcessBeforeExitHooked = false
@@ -1726,12 +1745,12 @@ async function acquireSharedBrowser({ binary, extraArgs = [], lockDir = renderLo
 
   const tempRoot = makeRegisteredTemp('ic-shared-chrome-', { base: tmpdir(), worktree: REPO_ROOT, kind: 'render-root' })
   const userDataDir = join(tempRoot, 'chrome')
-  const [debugPort] = await freePorts(1)
   let launched
   try {
     launched = await launchChromiumDirect({
-      binary, debugPort, userDataDir, extraArgs, tempRoots: systemTempRoots(), host: renderContext.getStore()?.host,
+      binary, userDataDir, extraArgs, tempRoots: systemTempRoots(), host: renderContext.getStore()?.host,
     })
+    const { debugPort } = launched
     const live = await probeSharedBrowser(debugPort, 5000)
     if (!live) throw new Error('shared Chromium missing browser WebSocket debugger URL')
     launched.proc.sharedTempRoot = tempRoot
@@ -1795,7 +1814,6 @@ async function disposeSharedLease(lease) {
     try { ws.close() } catch {}
   }
   lease.pageSockets.clear()
-  if (virtualPortLeases.get(lease.virtualDebugPort) === lease) virtualPortLeases.delete(lease.virtualDebugPort)
   activeSharedLeases.delete(lease)
   syncSignalHandlers()
   let healthy = true
@@ -1820,7 +1838,7 @@ async function disposeRenderLeases(leases) {
   await Promise.allSettled(list.map(lease => stopSharedLease(lease.procHandle)))
 }
 
-async function openSharedLease({ binary, debugPort, extraArgs = [], signal, lockDir, slot = 0, ctx }) {
+async function openSharedLease({ binary, extraArgs = [], signal, lockDir, slot = 0, ctx }) {
   for (let attempt = 0; attempt < 2; attempt++) {
     const shared = await acquireSharedBrowser({ binary, extraArgs, lockDir, slot, signal })
     let browserCdp
@@ -1847,7 +1865,6 @@ async function openSharedLease({ binary, debugPort, extraArgs = [], signal, lock
         slot,
         browserContextId,
         initialTargetId: targetId,
-        virtualDebugPort: debugPort,
         browserCdp,
         pageSockets: new Set(),
         disposed: false,
@@ -1865,7 +1882,7 @@ async function openSharedLease({ binary, debugPort, extraArgs = [], signal, lock
       lease.procHandle = procHandle
       activeSharedLeases.add(lease)
       syncSignalHandlers()
-      virtualPortLeases.set(debugPort, lease)
+      sharedDevToolsPorts.add(shared.debugPort)
       ctx?.leases?.add(lease)
       if (shared.reused) trace(`shared reuse pid=${shared.browserPid} port=${shared.debugPort} slot=${slot} context=${browserContextId}`)
       else trace(`shared ready pid=${shared.browserPid} port=${shared.debugPort} slot=${slot} context=${browserContextId}`)
@@ -1892,7 +1909,23 @@ async function openSharedLease({ binary, debugPort, extraArgs = [], signal, lock
   }
 }
 
-async function launchChromiumDirect({ binary, debugPort, userDataDir, extraArgs = [], tempRoots = systemTempRoots(), host }) {
+const devToolsPortFile = userDataDir => join(userDataDir, 'DevToolsActivePort')
+
+/** The DevTools port a Chromium bound for itself, 0 until it listens. With --remote-debugging-port=0 it then writes the
+ *  port and the path of its browser WebSocket into its profile; without both lines the file is still being written. */
+export function readDevToolsPort(userDataDir) {
+  let text
+  try { text = readFileSync(devToolsPortFile(userDataDir), 'utf8') } catch { return 0 }
+  const port = Number(/^(\d+)\r?\n\/devtools\/browser\/\S/.exec(text)?.[1])
+  return port >= 1 && port <= 65535 ? port : 0
+}
+
+/**
+ * Start a Chromium of its own. It binds its DevTools port itself (port 0) and says which one it got, so no other process
+ * can take the port in between (#395). With a port chosen beforehand that did happen: Chromium then listens on [::1]
+ * without an error, and everybody who polls 127.0.0.1 waits in vain or talks to a stranger.
+ */
+async function launchChromiumDirect({ binary, userDataDir, extraArgs = [], tempRoots = systemTempRoots(), host }) {
   currentRenderSignal()?.throwIfAborted()
   let resident
   if (host) {
@@ -1908,7 +1941,9 @@ async function launchChromiumDirect({ binary, debugPort, userDataDir, extraArgs 
   }
   let proc
   try {
-    proc = spawn(binary, ['--headless=new', `--remote-debugging-port=${debugPort}`, `--user-data-dir=${userDataDir}`,
+    // Chromium leaves the file behind when it ends. In a profile used before it names the port of the previous one.
+    rmSync(devToolsPortFile(userDataDir), { force: true })
+    proc = spawn(binary, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${userDataDir}`,
       '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-gpu',
       // --headless=new still plays page audio (e.g. Web Audio notification chimes) through the host's speakers.
       '--mute-audio',
@@ -1934,11 +1969,14 @@ async function launchChromiumDirect({ binary, debugPort, userDataDir, extraArgs 
   proc.once('error', e => { stderr += `\nspawn error: ${e.message}` })
   trace(`spawned ${binary} pid=${proc.pid} processGroup=${proc.processGroup}`)
   const tail = () => stderr.trim().split('\n').slice(-12).join('\n')
+  let debugPort = 0
   try {
     await waitFor(async () => {
       if (proc.exitCode !== null || proc.signalCode !== null) {
         throw Object.assign(new Error(`Chromium exited before DevTools came up (code=${proc.exitCode} signal=${proc.signalCode})`), { fatal: true })
       }
+      debugPort ||= readDevToolsPort(userDataDir)
+      if (!debugPort) throw new Error('Chromium has not reported a DevTools port yet (no DevToolsActivePort in its profile)')
       return (await (await fetchBounded(`http://127.0.0.1:${debugPort}/json/list`, {}, 3000)).json()).some(t => t.type === 'page')
     }, 'chromium')
   } catch (e) {
@@ -1947,13 +1985,19 @@ async function launchChromiumDirect({ binary, debugPort, userDataDir, extraArgs 
     throw new Error(`${e.message}\n--- ${binary} stderr (tail) ---\n${tail()}`)
   }
   trackChromeSingleton(proc, userDataDir, tempRoots)
+  trace(`chromium pid=${proc.pid} DevTools port=${debugPort}`)
+  proc.debugPort = debugPort
   return { proc, stderrTail: tail, shared: false, debugPort }
 }
 
 /** Launch headless Chromium (or lease an isolated BrowserContext on the shared slot Chromium inside renderTest).
- *  Pass `isolatedBrowser: true` (here or on renderTest) to force a dedicated cold Chromium process. */
+ *  Pass `isolatedBrowser: true` (here or on renderTest) to force a dedicated cold Chromium process.
+ *  The returned `debugPort` (also `proc.debugPort`) is the port Chromium really listens on; it cannot be chosen (#395). */
 export async function launchChromium(options = {}) {
-  const { binary, debugPort, userDataDir, extraArgs = [], tempRoots, isolatedBrowser = false, sharedBrowser } = options
+  const { binary, userDataDir, extraArgs = [], tempRoots, isolatedBrowser = false, sharedBrowser } = options
+  if ('debugPort' in options) {
+    throw new TypeError('launchChromium() takes no debugPort: Chromium binds its own. Open the page with openPage(browser.debugPort)')
+  }
   // #367: also reached from the child processes of a test, where the guard itself is not loaded.
   if (tierForbidsBrowser() && isInstalledBrowser(binary || findChromium())) {
     throw new Error(`a test of tier ${process.env.IC_TEST_TIER} starts a real browser; its first line must be "// @tier render"`)
@@ -1963,7 +2007,6 @@ export async function launchChromium(options = {}) {
   if (shouldUseSharedBrowser({ binary, extraArgs, isolatedBrowser, sharedBrowser, hasCustomTempRoots, ctx })) {
     return openSharedLease({
       binary,
-      debugPort,
       extraArgs,
       signal: ctx?.signal,
       lockDir: ctx?.lockDir || renderLockDir(),
@@ -1993,10 +2036,11 @@ export async function launchChromium(options = {}) {
     // A cold browser never qualifies for shared reuse, including between body completion and a t.after stop.
     if (host) host = { ...host, holder: { ...host.holder, hostKey: undefined } }
     const browser = await launchChromiumDirect({
-      binary, debugPort, userDataDir, extraArgs, host,
+      binary, userDataDir, extraArgs, host,
       tempRoots: hasCustomTempRoots ? tempRoots : systemTempRoots(),
     })
     browser.proc.spare = spare
+    sharedDevToolsPorts.delete(browser.debugPort)
     return browser
   } catch (err) {
     spare?.release()
@@ -2004,12 +2048,31 @@ export async function launchChromium(options = {}) {
   }
 }
 
+/** The BrowserContext a caller of openPage() means, undefined for a Chromium of its own. Two leases of one test share the
+ *  port of their browser, and without a lease the port leads to the context all tests have in common: both are errors. */
+function leaseBehind(browser, debugPort) {
+  if (typeof browser !== 'number') {
+    const lease = (browser.proc ?? browser)[SHARED_LEASE]
+    if (lease?.disposed) throw new Error('openPage(): this browser has been stopped')
+    return lease
+  }
+  const leases = [...activeSharedLeases].filter(lease => lease.shared.debugPort === debugPort)
+  if (leases.length > 1) {
+    throw new Error(`openPage(${debugPort}): ${leases.length} browsers of this process share that port, pass the one from launchChromium() instead`)
+  }
+  if (!leases.length && sharedDevToolsPorts.has(debugPort)) throw new Error(`openPage(${debugPort}): the browser on that port has been stopped`)
+  return leases[0]
+}
+
 /**
  * Minimal CDP client over the initial about:blank page target, a second tab (`newTab`: own page, script realm and
  * connections, shared storage within the same BrowserContext), or an explicit `targetId`. Every call is bounded.
+ * `browser` is what launchChromium() returned, or its `debugPort` while no second browser is open.
  */
-export async function openPage(debugPort, { newTab = false, targetId } = {}) {
-  const lease = virtualPortLeases.get(debugPort)
+export async function openPage(browser, { newTab = false, targetId } = {}) {
+  const debugPort = typeof browser === 'number' ? browser : browser?.debugPort
+  if (!Number.isInteger(debugPort) || debugPort <= 0) throw new TypeError('openPage() needs the browser from launchChromium() or its debugPort')
+  const lease = leaseBehind(browser, debugPort)
   let wsUrl
   if (lease) {
     let tid = targetId || lease.initialTargetId
@@ -2133,8 +2196,8 @@ async function runSharedBrowserHost() {
   try {
     tempRoot = makeRegisteredTemp('ic-shared-chrome-', { base: tmpdir(), worktree: REPO_ROOT, kind: 'render-root' })
     const userDataDir = join(tempRoot, 'chrome')
-    const [debugPort] = await freePorts(1)
-    browser = await launchChromiumDirect({ binary, debugPort, userDataDir, extraArgs, tempRoots: systemTempRoots(), host })
+    browser = await launchChromiumDirect({ binary, userDataDir, extraArgs, tempRoots: systemTempRoots(), host })
+    const { debugPort } = browser
     const live = await probeSharedBrowser(debugPort, 5_000)
     if (!live) throw new Error('shared Chromium missing /json/version webSocketDebuggerUrl')
     if (pidGone(ownerPid)) {

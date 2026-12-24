@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { buildComposedPrompt, draftAfterSend, draftAfterWithdraw, emptyComposerDraft, orderedTopicQueue } from '../frontend/src/lib/composer-draft.js'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 test('慢请求成功只移除已发送的内容，保留新输入、新引用和上传中的文件', () => {
@@ -90,9 +90,8 @@ renderTest('浏览器连按回车只提交一次，迟到的响应不清空其�
     for (let i = 0; i < 16; ++i) db.appendTopicMessage('first', { role: 'assistant', content: '历史消息 ' + i })
     db.updateTopic('first', { queuePaused: true })
     const { port } = await web.listen(0)
-    const [debugPort] = await freePorts(1)
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'browser') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'browser') })
+    page = await openPage(browser.debugPort)
     const viewport = (width, height) => page.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false })
     const wait = expr => waitFor(() => page.evaluate(expr), expr)
     await page.send('Page.enable')

@@ -36,6 +36,9 @@ const NODE_DECLARATION_FILE = '.node-version'
 const NODE_PROBE_TIMEOUT_MS = 5000
 const NODE_RESOLVE_TIMEOUT_MS = 15000
 const ABORT_KILL_GRACE_MS = 1500
+// The totals scripts/run-tests.mjs prints. A failed run lists the reason of every failure below them (#391), so they are
+// not always its last line.
+const RUNNER_TOTALS = /^\[run-tests\] 共 \d+ 个文件/
 
 export function clipChars(text, max) {
   const chars = [...String(text ?? '')]
@@ -433,7 +436,7 @@ export async function runDeterministicTestGate({
       const durationMs = Date.now() - startedAt
       const exitCode = aborted ? 130 : timedOut ? 124 : (typeof rawExit === 'number' ? rawExit : 1)
       const lines = buf.trim().split('\n').filter(Boolean)
-      const lastLine = lines[lines.length - 1] || ''
+      const closing = lines.findLast(line => RUNNER_TOTALS.test(line)) ?? lines.at(-1) ?? ''
       const collected = collector.end()
       const failures = exitCode === 0 ? [] : collected.failures
       const failureCount = exitCode === 0 ? 0 : collected.failureCount
@@ -442,7 +445,7 @@ export async function runDeterministicTestGate({
       const failureNote = failureCount
         ? ` | 失败用例 ${failureCount} 条${shown.length ? `：${shown.join('；')}` : ''}${more > 0 ? `（另有 ${more} 条）` : ''}`
         : ''
-      const tail = lastLine ? ` | ${lastLine.slice(0, 140)}` : ''
+      const tail = closing ? ` | ${closing.slice(0, 140)}` : ''
       const seconds = (durationMs / 1000).toFixed(1)
       const summary = clipChars(
         aborted

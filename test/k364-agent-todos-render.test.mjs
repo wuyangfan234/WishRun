@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const binary = findChromium()
@@ -25,7 +25,6 @@ const DONE = MIXED.map(({ content }) => ({ content, status: 'completed' }))
 renderTest('#364 任务抽屉的待办清单：三态与计数、实时更新、完成后回看、无清单卡片不变，桌面与 390px 不裁切', {
   skip: !binary && '未找到 Chromium 或 Chrome', timeout: 110_000,
 }, async signal => {
-  const [debugPort] = await freePorts(1)
   const root = makeTempRoot('ic-k364-render-')
   let now = Date.UTC(2026, 11, 23, 6, 22, 0) // 14:22 in Shanghai
   let web, browser, page
@@ -60,8 +59,8 @@ renderTest('#364 任务抽屉的待办清单：三态与计数、实时更新、
 
     web = createStandaloneServer({ core })
     const { port } = await web.listen(0)
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { evaluate, send } = page
     const wait = expr => waitFor(() => evaluate(expr), 15_000, expr)
     await send('Page.enable')

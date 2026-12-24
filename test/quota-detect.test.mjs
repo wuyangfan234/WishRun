@@ -9,7 +9,7 @@ import {
   probeSingleQuotaProvider, quotaExhaustionFromProviders,
 } from '../src/core/index.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, rpc, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, rpc, stop, waitFor } from './helpers/real-render.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
@@ -280,9 +280,8 @@ renderTest('Chromium 真渲染：空态、检测、一键添加、去重、自�
   const unwatch = killOnAbort(signal, () => [browser?.proc])
   try {
     await ws.call('save-settings', { onboardingCompleted: true })
-    const [debugPort] = await freePorts(1)
-    browser = await launchChromium({ binary: chromium, debugPort, userDataDir: join(ws.root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary: chromium, userDataDir: join(ws.root, 'chrome') })
+    page = await openPage(browser.debugPort)
     await checkQuotaDetection(t, page, ws)
   } finally {
     unwatch()

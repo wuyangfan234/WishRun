@@ -64,6 +64,10 @@ test('#365 首次失败保留队位原地重跑：第二次通过照常合入，
   const env = await setup(t, { autoMerge: false })
   const { ctl, repo } = env
   const [a, b, c] = [await env.approved('card-a'), await env.approved('card-b'), await env.approved('card-c')]
+  const totals = '[run-tests] 共 337 个文件（渲染 337），3126 项测试，失败 1，跳过 6，用时 329.0 秒'
+  const reason = '[run-tests]   test/tabs.test.mjs:615:12 :: tabs stay put | failures=1: 390-zh-light [memories]: occluded header buttons'
+  const says = `${'ok 1 - noise\n'.repeat(400)}not ok 2 - tabs stay put\n${totals}\n[run-tests] 失败详情（1 条）：\n${reason}\n`
+  ctl.set('full.says', says)
   ctl.set('full.hold')
   ctl.set('full.fails', 1)
   const mergingA = env.o.mergeBuild({ todoId: a.id })
@@ -76,7 +80,12 @@ test('#365 首次失败保留队位原地重跑：第二次通过照常合入，
   const doneA = env.todo(a.id)
   assert.equal(doneA.phase, 'done')
   assert.equal(doneA.testGate.exitCode, 0)
-  assert.equal(doneA.testGate.firstFailure.exitCode, 9)
+  // #396 The record keeps what the first run said, up to the reason at its end; the rest is about the second run.
+  const { firstFailure } = doneA.testGate
+  assert.equal(firstFailure.exitCode, 9)
+  assert.equal(firstFailure.outputTail, says.slice(-3000))
+  assert.ok(firstFailure.summary.endsWith(` | 失败用例 1 条：tabs stay put | ${totals}`), firstFailure.summary)
+  assert.deepEqual([doneA.testGate.outputTail, doneA.testGate.failures, doneA.testGate.failureCount], ['', [], 0])
   assert.match(doneA.testGate.summary, /首次未通过，原地重跑后通过/)
   assert.equal(env.triggers(a.id).includes('gate_failed'), false, '重跑通过的卡不作为失败唤醒')
   assert.equal(doneA.failedCount || 0, 0)
@@ -86,6 +95,7 @@ test('#365 首次失败保留队位原地重跑：第二次通过照常合入，
   const [d, e] = [await env.approved('card-d'), await env.approved('card-e')]
   const before = ctl.fullRuns()
   const base = head(repo)
+  ctl.clear('full.says')
   ctl.set('full.hold')
   ctl.set('full.fails', 2)
   const mergingD = caught(env.o.mergeBuild({ todoId: d.id }))
@@ -98,6 +108,7 @@ test('#365 首次失败保留队位原地重跑：第二次通过照常合入，
   assert.match(failed.lastError, /已原地重跑 1 次仍未通过。首次：/)
   assert.equal(failed.lastError, failed.testGate.summary)
   assert.ok(failed.lastError.length <= 600)
+  assert.deepEqual(Object.keys(failed.testGate.firstFailure), ['exitCode', 'summary'], '没有输出就不留空字段')
   assert.equal(failed.progress || '', '')
   assert.deepEqual(env.triggers(d.id).filter(x => x === 'gate_failed'), ['gate_failed'])
   await env.phase(e.id, 'done')

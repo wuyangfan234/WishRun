@@ -10,7 +10,7 @@ import zh from '../frontend/src/lib/i18n/zh.js'
 import en from '../frontend/src/lib/i18n/en.js'
 import { observeInPage, settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
 
 const binary = findChromium()
@@ -148,11 +148,10 @@ renderTest('#273 调度、看板、提示条、行内代码与仓库差异 · Ch
   const web = createStandaloneServer({ core, runtime, log: {}, webDistDir: before ? process.env.IC_K273_BASE_DIST : undefined })
   defer(() => web.close())
   const { port } = await web.listen(0)
-  const [debugPort] = await freePorts(1)
-  const browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
+  const browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
   defer(() => stop(browser.proc))
   defer(killOnAbort(signal, () => [browser.proc]))
-  const page = await openPage(debugPort)
+  const page = await openPage(browser.debugPort)
   defer(() => page.close())
   const { send, evaluate } = page
   const wait = expr => waitFor(() => evaluate(`Boolean(${expr})`), 12000, expr)

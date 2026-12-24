@@ -80,7 +80,7 @@ function seed(dataDir) {
 renderTest('#43 真渲染：悬浮与焦点、触屏开关、实时计数、跨页和胶囊尺寸', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 90000,
 }, async (signal, t) => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-summary-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
@@ -89,11 +89,11 @@ renderTest('#43 真渲染：悬浮与焦点、触屏开关、实时计数、跨�
     kernel = startKernel({ repo, root, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
     browser = await launchChromium({
-      binary, debugPort, userDataDir: join(root, 'chrome'),
+      binary, userDataDir: join(root, 'chrome'),
       // Same explicit mouse capabilities as #42, including on headless Linux.
       extraArgs: ['--blink-settings=primaryPointerType=4,availablePointerTypes=4,primaryHoverType=2,availableHoverTypes=2'],
     })
-    page = await openPage(debugPort)
+    page = await openPage(browser.debugPort)
     const { evaluate, send } = page
     const report = { browser: (await send('Browser.getVersion')).product, checks: [] }
     const wait = expr => waitFor(() => evaluate(expr), expr)

@@ -14,7 +14,7 @@ import { createStandaloneServer } from '../src/server.mjs'
 import { buildReplyLengthMeta, countReplyChars } from '../src/shared/reply-length.mjs'
 import { settleFrames } from './helpers/deterministic.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { openWithPreferences } from './helpers/render-matrix.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
@@ -49,9 +49,8 @@ renderTest('k334 设置页开关即点即存、刷新后保持；诊断页字数
     const listen = async web => { webs.push(web); return `http://127.0.0.1:${(await web.listen(0)).port}` }
     await seed(core)
     const base = await listen(createStandaloneServer({ core }))
-    const [debugPort] = await freePorts(1)
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    const page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    const page = await openPage(browser.debugPort)
     const { send, evaluate } = page
     await send('Page.enable')
     await send('Page.addScriptToEvaluateOnNewDocument', { source: `window.__errors = []

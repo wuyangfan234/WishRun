@@ -245,7 +245,7 @@ renderTest('执行者按话题保存，新话题默认大总管，产物中心�
 }, async signal => {
   const root = realpathSync(makeTempRoot('ic-topic-files-'))
   const workspaceDir = join(root, 'ws')
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
   try {
@@ -257,8 +257,8 @@ renderTest('执行者按话题保存，新话题默认大总管，产物中心�
     db.close()
     kernel = startKernel({ repo: fileURLToPath(new URL('../', import.meta.url)), root, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, '内核')
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const until = expr => waitFor(() => page.evaluate(expr), expr)
     const click = async selector => {
       const el = 'document.querySelector(' + JSON.stringify(selector) + ')'

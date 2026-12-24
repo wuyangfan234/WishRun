@@ -9,7 +9,7 @@ import { createOrchestrator } from '../src/core/index.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { settleFrames, waitUntil } from './helpers/deterministic.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
 
@@ -90,14 +90,13 @@ renderTest('#130 真渲染：重启后中英文待确认停止，按视图独立
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 60000,
 }, async (signal, t) => {
   const { root, core, runtime, id, build, lead, topicId, tidy, prompts, queue, listen } = await recover(t)
-  const [debugPort] = await freePorts(1)
   let browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc])
   try {
     await queue()
     const { port } = await listen()
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { evaluate, send } = page
     const wait = expr => waitUntil(() => evaluate(expr), { label: expr, signal, timeoutMs: 25_000 })
     const capture = async name => {

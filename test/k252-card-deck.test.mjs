@@ -29,6 +29,7 @@ import {
   hasOfferDrifted,
   isDecisionPutAside,
   isStaleOfferError,
+  keepsPinnedCard,
   listPendingCards,
   matchesDeckToggleKey,
   orderedRiskDimensions,
@@ -405,6 +406,24 @@ test('#252-5 宿主权威事实条：Skipped 绝不算通过、审查失效优�
   assert.equal(act('approve_merge', { ...failed(true), deliveryState: { requiresMerge: true, readyToMerge: false } }).blocked, true)
   assert.equal(act('complete', { deliveryState: { readyToComplete: false } }).blocked, true)
   assert.equal(act('complete', { deliveryState: { readyToComplete: true } }).blocked, false)
+})
+
+test('#387 固定的那一版：后端改题目不换掉它，状态、归档、答案是否送达变了就跟上', () => {
+  const open = { id: 'card-x', kind: 'decision', status: 'open', archivedAt: 0, offerId: 'ofr-1', revision: 1, title: '发布窗口', questions: [{ id: 'when' }], resolution: null }
+  // Rewritten while it is being read: stays, and is reported as drifted.
+  const revised = { ...open, offerId: 'ofr-2', revision: 2, title: '发布窗口（改）', questions: [{ id: 'when' }, { id: 'scope' }], updatedAt: 9 }
+  assert.equal(keepsPinnedCard(open, revised), true)
+  assert.equal(hasOfferDrifted(open, revised).drifted, true)
+
+  assert.equal(keepsPinnedCard(open, { ...open, status: 'put_aside' }), false)
+  const closed = replyDelivered => ({ ...open, status: 'resolved', resolution: { action: 'resolve', ...(replyDelivered === undefined ? {} : { replyDelivered }) } })
+  assert.equal(keepsPinnedCard(open, closed(false)), false)
+  assert.equal(keepsPinnedCard(closed(true), { ...closed(true), archivedAt: 5 }), false)
+
+  for (const was of [undefined, false, true]) {
+    for (const is of [undefined, false, true]) assert.equal(keepsPinnedCard(closed(was), closed(is)), was === is, `${was} → ${is}`)
+  }
+  assert.equal(keepsPinnedCard(closed(false), { ...closed(false), updatedAt: 9 }), true, '又一次没送到：卡片不必换')
 })
 
 test('#252-6 陈旧 offer_id 漂移检测、409 冲突识别、键盘路由、顶栏去重与 #188 增量分类', () => {

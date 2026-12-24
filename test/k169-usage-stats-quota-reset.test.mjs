@@ -505,7 +505,7 @@ renderTest('#169 real render: DB-matched token usage dashboard, relative reset c
   { skip: CHROMIUM ? false : 'no Chromium/Chrome binary found (set INFINITE_CODE_CHROMIUM)', timeout: 120000 },
   async signal => {
     const root = makeTempRoot('ic-k169-render-')
-    const [port, mcpPort, debugPort] = await freePorts(3)
+    const [port, mcpPort] = await freePorts(2)
     const { proc: kernel, dataDir, base } = startKernel({ repo: REPO, root, port, mcpPort })
     let browser = null
     let page = null
@@ -564,8 +564,8 @@ renderTest('#169 real render: DB-matched token usage dashboard, relative reset c
       insU.run('u5-zero', 'sess-zero-2', 'run-z2', '', 'td-z2', '', 'agent-builder', 'dsh-acp', 'deepseek', 'deepseek-flash', 0, 0, 0, 0, 0, 0, twoDaysAgo + 3 * HOUR)
       db.close()
 
-      browser = await launchChromium({ binary: CHROMIUM, debugPort, userDataDir: join(root, 'chrome') })
-      page = await openPage(debugPort)
+      browser = await launchChromium({ binary: CHROMIUM, userDataDir: join(root, 'chrome') })
+      page = await openPage(browser.debugPort)
       await page.send('Page.enable')
       // Controllable Date.now offset hook for verifying live countdown refresh + visibilitychange correction
       await page.send('Page.addScriptToEvaluateOnNewDocument', {

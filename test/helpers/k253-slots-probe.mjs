@@ -3,16 +3,17 @@
 // Placed under test/helpers/ so test/render-lock.test.mjs's static renderTest-before-launchChromium
 // guard continues to apply strictly to test/*.test.mjs files.
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import {
-  existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync,
+  existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createFileGate, waitUntil } from './deterministic.mjs'
 import { listSharedLeftovers } from './k249-shared-probe.mjs'
 import {
-  DESKTOP_MOUSE_ARGS, acquireRenderLock, findChromium, renderLockDir, renderQuotaDir, reserveProbeQuota, slotLockDir,
+  DESKTOP_MOUSE_ARGS, acquireRenderLock, fetchBounded, findChromium, readDevToolsPort, renderLockDir, renderQuotaDir, reserveProbeQuota, slotLockDir,
 } from './real-render.mjs'
 import { copyWithImports } from './fake-worktree.mjs'
 import { makeTempRoot, removeTempRoot } from './temp-dir.mjs'
@@ -22,6 +23,12 @@ const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url))
 const REAL_RENDER_URL = pathToFileURL(fileURLToPath(new URL('./real-render.mjs', import.meta.url))).href
 const RUN_TESTS_PATH = fileURLToPath(new URL('../../scripts/run-tests.mjs', import.meta.url))
 const TRACE_TOOL_PATH = fileURLToPath(new URL('../../.agents/tools/render-lock-trace', import.meta.url))
+
+// How long a slot may take to hold its Chromium. A Chromium that never answers is given the same 25s by launchChromium,
+// so its own error comes too late: what the wait found on the spot has to tell the reason (#391).
+const READY_MS = 25_000
+// A file that keeps its slot for the probe must outlast the wait for the others, or two slots are never held at once.
+const HOLD_MS = 60_000
 
 const pidGone = pid => {
   try { process.kill(pid, 0); return false } catch (err) { return err?.code === 'ESRCH' }
@@ -51,15 +58,274 @@ function cleanChildEnv(tmp, extra = {}) {
   return { ...env, ...extra }
 }
 
-function spawnCollect(cmd, args, opts = {}) {
+export function spawnCollect(cmd, args, opts = {}) {
   const proc = spawn(cmd, args, { ...opts, stdio: ['ignore', 'pipe', 'pipe'] })
   let stdout = ''
   let stderr = ''
   proc.stdout.on('data', d => { stdout += String(d) })
   proc.stderr.on('data', d => { stderr += String(d) })
   const exit = new Promise(resolve => proc.once('exit', (code, signal) => resolve({ code, signal })))
-  return { proc, exit, stdout: () => stdout, stderr: () => stderr }
+  const closed = new Promise(resolve => proc.once('close', resolve))
+  return { proc, exit, closed, ended: () => proc.exitCode !== null || proc.signalCode !== null, stdout: () => stdout, stderr: () => stderr }
 }
+
+const names = dir => { try { return readdirSync(dir) } catch { return [] } }
+
+/** Claims in a probe's private lock root: the marker of every held slot, token and Chromium host, with who holds it. */
+function claimsIn(tmp) {
+  return names(tmp).filter(name => /\.lock(?:\.slot-\d+)?(?:\.host)?$/.test(name)).flatMap(name => names(join(tmp, name)).flatMap(owner => {
+    try { return [{ name, pid: Number(owner.split('-')[0]), ...JSON.parse(readFileSync(join(tmp, name, owner, 'holder.json'), 'utf8')) }] } catch { return [] }
+  }))
+}
+
+const shortName = name => name.replace(/^infinite-code-render-\w+?-/, '')
+
+const linesOf = (command, ...args) => execFileSync(command, args, {
+  encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024, timeout: 5000,
+}).split('\n')
+
+/** Who answers on the DevTools port that a Chromium says it has (#395: it binds one itself). A Chromium that could not have
+ *  its port on 127.0.0.1 takes the same one on [::1] without an error, and nobody ever finds it there. */
+async function describeChromium({ name, browserPid, userDataDir }) {
+  name = shortName(name)
+  if (pidGone(browserPid)) return `${name}: Chromium pid ${browserPid} is gone`
+  const port = readDevToolsPort(userDataDir)
+  if (!port) return `${name}: Chromium pid ${browserPid} runs, but has not reported a DevTools port`
+  const answers = await Promise.all(['127.0.0.1', '[::1]'].map(async host => {
+    try {
+      const res = await fetchBounded(`http://${host}:${port}/json/version`, {}, 1000)
+      return `${host} ${(await res.text()).includes('webSocketDebuggerUrl') ? 'is Chromium' : `is something else (HTTP ${res.status})`}`
+    } catch (err) { return `${host} does not answer (${err.cause?.code || err.name})` }
+  }))
+  return `${name}: Chromium pid ${browserPid} runs, DevTools port ${port}: ${answers.join(', ')}`
+}
+
+// ---- A stand-in for Chromium (#391) ------------------------------------------------------------------------------
+
+/** Writes a shell script to launch instead of `binary`. Its first launch is the real one, every later one runs the shell
+ *  code `fails` before that. Each launch leaves a line in `root`, see launchesOf().
+ *  The shell itself decides who is first, by creating a file that must not exist (noclobber, O_EXCL). `mkdir` is no such
+ *  claim: the one of Ubuntu 26.04 (uutils 0.10) looks first and then takes a directory that another process has just
+ *  created for its own. Of two launches at the same moment both were the first one, and nothing went wrong (#401). */
+export function standInChromium(root, { binary, fails }) {
+  const launcher = join(root, 'chromium')
+  writeFileSync(launcher, `#!/bin/sh
+slot='?' args=''
+case "$IC_SHARED_BROWSER_CONFIG" in *'"slot":'*) slot=\${IC_SHARED_BROWSER_CONFIG##*'"slot":'}; slot=\${slot%%[!0-9]*};; esac
+for arg in "$@"; do case "$arg" in --remote-debugging-port=*|--user-data-dir=*) args="$args $arg";; esac; done
+launch() { echo "$$ slot $slot at $(date -u +%H:%M:%SZ), $1:$args" >> '${root}/launches'; }
+if (set -C; : > '${root}/first') 2>/dev/null; then launch 'the real one'; exec '${binary}' "$@"; fi
+launch 'goes wrong'
+${fails}
+exec '${binary}' "$@"
+`, { mode: 0o755 })
+  return launcher
+}
+
+/** One line for each launch of the stand-in in `root`: its pid and slot, which way it went, and what that pid is now.
+ *  Paths in `root` are given without it, a gate keeps only the beginning of a message. */
+export function launchesOf(root) {
+  let launches
+  try { launches = readFileSync(join(root, 'launches'), 'utf8').trim().split('\n') } catch { return [] }
+  let now
+  try {
+    const table = processTable()
+    now = pid => { const row = table.get(pid); return row ? `${row.stat} ${row.command.slice(0, 200)}` : 'gone' }
+  } catch (err) { now = () => `unknown (${err.message})` }
+  return launches.map(line => `launch pid ${line}; now ${now(parseInt(line, 10))}`.replaceAll(`${root}/`, ''))
+}
+
+/** What every slot, Chromium, launch of a stand-in and run is at. */
+async function describeSlots({ runs, tmp, gates }) {
+  const claims = claimsIn(tmp)
+  const browsers = await Promise.all(claims.filter(({ browserPid }) => browserPid).map(describeChromium))
+  const healthy = line => line.includes('127.0.0.1 is Chromium')
+  // What is wrong comes first: a gate keeps only the beginning of a message.
+  const lines = [
+    ...Object.entries(gates).filter(([, gate]) => !gate.isReady()).map(([name]) => `${name} is not ready`),
+    ...browsers.filter(line => !healthy(line)), ...launchesOf(dirname(tmp)), ...browsers.filter(healthy),
+  ]
+  for (const [name, gate] of Object.entries(gates)) if (gate.isReady()) lines.push(`${name} is ready: ${gate.readReady()}`)
+  for (const { name, pid, file, steps = [] } of claims.filter(({ browserPid }) => !browserPid)) {
+    lines.push(`${shortName(name)}: ${file} pid ${pid} ${pidGone(pid) ? 'gone' : 'alive'}, last steps: ${steps.slice(-4).map(({ msg }) => msg).join(' | ')}`)
+  }
+  for (const run of runs) {
+    if (run.ended()) await Promise.race([run.closed, sleep(1000)])
+    lines.push(`run pid ${run.proc.pid} ${run.ended() ? 'has ended' : 'is alive'}`, run.stderr().slice(-1500), run.stdout().slice(-1500))
+  }
+  return lines.filter(Boolean).join('\n')
+}
+
+/** Wait for `until`, by default for every gate to be ready. A file that failed first or a run that is over cannot get
+ *  there any more, so that ends the wait at once. Either way the error says what every slot, Chromium and run was at. */
+async function waitForSlots({ runs, tmp, gates, label, timeoutMs = READY_MS, until = () => Object.values(gates).every(gate => gate.isReady()) }) {
+  const failure = gate => { try { return readFileSync(`${gate.readyPath}.failed`, 'utf8') } catch { return '' } }
+  const over = message => Object.assign(new Error(message), { fatal: true })
+  try {
+    await waitUntil(() => {
+      if (until()) return true
+      for (const [name, gate] of Object.entries(gates)) if (failure(gate)) throw over(`${name} failed while waiting for ${label}: ${failure(gate)}`)
+      // With several runs, one that is done with all its files ends well while the others go on.
+      const lost = runs.find(run => run.ended() && (run.proc.exitCode !== 0 || runs.every(other => other.ended())))
+      if (lost) throw over(`the run pid ${lost.proc.pid} ended (code=${lost.proc.exitCode} signal=${lost.proc.signalCode}) while waiting for ${label}`)
+      return false
+    }, { timeoutMs, label })
+  } catch (err) {
+    throw new Error(`${err.message}\n${await describeSlots({ runs, tmp, gates })}`)
+  }
+}
+
+// ---- Cleaning up after a probe (#397) ------------------------------------------------------------------------
+// A probe's directory may go once nobody can write into it any more. The claims in it do not tell: a Chromium host drops
+// its own first and only then writes the reply that its start has failed. That file used to appear while the directory
+// was being removed (ENOTEMPTY). So the processes themselves have to be gone, and these functions look for them.
+
+/** Every process: parent, group, state and command line. Throws when it cannot tell, that must not look like an end. */
+function processTable() {
+  const table = new Map()
+  for (const line of linesOf('ps', '-axww', '-o', 'pid=,ppid=,pgid=,uid=,stat=,command=')) {
+    const row = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/.exec(line)
+    if (!row) continue
+    const [pid, ppid, pgid, uid] = row.slice(1, 5).map(Number)
+    table.set(pid, { pid, ppid, pgid, uid, stat: row[5], command: row[6] })
+  }
+  if (!table.has(process.pid)) throw new Error('ps does not list the running processes')
+  return table
+}
+
+/** The environment of each process and with `cwd` its working directory, as text to search. A host names the probe's
+ *  directory nowhere else. Never print this, it holds whatever the developer has exported. */
+function surroundings(pids, { cwd }) {
+  const texts = new Map(pids.map(pid => [pid, '']))
+  const add = (pid, text) => { if (texts.has(pid)) texts.set(pid, `${texts.get(pid)}\n${text}`) }
+  if (process.platform === 'linux') {
+    for (const pid of pids) {
+      try { add(pid, readFileSync(`/proc/${pid}/environ`, 'utf8')) } catch {}
+      try { add(pid, readlinkSync(`/proc/${pid}/cwd`)) } catch {}
+    }
+    return texts
+  }
+  for (const line of linesOf('ps', '-axwwE', '-o', 'pid=,command=')) add(parseInt(line, 10), line)
+  if (cwd) {
+    let pid
+    for (const line of linesOf('/usr/sbin/lsof', '-b', '-w', '-a', '-d', 'cwd', '-u', String(process.getuid()), '-Fpn')) {
+      if (line[0] === 'p') pid = Number(line.slice(1))
+      else if (line[0] === 'n') add(pid, line.slice(1))
+    }
+  }
+  return texts
+}
+
+/** The pids in a probe's own records: who holds a claim, and every host with its Chromium. */
+function recordedPids(root) {
+  return [root, ...names(root).map(name => join(root, name))].flatMap(dir => [
+    ...claimsIn(dir),
+    ...names(dir).filter(name => name.endsWith('.browser.json')).map(name => {
+      try { return JSON.parse(readFileSync(join(dir, name), 'utf8')) ?? {} } catch { return {} }
+    }),
+  ]).flatMap(({ pid, brokerPid, browserPid }) => [pid, brokerPid, browserPid])
+}
+
+/** Returns a function that lists the live processes of a probe: its runs, whoever its records name, whoever has its
+ *  directory in the command line, environment or working directory, all that these started, and their process groups.
+ *  It remembers them between calls, a process whose parent has gone is still found. This process, its ancestors and
+ *  their groups are never on the list. */
+function probeProcesses(root, runs) {
+  const inRoot = new RegExp(`${root.replace(/[^\w/]/g, '\\$&')}(?![\\w.-])`)
+  const known = new Map()
+  const groups = new Set()
+  return ({ cwd = false } = {}) => {
+    const table = processTable()
+    const own = new Set()
+    for (let row = table.get(process.pid); row && !own.has(row.pid); row = table.get(row.ppid)) own.add(row.pid)
+    const ownGroups = new Set([...own].map(pid => table.get(pid).pgid))
+    const live = [...table.values()].filter(row => row.uid === process.geteuid() && !row.stat.startsWith('Z') && !own.has(row.pid))
+    const around = surroundings(live.map(row => row.pid), { cwd })
+    const running = new Set(runs.filter(run => !run.ended()).map(run => run.proc.pid))
+    const recorded = new Set(recordedPids(root))
+    const found = live.filter(row => running.has(row.pid) || recorded.has(row.pid) || groups.has(row.pgid)
+      || known.get(row.pid) === row.command || inRoot.test(row.command) || inRoot.test(around.get(row.pid)))
+    for (const { pid } of found) found.push(...live.filter(row => row.ppid === pid && !found.includes(row)))
+    for (const row of found) {
+      known.set(row.pid, row.command)
+      if (row.pgid > 1 && !ownGroups.has(row.pgid)) groups.add(row.pgid)
+    }
+    return found.map(row => ({ ...row, isRun: running.has(row.pid), target: groups.has(row.pgid) ? -row.pgid : row.pid }))
+  }
+}
+
+// The runs end first, they take their workers and browsers along. A host whose Chromium has gone cleans up after it and
+// ends by itself, so it is asked later than the others.
+const END_STEPS = [
+  { signal: 'SIGTERM', ms: 3000, to: row => row.isRun, until: left => !left.some(row => row.isRun) },
+  { signal: 'SIGTERM', ms: 3000, to: row => !row.command.includes('--shared-browser-host') },
+  { signal: 'SIGTERM', ms: 2000 },
+  { signal: 'SIGKILL', ms: 5000 },
+]
+
+const processLines = rows => rows.map(({ pid, ppid, pgid, stat, command }) => `  pid ${pid} ppid ${ppid} pgid ${pgid} ${stat} ${command.slice(0, 300)}`)
+
+/** End all processes of a probe and return when none is left. Throws when that does not work. */
+async function endProcesses(root, runs, steps = END_STEPS) {
+  if (process.platform === 'win32') {
+    for (const run of runs) if (!run.ended()) run.proc.kill()
+  } else {
+    const find = probeProcesses(root, runs)
+    let first = true
+    let left
+    let problem
+    for (const { signal, ms, to = () => true, until = () => false } of steps) {
+      const sent = new Set()
+      await waitUntil(() => {
+        left = undefined
+        // Working directories are slow to get on macOS, so only the first look and the last one ask for them.
+        left = find({ cwd: first })
+        first = false
+        // A process that is just being started can be missing from one list.
+        if (!left.length) left = find({ cwd: true })
+        if (!left.length || until(left)) return true
+        for (const { pid, target } of left.filter(to)) {
+          if (sent.has(target)) continue
+          sent.add(target)
+          try { process.kill(target, signal) } catch { try { process.kill(pid, signal) } catch {} }
+        }
+        return false
+      }, { timeoutMs: ms, intervalMs: 25, label: `the processes of ${root} to end` }).catch(err => { problem = err })
+      if (left?.length === 0) break
+    }
+    if (left?.length !== 0) {
+      throw new Error(`the probe has not ended, ${root} stays:\n${left ? processLines(left).join('\n') : problem.message}`, { cause: problem })
+    }
+  }
+  await Promise.all(runs.filter(run => run.proc.pid).map(run => run.exit))
+}
+
+/** The one way a probe cleans up: end everything it started, then remove its directory. */
+export async function removeProbe(root, runs = [], { steps } = {}) {
+  await endProcesses(root, runs, steps)
+  try { removeTempRoot(root) } catch (err) {
+    const list = (title, read) => {
+      let lines
+      try { lines = read() } catch (cause) { lines = [`  unknown (${cause.message})`] }
+      return [`${title}: ${lines.length || 'none'}`, ...lines.slice(0, 50)]
+    }
+    throw Object.assign(new Error([
+      err.message,
+      ...list(`left in ${root}`, () => readdirSync(root, { recursive: true }).map(name => `  ${name}`)),
+      ...list('processes that use it', () => processLines(probeProcesses(root, runs)({ cwd: true }))),
+    ].join('\n'), { cause: err }), { code: err.code })
+  }
+}
+
+/** For the source of a probe file: runs `body`, and when it fails before `ready` exists leaves the reason to waitForSlots. */
+const ORSAY_SOURCE = `
+const orSay = async (ready, body) => {
+  try { await body() } catch (err) {
+    if (ready && !existsSync(ready)) atomicTouch(ready + '.failed', err?.stack || err)
+    throw err
+  }
+}
+`
 
 function writeBarrierRenderFile(path, {
   helperUrl = REAL_RENDER_URL,
@@ -76,7 +342,7 @@ function writeBarrierRenderFile(path, {
 import assert from 'node:assert/strict'
 import { appendFileSync, existsSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { findChromium, freePorts, launchChromium, openPage, renderLockDir, renderTest, stop } from ${JSON.stringify(helperUrl)}
+import { findChromium, launchChromium, openPage, renderLockDir, renderTest, stop } from ${JSON.stringify(helperUrl)}
 import { waitUntil } from ${JSON.stringify(new URL('./deterministic.mjs', import.meta.url).href)}
 
 const binary = findChromium()
@@ -87,13 +353,12 @@ const atomicTouch = (file, content) => {
   renameSync(tmp, file)
 }
 const waitFileExists = file => waitUntil(() => existsSync(file), { timeoutMs: ${waitMs}, label: 'barrier ' + file })
-
+${ORSAY_SOURCE}
 async function runCase(tag, ready, wait) {
-  const [debugPort] = await freePorts(1)
   let browser, page
   try {
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(process.env.TMPDIR, 'unused-' + tag), extraArgs: ${JSON.stringify(extraArgs)} })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(process.env.TMPDIR, 'unused-' + tag), extraArgs: ${JSON.stringify(extraArgs)} })
+    page = await openPage(browser.debugPort)
     await page.send('Page.navigate', { url: ${JSON.stringify(originUrl)} + '/' + encodeURIComponent(tag) })
     const prevStorage = await page.evaluate("localStorage.getItem('ic_k253_slot_val')")
     const prevCookie = await page.evaluate('document.cookie')
@@ -129,7 +394,7 @@ async function runCase(tag, ready, wait) {
 }
 
 renderTest(${JSON.stringify(label + '-1')}, { timeout: 60_000 }, async () => {
-  await runCase(${JSON.stringify(label + '-1')}, ${JSON.stringify(readyFile)}, ${JSON.stringify(waitFile)})
+  await orSay(${JSON.stringify(readyFile)}, () => runCase(${JSON.stringify(label + '-1')}, ${JSON.stringify(readyFile)}, ${JSON.stringify(waitFile)}))
 })
 ${secondTest ? `
 renderTest(${JSON.stringify(label + '-2')}, { timeout: 60_000 }, async () => {
@@ -162,7 +427,8 @@ export async function runMultiSlotConcurrentProbe(t) {
   const root = realpathSync(makeTempRoot('ic-k253-conc-'))
   const tmp = join(root, 'tmp')
   mkdirSync(tmp)
-  t.after(() => removeTempRoot(root))
+  const runs = []
+  t.after(() => removeProbe(root, runs))
 
   const recordPath = join(root, 'records.jsonl')
   const g1 = createFileGate(root, 'f1')
@@ -182,6 +448,7 @@ export async function runMultiSlotConcurrentProbe(t) {
     // #318: the barrier needs both slots at once, so the probe's private quota allows exactly 2.
     env: cleanChildEnv(tmp, { IC_RENDER_LOCK_KEY: 'k253-conc-only', IC_RENDER_SLOTS: '2', IC_RENDER_GLOBAL_SLOTS: '2', IC_RENDER_TRACE: 'lock' }),
   })
+  runs.push(run)
   const res = await run.exit
   assert.equal(res.code, 0, `multi-slot run-tests failed:\n${run.stdout()}\n${run.stderr()}`)
 
@@ -240,14 +507,8 @@ export async function runPerSlotCrashIsolationProbe(t) {
   const root = realpathSync(makeTempRoot('ic-k253-crash-'))
   const tmp = join(root, 'tmp')
   mkdirSync(tmp)
-  const toKill = []
-  t.after(() => {
-    for (const pid of toKill) {
-      try { process.kill(-pid, 'SIGKILL') } catch {}
-      try { process.kill(pid, 'SIGKILL') } catch {}
-    }
-    removeTempRoot(root)
-  })
+  const runs = []
+  t.after(() => removeProbe(root, runs))
 
   const recordPath = join(root, 'records.jsonl')
   const g0 = createFileGate(root, 's0')
@@ -257,17 +518,18 @@ export async function runPerSlotCrashIsolationProbe(t) {
   const f2 = join(root, 'slot1-recover.test.mjs')
 
   // f0 holds slot 0 across the entire kill-and-respawn event on slot 1.
-  writeBarrierRenderFile(f0, { recordPath, label: 'steady', originUrl, readyFile: g0.readyPath, waitFile: g0.releasePath })
+  writeBarrierRenderFile(f0, { recordPath, label: 'steady', originUrl, readyFile: g0.readyPath, waitFile: g0.releasePath, waitMs: HOLD_MS })
   // f1 takes slot 1, reports readiness, then waits until released so parent can kill slot 1's Chromium after f1 finishes.
   writeBarrierRenderFile(f1, { recordPath, label: 'victim', originUrl, readyFile: g1.readyPath, waitFile: g1.releasePath })
   // f2 runs sequentially after f1 in another file? We pass f0 and f1 first? Even cleaner: put victim + recover in the SAME file f1
   // so f0 stays on slot 0 while f1's test 1 finishes, parent SIGKILLs slot 1's Chromium, and f1's test 2 acquires slot 1 and respawns!
   const killedMetaReady = createFileGate(root, 'kill-done')
+  const recovered = createFileGate(root, 'recovered')
   writeFileSync(f1, `
 import assert from 'node:assert/strict'
 import { appendFileSync, existsSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { findChromium, freePorts, launchChromium, openPage, renderLockDir, renderTest, stop, waitFor } from ${JSON.stringify(REAL_RENDER_URL)}
+import { findChromium, launchChromium, openPage, renderLockDir, renderTest, stop, waitFor } from ${JSON.stringify(REAL_RENDER_URL)}
 
 const binary = findChromium()
 const record = entry => appendFileSync(${JSON.stringify(recordPath)}, JSON.stringify(entry) + '\\n')
@@ -283,11 +545,10 @@ const waitFile = async (file, ms = 20_000) => {
     await new Promise(r => setTimeout(r, 15))
   }
 }
-
-renderTest('victim-1', { timeout: 60_000 }, async () => {
-  const [debugPort] = await freePorts(1)
-  const browser = await launchChromium({ binary, debugPort, userDataDir: join(process.env.TMPDIR, 'unused-v1') })
-  const page = await openPage(debugPort)
+${ORSAY_SOURCE}
+renderTest('victim-1', { timeout: 60_000 }, () => orSay(${JSON.stringify(g1.readyPath)}, async () => {
+  const browser = await launchChromium({ binary, userDataDir: join(process.env.TMPDIR, 'unused-v1') })
+  const page = await openPage(browser.debugPort)
   await page.send('Page.navigate', { url: ${JSON.stringify(originUrl)} + '/v1' })
   const slot = browser.slot ?? 0
   const metaPath = slot === 0 ? renderLockDir() + '.browser.json' : renderLockDir() + '.slot-' + slot + '.browser.json'
@@ -295,25 +556,25 @@ renderTest('victim-1', { timeout: 60_000 }, async () => {
   page.close()
   await stop(browser.proc)
   atomicTouch(${JSON.stringify(g1.readyPath)}, JSON.stringify({ slot, browserPid: browser.proc.pid, metaPath }))
-})
+}))
 
-renderTest('recover-2', { timeout: 60_000 }, async () => {
+renderTest('recover-2', { timeout: 60_000 }, () => orSay(${JSON.stringify(recovered.readyPath)}, async () => {
   await waitFile(${JSON.stringify(killedMetaReady.releasePath)})
-  const [debugPort] = await freePorts(1)
   let browser, page
   try {
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(process.env.TMPDIR, 'unused-v2') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(process.env.TMPDIR, 'unused-v2') })
+    page = await openPage(browser.debugPort)
     await page.send('Page.navigate', { url: ${JSON.stringify(originUrl)} + '/v2' })
     // Page.navigate can resolve before the recovered renderer parses the response.
     await waitFor(() => page.evaluate("document.getElementById('ok') !== null"), 5_000, 'recovered page marker')
     assert.equal(await page.evaluate("document.getElementById('ok')?.textContent"), 'ready')
     record({ tag: 'recover-2', slot: browser.slot ?? 0, browserPid: browser.proc.pid, debugPort: browser.debugPort })
+    atomicTouch(${JSON.stringify(recovered.readyPath)}, 'recovered')
   } finally {
     page?.close()
     await stop(browser?.proc)
   }
-})
+}))
 `)
   void f2
 
@@ -322,20 +583,16 @@ renderTest('recover-2', { timeout: 60_000 }, async () => {
     cwd: REPO_ROOT,
     env: cleanChildEnv(tmp, { IC_RENDER_LOCK_KEY: lockName, IC_RENDER_SLOTS: '2', IC_RENDER_GLOBAL_SLOTS: '2' }),
   })
-  toKill.push(run.proc.pid)
+  runs.push(run)
 
   // Wait until BOTH steady (holding one slot) AND victim-1 (holding the other slot) are ready.
-  await Promise.all([
-    g0.waitReady({ timeoutMs: 25_000, label: 'steady slot ready' }),
-    g1.waitReady({ timeoutMs: 25_000, label: 'victim slot ready' }),
-  ])
+  await waitForSlots({ runs: [run], tmp, gates: { steady: g0, victim: g1 }, label: 'the steady and the victim slot' })
   const infoSteady = JSON.parse(g0.readReady())
   const infoVictim = JSON.parse(g1.readReady())
   assert.notEqual(infoSteady.slot, infoVictim.slot, 'steady and victim occupy distinct slots')
   assert.notEqual(infoSteady.browserPid, infoVictim.browserPid, 'steady and victim have distinct Chromium PIDs')
 
   const victimMeta = JSON.parse(readFileSync(infoVictim.metaPath, 'utf8'))
-  toKill.push(victimMeta.brokerPid, victimMeta.browserPid)
   const victimSingleton = victimMeta.chromeSingleton || ''
 
   // SIGKILL the victim slot's broker FIRST and then its Chromium while steady slot is still actively open,
@@ -353,11 +610,7 @@ renderTest('recover-2', { timeout: 60_000 }, async () => {
 
   // Let recover-2 proceed on the victim slot (while steady still holds the other slot!), then release steady.
   killedMetaReady.release('go')
-  await waitUntil(() => {
-    if (!existsSync(recordPath)) return false
-    const rows = readFileSync(recordPath, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
-    return rows.some(r => r.tag === 'recover-2')
-  }, { timeoutMs: 25_000, label: 'recover-2 respawned peer slot while steady stayed held' })
+  await waitForSlots({ runs: [run], tmp, gates: { 'recover-2': recovered }, label: 'recover-2 to respawn the peer slot while steady stays held' })
   assert.equal(pidGone(infoSteady.browserPid), false, 'stale-meta cleanup on victim slot must NOT kill live peer slot Chromium')
   g0.release('done')
 
@@ -377,8 +630,10 @@ renderTest('recover-2', { timeout: 60_000 }, async () => {
 }
 
 /** Probe 3: SIGTERM to scripts/run-tests.mjs while 2 concurrent slots are actively holding Chromium
- *  tears down BOTH brokers and BOTH Chromium process groups within gate-runner's 1500ms grace window. */
-export async function runMultiSlotSigtermProbe(t) {
+ *  tears down BOTH brokers and BOTH Chromium process groups within gate-runner's 1500ms grace window.
+ *  `env(root)` adds to the environment of the run. Files it needs go into the probe's directory. With a stand-in for
+ *  Chromium in it, a slot has to fail: the probe never returns then, and says what it found when both got ready. */
+export async function runMultiSlotSigtermProbe(t, { env = () => ({}), readyMs = READY_MS } = {}) {
   const binary = findChromium()
   if (!binary || process.platform === 'win32') return { skipped: true }
   t.after(await reserveProbeQuota(2, { label: t.name, signal: t.signal }))
@@ -386,14 +641,8 @@ export async function runMultiSlotSigtermProbe(t) {
   const root = realpathSync(makeTempRoot('ic-k253-sigterm-'))
   const tmp = join(root, 'tmp')
   mkdirSync(tmp)
-  const toKill = []
-  t.after(() => {
-    for (const pid of toKill) {
-      try { process.kill(-pid, 'SIGKILL') } catch {}
-      try { process.kill(pid, 'SIGKILL') } catch {}
-    }
-    removeTempRoot(root)
-  })
+  const runs = []
+  t.after(() => removeProbe(root, runs))
 
   const g0 = createFileGate(root, 'hold0')
   const g1 = createFileGate(root, 'hold1')
@@ -401,25 +650,26 @@ export async function runMultiSlotSigtermProbe(t) {
   const f0 = join(root, 'hold0.test.mjs')
   const f1 = join(root, 'hold1.test.mjs')
   const rec = join(root, 'unused.jsonl')
-  writeBarrierRenderFile(f0, { recordPath: rec, label: 'hold0', originUrl, readyFile: g0.readyPath, waitFile: neverRelease })
-  writeBarrierRenderFile(f1, { recordPath: rec, label: 'hold1', originUrl, readyFile: g1.readyPath, waitFile: neverRelease })
+  writeBarrierRenderFile(f0, { recordPath: rec, label: 'hold0', originUrl, readyFile: g0.readyPath, waitFile: neverRelease, waitMs: HOLD_MS })
+  writeBarrierRenderFile(f1, { recordPath: rec, label: 'hold1', originUrl, readyFile: g1.readyPath, waitFile: neverRelease, waitMs: HOLD_MS })
 
+  const extraEnv = env(root)
   const runner = spawnCollect(process.execPath, [RUN_TESTS_PATH, '--test-concurrency=2', f0, f1], {
     cwd: REPO_ROOT,
-    env: cleanChildEnv(tmp, { IC_RENDER_LOCK_KEY: 'k253-sigterm-2slots', IC_RENDER_SLOTS: '2', IC_RENDER_GLOBAL_SLOTS: '2' }),
+    env: cleanChildEnv(tmp, { IC_RENDER_LOCK_KEY: 'k253-sigterm-2slots', IC_RENDER_SLOTS: '2', IC_RENDER_GLOBAL_SLOTS: '2', ...extraEnv }),
   })
-  toKill.push(runner.proc.pid)
+  runs.push(runner)
 
-  await Promise.all([
-    g0.waitReady({ timeoutMs: 25_000, label: 'slot 0 holding Chromium' }),
-    g1.waitReady({ timeoutMs: 25_000, label: 'slot 1 holding Chromium' }),
-  ])
+  const gates = { 'slot 0': g0, 'slot 1': g1 }
+  await waitForSlots({ runs: [runner], tmp, gates, label: 'both slots to hold Chromium', timeoutMs: readyMs })
+  if (extraEnv.INFINITE_CODE_CHROMIUM) {
+    throw new Error(`both slots hold Chromium, but one of its launches should have gone wrong\n${await describeSlots({ runs, tmp, gates })}`)
+  }
   const info0 = JSON.parse(g0.readReady())
   const info1 = JSON.parse(g1.readReady())
   assert.notEqual(info0.slot, info1.slot)
   const meta0 = JSON.parse(readFileSync(info0.metaPath, 'utf8'))
   const meta1 = JSON.parse(readFileSync(info1.metaPath, 'utf8'))
-  toKill.push(meta0.brokerPid, meta0.browserPid, meta1.brokerPid, meta1.browserPid)
   assert.ok(!pidGone(meta0.browserPid) && !pidGone(meta1.browserPid), 'both slot browsers live before SIGTERM')
 
   const t0 = Date.now()
@@ -448,7 +698,8 @@ export async function runMultiWorktreeMultiSlotProbe(t) {
   const root = realpathSync(makeTempRoot('ic-k253-mwt-'))
   const tmp = join(root, 'tmp')
   mkdirSync(tmp)
-  t.after(() => removeTempRoot(root))
+  const runs = []
+  t.after(() => removeProbe(root, runs))
 
   const makeFakeWt = name => copyWithImports(join(root, name), 'scripts/run-tests.mjs', 'scripts/test-profile-reporter.mjs')
 
@@ -478,6 +729,7 @@ export async function runMultiWorktreeMultiSlotProbe(t) {
   const env = cleanChildEnv(tmp, { IC_RENDER_SLOTS: '2', IC_RENDER_GLOBAL_SLOTS: '4' })
   const runA = spawnCollect(process.execPath, [join(wtA, 'scripts/run-tests.mjs'), '--test-concurrency=2', fa1, fa2], { cwd: wtA, env })
   const runB = spawnCollect(process.execPath, [join(wtB, 'scripts/run-tests.mjs'), '--test-concurrency=2', fb1, fb2], { cwd: wtB, env })
+  runs.push(runA, runB)
   const [resA, resB] = await Promise.all([runA.exit, runB.exit])
   assert.equal(resA.code, 0, `wtA failed:\n${runA.stdout()}\n${runA.stderr()}`)
   assert.equal(resB.code, 0, `wtB failed:\n${runB.stdout()}\n${runB.stderr()}`)
@@ -516,9 +768,7 @@ export async function runCrossWorktreeQuotaProbe(t) {
   t.after(async () => {
     // Let each runner tear down its own detached brokers, including on a failed assertion.
     for (const gate of Object.values(gates)) if (!gate.isReleased()) gate.release('cleanup')
-    for (const { run } of runs) if (run.proc.exitCode === null && !run.proc.signalCode) run.proc.kill('SIGTERM')
-    await Promise.all(runs.map(({ run }) => run.exit))
-    removeTempRoot(root)
+    await removeProbe(root, runs.map(({ run }) => run))
   })
   for (const w of ['a', 'b', 'c']) {
     const wt = makeFakeWt(`wt-${w}`)
@@ -558,7 +808,9 @@ export async function runCrossWorktreeQuotaProbe(t) {
     return s
   }
 
-  await waitUntil(() => ready().length > QUOTA || (ready().length === QUOTA && quotaTickets().length === labels.length - QUOTA), {
+  const slots = { runs: runs.map(({ run }) => run), tmp, gates }
+  await waitForSlots({
+    ...slots, until: () => ready().length > QUOTA || (ready().length === QUOTA && quotaTickets().length === labels.length - QUOTA),
     timeoutMs: 45_000, label: '3 rendering and 3 queued for a machine-wide token',
   })
   const peak = sample('saturated')
@@ -575,7 +827,7 @@ export async function runCrossWorktreeQuotaProbe(t) {
     released.push(victim)
     if (queue.length === 0) continue
     const headPid = Number(queue[0].split('-')[1])
-    await waitUntil(() => ready().length === before.length + 1, { timeoutMs: 30_000, label: `token freed by ${victim} handed over` })
+    await waitForSlots({ ...slots, until: () => ready().length === before.length + 1, timeoutMs: 30_000, label: `the token freed by ${victim} to be handed over` })
     const next = ready().find(l => !before.includes(l))
     const info = JSON.parse(gates[next].readReady())
     handoffs.push({ freedBy: victim, next, headPid, workerPid: info.workerPid })
@@ -624,11 +876,12 @@ export async function runSaturatedMachineProbe(t) {
   if (!findChromium()) return { skipped: true }
   t.after(await reserveProbeQuota(2, { label: t.name, signal: t.signal }))
   const root = realpathSync(makeTempRoot('ic-k365-full-machine-'))
-  t.after(() => removeTempRoot(root))
   const slots = 2
   const quota = { dir: renderQuotaDir({ root }), slots }
   const held = []
+  const runs = []
   t.after(() => { for (const release of held) release() })
+  t.after(() => removeProbe(root, runs))
   for (let i = 0; i < slots; i++) held.push(await acquireRenderLock({ dir: join(root, `other-${i}.lock`), slots: 1, quota }))
 
   const run = spawnCollect(process.execPath, [
@@ -637,6 +890,7 @@ export async function runSaturatedMachineProbe(t) {
     cwd: REPO_ROOT,
     env: cleanChildEnv(root, { IC_RENDER_GLOBAL_SLOTS: String(slots), IC_RENDER_PROBE_WAIT_MS: '300', IC_RENDER_TRACE: 'lock' }),
   })
+  runs.push(run)
   const res = await run.exit
   const out = `${run.stdout()}\n${run.stderr()}`
   assert.equal(res.code, 0, out)
@@ -652,7 +906,8 @@ export async function runKilledWorkerQuotaProbe(t) {
   t.after(await reserveProbeQuota(1, { label: t.name, signal: t.signal }))
   const originUrl = await startHtmlServer(t)
   const root = realpathSync(makeTempRoot('ic-k365-orphan-'))
-  t.after(() => removeTempRoot(root))
+  const runs = []
+  t.after(() => removeProbe(root, runs))
   const tmp = join(root, 'tmp')
   mkdirSync(tmp)
   const recordPath = join(root, 'records.jsonl')
@@ -667,14 +922,15 @@ export async function runKilledWorkerQuotaProbe(t) {
   // Run the files directly: `node --test` would add a parent between the probe and the worker it kills.
   const env = cleanChildEnv(tmp, { IC_RENDER_SLOTS: '1', IC_RENDER_GLOBAL_SLOTS: '1', IC_RENDER_LOCK_WAIT_MS: '30000', IC_RENDER_TRACE: 'lock' })
   const first = spawnCollect(process.execPath, [killed], { cwd: REPO_ROOT, env })
-  await gate.waitReady({ timeoutMs: 60_000, signal: t.signal })
+  runs.push(first)
+  await waitForSlots({ runs: [first], tmp, gates: { killed: gate }, label: 'the worker to hold its Chromium', timeoutMs: 60_000 })
   const { browserPid } = JSON.parse(gate.readReady())
-  t.after(() => { try { process.kill(-browserPid, 'SIGKILL') } catch {} })
   first.proc.kill('SIGKILL')
   await first.exit
   assert.equal(pidGone(browserPid), false, 'the orphan must outlive its worker for this probe to mean anything')
 
   const second = spawnCollect(process.execPath, [next], { cwd: REPO_ROOT, env })
+  runs.push(second)
   assert.equal((await second.exit).code, 0, `${second.stdout()}\n${second.stderr()}`)
   assert.match(second.stdout() + second.stderr(), new RegExp(`lock quota reap orphan browser=${browserPid} `))
   assert.equal(processGroupAlive(browserPid), false)

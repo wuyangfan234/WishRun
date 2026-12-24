@@ -5,7 +5,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { createCoreEngine, createOrchestrator } from '../src/core/index.mjs'
 import { CORE_DB_SYNCHRONOUS, openCoreDb } from '../src/core/db.mjs'
@@ -13,6 +12,7 @@ import { RUN_LOG_TABLE } from '../src/core/run-log-store.mjs'
 import { formatTopicCode, parseTopicNumberQuery, topicLocatorFields } from '../src/shared/topic-code.mjs'
 import { stateDigest } from '../src/shared/state-delta.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
+import { startWebhookReceiver } from './helpers/webhook-receiver.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 
@@ -580,38 +580,22 @@ test('compaction failure: event and kernel log carry T-xx', async t => {
 })
 
 test('webhook: topic event names T-xx in title and body; card event adds managing topic; Feishu, redaction and unnumbered legacy topic without T-00', async t => {
-  const sctHits = []
-  const feishuHits = []
-  const sctServer = createServer(async (req, res) => {
-    let body = ''
-    for await (const part of req) body += part
-    sctHits.push(JSON.parse(body))
-    res.end(JSON.stringify({ code: 0, message: '', data: {} }))
-  })
-  const feishuServer = createServer(async (req, res) => {
-    let body = ''
-    for await (const part of req) body += part
-    feishuHits.push(JSON.parse(body))
-    res.end(JSON.stringify({ code: 0 }))
-  })
-  await new Promise(r => sctServer.listen(0, '127.0.0.1', r))
-  await new Promise(r => feishuServer.listen(0, '127.0.0.1', r))
+  const sct = await startWebhookReceiver({ path: '/SCT000000fakekey.send', respond: res => res.end(JSON.stringify({ code: 0, message: '', data: {} })) })
+  const feishu = await startWebhookReceiver({ path: '/hook', respond: res => res.end(JSON.stringify({ code: 0 })) })
   const prev = process.env.INFINITE_CODE_SERVERCHAN_BASE
-  process.env.INFINITE_CODE_SERVERCHAN_BASE = 'http://127.0.0.1:' + sctServer.address().port
+  process.env.INFINITE_CODE_SERVERCHAN_BASE = sct.url
   const { root, defer } = tempDir(t, 'ic-topic-hook-')
   const core = createOrchestrator({ dataDir: join(root, 'data'), log: quiet, emitEvent: () => {}, notificationSleep: async () => {}, startupRecovery: false, drainOnStartup: false })
   defer(() => {
     core.dispose()
-    sctServer.closeAllConnections()
-    sctServer.close()
-    feishuServer.closeAllConnections()
-    feishuServer.close()
+    sct.close()
+    feishu.close()
     if (prev === undefined) delete process.env.INFINITE_CODE_SERVERCHAN_BASE
     else process.env.INFINITE_CODE_SERVERCHAN_BASE = prev
   })
   await core.dispatchRpc('save-notifications', {
     serverchan: { key: 'SCT000000fakekey', enabled: true },
-    feishu: { url: 'http://127.0.0.1:' + feishuServer.address().port + '/hook', enabled: true },
+    feishu: { url: feishu.url + '/hook', enabled: true },
     events: { ask_user: true },
     minIntervalSec: 0,
   })
@@ -629,7 +613,8 @@ test('webhook: topic event names T-xx in title and body; card event adds managin
   await core.askUser({ topicId: 'topic-legacy', title: 'Old?' })
 
   const end = Date.now() + 10000
-  while ((sctHits.length < 4 || feishuHits.length < 4) && Date.now() < end) await new Promise(r => setTimeout(r, 20))
+  while ((sct.hits.length < 4 || feishu.hits.length < 4) && Date.now() < end) await new Promise(r => setTimeout(r, 20))
+  const [sctHits, feishuHits] = [sct, feishu].map(({ hits }) => hits.map(({ body }) => body))
   assert.equal(sctHits.length, 4)
   assert.equal(feishuHits.length, 4)
   assert.equal(sctHits[0].title, '需你拍板 · T-02 needs a decision')

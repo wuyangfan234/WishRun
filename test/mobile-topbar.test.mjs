@@ -72,7 +72,7 @@ async function measure() {
 renderTest('#40 中英文顶栏保留完整语义，单、双徽标及两位数不挤占品牌区', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 60000,
 }, async signal => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-topbar-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
@@ -81,8 +81,8 @@ renderTest('#40 中英文顶栏保留完整语义，单、双徽标及两位数�
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
     await rpc(kernel.base, 'save-settings', { onboardingCompleted: true })
     await rpc(kernel.base, 'create-topic', { title: 'Topbar fixture topic' })
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { send, evaluate } = page
     await send('Page.enable')
     await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + activityFixture + ')()' })

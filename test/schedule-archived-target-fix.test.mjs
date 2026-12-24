@@ -351,7 +351,7 @@ function legacySchedulesShim() {
 renderTest('E 真渲染：编辑已归档话题定时不假选中第 1 项 → 选第 1 项触发 onChange → 保存并重新启用 → 红警消失、topicId 切换；卡片管理话题预警 + 旧内核降级', {
   skip: !binary && '未找到 Chromium 或 Chrome', timeout: 110000,
 }, async signal => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-sched-stale-ui-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
@@ -379,8 +379,8 @@ renderTest('E 真渲染：编辑已归档话题定时不假选中第 1 项 → �
     assert.equal(before.find(s => s.id === sch.id).targetState, 'archived')
     assert.equal(before.find(s => s.id === cardSch.id).targetTopicArchived, true)
 
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { send, evaluate } = page
     await send('Page.enable')
     await send('Page.addScriptToEvaluateOnNewDocument', { source: `(${legacySchedulesShim})();` })

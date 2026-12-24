@@ -96,7 +96,7 @@ import assert from 'node:assert/strict'
 import { appendFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
-import { findChromium, freePorts, launchChromium, openPage, renderTest, stop } from ${JSON.stringify(helperUrl)}
+import { findChromium, launchChromium, openPage, renderTest, stop } from ${JSON.stringify(helperUrl)}
 
 const binary = findChromium()
 const record = entry => appendFileSync(${JSON.stringify(recordPath)}, JSON.stringify(entry) + '\\n')
@@ -108,11 +108,10 @@ async function runCase(tag) {
   })
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   const { port } = server.address()
-  const [debugPort] = await freePorts(1)
   let browser, page
   try {
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(process.env.TMPDIR, 'unused-' + tag) })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(process.env.TMPDIR, 'unused-' + tag) })
+    page = await openPage(browser.debugPort)
     await page.send('Page.navigate', { url: 'http://127.0.0.1:' + port + '/' })
     const origin = await page.evaluate('location.origin')
     const prev = await page.evaluate("localStorage.getItem('k249_probe')")
@@ -269,11 +268,10 @@ export async function runSignalAndOwnerDeathProbe(t) {
   writeFileSync(holdTest1, `
     import { renameSync, writeFileSync } from 'node:fs'
     import { join } from 'node:path'
-    import { findChromium, freePorts, launchChromium, openPage, renderLockDir, renderTest } from ${JSON.stringify(REAL_RENDER_URL)}
+    import { findChromium, launchChromium, openPage, renderLockDir, renderTest } from ${JSON.stringify(REAL_RENDER_URL)}
     renderTest('hold until SIGTERM', { timeout: 60_000 }, async () => {
-      const [debugPort] = await freePorts(1)
-      const browser = await launchChromium({ binary: findChromium(), debugPort, userDataDir: join(process.env.TMPDIR, 'unused') })
-      await openPage(debugPort)
+      const browser = await launchChromium({ binary: findChromium(), userDataDir: join(process.env.TMPDIR, 'unused') })
+      await openPage(browser.debugPort)
       const metaPath = renderLockDir() + '.browser.json'
       const tmp = ${JSON.stringify(ready1 + '.tmp')}
       writeFileSync(tmp, JSON.stringify({ browserPid: browser.proc.pid, metaPath }))
@@ -314,11 +312,10 @@ export async function runSignalAndOwnerDeathProbe(t) {
   writeFileSync(holdTest2, `
     import { renameSync, writeFileSync } from 'node:fs'
     import { join } from 'node:path'
-    import { findChromium, freePorts, launchChromium, openPage, renderLockDir, renderTest, stop } from ${JSON.stringify(REAL_RENDER_URL)}
+    import { findChromium, launchChromium, openPage, renderLockDir, renderTest, stop } from ${JSON.stringify(REAL_RENDER_URL)}
     renderTest('spawn broker then idle', { timeout: 60_000 }, async () => {
-      const [debugPort] = await freePorts(1)
-      const browser = await launchChromium({ binary: findChromium(), debugPort, userDataDir: join(process.env.TMPDIR, 'unused') })
-      const page = await openPage(debugPort)
+      const browser = await launchChromium({ binary: findChromium(), userDataDir: join(process.env.TMPDIR, 'unused') })
+      const page = await openPage(browser.debugPort)
       page.close()
       await stop(browser.proc)
       const metaPath = renderLockDir() + '.browser.json'

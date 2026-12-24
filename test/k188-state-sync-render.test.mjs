@@ -9,7 +9,7 @@ import { createOrchestrator } from '../src/core/index.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, sleep, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, sleep, stop, waitFor } from './helpers/real-render.mjs'
 import { waitUntil } from './helpers/deterministic.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
@@ -19,7 +19,6 @@ const evidence = process.env.IC_K188_EVIDENCE === '1' && evidenceOut('k188')
 renderTest('#188 真渲染：密集事件只发增量；通知 / 活动 / 删除 / 乱序 / 丢帧 / 重连 / 双标签页 / 旧内核下页面与数据库一致', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 110000,
 }, async (signal, t) => {
-  const [debugPort] = await freePorts(1)
   const root = makeTempRoot('ic-k188-render-')
   let web, browser, page, second
   let turn
@@ -87,7 +86,7 @@ renderTest('#188 真渲染：密集事件只发增量；通知 / 活动 / 删除
     web = createStandaloneServer({ core, runtime })
     const { port } = await web.listen(0)
     const base = `http://127.0.0.1:${port}`
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
 
     const prepare = async (pg, viewport) => {
       await pg.send('Emulation.setDeviceMetricsOverride', viewport)
@@ -136,7 +135,7 @@ renderTest('#188 真渲染：密集事件只发增量；通知 / 活动 / 删除
     }
     const q = id => JSON.stringify(id)
 
-    page = await openPage(debugPort)
+    page = await openPage(browser.debugPort)
     await prepare(page, DESKTOP)
     await open(page, 'desktop')
     const wait = (expr, pg = page) => waitFor(() => pg.evaluate(expr), 15000, expr)
@@ -259,7 +258,7 @@ renderTest('#188 真渲染：密集事件只发增量；通知 / 活动 / 删除
     await sleep(600)
 
     // ── 9. A second tab; a card created through one tab's RPC shows in both, each by its own delta.
-    second = await openPage(debugPort, { newTab: true })
+    second = await openPage(browser.debugPort, { newTab: true })
     await prepare(second, DESKTOP)
     await open(second, 'second tab')
     const beforeTabs = { ...calls, first: await stats(), second: await stats(second) }

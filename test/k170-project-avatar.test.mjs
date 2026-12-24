@@ -581,7 +581,7 @@ function seedRenderDb(dataDir) {
 renderTest('#170 真渲染：项目库上传/预览/取消/保存/更换/破图回退/重置，全处展示一致（列表/侧栏/顶栏/看板/命令面板），1440/390/360 中英明暗零溢出', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 120_000,
 }, async signal => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-k170-render-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
@@ -598,8 +598,8 @@ renderTest('#170 真渲染：项目库上传/预览/取消/保存/更换/破图�
 
     kernel = startKernel({ repo, root, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { send, evaluate } = page
     await send('Page.enable')
     await send('DOM.enable')

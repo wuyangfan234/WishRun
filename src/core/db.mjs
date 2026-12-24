@@ -14,6 +14,7 @@ import {
 import { buildReplyLengthMeta, countReplyChars, DEFAULT_CHIEF_REPLY_MAX_CHARS, normalizeChiefReplyMaxChars } from '../shared/reply-length.mjs'
 import { parseTopicNumberQuery } from '../shared/topic-code.mjs'
 import { redactText } from '../shared/redact.mjs'
+import { iterateRows } from '../shared/sqlite-rows.mjs'
 import { DEFAULT_TEST_GATE_TIMEOUT_SEC, clampTestGateTimeoutSec } from '../shared/limits.mjs'
 import {
   MAX_BRIEF_TEXT_CHARS,
@@ -4271,7 +4272,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       // #293 needs complete, *visible* fields for token frequencies. Never materialize the corpus.
       const source = db.prepare(`SELECT ${documentFields}, content FROM documents ${where} ${order}`)
       function* candidates() {
-        for (const row of source.iterate(...params)) yield mapDocument(row)
+        for (const row of iterateRows(source, ...params)) yield mapDocument(row)
       }
       const { rows, total } = queryKnowledge(candidates(), {
         type: 'document', query: q, ranking, getTodoNumber, limit: lim, offsetFor, loadMatches: documentsById,
@@ -5082,7 +5083,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
         const selectList = columns.map(c => `"${c}"`).join(', ')
         const whereClause = columns.map(c => `instr("${c}", ?) > 0`).join(' OR ')
         const params = columns.map(() => prefix)
-        for (const row of db.prepare(`SELECT ${selectList} FROM "${table}" WHERE ${whereClause}`).iterate(...params)) {
+        for (const row of iterateRows(db.prepare(`SELECT ${selectList} FROM "${table}" WHERE ${whereClause}`), ...params)) {
           for (const col of columns) {
             const val = row[col]
             if (typeof val !== 'string') continue
@@ -5109,7 +5110,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       const whereInstr = cols.map(c => `instr("${c}", ?) > 0`).join(' OR ')
       const fullSql = sql.includes(' WHERE ') ? `${sql} AND (${whereInstr})` : `${sql} WHERE (${whereInstr})`
       const params = [...baseParams, ...cols.map(() => prefix)]
-      for (const row of db.prepare(fullSql).iterate(...params)) {
+      for (const row of iterateRows(db.prepare(fullSql), ...params)) {
         for (const col of cols) {
           const val = row[col]
           if (typeof val !== 'string') continue
@@ -6324,7 +6325,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
           const sel = columns.map(c => `tm."${c}"`).join(', ')
           const where = columns.map(c => `instr(tm."${c}", ?) > 0`).join(' OR ')
           const sql = `SELECT tm.topic_id AS _tid, COALESCE(t.project_id, '') AS _pid, ${sel} FROM "topic_messages" tm LEFT JOIN "topics" t ON t.id = tm.topic_id WHERE ${where}`
-          for (const row of db.prepare(sql).iterate(...columns.map(() => id))) {
+          for (const row of iterateRows(db.prepare(sql), ...columns.map(() => id))) {
             recordMatches(row, columns, { projectId: String(row._pid || ''), topicId: String(row._tid || ''), todoId: '' })
           }
           continue
@@ -6333,15 +6334,15 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
         const where = columns.map(c => `instr("${c}", ?) > 0`).join(' OR ')
         const params = columns.map(() => id)
         if (table === 'documents') {
-          for (const row of db.prepare(`SELECT project_id AS _pid, topic_id AS _tid, todo_id AS _cid, ${sel} FROM "documents" WHERE ${where}`).iterate(...params)) {
+          for (const row of iterateRows(db.prepare(`SELECT project_id AS _pid, topic_id AS _tid, todo_id AS _cid, ${sel} FROM "documents" WHERE ${where}`), ...params)) {
             recordMatches(row, columns, { projectId: String(row._pid || ''), topicId: String(row._tid || ''), todoId: String(row._cid || '') })
           }
         } else if (table === 'todos') {
-          for (const row of db.prepare(`SELECT id AS _cid, project_id AS _pid, topic_id AS _tid, ${sel} FROM "todos" WHERE ${where}`).iterate(...params)) {
+          for (const row of iterateRows(db.prepare(`SELECT id AS _cid, project_id AS _pid, topic_id AS _tid, ${sel} FROM "todos" WHERE ${where}`), ...params)) {
             recordMatches(row, columns, { projectId: String(row._pid || ''), topicId: String(row._tid || ''), todoId: String(row._cid || '') })
           }
         } else if (table === 'topics') {
-          for (const row of db.prepare(`SELECT id AS _tid, project_id AS _pid, ${sel} FROM "topics" WHERE ${where}`).iterate(...params)) {
+          for (const row of iterateRows(db.prepare(`SELECT id AS _tid, project_id AS _pid, ${sel} FROM "topics" WHERE ${where}`), ...params)) {
             recordMatches(row, columns, { projectId: String(row._pid || ''), topicId: String(row._tid || ''), todoId: '' })
           }
         } else if (table === 'cards') {
@@ -6349,11 +6350,11 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
             ? `SELECT project_id AS _pid, topic_id AS _tid, todo_id AS _cid, ${sel} FROM "cards" WHERE id != ? AND (${where})`
             : `SELECT project_id AS _pid, topic_id AS _tid, todo_id AS _cid, ${sel} FROM "cards" WHERE ${where}`
           const cardParams = skipCard ? [skipCard, ...params] : params
-          for (const row of db.prepare(sql).iterate(...cardParams)) {
+          for (const row of iterateRows(db.prepare(sql), ...cardParams)) {
             recordMatches(row, columns, { projectId: String(row._pid || ''), topicId: String(row._tid || ''), todoId: String(row._cid || '') })
           }
         } else if (table === 'memories') {
-          for (const row of db.prepare(`SELECT scope AS _mscope, scope_id AS _mscope_id, source_topic_id AS _tid, source_todo_id AS _cid, ${sel} FROM "memories" WHERE ${where}`).iterate(...params)) {
+          for (const row of iterateRows(db.prepare(`SELECT scope AS _mscope, scope_id AS _mscope_id, source_topic_id AS _tid, source_todo_id AS _cid, ${sel} FROM "memories" WHERE ${where}`), ...params)) {
             if (String(row._mscope || '') === 'project' && String(row._mscope_id || '')) {
               recordMatches(row, columns, { projectId: String(row._mscope_id), topicId: String(row._tid || ''), todoId: String(row._cid || '') })
             }

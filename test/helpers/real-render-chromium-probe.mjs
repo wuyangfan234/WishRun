@@ -2,21 +2,11 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
-import { createServer } from 'node:net'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { launchChromium, stop } from './real-render.mjs'
 import { sweepTemp } from '../../src/core/hygiene.mjs'
 import { processGroupAlive, readTempRegistry } from '../../src/shared/temp-registry.mjs'
 import { makeTempRoot } from './temp-dir.mjs'
-
-const freePort = () => new Promise((resolve, reject) => {
-  const server = createServer()
-  server.once('error', reject)
-  server.listen(0, '127.0.0.1', () => {
-    const value = server.address().port
-    server.close(err => err ? reject(err) : resolve(value))
-  })
-})
 
 const fakeBinary = (root, mode, extraEnv = {}) => {
   const marker = join(root, `${mode}.signals`)
@@ -32,7 +22,7 @@ export async function runLaunchChromiumHookProbe() {
   const root = makeTempRoot('ic-launch-chromium-probe-')
   try {
     const ok = fakeBinary(root, 'success')
-    const browser = await launchChromium({ binary: ok.binary, debugPort: await freePort(), userDataDir: join(root, 'profile-ok') })
+    const browser = await launchChromium({ binary: ok.binary, userDataDir: join(root, 'profile-ok') })
     assert.equal(browser.proc.gracefulStop, true)
     assert.equal(browser.proc.processGroup, process.platform !== 'win32')
     await stop(browser.proc, 'SIGKILL')
@@ -40,7 +30,7 @@ export async function runLaunchChromiumHookProbe() {
     assert.equal(readFileSync(ok.marker, 'utf8'), 'SIGTERM')
 
     const failing = fakeBinary(root, 'failure')
-    await assert.rejects(launchChromium({ binary: failing.binary, debugPort: await freePort(), userDataDir: join(root, 'profile-fail') }), /timed out after 25000ms waiting for chromium/)
+    await assert.rejects(launchChromium({ binary: failing.binary, userDataDir: join(root, 'profile-fail') }), /timed out after 25000ms waiting for chromium/)
     assert.equal(readFileSync(failing.marker, 'utf8'), 'SIGTERM\n')
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -55,7 +45,7 @@ export async function runLaunchChromiumMuteAudioProbe() {
   const ok = fakeBinary(root, 'success', { IC_FAKE_CHROMIUM_ARGV: argvFile })
   let browser
   try {
-    browser = await launchChromium({ binary: ok.binary, debugPort: await freePort(), userDataDir: join(root, 'profile') })
+    browser = await launchChromium({ binary: ok.binary, userDataDir: join(root, 'profile') })
     const argv = JSON.parse(readFileSync(argvFile, 'utf8'))
     assert.ok(argv.includes('--headless=new'), `not a headless launch: ${argv.join(' ')}`)
     assert.ok(argv.includes('--mute-audio'), `headless Chromium must be started with --mute-audio: ${argv.join(' ')}`)
@@ -76,7 +66,7 @@ export async function runChromeSingletonProbe() {
   const ok = fakeBinary(root, 'success', { IC_FAKE_CHROMIUM_SINGLETON: singleton })
   let browser
   try {
-    browser = await launchChromium({ binary: ok.binary, debugPort: await freePort(), userDataDir: join(root, 'profile'), tempRoots: [systemTemp] })
+    browser = await launchChromium({ binary: ok.binary, userDataDir: join(root, 'profile'), tempRoots: [systemTemp] })
     const entries = readTempRegistry(systemTemp)
     assert.equal(entries.length, 1, 'one registry entry')
     assert.equal(entries[0].valid, true)
@@ -109,7 +99,7 @@ export async function runChromeSingletonOutsideProbe() {
   const ok = fakeBinary(root, 'success', { IC_FAKE_CHROMIUM_SINGLETON: singleton })
   let browser
   try {
-    browser = await launchChromium({ binary: ok.binary, debugPort: await freePort(), userDataDir: join(root, 'profile'), tempRoots: [systemTemp] })
+    browser = await launchChromium({ binary: ok.binary, userDataDir: join(root, 'profile'), tempRoots: [systemTemp] })
     assert.deepEqual(browser.proc.chromeSingletonCleanup, { name: 'com.google.chrome.for.testing.Out123', reason: 'outside-temp-root' })
     assert.equal(readTempRegistry(elsewhere).length, 0, 'nothing registered next to the foreign dir')
     assert.equal(readTempRegistry(systemTemp).length, 0)
@@ -133,7 +123,7 @@ export async function runChromeSingletonRemoveFailureProbe() {
   const ok = fakeBinary(root, 'success', { IC_FAKE_CHROMIUM_SINGLETON: singleton })
   let browser
   try {
-    browser = await launchChromium({ binary: ok.binary, debugPort: await freePort(), userDataDir: join(root, 'profile'), tempRoots: [systemTemp] })
+    browser = await launchChromium({ binary: ok.binary, userDataDir: join(root, 'profile'), tempRoots: [systemTemp] })
     mkdirSync(locked)
     writeFileSync(join(locked, 'held'), 'x')
     chmodSync(locked, 0o500)
@@ -166,7 +156,7 @@ export async function runChromeSymlinkTempRootsProbe() {
   let browser
   try {
     browser = await launchChromium({
-      binary: ok.binary, debugPort: await freePort(), userDataDir: join(renderRoot, 'chrome'), tempRoots: [aliasTmp],
+      binary: ok.binary, userDataDir: join(renderRoot, 'chrome'), tempRoots: [aliasTmp],
     })
     const entries = readTempRegistry(realTmp).filter(e => e.valid).map(e => e.entry)
     assert.deepEqual(entries.map(e => [basename(e.path), e.kind]).sort(), [
@@ -219,7 +209,7 @@ export async function runSignalAndExitCleanupProbe(t) {
   const ok = fakeBinary(root, 'success')
   let normal
   try {
-    normal = await launchChromium({ binary: ok.binary, debugPort: await freePort(), userDataDir: join(root, 'prof-normal'), tempRoots: [root] })
+    normal = await launchChromium({ binary: ok.binary, userDataDir: join(root, 'prof-normal'), tempRoots: [root] })
     assert.equal(process.listenerCount('SIGTERM'), before.SIGTERM + 1, 'SIGTERM listener attached while browser runs')
     await stop(normal.proc)
     normal = null
@@ -248,21 +238,19 @@ export async function runSignalAndExitCleanupProbe(t) {
       IC_FAKE_CHROMIUM_SINGLETON: singleton,
       ...(c.stubborn ? { IC_FAKE_CHROMIUM_IGNORE_SIGTERM: '1' } : {}),
     })
-    const port = await freePort()
     const script = `
       import { join } from 'node:path'
       import { acquireRenderLock, launchChromium } from ${JSON.stringify(realRenderUrl)}
       await acquireRenderLock({ dir: process.argv[1] })
       const browser = await launchChromium({
-        binary: process.argv[2], debugPort: Number(process.argv[3]),
-        userDataDir: join(process.argv[4], 'profile'), tempRoots: [process.argv[4]],
+        binary: process.argv[2], userDataDir: join(process.argv[3], 'profile'), tempRoots: [process.argv[3]],
       })
       process.stdout.write(JSON.stringify({ browserPid: browser.proc.pid }) + '\\n')
-      if (process.argv[5] === 'exit') setTimeout(() => process.exit(17), 30)
+      if (process.argv[4] === 'exit') setTimeout(() => process.exit(17), 30)
       else setInterval(() => {}, 1000)
     `
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('INFINITE_CODE_') && k !== 'NODE_TEST_CONTEXT'))
-    const worker = spawn(process.execPath, ['--input-type=module', '-e', script, lockDir, bin.binary, String(port), tmp, c.signal ? 'hold' : 'exit'], {
+    const worker = spawn(process.execPath, ['--input-type=module', '-e', script, lockDir, bin.binary, tmp, c.signal ? 'hold' : 'exit'], {
       env: { ...env, TMPDIR: tmp }, stdio: ['ignore', 'pipe', 'pipe'],
     })
     toKill.push(worker.pid)

@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const binary = findChromium()
@@ -28,7 +28,6 @@ const PAGE_SETUP = `
 
 function pagesTest(name, body) {
   renderTest(name, { skip: !binary && '未找到 Chromium 或 Chrome', timeout: 90000 }, async (signal, t) => {
-    const [debugPort] = await freePorts(1)
     const root = makeTempRoot('ic-k370-')
     let web, browser, page
     const core = createCoreEngine({ dataDir: root, workspaceDir: root, adapters: new Map(), log: {}, emitEvent(type, data) { web?.broadcast({ type, data }) } })
@@ -38,8 +37,8 @@ function pagesTest(name, body) {
       core.db.updateSettings({ onboardingCompleted: true })
       web = createStandaloneServer({ core })
       const { port } = await web.listen(0)
-      browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-      page = await openPage(debugPort)
+      browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+      page = await openPage(browser.debugPort)
       const { evaluate, send } = page
       const wait = expr => waitFor(() => evaluate(expr), expr)
       await send('Page.enable')

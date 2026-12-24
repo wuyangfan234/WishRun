@@ -64,7 +64,11 @@ const REASON_MAX = 300
 //   dsh    "llm-deepseek: no API key for provider route \"deepseek-official\"; …"
 //   auggie "No API key found for unknown. Use /login or set an API key environment variable."
 //   dsh-acp (openma) "Authentication required: no credential found for this provider: …"
-const AUTH_RE = /authenticat|auth required|not (?:logged|signed) in|\bsign[ -]?in\b|\/login\b|\blog ?in\b|api[ _-]?key|credential|unauthori[sz]ed|\b401\b|oauth|token (?:has )?expired/i
+const AUTH_RE = /authenticat|auth required|not (?:logged|signed) in|\bsign[ -]?in\b|\/login\b|\blog ?in\b|api[ _-]?key|credential|unauthori[sz]ed|oauth|token (?:has )?expired/i
+// The status itself, however it is written: "HTTP 401", "API Error: 401", "(401)", "status":401, "401/403". The digits alone
+// are no evidence (#401): a failed start names its command, and the worktree of card 401 is …/proj-00000000-401-1508.
+// So not as a part of a path, file name, version, id or #401, as a line or column (cli.mjs:401) or an option (--port 401).
+const HTTP_401_RE = /(?<![\w.#\\]|(?<!\bhttp)[/-]|\.\w{1,4}:|:\d+:|(?:^|\s)--?[a-z][\w-]*[ =])401(?!\w|-\d|\/(?!\d)|\.\w)/i
 
 export function resolveOnPath(command, PATH = process.env.PATH || '') {
   if (!command || (!isAbsolute(command) && /[\\/]/.test(command))) return null
@@ -110,7 +114,7 @@ export function classifyHarnessAvailability(err) {
   // ENOENT = spawn found no binary; exit 127 = the shell/npx wrapper found no command (cline via npmmirror: the
   // platform package @cline/cli-darwin-arm64@3.0.76 is missing, evidence/k58/kernel-probe/cline-acp.json).
   if (err?.code === 'ENOENT' || /\bENOENT\b|spawn .* not found|command not found|\bcode=127\b/i.test(text)) return { state: 'not-installed', reason: clip(text) }
-  if (AUTH_RE.test(text)) return { state: 'needs-auth', reason: clip(text) }
+  if (AUTH_RE.test(text) || HTTP_401_RE.test(text)) return { state: 'needs-auth', reason: clip(text) }
   return { state: 'error', reason: clip(text) }
 }
 

@@ -16,7 +16,7 @@ import { createStandaloneServer } from '../src/server.mjs'
 import { CARD_PROGRESS_SUMMARY_MAX_CHARS, formatCardProgressSummary } from '../frontend/src/lib/board-view.js'
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import { settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const binary = findChromium()
@@ -36,7 +36,6 @@ async function mcpCall(url, name, args, id = 1) {
 renderTest('#235 真渲染：看板卡片 10 字以内单行摘要 + 卡片详情抽屉完整进展（实时增量、持久化、完成清空、桌面/窄屏、亮/暗、中/英）', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 110000,
 }, async signal => {
-  const [debugPort] = await freePorts(1)
   const root = makeTempRoot('ic-k235-render-')
   let now = Date.UTC(2026, 11, 19, 6, 22, 0) // 2026-12-19 14:22 Asia/Shanghai
   let web, bridge, browser, page
@@ -105,8 +104,8 @@ renderTest('#235 真渲染：看板卡片 10 字以内单行摘要 + 卡片详�
     web = createStandaloneServer({ core, runtime })
     const { port } = await web.listen(0)
     const base = `http://127.0.0.1:${port}`
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
 
     const DESKTOP = { width: 1440, height: 900, mobile: false, deviceScaleFactor: 1 }
     const MOBILE = { width: 390, height: 844, mobile: true, deviceScaleFactor: 2 }

@@ -7,7 +7,6 @@
 // - Quiet hours (Asia/Shanghai) and event/channel switches keep exact existing behavior
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createServer } from 'node:http'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCoreEngine, createOrchestrator, gitExec } from '../src/core/index.mjs'
@@ -16,30 +15,21 @@ import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { waitUntil } from './helpers/deterministic.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
+import { startWebhookReceiver } from './helpers/webhook-receiver.mjs'
 
 const KEY = 'SCT000000fakekey'
 const SCT_OK = JSON.stringify({ code: 0, message: '', data: { pushid: '1', readkey: 'r' } })
 const FEISHU_OK = JSON.stringify({ code: 0, msg: 'success' })
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 
-async function startReceiver(t, respond) {
-  const hits = []
-  const server = createServer(async (req, res) => {
-    let raw = ''
-    for await (const chunk of req) raw += chunk
-    hits.push({ method: req.method, url: req.url, headers: req.headers, body: JSON.parse(raw) })
-    respond(res, hits.length)
-  })
-  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
-  t.after(() => {
-    server.closeAllConnections()
-    server.close()
-  })
-  return { hits, url: `http://127.0.0.1:${server.address().port}` }
+async function startReceiver(t, path, respond) {
+  const hub = await startWebhookReceiver({ path, respond })
+  t.after(() => hub.close())
+  return hub
 }
 
 async function startServerChan(t) {
-  const hub = await startReceiver(t, res => res.end(SCT_OK))
+  const hub = await startReceiver(t, `/${KEY}.send`, res => res.end(SCT_OK))
   const prev = process.env.INFINITE_CODE_SERVERCHAN_BASE
   process.env.INFINITE_CODE_SERVERCHAN_BASE = hub.url
   t.after(() => {
@@ -86,7 +76,7 @@ function setupNotifierHarness(t, { startTime = '2026-01-01T12:00:00+08:00' } = {
 
 test('#262-N1 显式 create_card（decision/plan/delivery）与部署红线触发外部通知，兼容旧 6 开关、深链、脱敏与缺省字段防崩', async t => {
   const sct = await startServerChan(t)
-  const feishu = await startReceiver(t, res => res.end(FEISHU_OK))
+  const feishu = await startReceiver(t, '/hook', res => res.end(FEISHU_OK))
   const { core, rpc, save, waitSettled } = setupNotifierHarness(t)
 
   // Event switch set stays 100% compatible with existing 6 keys (no new default-off switches)

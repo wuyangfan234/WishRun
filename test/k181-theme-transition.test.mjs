@@ -439,7 +439,7 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
   if (evidence) mkdirSync(evidence, { recursive: true })
 
   const root = makeTempRoot('ic-k181-theme-')
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   let kernel = null
   let browser = null
   let page = null
@@ -470,8 +470,8 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
       return Boolean(res && res.ok)
     }, 'kernel ready')
 
-    browser = await launchChromium({ binary: chrome, debugPort, userDataDir: join(root, 'profile') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary: chrome, userDataDir: join(root, 'profile') })
+    page = await openPage(browser.debugPort)
     const { send, evaluate } = page
     await send('Page.enable')
     await send('Emulation.setEmulatedMedia', {

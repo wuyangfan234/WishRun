@@ -2,8 +2,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHmac, randomUUID } from 'node:crypto'
-import { createServer } from 'node:http'
+import { once } from 'node:events'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { connect } from 'node:net'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { createCoreEngine, createOrchestrator, gitExec } from '../src/core/index.mjs'
@@ -11,28 +12,19 @@ import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { createRuntimeEventForwarder } from './helpers/runtime-event-forwarder.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
+import { startWebhookReceiver } from './helpers/webhook-receiver.mjs'
 
-async function receiver(t, respond = res => res.end('ok')) {
-  const hits = []
-  const server = createServer(async (req, res) => {
-    let body = ''
-    for await (const part of req) body += part
-    hits.push({ method: req.method, headers: req.headers, body: JSON.parse(body), url: req.url })
-    respond(res, hits.length)
-  })
-  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
-  t.after(() => {
-    server.closeAllConnections()
-    server.close()
-  })
-  return { hits, url: 'http://127.0.0.1:' + server.address().port }
+async function receiver(t, path, respond = res => res.end('ok')) {
+  const hub = await startWebhookReceiver({ path, respond })
+  t.after(() => hub.close())
+  return hub
 }
 
 // Fake sctapi.ftqq.com on loopback. INFINITE_CODE_SERVERCHAN_BASE only exists for this redirect.
 const KEY = 'SCT000000fakekey'
 const ok = JSON.stringify({ code: 0, message: '', data: { pushid: '1', readkey: 'r' } })
 async function serverchan(t, respond = res => res.end(ok)) {
-  const hub = await receiver(t, respond)
+  const hub = await receiver(t, '/' + KEY + '.send', respond)
   const previous = process.env.INFINITE_CODE_SERVERCHAN_BASE
   process.env.INFINITE_CODE_SERVERCHAN_BASE = hub.url
   t.after(() => {
@@ -126,7 +118,7 @@ test('#37 defaults, switches, deployment policy, decision window, Beijing quiet 
 
 test('#37/#77 signed Feishu and Server酱: masked GET/save/logs/events, explicit tests, last 20 results', async t => {
   const token = randomUUID(), secret = randomUUID()
-  const { hits, url } = await receiver(t, (res, n) => {
+  const { hits, url } = await receiver(t, '/' + token, (res, n) => {
     res.end(JSON.stringify({ code: n === 1 ? 19021 : 0, msg: token }))
   })
   const sct = await serverchan(t)
@@ -170,6 +162,40 @@ test('#37/#77 signed Feishu and Server酱: masked GET/save/logs/events, explicit
   assert.equal(rows[0].channel, 'serverchan')
   const output = JSON.stringify([saved, view, logs, events, rows, await bad.text(), await rpc('get-state'), await rpc('get-diagnostics')])
   for (const value of [token, secret, KEY]) assert.ok(!output.includes(value), 'private setting leaked')
+})
+
+// #395 A Chromium that was started with a preassigned port polled this receiver, and its empty body ended the test above.
+test('#395 requests meant for somebody else get a 4xx, break nothing and never count as a push', async t => {
+  const token = randomUUID(), secret = randomUUID()
+  const feishu = await receiver(t, '/' + token, res => res.end('{"code":0}'))
+  const sct = await serverchan(t)
+  const { history, rpc, save, waits } = setup(t)
+  await save({ feishu: { url: feishu.url + '/' + token, secret }, serverchan: { key: KEY } })
+  const post = (url, body) => fetch(url, { method: 'POST', body }).then(res => res.status)
+  const strangers = async () => {
+    for (const [hub, path] of [[feishu, '/' + token], [sct, '/' + KEY + '.send']]) {
+      for (const poll of ['/json/list', '/json/version', path]) assert.equal((await fetch(hub.url + poll)).status, 404)
+      assert.equal(await post(hub.url + '/other', '{"title":"x"}'), 404)
+      for (const body of ['', '{"title":', 'null']) assert.equal(await post(hub.url + path, body), 400)
+      // Hangs up in the middle of its body.
+      const { hostname, port } = new URL(hub.url)
+      const socket = connect(port, hostname)
+      await once(socket, 'connect')
+      socket.end(`POST ${path} HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n{"title"`)
+      await once(socket.resume(), 'close')
+    }
+  }
+  await strangers()
+  assert.equal(feishu.hits.length + sct.hits.length, 0)
+  for (const channel of ['feishu', 'serverchan']) assert.equal((await rpc('test-notification', { channel })).result.outcome, 'sent')
+  await strangers()
+  const [{ body }] = feishu.hits
+  assert.equal(body.sign, createHmac('sha256', body.timestamp + '\n' + secret).digest('base64'))
+  assert.equal(sct.hits[0].body.title, '测试通知 · WishRun')
+  assert.deepEqual([feishu.hits.length, sct.hits.length], [1, 1])
+  assert.deepEqual((await history()).map(({ channel, outcome, attempts }) => [channel, outcome, attempts]), [['serverchan', 'sent', 1], ['feishu', 'sent', 1]])
+  assert.deepEqual(waits, [])
+  for (const { strays } of [feishu, sct]) assert.deepEqual(strays.map(({ status }) => status), Array(2).fill([404, 404, 404, 404, 400, 400, 400]).flat())
 })
 
 test('#77 Server酱: SendKey or .send link only, title cut by character, redacted Markdown desp, code≠0 is readable', async t => {
@@ -236,7 +262,7 @@ test('#77 Server酱: SendKey or .send link only, title cut by character, redacte
 })
 
 test('#77 retired generic webhook: old row kept and flagged, never sent, channel=webhook is a 400', async t => {
-  const legacy = await receiver(t)
+  const legacy = await receiver(t, '/hook')
   const sct = await serverchan(t)
   const { core, project, log, dataDir, clock, defer } = setup(t)
   const old = { enabled: true, url: legacy.url + '/hook?token=' + randomUUID(), contentType: 'application/json', headers: [{ name: 'X-Key', value: randomUUID() }] }
@@ -306,7 +332,7 @@ test('#37 restart keeps masked channel configuration and the dedup window', asyn
 })
 
 test('#37 HTTP failures retry at 1/2/4s, never change the card, never follow redirects', async t => {
-  const { hits } = await serverchan(t, res => res.writeHead(307, { location: '/other' }).end())
+  const { hits, strays } = await serverchan(t, res => res.writeHead(307, { location: '/other' }).end())
   const { save, card, ask, settled, core, waits } = setup(t)
   await save({ serverchan: { key: KEY, enabled: true }, events: { ask_user: true } })
   const todo = await card()
@@ -318,13 +344,14 @@ test('#37 HTTP failures retry at 1/2/4s, never change the card, never follow red
   assert.deepEqual(waits, [1000, 2000, 4000])
   assert.equal(hits.length, 4)
   assert.ok(hits.every(h => h.url === '/' + KEY + '.send'))
+  assert.ok(!strays.some(({ url }) => url === '/other'), 'a redirect was followed')
   assert.equal(core.db.getTodo(todo.id).phase, 'confirm')
   assert.equal(core.db.getTodo(todo.id).lastError, '')
 })
 
 test('#37 real 5s timeout, hung Server酱 never blocks task or the other channel', async t => {
   const hung = await serverchan(t, () => {})
-  const fast = await receiver(t, res => res.end('{"code":0}'))
+  const fast = await receiver(t, '/', res => res.end('{"code":0}'))
   const { save, core, rpc, card, ask, history } = setup(t)
   await save({ feishu: { url: fast.url, enabled: true }, serverchan: { key: KEY, enabled: true }, events: { ask_user: true } })
   const todo = await card()

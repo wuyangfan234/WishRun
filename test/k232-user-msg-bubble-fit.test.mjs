@@ -14,7 +14,7 @@ import { createOrchestrator } from '../src/core/index.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const repo = fileURLToPath(new URL('../', import.meta.url))
@@ -266,7 +266,6 @@ renderTest('k232 real render: short user bubbles fit content without right blank
   skip: !binary && 'Chromium / Chrome not found',
   timeout: 110_000,
 }, async signal => {
-  const [debugPort] = await freePorts(1)
   const root = makeTempRoot('ic-k232-')
   let web, browser, page, core, runtime
   const unwatch = killOnAbort(signal, () => [browser?.proc])
@@ -320,8 +319,8 @@ renderTest('k232 real render: short user bubbles fit content without right blank
       ts += 1000
     }
 
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { send, evaluate } = page
     const wait = (expr, what = expr) => waitFor(() => evaluate(expr), 20_000, what)
     await send('Page.enable')

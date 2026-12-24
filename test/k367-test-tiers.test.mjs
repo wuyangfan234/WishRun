@@ -157,8 +157,11 @@ test('#367 任何一轨失败整场就失败，结尾列出失败用例；各轨
   const failed = run(root)
   assert.equal(failed.status, 1, failed.stdout)
   const lines = failed.stdout.trimEnd().split('\n')
-  assert.deepEqual(lines.slice(-2).map(line => line.replace(/用时 .*/, '')),
-    ['[run-tests] 失败 test/a.test.mjs：unit breaks', '[run-tests] 共 3 个文件（单元 1，集成 1，渲染 1），3 项测试，失败 1，跳过 0，'])
+  assert.deepEqual(lines.slice(-4).map(line => line.replace(/用时 .*/, '')), [
+    '[run-tests] 失败 test/a.test.mjs：unit breaks', '[run-tests] 共 3 个文件（单元 1，集成 1，渲染 1），3 项测试，失败 1，跳过 0，',
+    // #391 原因放在最后，见 k391-run-failures.test.mjs。
+    '[run-tests] 失败详情（1 条）：', '[run-tests]   test/a.test.mjs:3:35 :: unit breaks | x',
+  ])
   // 三份完整的 TAP，一份接一份。
   assert.equal(failed.stdout.match(/^TAP version 13$/gm).length, 3)
   assert.deepEqual(failed.stdout.match(/^(?:TAP version 13|# tests \d+)$/gm).map(line => line[0]), ['T', '#', 'T', '#', 'T', '#'])

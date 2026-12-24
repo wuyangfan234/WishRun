@@ -213,7 +213,7 @@ function judgeHead(m, { phone, exportable, locale }) {
 renderTest('#148 真渲染：手机抽屉标题占满头部、操作按钮独立成行右对齐，360/390/430/768 × 中英 × 明暗；1280/1440 桌面布局不回退', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 120000,
 }, async signal => {
-  const [port, mcpPort, debugPort] = await freePorts(3)
+  const [port, mcpPort] = await freePorts(2)
   const root = makeTempRoot('ic-k148-')
   let kernel, browser, page
   const unwatch = killOnAbort(signal, () => [browser?.proc, kernel?.proc])
@@ -221,8 +221,8 @@ renderTest('#148 真渲染：手机抽屉标题占满头部、操作按钮独立
     const ids = seed(join(root, 'data'))
     kernel = startKernel({ repo, root, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const { evaluate, send } = page
     await send('Page.enable')
     await send('Page.addScriptToEvaluateOnNewDocument', { source: measureFixture })

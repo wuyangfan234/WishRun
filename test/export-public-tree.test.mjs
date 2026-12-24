@@ -2,17 +2,19 @@
 // #72 scripts/export-public-tree.mjs: exclusion rules, README row drop, manifest, and the bidirectional verify.
 // Everything runs in a throwaway git repo under the OS temp dir; the real repo is only read for the rule check.
 // #152 the official site (site/**) and the tests / scripts / skill / probe that read it stay in the dev repo only.
+// #383 so do the release tooling and its test; verify-public-tree.sh runs without session variables and cleans up after itself.
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { execFileSync, spawn } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { delimiter, dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import {
-  EXCLUDE_RULES, MANIFEST, buildExport, classify, dropExcludedRows, lsTree, unlinkExcluded, verifyExport, writeExport,
+  EXCLUDE_RULES, MANIFEST, RELEASE_TOOLING, buildExport, classify, dropExcludedRows, lsTree, unlinkExcluded, verifyExport, writeExport,
 } from '../scripts/export-public-tree.mjs'
-import { makeTempRoot } from './helpers/temp-dir.mjs'
+import { createFileGate } from './helpers/deterministic.mjs'
+import { makeTempRoot, tempDir } from './helpers/temp-dir.mjs'
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const SCRIPT = join(ROOT, 'scripts', 'export-public-tree.mjs')
@@ -192,7 +194,7 @@ function siteReferences(paths, read) {
 }
 
 test('#152 classify: site/** and the site-only tooling are excluded after the #72 rules; look-alikes stay', () => {
-  assert.deepEqual(EXCLUDE_RULES.map(r => r.id), ['evidence', 'local-runtime', 'internal-audit', 'acp-probe-captures', 'site', 'site-tooling'])
+  assert.deepEqual(EXCLUDE_RULES.map(r => r.id), ['evidence', 'local-runtime', 'internal-audit', 'acp-probe-captures', 'site', 'site-tooling', 'release-tooling'])
   assert.equal(EXCLUDE_RULES.find(r => r.id === 'site').reason, SITE_REASON)
   const e = (path, mode = '100644') => ({ path, mode, type: 'blob', sha: '0'.repeat(40) })
   const lookAlikes = [
@@ -304,4 +306,132 @@ test('#152 verify-public-tree.sh asserts site/ and the site-only tooling are abs
     .find(l => l.startsWith('step internal-absent assert_absent '))
   const args = line.trim().split(/\s+/).slice(3)
   for (const p of ['site', ...SITE_TOOLING_NOW.map(p => p.replace(/\/SKILL\.md$/, ''))]) assert.ok(args.includes(p), `${p} not in: ${line}`)
+})
+
+// #383 维护者专用的公开发布脚本和它的测试只留开发仓。
+test('#383 classify: exactly the release tooling is excluded and listed; look-alikes stay', () => {
+  const lookAlikes = ['scripts/publish-public-release.mjs.md', 'scripts/deploy-release.mjs', 'test/public-release-gate-other.test.mjs', 'docs/publish-public-release.mjs']
+  const { exported, excluded } = classify([...RELEASE_TOOLING, ...lookAlikes].map(path => ({ path, mode: '100644', type: 'blob', sha: '0'.repeat(40) })))
+  assert.deepEqual(exported.map(x => x.path), lookAlikes)
+  assert.deepEqual(excluded.get('release-tooling').paths, ['scripts/publish-public-release.mjs', 'test/public-release-gate.test.mjs'])
+  assert.equal(excluded.get('release-tooling').listPaths, true)
+})
+
+test('#383 real tree: the release tooling stays out, and only the export and verify scripts name it', () => {
+  const inPublicTree = existsSync(join(ROOT, MANIFEST))
+  const m = inPublicTree ? JSON.parse(readFileSync(join(ROOT, MANIFEST), 'utf8')) : buildExport(ROOT).manifest
+  assert.deepEqual(m.excluded['release-tooling']?.paths, [...RELEASE_TOOLING])
+  assert.deepEqual(m.files.filter(f => RELEASE_TOOLING.includes(f.path)), [])
+  for (const p of RELEASE_TOOLING) {
+    assert.equal(existsSync(join(ROOT, p)), !inPublicTree, p)
+    assert.deepEqual(m.mentionsOfExcludedFiles[p].filter(f => !NAMES_SITE_AS_DATA.has(f)), [], p)
+  }
+})
+
+test('#383 verify-public-tree.sh asserts the release tooling is absent from the export', () => {
+  const line = readFileSync(join(ROOT, 'scripts', 'verify-public-tree.sh'), 'utf8').split('\n')
+    .find(l => l.startsWith('step internal-absent assert_absent '))
+  for (const p of RELEASE_TOOLING) assert.ok(line.split(/\s+/).includes(p), `${p} not in: ${line}`)
+})
+
+/**
+ * The real verify-public-tree.sh and exporter on a tiny repo. npm and gitleaks are stubs on PATH, and the scripts that its
+ * steps start are stand-ins that write down which of the variables in question they were given.
+ */
+function verifyBox(t) {
+  const { root } = tempDir(t, 'ic-k383-verify-')
+  const at = (...parts) => join(root, ...parts)
+  const PROBE = `import { appendFileSync } from 'node:fs'
+import { basename } from 'node:path'
+const [, file, ...args] = process.argv
+const given = Object.keys(process.env).filter(k => /^(?:CLAUDE|ANTHROPIC|CODEX_PATH$|PRIVACY_DENYLIST$)/.test(k)).sort()
+appendFileSync(new URL('probe.log', import.meta.url), [process.env.STUB || basename(file), ...args, '[' + given + ']'].join(' ') + '\\n')
+`
+  const standIn = 'await import(process.env.PROBE)\n'
+  const gate = createFileGate(root, 'npm')
+  for (const [path, text, mode = 0o644] of [
+    [join('repo', 'scripts', 'verify-public-tree.sh'), readFileSync(join(ROOT, 'scripts', 'verify-public-tree.sh'))],
+    [join('repo', 'scripts', 'export-public-tree.mjs'), readFileSync(SCRIPT)],
+    [join('repo', 'scripts', 'privacy-scan.mjs'), standIn],
+    [join('repo', 'scripts', 'redact-evidence.mjs'), standIn],
+    [join('repo', 'main.mjs'), 'export {}\n'],
+    [join('repo', 'frontend', 'build.mjs'), standIn],
+    [join('repo', '.gitignore'), 'node_modules/\n'],
+    [join('repo', '.gitleaks.toml'), 'title = "none"\n'],
+    ['probe.mjs', PROBE],
+    ['denylist', 'secret-name\n'],
+    [join('bin', 'gitleaks'), '#!/bin/sh\nexit 0\n', 0o755],
+    [join('bin', 'npm'), `#!/bin/sh
+STUB=npm node "$PROBE" "$@"
+case "$NPM_MODE" in fail) exit 1 ;; wait) ;; *) exit 0 ;; esac
+${gate.shWait()}
+`, 0o755],
+  ]) {
+    mkdirSync(dirname(at(path)), { recursive: true })
+    writeFileSync(at(path), text, { mode })
+  }
+  mkdirSync(at('repo', 'frontend', 'node_modules'))
+  mkdirSync(at('tmp'))
+  gitIn(root, 'init', '-q', at('repo'))
+  gitIn(at('repo'), 'add', '-A')
+  gitIn(at('repo'), 'commit', '-q', '-m', 'fixture')
+  return {
+    gate,
+    probes: () => readFileSync(at('probe.log'), 'utf8').trim().split('\n'),
+    leftovers: () => readdirSync(at('tmp')).filter(n => n.startsWith('ic-public-tree.')),
+    start: (args = [], env = {}) => {
+      rmSync(at('probe.log'), { force: true })
+      // A process group of its own, so that a signal can reach the script and its current step like Ctrl-C does.
+      const child = spawn('bash', [at('repo', 'scripts', 'verify-public-tree.sh'), '--logs', at('logs'), ...args], {
+        detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+          ...process.env, PATH: [at('bin'), dirname(process.execPath), process.env.PATH].join(delimiter), TMPDIR: at('tmp'), PROBE: at('probe.mjs'),
+          NODE_OPTIONS: '', PRIVACY_DENYLIST: '', NPM_MODE: '',
+          CLAUDECODE: '1', CLAUDE_CODE_EXECUTABLE: '/opt/claude', ANTHROPIC_BASE_URL: 'http://127.0.0.1:1', CODEX_PATH: '/opt/codex', ...env,
+        },
+      })
+      let out = ''
+      for (const stream of [child.stdout, child.stderr]) stream.setEncoding('utf8').on('data', d => { out += d })
+      return { child, done: new Promise(resolve => child.on('close', code => resolve({ code, out }))) }
+    },
+    denylist: at('denylist'),
+  }
+}
+
+test('#383 verify-public-tree.sh: no step sees session variables, only privacy-scan sees the denylist, nothing is left', async t => {
+  const box = verifyBox(t)
+  const { code, out } = await box.start([], { PRIVACY_DENYLIST: box.denylist }).done
+  assert.equal(code, 0, out)
+  assert.match(out, /^RESULT: all steps passed$/m)
+  assert.deepEqual(box.probes(), [
+    'build.mjs []', 'npm test []', 'privacy-scan.mjs --all [PRIVACY_DENYLIST]', 'privacy-scan.mjs --all --no-denylist []',
+    'redact-evidence.mjs --dir test/fixtures/recorded []',
+  ])
+  assert.deepEqual(box.leftovers(), [])
+})
+
+test('#383 verify-public-tree.sh: a failed step still ends in exit 1 and a deleted temp dir; --keep keeps it', async t => {
+  const box = verifyBox(t)
+  const failed = await box.start([], { NPM_MODE: 'fail' }).done
+  assert.equal(failed.code, 1, failed.out)
+  assert.match(failed.out, /^RESULT: 1 step\(s\) failed$/m)
+  assert.deepEqual(box.leftovers(), [])
+  const kept = await box.start(['--keep']).done
+  assert.equal(kept.code, 0, kept.out)
+  assert.equal(box.leftovers().length, 1)
+})
+
+test('#383 verify-public-tree.sh: interrupted in the middle of a step, it deletes its temp dir', async t => {
+  const box = verifyBox(t)
+  const { child, done } = box.start([], { NPM_MODE: 'wait' })
+  try {
+    await box.gate.waitReady()
+    assert.equal(box.leftovers().length, 1)
+    process.kill(-child.pid, 'SIGTERM')
+    const { code, out } = await done
+    assert.equal(code, 143, out)
+    assert.deepEqual(box.leftovers(), [])
+  } finally {
+    box.gate.release()
+  }
 })

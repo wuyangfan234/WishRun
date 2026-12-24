@@ -357,13 +357,13 @@ async function main() {
   let root, kernel, browser, page
   try {
     root = mkdtempSync(join(tmpdir(), 'ic-readme-'))
-    const [port, mcpPort, debugPort] = await freePorts(3)
+    const [port, mcpPort] = await freePorts(2)
     for (const key of Object.keys(process.env)) if (/^(GIT_|INFINITE_CODE_)/.test(key)) delete process.env[key]
     Object.assign(process.env, { HOME: root, INFINITE_CODE_HOME: root, INFINITE_CODE_HOST: '127.0.0.1' })
     kernel = startKernel({ repo, root, port, mcpPort })
     const fixture = await seed(kernel, root)
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
     const shots = await render(page, kernel.base, fixture)
     if (home) process.env.HOME = home
     const result = publishShots(shots, join(repo, 'docs/assets/readme'))

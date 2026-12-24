@@ -26,7 +26,8 @@ import {
   searchProjectFiles,
 } from '../src/core/git-engine.mjs'
 import { readNodeDeclaration, resolveGateNode, runDeterministicTestGate } from '../src/core/gate-runner.mjs'
-import { makeTempRoot } from './helpers/temp-dir.mjs'
+import { detailLines, runLine } from '../scripts/test-tracks.mjs'
+import { makeTempRoot, tempDir } from './helpers/temp-dir.mjs'
 
 async function makeTempRepo() {
   const dir = makeTempRoot('ic-git-test-')
@@ -205,6 +206,40 @@ test('gate-runner: pass, failure extraction, .node-version matching, and process
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('#396 gate summary ends with the totals of the test runner, also when the reasons of the failures follow them', async t => {
+  const { root } = tempDir(t, 'ic-k396-summary-')
+  const gate = async (lines, exitCode) => {
+    writeFileSync(join(root, 'run.cjs'), `require('node:fs').writeSync(1, ${JSON.stringify(`${lines.join('\n')}\n`)})\nprocess.exit(${exitCode})\n`)
+    return runDeterministicTestGate({ command: 'node run.cjs', cwd: root, timeoutMs: 20_000 })
+  }
+  const totals = (files, failed) => `[run-tests] ${runLine(
+    [{ tier: 'render', files: Array(files).fill('x') }], [{ seen: { tests: 3126, failed, skipped: 6 } }], 329_000)}`
+  const failure = (what, message) => ({ file: 'test/tabs.test.mjs', what, message, at: 'test/tabs.test.mjs:615:12' })
+  const details = problems => detailLines(problems).map(line => `[run-tests] ${line}`)
+
+  const reason = 'failures=1: 390-zh-light [memories]: occluded header buttons ["历史"]'
+  const failed = await gate(['not ok 1 - tabs stay put', totals(337, 1), ...details([failure('tabs stay put', reason)])], 1)
+  assert.match(failed.summary, /^Failed \(rc=1, /)
+  assert.ok(failed.summary.endsWith(` | 失败用例 1 条：tabs stay put | ${totals(337, 1)}`), failed.summary)
+  assert.ok(failed.outputTail.trimEnd().endsWith(`:: tabs stay put | ${reason}`), failed.outputTail)
+
+  // Twenty long reasons take up nearly all a gate keeps.
+  const many = await gate([totals(337, 20), ...details(Array.from({ length: 20 }, (_, i) => failure(`case ${i}`, 'y'.repeat(900))))], 1)
+  assert.ok(many.summary.endsWith(` | ${totals(337, 20)}`), many.summary)
+
+  // A run inside a test prints totals of its own, before the run that counts.
+  const nested = await gate([totals(2, 1), totals(337, 0)], 0)
+  assert.match(nested.summary, /^Passed \(rc=0, /)
+  assert.ok(nested.summary.endsWith(` | ${totals(337, 0)}`), nested.summary)
+
+  // A single process (IC_TEST_TRACKS=0) or another project's runner has no such line.
+  for (const exitCode of [0, 1]) {
+    const plain = await gate(['# fail 1', '[run-tests] 渲染锁已释放', '# duration_ms 12.5', ''], exitCode)
+    assert.ok(plain.summary.endsWith(') | # duration_ms 12.5'), plain.summary)
+  }
+  assert.match((await gate([], 1)).summary, /^Failed \(rc=1, [\d.]+s, node v[\d.]+\)$/)
 })
 
 test('git-engine: mergeWorktreeBranch restores original user-feature branch on both success and conflict', async () => {

@@ -49,10 +49,9 @@ renderTest('#38 已完成按窗口展开，切换视图重置，内核分页独�
     seed(join(root, 'data'))
     kernel = startKernel({ repo, root, port, mcpPort })
     await waitFor(async () => (await fetchBounded(kernel.base + '/api/system/info')).ok, 'kernel')
-    const [debugPort] = await freePorts(1)
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
     const { page: connected, product } = await waitFor(async () => {
-      const candidate = await openPage(debugPort)
+      const candidate = await openPage(browser.debugPort)
       try {
         const version = await candidate.send('Browser.getVersion')
         return { page: candidate, product: version.product }

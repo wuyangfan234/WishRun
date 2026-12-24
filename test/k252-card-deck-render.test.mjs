@@ -16,7 +16,7 @@ import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import { settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const binary = findChromium()
@@ -138,7 +138,6 @@ async function initTempRepo(baseDir, newPng) {
 renderTest('#252 真渲染：居中许愿台全链路（左列表右详情、多题手写、⌘1–4/⇧⌘[/]、Put aside/Decline、陈旧 offer 冲突、附言与线程、Before/After 对比、桌面/窄屏、亮/暗、中/英）', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 120000,
 }, async signal => {
-  const [debugPort] = await freePorts(1)
   const root = makeTempRoot('ic-k252-render-')
   const dataDir = join(root, 'data')
   mkdirSync(dataDir, { recursive: true })
@@ -402,8 +401,8 @@ renderTest('#252 真渲染：居中许愿台全链路（左列表右详情、多
     web = createStandaloneServer({ core, runtime })
     const { port } = await web.listen(0)
     const base = `http://127.0.0.1:${port}`
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
-    page = await openPage(debugPort)
+    browser = await launchChromium({ binary, userDataDir: join(root, 'chrome') })
+    page = await openPage(browser.debugPort)
 
     const DESKTOP = { width: 1440, height: 900, mobile: false, deviceScaleFactor: 2 }
     const MOBILE = { width: 390, height: 844, mobile: true, deviceScaleFactor: 2 }
