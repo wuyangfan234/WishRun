@@ -91,7 +91,7 @@ test('#92 CI installs frontend deps and builds before npm test', () => {
   assert.ok(iInstall > 0 && iBuild > iInstall && iTest > iBuild, 'install → build → test order')
   assert.match(ci, /node: \['22\.13', '22'\]/)
   assert.match(ci, /runs-on: \$\{\{ matrix\.os \}\}/)
-  assert.match(ci, /os: \[ubuntu-latest\]/)
+  assert.match(ci, /os: \[ubuntu-26\.04\]/)
   assert.doesNotMatch(ci, /windows|core\.autocrlf/i)
   assert.match(ci, /^    timeout-minutes: 15$/m)
   const iSyntax = ci.indexOf('run: node --check main.mjs')

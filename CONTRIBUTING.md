@@ -5,7 +5,7 @@
 - Node **≥ 22.13.0**（`node:sqlite` 免 flag 的起点）。仓库根的 `.nvmrc` 写的是 `22`，`nvm use` 即可。
 - 后端零 npm 运行依赖：根仓库不需要 `npm install`。前端构建依赖隔离在 `frontend/`，克隆后执行一次 `npm ci --prefix frontend`。
 - `web/dist/` 是构建产物，**不入库**（`.gitignore`）。首次启动自动构建；改前端源码后重启即自动重建（也可手动 `npm run build:web`）。
-- macOS 是主力开发平台，`launchd` 常驻指南仅适用于 macOS。CI 仅在 Linux（`ubuntu-latest`）上运行。
+- macOS 是主力开发平台，`launchd` 常驻指南仅适用于 macOS。CI 仅在 Linux（`ubuntu-26.04`）上运行。
 - **Windows 支持不完善（best-effort）。** WishRun 保留现有兼容代码，CI 不再验证 Windows。
 - Windows 安装前端依赖后可在 PowerShell 运行 `npm run init`，再运行 `node main.mjs` 或 `npm start`。项目没有内置的 Windows 常驻服务指南。`scripts/*.sh` 需要 Git Bash 或 WSL。
 - 选择本身支持 Windows 的引擎 CLI。标准 npm Node 入口直接传递参数。普通 `.cmd`、`.bat` 遇到复杂引号、换行或命令控制符会拒绝启动，此时请使用原生 `.exe` 或 Node.js 入口。
@@ -36,7 +36,7 @@ bash scripts/evidence.sh                    # 一键取证（默认写入独立�
 6. `git status` 里只出现这次改动应有的文件。`docs/readme-fact-check.md` 的代码依据写 `文件#符号`，不写行号；新增界面文案不用登记到 `test/fixtures/recorded/k36-i18n-shared-keys.json`，跨模块共用的词条只在 `test/helpers/i18n-shared-allowlist.mjs` 审批。
 7. 需要做单点/多点变异红绿验证时，使用 `./.agents/tools/mutate <manifest.json>`（详见 `.agents/tools/README.md` 与 `.agents/skills/mutation-verify/SKILL.md`）：先 `--lint` 校验 schema 与锚点，再在自动创建与回收的隔离副本上并行跑首尾基线与变异。注意 `node --test --test-timeout` 对整个测试文件也生效，且多文件模式会缓冲输出；想实时定位挂死用例，清单应使用 `test.mode: "node-test-files"` 并依赖外层 `execution.timeoutMs` 进程组超时。
 
-向 `main` 推送提交或发起 PR 时，CI（`.github/workflows/ci.yml`）仅在 `ubuntu-latest` 上运行。测试矩阵覆盖 Node 22.13 和最新 22.x，每组依次运行 `node --check main.mjs`、`npm ci --prefix frontend`、`node frontend/build.mjs` 与 `npm test`。
+向 `main` 推送提交或发起 PR 时，CI（`.github/workflows/ci.yml`）仅在 `ubuntu-26.04` 上运行。测试矩阵覆盖 Node 22.13 和最新 22.x，每组依次运行 `node --check main.mjs`、`npm ci --prefix frontend`、`node frontend/build.mjs` 与 `npm test`。
 
 ### 产物一致性校验（构建确定性）
 

@@ -85,7 +85,7 @@ WishRun 是**本机单用户、多 Agent 自主编码工作台**。你在话题�
 
 准备 **Node.js ≥ 22.13**、npm 和 Git，合入代码卡需要 Git 2.38 或更高版本。后端仅使用 Node.js 内置模块与 Git CLI。前端依赖单独安装在 `frontend/`，根目录无需 `npm install`。
 
-macOS 是主力开发平台，`launchd` 常驻指南仅适用于 macOS。CI 仅在 Linux（`ubuntu-latest`）上运行。
+macOS 是主力开发平台，`launchd` 常驻指南仅适用于 macOS。CI 仅在 Linux（`ubuntu-26.04`）上运行。
 
 **Windows 支持不完善（best-effort）。** WishRun 保留现有兼容代码，CI 不再验证 Windows。
 

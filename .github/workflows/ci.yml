@@ -15,14 +15,16 @@ concurrency:
 
 jobs:
   test:
-    name: test (${{ matrix.os }}, node ${{ matrix.node }})
+    # The rules of main require these two checks by name, so the name stays the same when the runner image changes.
+    name: test (ubuntu-latest, node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         # 22.13 = engines floor (first release with unflagged node:sqlite); 22 = latest 22.x
-        os: [ubuntu-latest]
+        # Pinned: ubuntu-latest moves to the next Ubuntu release on its own, and the system tools change with it.
+        os: [ubuntu-26.04]
         node: ['22.13', '22']
     steps:
       - uses: actions/checkout@v7

@@ -87,7 +87,7 @@ Click the model name in the Lead's input box to search models or filter by provi
 
 You need **Node.js ≥ 22.13**, npm and Git. Merging code cards requires Git 2.38 or later. The backend uses only Node.js built-in modules and the Git CLI. Frontend dependencies are installed separately in `frontend/`; the repository root needs no `npm install`.
 
-macOS is the primary development platform. The `launchd` service guide applies only to macOS. CI runs only on Linux (`ubuntu-latest`).
+macOS is the primary development platform. The `launchd` service guide applies only to macOS. CI runs only on Linux (`ubuntu-26.04`).
 
 **Windows support is best-effort.** WishRun retains its Windows compatibility code. CI no longer tests Windows.
 

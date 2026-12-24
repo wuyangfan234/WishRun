@@ -2,8 +2,8 @@
   "schema": "infinite-code/public-tree-manifest@1",
   "generatedBy": "scripts/export-public-tree.mjs",
   "source": {
-    "commit": "63a0b3d4e1bab1ab2bb5495ff1b859e8071c9c8d",
-    "tree": "34782a58e41dae778156d6e2e445051058d48d39"
+    "commit": "f3600c931d7690281c970ca3b1e53c28ee260075",
+    "tree": "e88e6e8866e49ad8f64571c34efcef9b9d5b746a"
   },
   "counts": {
     "sourceBlobs": 5878,
@@ -11,7 +11,7 @@
     "excludedBlobs": 5031,
     "transformedFiles": 6
   },
-  "filesSha256": "b603a22dc140075639ac3e4720fadc2b2165fb116284e4092b36dd071bc418c6",
+  "filesSha256": "98d3dac0c9eea85a8dbe5ac49f637a081151c0f4d0900cdec37c6e8029706f53",
   "excluded": {
     "evidence": {
       "reason": "真实进程取证件，不随公开树发布",
@@ -96,7 +96,7 @@
     },
     {
       "path": "README.en.md",
-      "sourceBlob": "0ff23b00e1d478fdea4bb4b139977303ce3f7637",
+      "sourceBlob": "4fb0adfeceacf68875d6430c3ae1b681a2a9ba76",
       "rules": [
         "drop-table-rows-linking-excluded"
       ],
@@ -104,11 +104,11 @@
         341,
         342
       ],
-      "exportedBlob": "866910f65620e655183bf286a44b6a1202568870"
+      "exportedBlob": "2e37036b3bbb348f88f017bd6c87e2a562da1af1"
     },
     {
       "path": "README.md",
-      "sourceBlob": "cd33e0cc2a422a8a85802ec9c64ddef53496f0b9",
+      "sourceBlob": "d2f35eceecdf4a3147990ab55a5612be91e8834a",
       "rules": [
         "drop-table-rows-linking-excluded"
       ],
@@ -116,7 +116,7 @@
         339,
         340
       ],
-      "exportedBlob": "6e720b91a56a99e6920b2afdc2499d7c5d4ce16c"
+      "exportedBlob": "d47bfc144cde0abe3e938c20dec19f0e5b8906bc"
     },
     {
       "path": "docs/ARCHITECTURE.md",
@@ -212,7 +212,7 @@
     {
       "path": ".agents/skills/deterministic-testing/SKILL.md",
       "mode": "100644",
-      "blob": "00889ed9fc614a46dc553debdec69df444bf8950"
+      "blob": "ff75b2bfad79689d549c884a7e638be5daaf209f"
     },
     {
       "path": ".agents/skills/document-list-bench/SKILL.md",
@@ -462,7 +462,7 @@
     {
       "path": ".github/workflows/ci.yml",
       "mode": "100644",
-      "blob": "9ed4d3e83ea6cd5ee2b4420304e962a8ddb4b056"
+      "blob": "edd386286063e51b82a7f9a80fc618bddb066b3c"
     },
     {
       "path": ".gitignore",
@@ -487,7 +487,7 @@
     {
       "path": "CONTRIBUTING.md",
       "mode": "100644",
-      "blob": "38f6ea0db5abb475164a7c9b70ad8fc8a57062bd"
+      "blob": "79e65e732e60d5ee534a2f56973fdc29d0d7c2a5"
     },
     {
       "path": "CONTRIBUTORS.md",
@@ -502,12 +502,12 @@
     {
       "path": "README.en.md",
       "mode": "100644",
-      "blob": "866910f65620e655183bf286a44b6a1202568870"
+      "blob": "2e37036b3bbb348f88f017bd6c87e2a562da1af1"
     },
     {
       "path": "README.md",
       "mode": "100644",
-      "blob": "6e720b91a56a99e6920b2afdc2499d7c5d4ce16c"
+      "blob": "d47bfc144cde0abe3e938c20dec19f0e5b8906bc"
     },
     {
       "path": "SECURITY.md",
@@ -4117,7 +4117,7 @@
     {
       "path": "test/k92-web-dist-untracked.test.mjs",
       "mode": "100644",
-      "blob": "5a91b918b4fc3ff9037cf4c3416eb859d44c092f"
+      "blob": "26afadb228e699eec153ae0a5d6dafaeaf37817e"
     },
     {
       "path": "test/k93-cli-stdout-flush.test.mjs",
