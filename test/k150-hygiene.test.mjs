@@ -1,3 +1,4 @@
+// @tier integration @area ops
 // #150 软件工程卫生闭环：安全删除原语（直属子项 / 软链 / 保护路径）、临时目录登记表（归属欺骗 / 存活 pid / 年龄 /
 // SIGKILL 残留）、名称规则（渲染锁、npx 缓存、Chromium 单例、手工 scratch 只报告）、备份保留、日志硬上限、孤儿工作树
 // （脏树跳过、分支保留），以及卡片终态（合入 / 完成 / 关闭 / 取消 / 丢弃 / 删除）触发清理、活跃卡保护、启动与每日
@@ -6,7 +7,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import {
-  appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync,
+  appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync,
   lutimesSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
@@ -26,6 +27,7 @@ import {
   TEMP_REGISTRY_DIRNAME, tempEntryName, unregisterTemp,
 } from '../src/shared/temp-registry.mjs'
 import { parseRunWithTempArgs, resolveCardIdentity } from '../scripts/run-with-temp.mjs'
+import { copyWithImports } from './helpers/fake-worktree.mjs'
 import { freePorts } from './helpers/real-render.mjs'
 import {
   runChromeSingletonOutsideProbe, runChromeSingletonProbe, runChromeSingletonRemoveFailureProbe, runChromeSymlinkTempRootsProbe,
@@ -1226,15 +1228,7 @@ test('#150 startup, daily and manual sweeps never remove temp dirs registered to
   assert.equal(after.temp.skippedReasons['card-active'], 2)
 })
 
-function fakeWorktree(root, name) {
-  const wt = join(root, name)
-  for (const rel of ['test/helpers/real-render.mjs', 'test/helpers/temp-dir.mjs', 'src/harness/cli-process.mjs',
-    'src/shared/temp-registry.mjs', 'src/shared/safe-remove.mjs', 'src/lock.mjs']) {
-    mkdirSync(dirname(join(wt, rel)), { recursive: true })
-    copyFileSync(new URL(`../${rel}`, import.meta.url), join(wt, rel))
-  }
-  return realpathSync(wt)
-}
+const fakeWorktree = (root, name) => realpathSync(copyWithImports(join(root, name), 'test/helpers/real-render.mjs', 'test/helpers/temp-dir.mjs'))
 
 async function runProducer(t, { wt, tmp, binary, mode }) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('INFINITE_CODE_') && k !== 'NODE_TEST_CONTEXT'))

@@ -1,3 +1,4 @@
+// @tier integration @area engine
 // #131 The ordinary-row helper against the installed Hermes itself, when there is one: Hermes' own credential
 // identity and _disk_serve_tier decide. A temporary profile and home stand in for this machine's, so none
 // of its credentials take part. CI without Hermes runs the same helper through test/helpers/fake-hermes-runtime.mjs.

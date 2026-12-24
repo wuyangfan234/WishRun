@@ -1,22 +1,24 @@
+// @tier integration @area ops
 // #317 test suites and test:profile.
-// Guards: unit ∪ render == the default `npm test` file list with an empty intersection (no file lost or run twice),
+// Guards: unit ∪ integration ∪ render == the default `npm test` file list without overlap (no file lost or run twice),
 // conservative classification of new / unreadable / missing files, clear --suite errors, unchanged argument pass-through,
 // unchanged shared-Chromium owner + render-lock sweep for suite runs, and the per-file profile report.
-// This file belongs to the unit suite: it never spells the render marker literally, it builds it from RENDER_SUITE_MARKER.
+// This file never spells the render marker literally, it takes it from RENDER_MARKER.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { test } from 'node:test'
 import {
-  REPO_ROOT, RENDER_SUITE_MARKER, TEST_SUITES, TestRunArgError, buildNodeTestArgs, classifyTestFile,
+  REPO_ROOT, TEST_SUITES, TestRunArgError, buildNodeTestArgs, classifyTestFile,
   collectDefaultTestFiles, collectSuiteTestFiles, extractSuiteArg, partitionTestFiles, planTestRun, runTestSuite,
 } from '../scripts/run-tests.mjs'
 import {
-  PROFILE_REPORTER_URL, aggregateProfile, buildProfileRunArgs, defaultProfileOutPath, formatProfileTable, parseProfileArgs,
-  runProfile,
+  aggregateProfile, defaultProfileOutPath, formatProfileTable, parseProfileArgs, runProfile,
 } from '../scripts/test-profile.mjs'
 import { profileLine } from '../scripts/test-profile-reporter.mjs'
+import { RENDER_MARKER } from '../scripts/test-tiers.mjs'
+import { EVENTS_REPORTER_URL, withEvents } from '../scripts/test-tracks.mjs'
 import { readTempRegistry } from '../src/shared/temp-registry.mjs'
 import { renderLockDir } from './helpers/real-render.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
@@ -24,11 +26,11 @@ import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 const SELF = 'test/k317-run-tests-suites.test.mjs'
 const deadPid = () => spawnSync(process.execPath, ['-e', '']).pid
 
-/** Every problem that makes {unit, render} not an exact partition of `all`: missing, duplicate or extra files. */
-function partitionProblems(all, { unit, render }) {
+/** Every problem that makes the tiers not an exact partition of `all`: missing, duplicate or extra files. */
+function partitionProblems(all, tiers) {
   const problems = []
   const seen = new Map()
-  for (const [suite, list] of [['unit', unit], ['render', render]]) {
+  for (const [suite, list] of Object.entries(tiers)) {
     for (const file of list) seen.set(file, [...(seen.get(file) || []), suite])
   }
   for (const file of all) if (!seen.has(file)) problems.push(`missing ${file}`)
@@ -55,40 +57,39 @@ function write(root, rel, text) {
   writeFileSync(join(root, rel), text)
 }
 
-/** Minimal repository root: test/ + test/contracts/ with one unit file and one render-marker file. */
+/** Minimal repository root: test/ + test/contracts/ with one unit file and one file of the render marker. */
 function fakeRepo(t, prefix = 'ic-k317-repo-') {
   const root = makeTempRoot(prefix)
   t.after(() => removeTempRoot(root))
-  write(root, 'test/a-unit.test.mjs', "import { test } from 'node:test'\ntest('a passes', () => {})\n")
-  write(root, 'test/contracts/b-render.test.mjs', `import { test } from 'node:test'\n// calls ${RENDER_SUITE_MARKER}...) in a real render file\ntest('b passes', () => {})\n`)
+  write(root, 'test/a-unit.test.mjs', "// @tier unit\nimport { test } from 'node:test'\ntest('a passes', () => {})\n")
+  write(root, 'test/contracts/b-render.test.mjs', `import { test } from 'node:test'\n// calls ${RENDER_MARKER}...) in a real render file\ntest('b passes', () => {})\n`)
   return root
 }
 
 // ── 1. Partition guard on the real repository ────────────────────────────────────────────────────────────────
 
-test('#317 unit ∪ render is exactly the default npm test file list and the suites do not overlap', () => {
+test('#317 #367 the three tiers are exactly the default npm test file list and do not overlap', () => {
   const all = collectDefaultTestFiles()
   // 别让三套清单一起漏掉同一个文件或目录时仍然通过。
   const expected = ['test', 'test/contracts'].flatMap(dir =>
     readdirSync(join(REPO_ROOT, dir)).filter(name => name.endsWith('.test.mjs')).sort().map(name => `${dir}/${name}`))
   assert.deepEqual(all, expected)
-  assert.equal(RENDER_SUITE_MARKER, 'renderTest' + '(')
-  const unit = collectSuiteTestFiles('unit')
-  const render = collectSuiteTestFiles('render')
-  assert.deepEqual(partitionProblems(all, { unit, render }), [])
-  assert.equal(unit.length + render.length, all.length)
-  assert.ok(unit.length > 0 && render.length > 0, `both suites non-empty (unit ${unit.length}, render ${render.length})`)
-  assert.deepEqual([...unit, ...render].sort(), [...all].sort())
-  // Each suite keeps the default order, so a suite run is the full run minus the other suite.
-  assert.deepEqual(unit, all.filter(f => unit.includes(f)))
-  assert.deepEqual(render, all.filter(f => render.includes(f)))
-  // Static rule, checked independently of classifyTestFile: render files contain the marker, unit files do not.
-  for (const file of render) assert.ok(readFileSync(join(REPO_ROOT, file), 'utf8').includes(RENDER_SUITE_MARKER), `${file} has the marker`)
-  for (const file of unit) assert.ok(!readFileSync(join(REPO_ROOT, file), 'utf8').includes(RENDER_SUITE_MARKER), `${file} has no marker`)
-  assert.ok(unit.includes(SELF), 'this guard runs in the unit suite')
-  // The argument lists npm run test:unit / test:render hand to node --test are those suites.
-  assert.deepEqual(planTestRun(['--suite', 'unit']).nodeArgs, ['--test', ...unit])
-  assert.deepEqual(planTestRun(['--suite', 'render']).nodeArgs, ['--test', ...render])
+  assert.equal(RENDER_MARKER, 'renderTest' + '(')
+  const tiers = Object.fromEntries(['unit', 'integration', 'render'].map(suite => [suite, collectSuiteTestFiles(suite)]))
+  assert.deepEqual(partitionProblems(all, tiers), [])
+  assert.deepEqual(Object.values(tiers).flat().sort(), [...all].sort())
+  for (const [suite, files] of Object.entries(tiers)) {
+    assert.ok(files.length > 0, `${suite} is not empty`)
+    // Each suite keeps the default order, so a suite run is the full run minus the others.
+    assert.deepEqual(files, all.filter(f => files.includes(f)))
+    // The argument lists npm run test:<suite> hands to node --test are those suites.
+    assert.deepEqual(planTestRun(['--suite', suite]).nodeArgs, ['--test', ...files])
+  }
+  // Checked independently of classifyTestFile: whatever calls the marker renders.
+  for (const file of [...tiers.unit, ...tiers.integration]) {
+    assert.ok(!readFileSync(join(REPO_ROOT, file), 'utf8').includes(RENDER_MARKER), `${file} has no marker`)
+  }
+  assert.ok(tiers.integration.includes(SELF), 'this guard starts processes')
 })
 
 test('#317 npm test (no --suite, or --suite all) runs the unchanged full default list', () => {
@@ -105,10 +106,10 @@ test('#317 npm test (no --suite, or --suite all) runs the unchanged full default
 
   const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'))
   assert.equal(pkg.scripts.test, 'node scripts/run-tests.mjs')
-  assert.equal(pkg.scripts['test:unit'], 'node scripts/run-tests.mjs --suite unit')
-  assert.equal(pkg.scripts['test:render'], 'node scripts/run-tests.mjs --suite render')
+  const suites = ['unit', 'integration', 'render', 'smoke']
+  for (const suite of suites) assert.equal(pkg.scripts[`test:${suite}`], `node scripts/run-tests.mjs --suite ${suite}`)
   assert.equal(pkg.scripts['test:profile'], 'node scripts/test-profile.mjs')
-  for (const name of ['pretest', 'pretest:unit', 'pretest:render', 'pretest:profile']) {
+  for (const name of ['pretest', 'pretest:profile', ...suites.map(suite => `pretest:${suite}`)]) {
     assert.equal(pkg.scripts[name], 'node scripts/ensure-web-dist.mjs --quiet', `${name} builds web/dist like npm test`)
   }
 })
@@ -127,12 +128,13 @@ test('#317 the partition check itself goes red on a missing, duplicated or extra
 
 test('#317 classification is computed per run: new files land in exactly one suite, unreadable or missing ones count as render', t => {
   const root = fakeRepo(t)
-  write(root, 'test/helper.mjs', `// ${RENDER_SUITE_MARKER} in a helper is not a test file\n`)
+  write(root, 'test/helper.mjs', `// ${RENDER_MARKER} in a helper is not a test file\n`)
   mkdirSync(join(root, 'test/d-dir.test.mjs'))
   const all = collectDefaultTestFiles(root)
   assert.deepEqual(all, ['test/a-unit.test.mjs', 'test/d-dir.test.mjs', 'test/contracts/b-render.test.mjs'])
   assert.deepEqual(partitionTestFiles(all, root), {
     unit: ['test/a-unit.test.mjs'],
+    integration: [],
     render: ['test/d-dir.test.mjs', 'test/contracts/b-render.test.mjs'],
   })
   assert.equal(classifyTestFile('test/missing.test.mjs', root), 'render')
@@ -140,11 +142,12 @@ test('#317 classification is computed per run: new files land in exactly one sui
   assert.equal(classifyTestFile('test/a-unit.test.mjs', root), 'unit')
 
   write(root, 'test/e-new.test.mjs', "import { test } from 'node:test'\ntest('e', () => {})\n")
-  write(root, 'test/contracts/f-new.test.mjs', `// ${RENDER_SUITE_MARKER}\n`)
+  write(root, 'test/contracts/f-new.test.mjs', `// ${RENDER_MARKER}\n`)
   const after = collectDefaultTestFiles(root)
-  const suites = { unit: collectSuiteTestFiles('unit', root), render: collectSuiteTestFiles('render', root) }
+  const suites = Object.fromEntries(['unit', 'integration', 'render'].map(suite => [suite, collectSuiteTestFiles(suite, root)]))
   assert.deepEqual(partitionProblems(after, suites), [])
-  assert.deepEqual(suites.unit, ['test/a-unit.test.mjs', 'test/e-new.test.mjs'])
+  assert.deepEqual(suites.unit, ['test/a-unit.test.mjs'])
+  assert.deepEqual(suites.integration, ['test/e-new.test.mjs'], 'a file that says nothing gets the room of an integration test')
   assert.deepEqual(suites.render, ['test/d-dir.test.mjs', 'test/contracts/b-render.test.mjs', 'test/contracts/f-new.test.mjs'])
 })
 
@@ -152,23 +155,23 @@ test('#317 classification is computed per run: new files land in exactly one sui
 
 test('#317 invalid --suite values fail with a clear TestRunArgError before anything runs', () => {
   const cases = [
-    [['--suite', 'bogus'], /invalid --suite value "bogus": expected one of all, unit, render/],
+    [['--suite', 'bogus'], /invalid --suite value "bogus": expected one of all, unit, integration, render, smoke/],
     [['--suite=UNIT'], /invalid --suite value "UNIT"/],
     [['--suite='], /invalid --suite value ""/],
-    [['--suite'], /missing value for --suite: expected one of all, unit, render/],
+    [['--suite'], /missing value for --suite: expected one of all, unit, integration, render, smoke/],
     [['--suite', 'unit', '--suite=render'], /--suite given more than once/],
   ]
   for (const [args, message] of cases) {
     assert.throws(() => planTestRun(args), err => err instanceof TestRunArgError && message.test(err.message), JSON.stringify(args))
   }
-  assert.deepEqual(TEST_SUITES, ['all', 'unit', 'render'])
+  assert.deepEqual(TEST_SUITES, ['all', 'unit', 'integration', 'render', 'smoke'])
 })
 
 test('#317 CLI: an invalid --suite exits 2 with the message and starts no test run', () => {
   for (const script of ['scripts/run-tests.mjs', 'scripts/test-profile.mjs']) {
     const res = spawnSync(process.execPath, [script, '--suite', 'bogus'], { cwd: REPO_ROOT, env: nestedEnv(), encoding: 'utf8', timeout: 30_000 })
     assert.equal(res.status, 2, `${script}: ${res.stderr}`)
-    assert.match(res.stderr, /invalid --suite value "bogus": expected one of all, unit, render/)
+    assert.match(res.stderr, /invalid --suite value "bogus": expected one of all, unit, integration, render, smoke/)
     assert.equal(res.stdout, '', `${script} ran nothing`)
   }
 })
@@ -205,7 +208,7 @@ test('#317 an empty suite cannot fall back to node --test auto-discovery', t => 
   const root = fakeRepo(t)
   for (const suite of ['render', 'unit']) {
     for (const file of collectDefaultTestFiles(root)) {
-      write(root, file, suite === 'render' ? '// unit' : `// ${RENDER_SUITE_MARKER}`)
+      write(root, file, suite === 'render' ? '// @tier unit' : `// ${RENDER_MARKER}`)
     }
     assert.deepEqual(collectSuiteTestFiles(suite, root), [])
     assert.throws(() => planTestRun(['--suite', suite], root),
@@ -240,11 +243,12 @@ test('#317 a --suite run sets the shared-Chromium owner to the runner and sweeps
   write(root, 'test/contracts/b-render.test.mjs', [
     "import { writeFileSync } from 'node:fs'",
     "import { test } from 'node:test'",
-    `// ${RENDER_SUITE_MARKER} marker only`,
+    `// ${RENDER_MARKER} marker only`,
     "test('records owner', () => { writeFileSync(process.env.K317_OWNER_OUT, String(process.env.IC_RENDER_SHARED_OWNER_PID ?? '')) })",
     '',
   ].join('\n'))
   write(root, 'test/a-unit.test.mjs', [
+    '// @tier unit',
     "import { writeFileSync } from 'node:fs'",
     "import { test } from 'node:test'",
     "test('unit must not run', () => { writeFileSync(process.env.K317_OWNER_OUT + '.unit', 'ran') })",
@@ -328,7 +332,7 @@ test('#317 aggregateProfile sorts files slowest first, counts crashed files like
   assert.match(table, /JSON report: \/tmp\/p\.json/)
 })
 
-test('#317 profile arguments: --out/--top are profile-only, reporters pair with destinations', () => {
+test('#317 profile arguments: --out/--top are profile-only, reporters pair with destinations', async () => {
   assert.deepEqual(parseProfileArgs(['--top', '5', '--out=x.json', '--suite', 'unit', '--test-name-pattern', '--top', 'test/a.test.mjs']),
     { out: 'x.json', top: 5, help: false, rest: ['--suite', 'unit', '--test-name-pattern', '--top', 'test/a.test.mjs'] })
   assert.deepEqual(parseProfileArgs([]), { out: '', top: 20, help: false, rest: [] })
@@ -337,14 +341,13 @@ test('#317 profile arguments: --out/--top are profile-only, reporters pair with 
     assert.throws(() => parseProfileArgs(bad), TestRunArgError, JSON.stringify(bad))
   }
 
-  assert.match(PROFILE_REPORTER_URL, /^file:.*\/scripts\/test-profile-reporter\.mjs$/)
-  const own = [`--test-reporter=${PROFILE_REPORTER_URL}`, '--test-reporter-destination=/tmp/e.jsonl']
-  assert.deepEqual(buildProfileRunArgs([], '/tmp/e.jsonl'), [...own, '--test-reporter=dot', '--test-reporter-destination=stdout'])
-  assert.deepEqual(buildProfileRunArgs(['--test-reporter', 'tap', 'test/a.test.mjs'], '/tmp/e.jsonl'),
-    [...own, '--test-reporter-destination=stdout', '--test-reporter', 'tap', 'test/a.test.mjs'])
-  assert.deepEqual(buildProfileRunArgs(['--test-reporter=tap', '--test-reporter-destination=/tmp/t.tap'], '/tmp/e.jsonl'),
-    [...own, '--test-reporter=tap', '--test-reporter-destination=/tmp/t.tap'])
-  assert.throws(() => buildProfileRunArgs(['--test-reporter=tap', '--test-reporter=spec', '--test-reporter-destination=/tmp/t'], '/tmp/e.jsonl'),
+  assert.match(EVENTS_REPORTER_URL, /^file:.*\/scripts\/test-profile-reporter\.mjs$/)
+  const own = [`--test-reporter=${EVENTS_REPORTER_URL}`, '--test-reporter-destination=/tmp/e.jsonl']
+  assert.deepEqual(withEvents([], '/tmp/e.jsonl', { human: 'tap' }), ['--test-reporter=tap', '--test-reporter-destination=stdout', ...own])
+  assert.deepEqual(withEvents(['--test-reporter', 'tap'], '/tmp/e.jsonl'), ['--test-reporter', 'tap', '--test-reporter-destination=stdout', ...own])
+  assert.deepEqual(withEvents(['--test-reporter=tap', '--test-reporter-destination=/tmp/t.tap'], '/tmp/e.jsonl'),
+    ['--test-reporter=tap', '--test-reporter-destination=/tmp/t.tap', ...own])
+  await assert.rejects(runProfile(['--test-reporter=tap', '--test-reporter=spec', '--test-reporter-destination=/tmp/t']),
     err => err instanceof TestRunArgError && /2 --test-reporter but 1 --test-reporter-destination/.test(err.message))
 })
 
@@ -353,7 +356,7 @@ test('#317 profile counts file results reported by Node after filtering or a non
   const out = join(root, 'profile.json')
   const filtered = 'test/a-unit.test.mjs'
   const nonzero = 'test/nonzero.test.mjs'
-  write(root, nonzero, "import { test } from 'node:test'\ntest('keep', () => { process.exitCode = 1 })\n")
+  write(root, nonzero, "// @tier unit\nimport { test } from 'node:test'\ntest('keep', () => { process.exitCode = 1 })\n")
   const code = await runProfile(['--suite=unit', '--out', out, '--test-name-pattern', 'keep',
     '--test-concurrency', '2', '--test-timeout', '30000', `./${filtered}`, nonzero], {
     repoRoot: root, tempBase: root, env: nestedEnv({ IC_RENDER_SHARED_OWNER_PID: String(process.pid) }),
@@ -373,6 +376,7 @@ test('#317 profile counts file results reported by Node after filtering or a non
 test('#317 runProfile writes a per-file JSON report from a real node --test run and leaves no temp behind', async t => {
   const root = fakeRepo(t)
   write(root, 'test/a-unit.test.mjs', [
+    '// @tier unit',
     "import { test } from 'node:test'",
     "test('a1', () => {})",
     "test('a2', () => {})",
@@ -399,7 +403,7 @@ test('#317 runProfile writes a per-file JSON report from a real node --test run 
   assert.deepEqual(Object.keys(byFile).sort(), ['test/a-unit.test.mjs', 'test/contracts/b-render.test.mjs', 'test/contracts/c-fail.test.mjs'])
   assert.deepEqual(['status', 'suite', 'tests', 'pass', 'fail', 'skipped'].map(k => byFile['test/a-unit.test.mjs'][k]), ['pass', 'unit', 3, 2, 0, 1])
   assert.deepEqual(['status', 'suite', 'tests', 'pass'].map(k => byFile['test/contracts/b-render.test.mjs'][k]), ['pass', 'render', 1, 1])
-  assert.deepEqual(['status', 'suite', 'tests', 'fail'].map(k => byFile['test/contracts/c-fail.test.mjs'][k]), ['fail', 'unit', 1, 1])
+  assert.deepEqual(['status', 'suite', 'tests', 'fail'].map(k => byFile['test/contracts/c-fail.test.mjs'][k]), ['fail', 'integration', 1, 1])
   for (const f of report.files) assert.ok(f.durationMs > 0 && f.summary === true, f.file)
   assert.deepEqual(report.files.map(f => f.durationMs), report.files.map(f => f.durationMs).sort((a, b) => b - a))
   assert.deepEqual([report.totals.files, report.totals.tests, report.totals.pass, report.totals.fail, report.totals.skipped, report.totals.failedFiles],

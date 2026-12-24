@@ -9,6 +9,7 @@ import {
   normalizeKernelApiUrl,
   splitLocalRef,
 } from '../../../src/shared/local-file-kinds.mjs'
+import { isVisualFence, matchFenceOpen, readFence } from '../../../src/shared/visual-block.mjs'
 
 const SAFE_LINK_RE = /^(?:https?:\/\/|\/(?![/\\])|#)/i
 const ATTACHMENT_SCHEME_RE = /^attachment:\/\/([A-Za-z0-9_-]{4,64})(?:[?#].*)?$/i
@@ -547,39 +548,6 @@ function matchStandaloneImageLine(line) {
   return { alt: trimmed.slice(2, closeBracket), src: url, title }
 }
 
-// Fenced code blocks may be indented by up to 3 spaces (e.g. under a list item) and use 3+ backticks. Info strings
-// stay one word (as before); a line with a backtick after the fence is inline code, not a fence.
-// Pairing rules (column-0 ``` fences behave exactly as before):
-// - a closing fence is never indented deeper than its opening fence (a diff context line " ```" inside a column-0
-//   block does not close it);
-// - a 3-backtick fence closes only on exactly 3 backticks (old behaviour); a 4+ fence closes on at least as many;
-// - an indented fence (list item) that never closes stops right before the next column-0 ATX heading, so a cut-off
-//   field cannot swallow the following "## ..." sections and flip the code / prose pairing after it;
-// - a column-0 4+ backtick line only opens a fence when its closing fence exists; otherwise it stays text (old
-//   behaviour), so a stray / cut-off "````text" cannot swallow the rest of the message.
-const FENCE_OPEN_RE = /^( {0,3})(`{3,})([^\s`]*)\s*$/
-const FENCE_CLOSE_RE = /^( {0,3})(`{3,})\s*$/
-
-function matchFenceOpen(line) {
-  const m = FENCE_OPEN_RE.exec(line)
-  return m ? { indent: m[1].length, ticks: m[2].length, lang: m[3] || '' } : null
-}
-
-function isFenceClose(line, ticks, openIndent) {
-  const m = FENCE_CLOSE_RE.exec(line)
-  if (!m || m[1].length > openIndent) return false
-  return ticks === 3 ? m[2].length === 3 : m[2].length >= ticks
-}
-
-function hasFenceClose(lines, from, fence) {
-  for (let j = from; j < lines.length; j++) if (isFenceClose(lines[j], fence.ticks, fence.indent)) return true
-  return false
-}
-
-function endsIndentedFence(line, openIndent) {
-  return openIndent > 0 && /^#{1,6}\s+/.test(line)
-}
-
 /** Drop up to `indent` leading spaces (the opening fence's indent), keep deeper nesting. */
 function stripFenceIndent(line, indent) {
   let n = 0
@@ -604,20 +572,14 @@ export function parseBlocks(source) {
       continue
     }
 
-    // Fenced code block
+    // Fenced code block (pairing rules: readFence in src/shared/visual-block.mjs, which the kernel shares)
     // Also indented fences (up to 3 spaces, e.g. under a list item) and 4+ backtick fences; the body loses the
-    // opening fence's indent (pairing rules: see FENCE_OPEN_RE above).
-    const fence = matchFenceOpen(line)
-    if (fence && (fence.indent > 0 || fence.ticks === 3 || hasFenceClose(lines, i + 1, fence))) {
-      const { indent, ticks, lang } = fence
-      const buf = []
-      i++
-      while (i < lines.length && !isFenceClose(lines[i], ticks, indent) && !endsIndentedFence(lines[i], indent)) {
-        buf.push(stripFenceIndent(lines[i], indent))
-        i++
-      }
-      if (i < lines.length && isFenceClose(lines[i], ticks, indent)) i++
-      blocks.push({ type: 'code', lang, code: buf.join('\n') })
+    // opening fence's indent.
+    const fence = readFence(lines, i)
+    if (fence) {
+      const code = lines.slice(fence.bodyStart, fence.bodyEnd).map(row => stripFenceIndent(row, fence.indent)).join('\n')
+      blocks.push({ type: 'code', lang: fence.lang, code, ...(isVisualFence(fence) && { visual: true }) })
+      i = fence.end
       continue
     }
 

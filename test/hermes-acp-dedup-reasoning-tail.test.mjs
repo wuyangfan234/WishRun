@@ -1,3 +1,4 @@
+// @tier unit
 // hermes-acp: after a reply was already streamed, the Hermes gateway can re-send "💭 reasoning block + the same reply"
 // as one more agent_message_chunk. src/harness/acp/hermes-reasoning-tail.mjs drops that tail frame (or cuts it to the
 // unstreamed suffix); the adapter applies it to hermes-acp only (across both default and named Hermes profile routers).

@@ -28,6 +28,7 @@ import { parseDocumentHref } from '../lib/doc-ref.js'
 import { fileBasename, normalizeKernelApiUrl } from '../../../src/shared/local-file-kinds.mjs'
 import DocRefCard from './DocRefCard.jsx'
 import FilePreviewDrawer from './FilePreviewDrawer.jsx'
+import VisualBlock from './VisualBlock.jsx'
 import { usePresence, useRetainedValue } from '../lib/motion.js'
 
 function compactDisplayUrl(url, maxLen = 110) {
@@ -628,7 +629,8 @@ export default function RichContent({ content, projectId = '', baseDir = '', rep
       <div className={`ic-md ${className}`.trim()}>
         {blocks.map((block, idx) => {
           if (block.type === 'code') {
-            return <CodeBlock key={idx} lang={block.lang} code={block.code} notify={notify} />
+            const source = <CodeBlock key={idx} lang={block.lang} code={block.code} notify={notify} />
+            return block.visual ? <VisualBlock key={idx} code={block.code}>{source}</VisualBlock> : source
           }
           if (block.type === 'image') {
             return <MediaImage key={idx} src={block.src} alt={block.alt} projectId={projectId} baseDir={baseDir} repoBaseDir={repoBaseDir} notify={notify} />

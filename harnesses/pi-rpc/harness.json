@@ -1,0 +1,103 @@
+{
+  "id": "pi-rpc",
+  "name": "Pi",
+  "version": "1.11.0",
+  "description": "Pi coding agent over its native RPC mode (pi --mode rpc)",
+  "license": "MIT",
+  "license_url": "https://github.com/earendil-works/pi/blob/main/LICENSE",
+  "launch": {
+    "command": "pi"
+  },
+  "_meta": {
+    "infinite-code": {
+      "engine": "pi",
+      "vendor": "earendil-works",
+      "protocol": "pi-rpc",
+      "modes": [
+        "global"
+      ],
+      "mcp": {
+        "transport": "http",
+        "verifyListed": true
+      },
+      "envAllowlist": [
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "LANG",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "NODE_EXTRA_CA_CERTS",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "PI_CODING_AGENT_DIR",
+        "PI_CODING_AGENT_SESSION_DIR",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_OAUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "OPENROUTER_API_KEY",
+        "AI_GATEWAY_API_KEY",
+        "XAI_API_KEY",
+        "MISTRAL_API_KEY",
+        "GROQ_API_KEY",
+        "CEREBRAS_API_KEY",
+        "TOGETHER_API_KEY",
+        "FIREWORKS_API_KEY",
+        "NVIDIA_API_KEY",
+        "HF_TOKEN",
+        "ZAI_API_KEY",
+        "ZAI_CODING_CN_API_KEY",
+        "KIMI_API_KEY",
+        "MOONSHOT_API_KEY",
+        "MINIMAX_API_KEY",
+        "MINIMAX_CN_API_KEY",
+        "QWEN_TOKEN_PLAN_API_KEY",
+        "QWEN_TOKEN_PLAN_CN_API_KEY",
+        "XIAOMI_API_KEY",
+        "XIAOMI_TOKEN_PLAN_CN_API_KEY",
+        "OPENCODE_API_KEY",
+        "COPILOT_GITHUB_TOKEN"
+      ],
+      "permission": "allow",
+      "timeouts": {
+        "initializeMs": 60000,
+        "commandMs": 30000,
+        "compactMs": 300000,
+        "cancelMs": 3000,
+        "exitGraceMs": 10000,
+        "mcpListedMs": 10000,
+        "idleExitMs": 900000
+      },
+      "capabilities": {
+        "loadSession": false,
+        "resumeSession": true,
+        "usage": true,
+        "http_mcp": true,
+        "interject": false,
+        "checkpoint": false,
+        "compaction": "version"
+      },
+      "setup": {
+        "install": "npm install -g @earendil-works/pi-coding-agent",
+        "login": "pi",
+        "note": "要求 Pi 1.4.0 或更高版本，真实会话尚未实测。登录：运行 pi 后输入 /login，或设置模型供应商的 API Key。工作台里的 Pi 不加载你自己安装的 Pi 扩展和 mcp.json。只读会话由权限策略逐次把关，不是文件系统沙箱。",
+        "docs": "https://github.com/earendil-works/pi"
+      },
+      "redact": [
+        "\\bsk-[A-Za-z0-9_-]{16,}",
+        "\\bxai-[A-Za-z0-9]{16,}",
+        "\\bAIza[0-9A-Za-z_-]{30,}"
+      ]
+    }
+  },
+  "repository": "https://github.com/earendil-works/pi"
+}

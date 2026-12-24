@@ -1,3 +1,4 @@
+// @tier integration @area topics engine
 // #68: `set-topic-model` RPC — the composer's model capsule switches the model of one Chief topic.
 // Pinned: validation (unknown configId / unknown {harness,model,effort} rejected with the available list), the
 // choice persisted on topics.active_config_id + modelState (survives a reopen of the database), the next turn really

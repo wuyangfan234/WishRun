@@ -1,3 +1,4 @@
+// @tier integration @area runtime server
 // Contract face 6/7 — business events on the runtime event bus ('chat.*') and native orchestrator consumption.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'

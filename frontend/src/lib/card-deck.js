@@ -2,9 +2,6 @@
 // centered "Deck of Cards" stage (#252 OPT-1 Slice 2). Plain ES module without JSX/React so
 // `node --test` and mutation runners import and verify every guard directly.
 
-export const DECK_VIEW_MODES = Object.freeze(['stack', 'list'])
-export const DECK_TABS = Object.freeze(['open', 'put_aside', 'closed'])
-export const DECK_VIEW_STORAGE_KEY = 'infinite-code:card-deck-view'
 export const RISK_DIMENSION_ORDER = Object.freeze([
   'blastRadius',
   'behavior',
@@ -97,47 +94,45 @@ export function sanitizeDeclarativeCard(value, depth = 0) {
   return out
 }
 
-function getStorage(store) {
-  if (store) return store
-  try {
-    return typeof window !== 'undefined' ? window.localStorage : null
-  } catch {
-    return null
-  }
+/** The card asks to merge code that no reviewer has approved. */
+export function isUnreviewedMergeCard(card) {
+  const ds = card?.facts?.deliveryState
+  if (!ds) return false
+  if (ds.unreviewedMergePending) return true
+  return Boolean(
+    card.kind === 'delivery'
+    && ds.requiresMerge
+    && card.facts.review
+    && !card.facts.review.approved
+    && Array.isArray(card.actions)
+    && card.actions.some(a => a?.id === 'approve_merge'),
+  )
 }
 
-export function normalizeDeckViewMode(raw) {
-  const v = String(raw || '').trim().toLowerCase()
-  return DECK_VIEW_MODES.includes(v) ? v : 'stack'
+const REASON_IDS = Object.freeze(['deploy_redline', 'unreviewed_merge', 'ui_confirmation', 'merge_failed', 'manual_merge'])
+
+/** Why a delivery card waits for the user, in a fixed order. */
+export function cardReasonIds(card) {
+  if (card?.kind !== 'delivery') return []
+  const ds = card.facts?.deliveryState
+  const reasons = new Set(Array.isArray(ds?.reasons) ? ds.reasons : [])
+  if (isUnreviewedMergeCard(card)) reasons.add('unreviewed_merge')
+  if (ds?.mergeFailure) reasons.add('merge_failed')
+  return REASON_IDS.filter(id => reasons.has(id))
 }
 
-export function readDeckViewMode(store) {
-  try {
-    return normalizeDeckViewMode(getStorage(store)?.getItem(DECK_VIEW_STORAGE_KEY))
-  } catch {
-    return 'stack'
-  }
-}
-
-export function writeDeckViewMode(mode, store) {
-  const safe = normalizeDeckViewMode(mode)
-  try {
-    getStorage(store)?.setItem(DECK_VIEW_STORAGE_KEY, safe)
-  } catch {
-    // Private mode / quota error: view toggle still works for the current session.
-  }
-  return safe
-}
-
-/** Urgency rank for open cards: deploy/unreviewed-merge redlines > decision > delivery > plan > note. */
+/**
+ * Urgency rank for open cards: deploy/unreviewed-merge redlines > decision > delivery > plan > note. The kernel pages the
+ * desk in this order too (CARD_DESK_ORDER in src/core/db.mjs), so a change here needs the same change there.
+ */
 export function cardUrgencyRank(card) {
   if (!card || typeof card !== 'object') return 99
-  const ds = card.facts?.deliveryState
-  if (ds?.deployPending || ds?.unreviewedMergePending) return 0
+  // Whatever its facts say, a note is only read: it never sits among the cards that are counted as pending.
+  if (card.kind === 'note') return 4
+  if (card.facts?.deliveryState?.deployPending || isUnreviewedMergeCard(card)) return 0
   if (card.kind === 'decision') return 1
   if (card.kind === 'delivery') return 2
   if (card.kind === 'plan') return 3
-  if (card.kind === 'note') return 4
   return 9
 }
 
@@ -167,53 +162,65 @@ export function filterCardsByTab(cards = [], tab = 'open') {
   const list = Array.isArray(cards) ? cards.filter(Boolean) : []
   if (tab === 'open') return sortDeckCards(list.filter(c => c.status === 'open'), { tab })
   if (tab === 'put_aside') return sortDeckCards(list.filter(c => c.status === 'put_aside'), { tab })
-  if (tab === 'closed') return sortDeckCards(list.filter(c => c.status === 'resolved' || c.status === 'declined'), { tab })
+  if (tab === 'closed') {
+    // Read notes last: a whole page of them can close at once, and the decisions stay on top.
+    const closed = sortDeckCards(list.filter(c => c.status === 'resolved' || c.status === 'declined'), { tab })
+    return [...closed.filter(c => !isReadNote(c)), ...closed.filter(isReadNote)]
+  }
   return sortDeckCards(list, { tab: 'open' })
+}
+
+/** A note the user has marked read, alone or with 「全部已读」. */
+export function isReadNote(card) {
+  return card?.kind === 'note' && card.status === 'resolved'
+}
+
+const DECK_GROUPS = Object.freeze(['redline', 'decision', 'delivery', 'plan', 'note'])
+
+/** A tab's list in its sections, in display order; empty sections are left out. Only the section '' has no heading. */
+export function groupDeckCards(cards = [], tab = 'open') {
+  if (tab !== 'open') {
+    const list = filterCardsByTab(cards, tab)
+    return [{ id: '', cards: list.filter(c => !isReadNote(c)) }, { id: 'read', cards: list.filter(isReadNote) }].filter(g => g.cards.length > 0)
+  }
+  const groups = new Map()
+  for (const card of filterCardsByTab(cards, 'open')) {
+    const id = DECK_GROUPS[cardUrgencyRank(card)] || 'delivery'
+    if (!groups.has(id)) groups.set(id, [])
+    groups.get(id).push(card)
+  }
+  return DECK_GROUPS.filter(id => groups.has(id)).map(id => ({ id, cards: groups.get(id) }))
 }
 
 /**
  * Reconciles the currently viewed card ID when the deck list refreshes.
  * INVARIANT: A newly arrived card NEVER displaces the card the user is currently reading.
- * Only when `currentCardId` disappears from `nextCards` do we advance to the nearest neighbor.
+ * Only when `currentCardId` disappears from `nextCards` do we move on: to the next card in the list, or to the first
+ * one after the last. With `notesApart` (the open list) a handled card is followed by the next card that waits for the
+ * user and a read note by the next note; '' means nothing is left to decide, even when notes remain. The lists are one
+ * page of the desk each; what has arrived on another page is not this function's business.
  */
 export function reconcileActiveCardId({
   currentCardId = '',
   nextCards = [],
   previousCards = [],
+  notesApart = false,
 } = {}) {
   const nextList = Array.isArray(nextCards) ? nextCards.filter(c => c?.id) : []
   const prevList = Array.isArray(previousCards) ? previousCards.filter(c => c?.id) : []
-  const nextIds = new Set(nextList.map(c => c.id))
-  const prevIds = new Set(prevList.map(c => c.id))
 
-  if (currentCardId && nextIds.has(currentCardId)) {
-    const arrivedCardIds = prevIds.size > 0
-      ? nextList.map(c => c.id).filter(id => id !== currentCardId && !prevIds.has(id))
-      : []
-    return { activeCardId: currentCardId, arrivedCardIds }
-  }
+  if (currentCardId && nextList.some(c => c.id === currentCardId)) return { activeCardId: currentCardId }
 
-  if (nextList.length === 0) {
-    return { activeCardId: '', arrivedCardIds: [] }
-  }
-
-  // Current card was resolved / put aside / removed: keep the neighbor at its former position.
-  if (currentCardId && prevList.length > 0) {
-    const oldIdx = prevList.findIndex(c => c.id === currentCardId)
-    if (oldIdx >= 0) {
-      for (let i = oldIdx + 1; i < prevList.length; i += 1) {
-        if (nextIds.has(prevList[i].id)) return { activeCardId: prevList[i].id, arrivedCardIds: [] }
-      }
-      for (let i = oldIdx - 1; i >= 0; i -= 1) {
-        if (nextIds.has(prevList[i].id)) return { activeCardId: prevList[i].id, arrivedCardIds: [] }
-      }
-    }
-  }
-
-  return { activeCardId: nextList[0].id, arrivedCardIds: [] }
+  const oldIdx = currentCardId ? prevList.findIndex(c => c.id === currentCardId) : -1
+  const wasNote = oldIdx >= 0 && prevList[oldIdx].kind === 'note'
+  const pending = notesApart ? nextList.filter(c => c.kind !== 'note') : nextList
+  const queue = notesApart && wasNote ? nextList.filter(c => c.kind === 'note') : pending
+  const queueIds = new Set(queue.map(c => c.id))
+  const following = oldIdx >= 0 ? prevList.slice(oldIdx + 1).find(c => queueIds.has(c.id)) : null
+  return { activeCardId: (following || queue[0] || pending[0])?.id || '' }
 }
 
-/** Cycles previous/next card ID in stack view (⇧⌘[ / ⇧⌘]). */
+/** Cycles previous/next card ID through the list (⇧⌘[ / ⇧⌘]). */
 export function stepDeckCardId(cards = [], currentCardId = '', delta = 1) {
   const list = Array.isArray(cards) ? cards.filter(c => c?.id) : []
   if (list.length === 0) return ''
@@ -224,56 +231,120 @@ export function stepDeckCardId(cards = [], currentCardId = '', delta = 1) {
   return list[nextIdx].id
 }
 
-/**
- * Identifies open declarative cards not already represented by a legacy approval item
- * in `collectPendingApprovals(state)`, avoiding double-counting for linked `ask_user` cards
- * and ignoring linked decision/plan cards superseded when their todo resumed or terminated.
- */
-export function listUnmatchedOpenCards(cards = [], approvalItems = [], state = null) {
-  const openCards = (Array.isArray(cards) ? cards : []).filter(c => c && c.status === 'open')
-  if (openCards.length === 0) return []
-  const items = Array.isArray(approvalItems) ? approvalItems : []
-  const todoQuestions = new Set(items.filter(i => i?.kind === 'todo-question' && i.todoId).map(i => i.todoId))
-  const todoPlans = new Set(items.filter(i => i?.kind === 'todo-plan' && i.todoId).map(i => i.todoId))
-  const todoDeploys = new Set(items.filter(i => i?.kind === 'todo-deploy' && i.todoId).map(i => i.todoId))
-  const todoUnreviewed = new Set(items.filter(i => i?.kind === 'todo-unreviewed-merge' && i.todoId).map(i => i.todoId))
-  const topicWaitings = new Set(items.filter(i => i?.kind === 'topic-waiting' && i.topicId).map(i => i.topicId))
-  const todoById = new Map((Array.isArray(state?.todos) ? state.todos : []).filter(Boolean).map(t => [t.id, t]))
+// Cards per page of the desk; the first is the default. The kernel serves up to 200.
+export const DECK_PAGE_SIZES = Object.freeze([50, 100])
 
-  const unmatched = openCards.filter(card => {
-    if (card.kind === 'decision' && card.todoId) {
-      if (todoQuestions.has(card.todoId)) return false
-      const todo = todoById.get(card.todoId)
-      if (todo) {
-        if (todo.phase === 'done' || todo.phase === 'closed') return false
-        if ((todo.phase === 'building' || todo.phase === 'queued') && !todo.hasQuestion && Number(todo.updatedAt || 0) >= Number(card.updatedAt || 0)) {
-          return false
-        }
-      }
-    }
-    if (card.kind === 'decision' && !card.todoId && card.topicId && topicWaitings.has(card.topicId)) return false
-    if (card.kind === 'plan' && card.todoId) {
-      if (todoPlans.has(card.todoId)) return false
-      const todo = todoById.get(card.todoId)
-      if (todo) {
-        if (todo.phase === 'done' || todo.phase === 'closed') return false
-        if ((todo.phase === 'building' || todo.phase === 'queued') && !todo.hasPlan && Number(todo.updatedAt || 0) >= Number(card.updatedAt || 0)) {
-          return false
-        }
-      }
-    }
-    if (card.kind === 'delivery' && card.todoId) {
-      if (todoDeploys.has(card.todoId) || todoUnreviewed.has(card.todoId)) return false
-      const todo = todoById.get(card.todoId)
-      if (todo && (todo.phase === 'done' || todo.phase === 'closed')) return false
-    }
-    return true
-  })
-  return sortDeckCards(unmatched, { tab: 'open' })
+// What the handled tab can show. Only handled cards are ever archived.
+export const DECK_ARCHIVE_FILTERS = Object.freeze(['active', 'archived', 'all'])
+
+/** The `list-cards` request for what the desk shows. `locateCardId` asks for the page that card is on. */
+export function deckPageQuery({ tab = 'open', archive = 'active', page = 1, pageSize = DECK_PAGE_SIZES[0], locateCardId = '' } = {}) {
+  return {
+    statuses: tab === 'closed' ? ['resolved', 'declined'] : [tab],
+    order: 'desk',
+    page,
+    pageSize,
+    ...(tab === 'closed' && archive === 'archived' ? { archivedOnly: true } : {}),
+    ...(tab === 'closed' && archive === 'all' ? { includeArchived: true } : {}),
+    ...(locateCardId ? { locateCardId } : {}),
+  }
 }
 
-export function countUnmatchedOpenCards(cards = [], approvalItems = [], state = null) {
-  return listUnmatchedOpenCards(cards, approvalItems, state).length
+/**
+ * Whether an event changes cards. `ask_user` writes its card without a card event: the card comes with the question.
+ * Deleting a task, a topic or a project takes its cards along.
+ */
+export function changesDeckCards(type = '') {
+  return /^core\.(card\.\w+|todo\.question|topic\.waiting|(todo|topic|project)\.deleted)$/.test(type)
+}
+
+/** Whether a card belongs to what the desk shows. */
+export function isInDeckView(card, { tab = 'open', archive = 'active' } = {}) {
+  if (tab !== 'closed') return card.status === tab
+  if (card.status !== 'resolved' && card.status !== 'declined') return false
+  return archive === 'all' || Boolean(card.archivedAt) === (archive === 'archived')
+}
+
+/** A card changed while its page is on screen: show the new version, or take it off the page it has left. */
+export function applyCardToPage(page, card) {
+  const held = page.cards.find(c => c.id === card.id)
+  if (!held || Number(held.updatedAt || 0) > Number(card.updatedAt || 0)) return page
+  if (isInDeckView(card, page.view)) return { ...page, cards: page.cards.map(c => (c.id === card.id ? card : c)) }
+  return { ...page, total: page.total - 1, cards: page.cards.filter(c => c.id !== card.id) }
+}
+
+/** Page numbers for the pager: first, last, and the current one with its neighbours. 0 stands for a gap. */
+export function deckPagerItems(page = 1, totalPages = 1) {
+  const shown = [...new Set([1, page - 1, page, page + 1, totalPages])].filter(n => n >= 1 && n <= totalPages).sort((a, b) => a - b)
+  return shown.flatMap((n, i) => {
+    const skipped = i > 0 ? n - shown[i - 1] - 1 : 0
+    // A gap of one page takes as much room as its number.
+    return skipped === 0 ? [n] : [skipped === 1 ? n - 1 : 0, n]
+  })
+}
+
+/**
+ * What 「全部已读」 left unread, from the open notes read back afterwards (the newest of `total`). `changed` was on the
+ * page that was sent and rewritten in between, `arrived` came after that page was read (`seenAt`, the kernel's clock),
+ * and `elsewhere` was on another page all along.
+ */
+export function countNotesLeft(sent = [], openNotes = [], { total = openNotes.length, seenAt = 0 } = {}) {
+  const sentIds = new Set(sent.map(c => c.id))
+  const changed = openNotes.filter(c => sentIds.has(c.id)).length
+  const arrived = openNotes.filter(c => !sentIds.has(c.id) && c.createdAt >= seenAt).length
+  return { arrived, changed, elsewhere: total - changed - arrived }
+}
+
+// Kinds that wait for a person. Notes are only read: listed on the desk, never counted as pending.
+export const PENDING_CARD_KINDS = Object.freeze(['decision', 'delivery', 'plan'])
+
+/** What still waits for the user. The topbar badge and the desk tab both show the length of this list. */
+export function listPendingCards(cards = []) {
+  return filterCardsByTab(cards, 'open').filter(c => c.kind !== 'note')
+}
+
+/** The same list counted per topic. A task's card carries the topic of its task. */
+export function countPendingCardsByTopic(cards = []) {
+  const counts = new Map()
+  for (const card of listPendingCards(cards)) {
+    if (card.topicId) counts.set(card.topicId, (counts.get(card.topicId) || 0) + 1)
+  }
+  return counts
+}
+
+/** The pending card of a task, if it has one: where a notification or a task button should lead. */
+export function findPendingCardForTodo(cards = [], todoId = '') {
+  return (todoId && listPendingCards(cards).find(c => c.todoId === todoId)) || null
+}
+
+/**
+ * Every active card that waits for a person, however many requests that takes: the topbar, the topic list and the chat
+ * count and look up these, whatever page the desk is on. Of the notes and the handled cards only the numbers.
+ */
+export async function fetchDeckCards(rpc) {
+  const pending = async () => {
+    const cards = []
+    let page = null
+    do {
+      page = await rpc('list-cards', { kinds: [...PENDING_CARD_KINDS], limit: 200, ...(page ? { cursor: page.nextCursor } : {}) })
+      cards.push(...page.cards)
+    } while (page.nextCursor)
+    return { cards, counts: page.counts }
+  }
+  const [{ cards, counts }, { counts: notes }] = await Promise.all([pending(), rpc('list-cards', { kind: 'note', limit: 1 })])
+  return {
+    cards,
+    counts: {
+      notes: notes.open,
+      notesPutAside: notes.putAside,
+      closed: counts.resolved + counts.declined + notes.resolved + notes.declined,
+    },
+  }
+}
+
+/** The card behind `todo.question` / `topic.waiting` was set aside: unanswered, but not asking for attention. */
+export function isDecisionPutAside(question, cards = []) {
+  return Boolean(question?.cardId && cards.some(c => c.id === question.cardId && c.status === 'put_aside'))
 }
 
 /**
@@ -302,6 +373,10 @@ export function createEmptyCardDraft(card) {
   }
 }
 
+function labelsOf(question, optionIds) {
+  return Object.fromEntries((question.options || []).filter(o => optionIds.includes(o.id)).map(o => [o.id, o.label]))
+}
+
 export function ensureCardDraft(card, existingDraft = null) {
   const base = createEmptyCardDraft(card)
   if (!existingDraft || typeof existingDraft !== 'object') return base
@@ -314,12 +389,15 @@ export function ensureCardDraft(card, existingDraft = null) {
       answers[q.id] = base.answers[q.id]
       continue
     }
-    const validIds = new Set((Array.isArray(q.options) ? q.options : []).map(o => o.id))
-    const rawChosen = Array.isArray(prev.optionIds) ? prev.optionIds.filter(id => validIds.has(id)) : []
+    // Generated ids (`opt-1`) repeat across revisions with another meaning: a choice survives only while its text does.
+    const labels = new Map((Array.isArray(q.options) ? q.options : []).map(o => [o.id, o.label]))
+    const rawChosen = Array.isArray(prev.optionIds)
+      ? prev.optionIds.filter(id => labels.has(id) && labels.get(id) === prev.optionLabels?.[id])
+      : []
     const optionIds = q.multiSelect ? [...new Set(rawChosen)] : (rawChosen.length ? [rawChosen[0]] : [])
     const customText = String(prev.customText || '')
     const customOpen = Boolean(prev.customOpen) || Boolean(customText.trim()) || (Array.isArray(q.options) && q.options.length === 0)
-    answers[q.id] = { optionIds, customOpen, customText }
+    answers[q.id] = { optionIds, optionLabels: labelsOf(q, optionIds), customOpen, customText }
   }
   return {
     answers,
@@ -338,13 +416,14 @@ export function toggleOptionSelection(question, answer, optionId) {
     if (prevSet.has(target)) prevSet.delete(target)
     else prevSet.add(target)
     const ordered = opts.map(o => o.id).filter(id => prevSet.has(id))
-    return { ...cur, optionIds: ordered }
+    return { ...cur, optionIds: ordered, optionLabels: labelsOf(question, ordered) }
   }
 
   // Single-select: selecting a preset option makes it the active choice and closes inline "Something else".
   return {
     ...cur,
     optionIds: [target],
+    optionLabels: labelsOf(question, [target]),
     customOpen: false,
   }
 }
@@ -526,8 +605,11 @@ export function resolveCardActionButtons(card, liveSnapshot = null) {
       const isConfirmUi = a.id === 'confirm_ui'
       const isComplete = a.id === 'complete'
       const deployBlocked = Boolean(ds?.deployPending && (isMerge || isComplete || isConfirmUi))
+      // #350 Merging again after a failed merge runs every check again, so the old results do not lock the button.
+      const mergeAgain = isMerge && ds?.mergeFailure?.stage === 'failed'
       const gateNotReady = Boolean(
-        ds?.requiresMerge
+        !mergeAgain
+        && ds?.requiresMerge
         && (
           (facts?.testGate?.configured && !facts.testGate.passed)
           || facts?.testGate?.headMatchesCurrent === false
@@ -544,7 +626,8 @@ export function resolveCardActionButtons(card, liveSnapshot = null) {
       const blocked = Boolean(
         deployBlocked
         || (isConfirmUi && gateNotReady)
-        || (isMerge && ds && !ds.readyToMerge && !unreviewed),
+        || (isMerge && ds && !ds.readyToMerge && !unreviewed && !mergeAgain)
+        || (isComplete && ds?.readyToComplete === false),
       )
       return {
         id: a.id,
@@ -1138,14 +1221,13 @@ function readDigit1To4(e) {
 
 /**
  * Pure keyboard router for the Card Deck Stage:
- *   - ⇧⌘[ / Ctrl+Shift+[: previous card in Stack view
- *   - ⇧⌘] / Ctrl+Shift+]: next card in Stack view
- *   - ⌘1–4 / Ctrl+1–4: quick decide / select option / trigger action 1–4 in Stack view
+ *   - ⇧⌘[ / Ctrl+Shift+[: previous card in the list
+ *   - ⇧⌘] / Ctrl+Shift+]: next card in the list
+ *   - ⌘1–4 / Ctrl+1–4: quick decide / select option / trigger action 1–4 on the card shown
  *   - ⌘Enter / Ctrl+Enter: submit current card decision/action
  */
 export function resolveDeckKeyAction(e, {
   open = false,
-  viewMode = 'stack',
   nestedOverlayOpen = false,
   busy = false,
   actionable = false,
@@ -1156,24 +1238,22 @@ export function resolveDeckKeyAction(e, {
   const mod = Boolean(e.metaKey || e.ctrlKey)
   if (!mod || e.altKey) return null
 
-  // ⇧⌘[ / ⇧⌘] — switch card in Stack view
+  // ⇧⌘[ / ⇧⌘] — switch card
   if (e.shiftKey) {
-    if (viewMode === 'stack') {
-      if (e.code === 'BracketLeft' || e.key === '[' || e.key === '{') return { type: 'prev' }
-      if (e.code === 'BracketRight' || e.key === ']' || e.key === '}') return { type: 'next' }
-    }
+    if (e.code === 'BracketLeft' || e.key === '[' || e.key === '{') return { type: 'prev' }
+    if (e.code === 'BracketRight' || e.key === ']' || e.key === '}') return { type: 'next' }
     return null
   }
 
-  // ⌘1–4 — quick decide / quick action in Stack view
+  // ⌘1–4 — quick decide / quick action
   const digit = readDigit1To4(e)
   if (digit > 0) {
-    if (viewMode !== 'stack' || busy || !actionable) return null
+    if (busy || !actionable) return null
     return { type: 'quick-slot', index: digit - 1 }
   }
 
   // ⌘Enter — submit current card
-  if (e.key === 'Enter' && viewMode === 'stack' && !busy && actionable) {
+  if (e.key === 'Enter' && !busy && actionable) {
     return { type: 'submit' }
   }
 

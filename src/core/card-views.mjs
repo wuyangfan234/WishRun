@@ -469,7 +469,7 @@ export function createCardViews({ db, dataDir, clock, readTodoBaseDrift, isSqlit
   function buildHostDeliverySnapshotSync(todo, { extraCards = [], liveBinding = null, baseDrift = null } = {}) {
     const project = db.getProject(todo.projectId)
     const documents = db.listDocuments({ todoId: todo.id, includeContent: true })
-    const storedCards = db.listCards({ todoId: todo.id, includeClosed: true, limit: 50 }).cards
+    const storedCards = db.listCards({ todoId: todo.id, includeClosed: true, includeArchived: true, limit: 50 }).cards
     const cards = Array.isArray(extraCards) && extraCards.length > 0
       ? [...storedCards, ...extraCards.filter(Boolean)]
       : storedCards
@@ -504,7 +504,9 @@ export function createCardViews({ db, dataDir, clock, readTodoBaseDrift, isSqlit
     let resolvedBinding = liveBinding
     if (resolvedBinding === undefined) {
       resolvedBinding = null
-      if (todo.worktreePath && !isWorkspaceProject(project) && existsSync(todo.worktreePath)) {
+      // In review a missing worktree is a fact the merge guard refuses on, so it is read as unreadable, not left out.
+      // Later the worktree has been cleaned up on purpose.
+      if (todo.worktreePath && !isWorkspaceProject(project) && (todo.phase === 'review' || existsSync(todo.worktreePath))) {
         try {
           resolvedBinding = await readReviewBinding(todo.worktreePath, { repoPath: project?.repoPath })
           if (resolvedBinding) {
@@ -571,21 +573,24 @@ export function createCardViews({ db, dataDir, clock, readTodoBaseDrift, isSqlit
     topicId = '',
     todoId = '',
     kind = '',
+    kinds = null,
     status = '',
     statuses = null,
     includeClosed = false,
+    includeArchived = false,
+    archivedOnly = false,
     limit = 50,
     cursor = '',
+    page = undefined,
+    pageSize = 50,
+    order = '',
+    locateCardId = '',
   } = {}) {
-    const page = db.listCards({ projectId, topicId, todoId, kind, status, statuses, includeClosed, limit, cursor })
-    const counts = db.cardCounts({ projectId, topicId, todoId })
-    return {
-      ok: true,
-      cards: page.cards.map(enrichCardForRead),
-      counts,
-      hasMore: page.hasMore,
-      nextCursor: page.nextCursor,
-    }
+    const filter = { projectId, topicId, todoId, kind, kinds, status, statuses, includeClosed, includeArchived, archivedOnly }
+    // `capturedAt` is the kernel's own clock: with it a page can tell a card that came later from one on another page.
+    const capturedAt = clock()
+    const found = db.listCards({ ...filter, limit, cursor, page, pageSize, order, locateCardId })
+    return { ok: true, ...found, cards: found.cards.map(enrichCardForRead), counts: db.cardCounts(filter), capturedAt }
   }
 
   async function getCard({ cardId = '', id = '', includeObservations = false, includeLiveFacts = false } = {}) {

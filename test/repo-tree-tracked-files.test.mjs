@@ -1,3 +1,4 @@
+// @tier integration @area merge
 // The read-only repository browser shows HEAD (file contents come from `git show HEAD:<path>`), so its tree must list
 // the files HEAD tracks — untracked caches and scratch files must not eat the 300-entry budget. Folders that are not
 // a repository root (plain folders, a folder nested inside another repo) and repos without a commit fall back to the

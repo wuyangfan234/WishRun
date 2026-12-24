@@ -11,6 +11,17 @@ export const HISTORY_PAGE_SIZE = 40
 /** Shared empty list: a stable identity for "no messages" so memo/effect dependencies do not churn. */
 export const NO_MESSAGES = Object.freeze([])
 
+/**
+ * #349 The kernel's window with room for `arriving` messages it does not hold yet. A full window drops its oldest
+ * message for each new one; doing that when the message is sent, not when the kernel's copy lands, keeps the list the
+ * same height through the takeover. Returns the same array when nothing has to go.
+ */
+export function windowWithRoom(messages, omitted, arriving) {
+  const free = omitted > 0 ? 0 : Math.max(0, HISTORY_PAGE_SIZE - messages.length)
+  const dropped = Math.max(0, arriving - free)
+  return dropped ? messages.slice(dropped) : messages
+}
+
 const seqOf = msg => {
   const seq = Number(msg?.seq)
   return Number.isFinite(seq) && seq > 0 ? seq : 0
@@ -167,11 +178,12 @@ export function failLoad(hist, { topicId, token, error }) {
  * What the entry at the top of the list shows.
  * `omitted` is the kernel's count of messages before the snapshot window (`messagesOmitted`).
  */
-export function historySummary(hist, topicId, windowMessages, omitted = 0) {
+export function historySummary(hist, topicId, windowMessages, omitted = 0, arriving = 0) {
   const { own, win, older } = resolve(hist, topicId, windowMessages, omitted)
-  const messages = own.expanded && older.length ? [...older, ...win] : win
-  const loadedOlder = Math.max(0, messages.length - win.length)
-  const remaining = Math.max(0, countOf(omitted) - loadedOlder)
+  // Keep the earlier-messages entry and its cursor aligned with the visible window, including at exactly 40.
+  // Once the reader has paged back, keep every row as usual.
+  const messages = own.expanded ? (older.length ? [...older, ...win] : win) : windowWithRoom(win, omitted, arriving)
+  const remaining = Math.max(0, countOf(omitted) + win.length - messages.length)
   const hasMore = !own.exhausted && remaining > 0 && earliestSeq(messages) > 0
   return {
     messages,

@@ -13,6 +13,7 @@ import { REVIEW_SUMMARY_CHARS, REWORK_STREAK_THRESHOLD, formatReviewSummaryTrunc
 import { isUserAbortedFailure } from './runtime-events.mjs'
 import { canTransition, transitionPhase } from './state-machine.mjs'
 import { isDeployKind } from './text-deliverable.mjs'
+import { lastMergeMark, mergeTicket, pendingMergeFailure } from './two-stage-gate.mjs'
 
 export const REVIEW_VERDICT_NUDGE_PROMPT = '你的上一条审查回复未包含必需的结构化裁决行。请勿修改任何文件，直接在最后一行独占输出 `VERDICT: APPROVED` 或 `VERDICT: CHANGES_REQUESTED`（若需返工请附具体文件路径与修复建议）。'
 
@@ -143,13 +144,14 @@ export function changesRequestedNotice(nextReworkCount) {
 }
 
 export function createReviewSettlement({
-  db, runtime, clock, emit, log, drainOnStartup, isDisposed, isStopping,
+  db, runtime, clock, emit, log, isDisposed, isStopping,
   git,
   activeBuilds, activeReviews, settledRuns, settlingRuns, pendingReviewNudges,
   readRunSettlement, stampSettlement, scheduleOutboxRetry, emitCollectedEvents, serializeTodoSettlement,
-  wakeManagingTopic, drainTodoQueue, runIndependentReview, mergeBuild, enqueueRepoAutoMerge, canonicalRepoKey,
+  wakeManagingTopic, drainTodoQueue, runIndependentReview, mergeBuild,
   readTodoBaseDrift, materializeRunText, readLastAssistantReply,
-  buildHostDeliverySnapshotSync, syncTodoDeliveryCardWithSnapshot, attachUiChangeSinceConfirm,
+  buildHostDeliverySnapshotSync, syncTodoDeliveryCard, syncTodoDeliveryCardWithSnapshot, attachUiChangeSinceConfirm,
+  createQuestionCardSync,
   releaseCooldownOnSuccess, countQuotaFailure, quotaFailureKind, syncQuotaPause,
   resolveEffectiveModelFailure, diagnoseRunFailure, resolveTodoBuildModelInfo,
   holdBuildForRetry, recordTodoJournal, watchStall, forgetStall, clearLiveActivity,
@@ -157,7 +159,7 @@ export function createReviewSettlement({
   const { readReviewBinding } = git
 
   // Apply one independent review terminal outbox settlement atomically to infinite-code.sqlite with run_id idempotency.
-  // Preserves reviewSha binding, stale-worktree rejection, reworkCount ceiling, and enqueueRepoAutoMerge serialization.
+  // Preserves reviewSha binding, stale-worktree rejection, reworkCount ceiling, and the merge queue's serialization.
   async function consumeReviewSettlement({
     todoId,
     runId = '',
@@ -474,7 +476,7 @@ export function createReviewSettlement({
 
           if (parsed.verdict === 'APPROVED') {
             const nextPhase = canTransition(latestTodo.phase, 'REVIEW_APPROVED') ? transitionPhase(latestTodo.phase, 'REVIEW_APPROVED') : 'review'
-            const approved = db.updateTodo(todoId, {
+            let approved = db.updateTodo(todoId, {
               phase: nextPhase,
               reviewSha: boundSha,
               review: reviewObj,
@@ -503,7 +505,13 @@ export function createReviewSettlement({
             }
             const uiHumanGate = Boolean(approvedSnap?.deliveryState?.uiConfirmPending)
             const canAutoMerge = Boolean(project?.autoMergeAfterReview && !deployHumanGate && !uiHumanGate)
-            if (!canAutoMerge) {
+            if (canAutoMerge) {
+              // #331 the merge may wait for other cards and for a full gate run. Written with the verdict, so a restart
+              // in between can tell that this card still owes its auto-merge.
+              const event = isWorkspaceProject(project) ? '已排队自动收口'
+                : `已排队自动合入${project.testCommand?.trim() ? '，当前提交的全量测试门禁通过后执行' : ''}`
+              approved = db.appendTodoTimeline(todoId, event, { kind: 'merge.queued', ...mergeTicket({ headSha: boundSha, queuedAt: appliedAt, autoMerged: true }) })
+            } else {
               try {
                 const trigger = deployHumanGate
                   ? 'review_approved_deploy_redline'
@@ -528,7 +536,6 @@ export function createReviewSettlement({
               deployHumanGate,
               uiHumanGate,
               canAutoMerge,
-              reviewLiveBinding,
               appliedAt,
             }
           }
@@ -537,9 +544,9 @@ export function createReviewSettlement({
           const maxAutoReworks = db.getSettings().maxAutoReworks ?? REWORK_STREAK_THRESHOLD
           const { nextReworkCount, limitReached } = nextReworkStep(latestTodo.reworkCount, maxAutoReworks)
           if (limitReached) {
-            const question = reworkLimitQuestion({
+            const { card, question } = createQuestionCardSync(reworkLimitQuestion({
               reworkCount: latestTodo.reworkCount, maxAutoReworks, summary: parsed.summary, askedAt: appliedAt,
-            })
+            }), { projectId: latestTodo.projectId, topicId: latestTodo.topicId, todoId })
             const confirmPhase = canTransition(latestTodo.phase, 'ASK_QUESTION')
               ? transitionPhase(latestTodo.phase, 'ASK_QUESTION')
               : 'confirm'
@@ -565,7 +572,7 @@ export function createReviewSettlement({
               })
             }
             eventsToEmit.push({ type: 'core.todo.review.changes_requested', payload: { todo: escalated, review: reviewObj, reworkLimitReached: true } })
-            eventsToEmit.push({ type: 'core.todo.question', payload: { todo: escalated, question } })
+            eventsToEmit.push({ type: 'core.todo.question', payload: { todo: escalated, question, card } })
             return { applied: true, outcome: 'rework_limit', todo: escalated, reviewObj, maxAutoReworks, nextReworkCount, appliedAt }
           }
 
@@ -613,7 +620,7 @@ export function createReviewSettlement({
         } else if (txResult.outcome === 'inconclusive' && !fromBoot) {
           await wakeManagingTopic(txResult.todo, 'review_inconclusive', '独立审查未输出明确的 VERDICT（APPROVED / CHANGES_REQUESTED），请查看审查输出后决定重审或返工', { baseDrift: reviewSettleDrift })
         } else if (txResult.outcome === 'approved') {
-          if (txResult.canAutoMerge && (!fromBoot || drainOnStartup)) {
+          if (txResult.canAutoMerge && !fromBoot) {
             return {
               ...txResult,
               terminalKind: 'completed',
@@ -621,9 +628,7 @@ export function createReviewSettlement({
                 todoId,
                 project,
                 approved: txResult.todo,
-                reviewLiveBinding: txResult.reviewLiveBinding,
                 reviewSettleDrift,
-                fromBoot,
               },
             }
           }
@@ -884,16 +889,17 @@ export function createReviewSettlement({
     return { ...txResult, terminalKind: 'stopped' }
   }
 
-  // Execute post-APPROVED autoMergeAfterReview outside todoOutboxInFlight / settlingRuns so repo-serialized mergeBuild never deadlocks.
-  async function executeApprovedAutoMerge({ todoId, project, approved, reviewLiveBinding, reviewSettleDrift, fromBoot = false }) {
+  // Execute post-APPROVED autoMergeAfterReview outside todoOutboxInFlight / settlingRuns: mergeBuild may have to queue
+  // behind other cards of the repository and their full gates (#365), and gives up its place by itself when this card
+  // is sent back or reviewed again meanwhile.
+  async function executeApprovedAutoMerge({ todoId, project, approved, reviewSettleDrift = null }) {
     if (isStopping() || isDisposed()) return null
     const cur = db.getTodo(todoId)
-    if (!cur || cur.phase !== 'review' || cur.review?.verdict !== 'APPROVED') return null
+    if (cur?.phase !== 'review' || cur.review?.verdict !== 'APPROVED' || cur.reviewSha !== approved.reviewSha) return null
+    const mark = lastMergeMark(cur.timeline)
     try {
-      const mergeRes = project?.repoPath && !isWorkspaceProject(project)
-        ? await enqueueRepoAutoMerge(canonicalRepoKey(project.repoPath), () => mergeBuild({ todoId, autoMerged: true }))
-        : await mergeBuild({ todoId, autoMerged: true })
-      if (!mergeRes?.merge && !mergeRes?.deferred && !fromBoot) {
+      const mergeRes = await mergeBuild({ todoId, autoMerged: true, queuedAt: mark?.queuedAt || mark?.at })
+      if (!mergeRes.merge && !mergeRes.deferred) {
         const doneTodo = mergeRes?.todo || db.getTodo(todoId) || approved
         const doneDetail = isWorkspaceProject(project)
           ? '独立审查通过，已完成并关闭验收（文件夹 workspace 项目）'
@@ -902,20 +908,31 @@ export function createReviewSettlement({
       }
       return mergeRes
     } catch (err) {
+      // mergeInFlight: somebody else asked to merge this card, and that merge reports its own outcome.
+      // leftQueue: the card was stopped, sent back or reviewed again while it waited.
+      if (isStopping() || isDisposed() || err.mergeInFlight || err.leftQueue) return null
       const errMsg = String(err?.message || err)
       log?.warn?.('[core] autoMergeAfterReview failed', { todoId, error: errMsg })
-      const afterFail = db.getTodo(todoId) || approved
-      if (afterFail.phase === 'review') {
-        try {
-          const failSnap = buildHostDeliverySnapshotSync(afterFail, { liveBinding: reviewLiveBinding, baseDrift: reviewSettleDrift })
-          syncTodoDeliveryCardWithSnapshot(afterFail, project, failSnap, { trigger: 'auto_merge_failed', liveBinding: reviewLiveBinding, baseDrift: reviewSettleDrift })
-        } catch {}
-        if (!fromBoot) {
-          const action = isWorkspaceProject(project) ? '自动收口' : '自动合入'
-          await wakeManagingTopic(afterFail, 'review_approved', `独立审查通过，但${action}未能完成：${errMsg}`, { baseDrift: reviewSettleDrift })
-        }
+      let afterFail = db.getTodo(todoId) || approved
+      if (afterFail.phase === 'review' && lastMergeMark(afterFail.timeline)?.kind !== 'merge.stopped') {
+        afterFail = db.appendTodoTimeline(todoId, `自动合入未完成：${errMsg}`, {
+          kind: 'merge.stopped', ...(err.mergeCancelled ? { cancelled: true } : {}),
+        })
       }
-      if (!fromBoot) await drainTodoQueue().catch(() => {})
+      // A full gate may have run since the review settled. Re-read the facts for both a refusal and a Git failure.
+      if (pendingMergeFailure(afterFail)) {
+        await syncTodoDeliveryCard(todoId, { trigger: 'auto_merge_failed' }).catch(error => {
+          log?.warn?.('[core] could not sync failed merge card', { todoId, error: String(error?.message || error) })
+        })
+      }
+      if (afterFail.phase === 'review' && !err.mergeCancelled) {
+        const workspace = isWorkspaceProject(project)
+        const detail = err.humanGate
+          ? reviewApprovedWake({ ...err.humanGate, workspace })
+          : `独立审查通过，但${workspace ? '自动收口' : '自动合入'}未能完成：${errMsg}`
+        await wakeManagingTopic(afterFail, 'review_approved', detail, { baseDrift: reviewSettleDrift })
+      }
+      await drainTodoQueue().catch(() => {})
       return null
     }
   }
@@ -969,10 +986,11 @@ export function createReviewSettlement({
         settlingRuns.delete(todoId)
       }
     })
+    // The finished review freed its slot: waiting cards start first, a merge may hold on for a full gate run (#331).
+    if (!reviewDeferred && !reviewSkipDrain && !isStopping() && db.listTodoQueue().length > 0) await drainTodoQueue().catch(() => {})
     if (autoMergePlan && !isStopping()) {
       await executeApprovedAutoMerge(autoMergePlan)
     }
-    if (!reviewDeferred && !reviewSkipDrain && !isStopping() && db.listTodoQueue().length > 0) await drainTodoQueue().catch(() => {})
   }
 
   return { consumeReviewSettlement, executeApprovedAutoMerge, settleLiveReviewRun }

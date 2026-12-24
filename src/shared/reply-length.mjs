@@ -1,6 +1,7 @@
 // #73 Chief reply-length discipline: limit constants, character counting, and the Markdown
 // document-reference syntax shared by the kernel (prompt, MCP save_document, message meta)
 // and the web UI (document cards). Zero dependencies; safe to import from frontend/src.
+import { splitVisualBlocks } from './visual-block.mjs'
 
 export const DEFAULT_CHIEF_REPLY_MAX_CHARS = 1200
 export const MIN_CHIEF_REPLY_MAX_CHARS = 400
@@ -63,14 +64,22 @@ export function extractDocumentRefs(text) {
   return ids
 }
 
-/** Meta recorded on every Chief reply: how long it was, against which limit, and whether it went over. */
+/**
+ * Meta recorded on every Chief reply: how long it was, against which limit, and whether it went over.
+ * #333: the limit applies to prose only. `charCount` still counts the whole reply; `proseChars` leaves out closed
+ * `wishrun-visual` fences, whose JSON the reader sees as a chart. Without such a block the two are equal.
+ */
 export function buildReplyLengthMeta(text, limit = DEFAULT_CHIEF_REPLY_MAX_CHARS) {
   const replyLimit = normalizeChiefReplyMaxChars(limit)
   const charCount = countReplyChars(text)
+  const { prose, count: visualBlocks } = splitVisualBlocks(text)
+  const proseChars = visualBlocks ? countReplyChars(prose) : charCount
   return {
     charCount,
+    proseChars,
+    visualBlocks,
     replyLimit,
-    overLength: charCount > replyLimit,
+    overLength: proseChars > replyLimit,
     docRefs: extractDocumentRefs(text),
   }
 }

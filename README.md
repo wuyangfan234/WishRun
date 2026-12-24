@@ -38,15 +38,15 @@ WishRun 是**本机单用户、多 Agent 自主编码工作台**。你在话题�
 | --- | --- | --- |
 | 四泳道看板 | 在「待开始、执行中、待处理、已完成」之间跟踪卡片。桌面端看板宽度小于 420px 时，每次显示一列，点顶部按钮可切换。跨列有飞行动效，减少动态效果时淡入。鼠标悬停「看板」标签或在手机上点按可查看概要。 | [明色看板](docs/assets/readme/board-light.png) |
 | 任务卡 | 新建卡片可选代码 `code`、调研问答 `question`、内容 `content`、部署 `deploy`。内核还兼容调研 `research` 和运维 `ops`。 | [新建卡片](frontend/src/components/CreateTodoModal.jsx) · [类型定义](src/core/text-deliverable.mjs) |
-| 许愿台 | 从顶栏「待拍板」进入，或按 `⌘⇧D`。在叠放或列表视图里回答问题、评议方案、验收交付，也可以加附言或暂搁。 | [许愿台](frontend/src/components/CardDeckStage.jsx) · [图片对比](frontend/src/components/CardDeckMedia.jsx) |
+| 许愿台 | 点顶栏「待拍板」或按 `⌘⇧D` 直接进入。在左侧列表选卡，在右侧回答问题、评议方案、验收交付，也可以加附言或暂搁。 | [许愿台](frontend/src/components/CardDeckStage.jsx) · [图片对比](frontend/src/components/CardDeckMedia.jsx) |
 | 依赖与并发 | 用 RPC 的 `dependsOn` 或 MCP 的 `depends_on` 指定前置卡，前置卡完成且有空闲名额时才派发构建。 | [编排器](src/core/orchestrator.mjs) |
 | 隔离 Git worktree | `repo` 模式的代码卡各有分支和工作目录，可逐文件检查变更。 | [差异页](docs/assets/readme/card-diff.png) |
 | 确定性测试门禁 | 代码卡在独立工作树或指定文件夹执行项目配置的测试命令，记录退出码、耗时和输出摘要。 | [门禁执行器](src/core/gate-runner.mjs) |
 | 跨引擎独立审查 | 可为审查官选择与主程不同的引擎。`repo` 代码卡的审查结论绑定提交，常规合入时会核对 HEAD 和未提交改动。 | [卡片概览](docs/assets/readme/card-detail.png) |
-| 自动合入 | `repo` 项目可开启审查通过后自动合入，同一仓库的自动合入串行执行。受人工放行约束的部署仍需确认。 | [合入逻辑](src/core/orchestrator.mjs) |
-| 多引擎 | 通过 Harness 清单接入 ACP 和 stream-json 两族命令行引擎。在「设置 → 智能体与引擎」检查 CLI 更新。支持的安装方式可一键更新并自动预检，其他方式会提示手动更新。 | [引擎清单](harnesses/README.md) · [更新方式](src/harness/update-specs.mjs) |
+| 自动合入 | `repo` 项目可开启审查通过后自动合入。同一仓库的合入按先后排队，排在一起的卡共用一次全量测试。受人工放行约束的部署仍需确认。 | [合入逻辑](src/core/orchestrator.mjs) |
+| 多引擎 | 通过 Harness 清单接入 ACP、stream-json 和 Pi RPC 三族命令行引擎。在「设置 → 智能体与引擎」检查 CLI 更新。支持的安装方式可一键更新并自动预检，其他方式会提示手动更新。 | [引擎清单](harnesses/README.md) · [更新方式](src/harness/update-specs.mjs) |
 | Agent 团队与模型 | 为总管、主程和审查官配置首选及备用模型，推理档位随各模型上报的能力调整。 | [模型选择器](docs/assets/readme/composer-model.png) |
-| 话题与总管 | 每个话题保留对话、简报和关联任务。开启 AUTO 后，卡片阶段变化、提问与失败可唤醒总管继续处理。 | [总管工作区](frontend/src/components/WorkbenchView.jsx) |
+| 话题与总管 | 每个话题保留对话、简报和关联任务。开启 AUTO 后，卡片阶段变化、提问与失败可唤醒总管继续处理。总管可在回复里画条形图、折线图和步骤流。 | [总管工作区](frontend/src/components/WorkbenchView.jsx) · [可视块](frontend/src/components/VisualBlock.jsx) |
 | 共享知识库 | 启用记忆后，新会话按预算载入全局、当前项目和当前 Agent 的生效记忆，可查阅原文并合并重复条目。 | [知识库](frontend/src/components/DocsMemoriesView.jsx) · [记忆首页](src/core/memory-home.mjs) |
 | 外部通知 | 在「设置 → 通知」启用飞书自定义机器人或 Server酱（填 SendKey，推送到微信）。两个通道共用事件开关。需要操作的卡片沿用「需你拍板」或「部署待放行」，还可订阅构建失败、门禁失败、合入失败和任务合入。 | [通知与去重](docs/ARCHITECTURE.md#外部通知) · [Server酱 通道](docs/notifications-serverchan.md) |
 | 定时调度 | 在「定时调度」按北京时间设置一次性、每小时、每天或每周触发。可启动任务卡或向话题发送唤醒消息，话题关闭 AUTO 时只记录消息。 | [调度表单](frontend/src/components/SchedulesView.jsx) · [调度引擎](src/core/schedule-engine.mjs) |
@@ -83,7 +83,7 @@ WishRun 是**本机单用户、多 Agent 自主编码工作台**。你在话题�
 
 ## 快速开始
 
-准备 **Node.js ≥ 22.13**、npm 和 Git。后端仅使用 Node.js 内置模块与 Git CLI。前端依赖单独安装在 `frontend/`，根目录无需 `npm install`。
+准备 **Node.js ≥ 22.13**、npm 和 Git，合入代码卡需要 Git 2.38 或更高版本。后端仅使用 Node.js 内置模块与 Git CLI。前端依赖单独安装在 `frontend/`，根目录无需 `npm install`。
 
 macOS 是主力开发平台，`launchd` 常驻指南仅适用于 macOS。CI 仅在 Linux（`ubuntu-latest`）上运行。
 
@@ -145,11 +145,11 @@ WishRun 的内核是单个 Node.js 进程：HTTP 服务、任务编排、会话�
 会话        src/session-runtime.mjs     每会话串行队列与终态分发；kernel.sqlite：会话与运行历史
    ↕        src/mcp-bridge.mjs          回环 Streamable HTTP MCP 桥，按会话令牌识别调用者
 适配        src/harness/registry.mjs    按 harnesses/*/harness.json 的 protocol 选择适配器族
-   ↕        src/harness/{acp,stream-json}/adapter.mjs
-外部进程    编码引擎 CLI                11 个 ACP + 4 个 stream-json
+   ↕        src/harness/{acp,stream-json,pi-rpc}/adapter.mjs
+外部进程    编码引擎 CLI                12 个 ACP + 4 个 stream-json + 1 个 Pi RPC
 ```
 
-注册表中的 15 份清单代表可接入的引擎，实际可用性取决于本机安装和登录状态。参见[多引擎验收](docs/engine-audit.md)。
+注册表中的 17 份清单代表可接入的引擎，实际可用性取决于本机安装和登录状态。参见[多引擎验收](docs/engine-audit.md)。
 
 ### 数据与状态
 
@@ -161,15 +161,15 @@ WishRun 的内核是单个 Node.js 进程：HTTP 服务、任务编排、会话�
 | `settlement_outbox` 与 `applied_settlements` | 运行库的待同步结果与编排库的处理记录 | 重启时核对归属，按运行标识补写已记录的话题、构建、审查和合入结果。若 Git 已合入但结果尚未写入运行库就中断，仍需[人工核对](docs/known-limitations.md) |
 | `<data-dir>/worktrees/` | `repo` 代码卡的独立工作树 | 与任务分支一一对应，丢弃或删除卡片时只回收本目录内的工作树 |
 
-`infinite-code.sqlite` 运行在 WAL 模式，连接使用 `synchronous=NORMAL`。进程崩溃或被强杀不会丢失已提交的数据；整机断电或操作系统崩溃时，最近几次尚未落盘的提交可能丢失，库会回到稍早的一致状态。每个数据目录由 `kernel.lock` 限制为单实例。升级迁移、备份与回滚见 [LaunchAgent 运维](docs/local-launchd-ops.md)。
+`infinite-code.sqlite` 运行在 WAL 模式，连接使用 `synchronous=NORMAL`。进程崩溃或被强杀不会丢失已提交的数据；整机断电或操作系统崩溃时，最近几次尚未落盘的提交可能丢失，库会回到稍早的一致状态。每个数据目录由 `kernel.lock` 限制为单实例。内核每天自动备份两个数据库，在本机保留最近 3 组。升级迁移、备份与恢复见 [LaunchAgent 运维](docs/local-launchd-ops.md)。
 
 ### 任务卡流水线
 
 1. **派发**：卡片的前置依赖全部完成且有空闲构建名额时出队，交给执行 Agent，项目任务默认由项目专属主程执行。`repo` 模式的代码卡获得独立分支与 worktree，`workspace` 模式直接在项目目录工作。
 2. **构建**：主程在该工作目录实现改动。缺少判断依据时可调用 `ask_user` 挂起，等待总管或用户答复。
-3. **测试门禁**：在同一工作目录执行项目测试命令，记录退出码、耗时、输出摘要和对应的 HEAD。配置了测试命令的项目，合入前要求门禁已在当前提交上实际执行且退出码为 0。未配置时门禁记为 `Skipped`，表示跳过，不算通过。
+3. **测试门禁**：在同一工作目录执行项目测试命令，记录退出码、耗时、输出摘要和对应的 HEAD。接入 Git 仓库且提供 `test:affected` 脚本的项目，审查前先跑受影响的测试，通过不等于全量通过。配置了测试命令的项目，合入前要求全量测试已对合并后的结果实际执行且退出码为 0，尚无结果时由内核补跑。未配置时门禁记为 `Skipped`，表示跳过，不算通过。
 4. **独立审查**：审查官在独立会话中只读检查改动，结论绑定提交 SHA。工作树出现未提交改动或 HEAD 变化后，常规合入不能沿用原结论。审查要求返工时卡片自动退回主程，连续返工超过上限（默认 3 次）后转入待决策。
-5. **合入**：审查通过后，由内核自动合入（项目开关，默认关闭）、总管调用 `merge_build` 或用户放行。同一仓库的自动合入串行执行，合入失败的卡可用 `retry_merge` 退回待验收后重试。项目开启 `require_human_for_deploy` 时，部署卡只能由用户放行，总管不能直接合入或标记完成。
+5. **合入**：审查通过后，由内核自动合入（项目开关，默认关闭）、总管调用 `merge_build` 或用户放行。同一仓库的合入按先后排队，排在一起的卡合成一趟，共用一次全量测试后一起合入。没通过时拆开重测，只拦下有问题的那张，它可用 `retry_merge` 退回待验收后重试。项目开启 `require_human_for_deploy` 时，部署卡只能由用户放行，总管不能直接合入或标记完成。
 
 | 不变量 | 约束 |
 | --- | --- |
@@ -197,11 +197,13 @@ WishRun 的内核是单个 Node.js 进程：HTTP 服务、任务编排、会话�
 ### 会话与工具
 
 - **会话身份**：内核为每个会话签发独立的 MCP 令牌，按令牌解析调用者的会话与角色，会话移除时吊销。
-- **工具边界**：48 个原生 MCP 工具由 `src/core/mcp-tools.mjs` 中的单一清单定义，分为项目与 Agent、任务卡、话题、系统、记忆、定时、文档和声明式卡片八组。写操作默认只对总管开放（含复用安全停机、未确认停止保护与级联清理链路的 `delete_todo`，以及创建声明式卡片且由宿主生成权威事实快照的 `create_card`），任务卡会话只能调用明确允许的写工具，且受当前卡与项目范围约束（含仅允许正在执行的构建会话更新本卡简短进展的 `update_todo_progress` 以及向后兼容扩展多题/取舍/证据的 `ask_user`，审查与只读角色不可写）；只读工具（含按会话作用域分页读取完整话题原文的 `get_topic_messages` 及卡片与交付事实查询 `list_cards` / `get_card` / `get_delivery_snapshot`）也只返回调用者有权查看的数据。
+- **工具边界**：52 个原生 MCP 工具由 `src/core/mcp-tools.mjs` 中的单一清单定义，分为项目与 Agent、任务卡、话题、系统、记忆、定时、文档、声明式卡片和可交互产物九组。写操作默认只对总管开放（含复用安全停机、未确认停止保护与级联清理链路的 `delete_todo`，以及创建声明式卡片且由宿主生成权威事实快照的 `create_card`），任务卡会话只能调用明确允许的写工具，且受当前卡与项目范围约束（含仅允许正在执行的构建会话更新本卡简短进展的 `update_todo_progress`、维护本卡待办清单的 `write_todos` 以及向后兼容扩展多题/取舍/证据的 `ask_user`，审查与只读角色不可写）；只读工具（含按会话作用域分页读取完整话题原文的 `get_topic_messages` 及卡片与交付事实查询 `list_cards` / `get_card` / `get_delivery_snapshot`）也只返回调用者有权查看的数据。
 - **只读审查**：ACP 引擎的审查会话按只读策略应答权限请求，拒绝写入类操作，并按引擎清单解析各引擎专属只读工具与命令形态（含 `antigravity-cli` 的只读命令与内核只读 MCP 工具白名单）。
 - **话题标识、归属与上下文**：每个话题分配永久顺序编号 `T-xx`（删除不复用，在侧栏默认隐藏、悬停/聚焦或右键菜单可见，在命令面板支持按编号精准搜索、故障定位与一键复制排障信息，聊天头以话题名称为主不显示序号，故障事件、内核日志与外部通知同步附带编号）并记录最近未解决运行故障快照 `lastError`；新建话题默认独立，可通过侧栏话题右键「归属」菜单切换项目并联动看板跟随，未归属且存在项目时总管按三态分诊指引判断归属；显式开启 `INFINITE_CODE_AUTO_COMPACT=1` 后（默认关闭），总管回合结束、队列为空且上下文达警告阈值时可后台自动压缩，压缩期间新消息与唤醒串行排队。
-- **引擎版本跟随与连接同步**：全部 11 个 ACP 引擎实时跟随本机已安装的 CLI 版本（每次调用前检查叠加 20 秒后台轮询，本机更新后无需重启内核即可切换到新安装，旧进程在飞回合收尾后自动回收，新版启动或认证失败原样报错而不回退旧版，可用 `INFINITE_CODE_FOLLOW_LOCAL=0` 关闭）；`dsh-acp` 另在模型目录刷新后检测常驻连接选项与认证指纹一致性，空闲时安全重启连接，遇过期模型选项拒绝时自动重探重连并重试一次。
+- **会话可视块**：遇到趋势、同一指标的对比或多步进度时，总管可在回复里画条形图（`bar`）、折线图（`line`）或步骤流（`steps`），并可展开查看数据。多方案对比仍用 Markdown 表格。回复字数上限只计正文，不含可视块。在「设置 → 常规 → 对话默认」关闭「大总管会话可视块」（默认开启）后，总管从下一轮回复起不再画图，已有的图照常显示。
+- **引擎版本跟随与连接同步**：全部 12 个 ACP 引擎实时跟随本机已安装的 CLI 版本（每次调用前检查叠加 20 秒后台轮询，本机更新后无需重启内核即可切换到新安装，旧进程在飞回合收尾后自动回收，新版启动或认证失败原样报错而不回退旧版，可用 `INFINITE_CODE_FOLLOW_LOCAL=0` 关闭）；`dsh-acp` 另在模型目录刷新后检测常驻连接选项与认证指纹一致性，空闲时安全重启连接，遇过期模型选项拒绝时自动重探重连并重试一次。
 - **记忆与知识库**　启用记忆后，新会话在预算内优先保留全局、项目和 Agent 的生效约定和关键约束，再按任务或话题相关性选取记忆。执行者可提议新记忆，项目级直接生效，全局级须审核。长内容保存为知识库文档，按项目、话题和卡片索引。在「设置 → 安全与数据」可查看上次每日维护删除或跳过的文档数及跳过原因。
+- **可交互产物**：Agent 可以把做好的静态网页目录发布到知识库的「产物中心」，每次发布生成一个不可修改的新版本。你可以在工作台里预览、切换版本、下载 ZIP，或复制 1 小时内有效的预览链接。网页须自包含，不支持 CDN 外链，React 等项目要先自行构建。预览在隔离沙箱中运行，限制见[已知限制](docs/known-limitations.md)。
 - **技能与脚本**：团队技能 `.agents/skills/<name>/SKILL.md` 和脚本 `.agents/tools/<name>` 随任务卡提交审查，合入基准分支后进入后续卡片的提示词索引。
 - **仓库浏览器**：目录树只列出 HEAD 已跟踪的文件，非 Git 目录、嵌套仓库或空仓回落为文件系统遍历。提交差异显示新旧行号，与任务卡差异共用自动换行设置。
 
@@ -210,19 +212,20 @@ WishRun 的内核是单个 Node.js 进程：HTTP 服务、任务编排、会话�
 - **网络**：HTTP 默认只监听 `127.0.0.1`，局域网访问需显式开启，并继续校验 Host 与 Origin。MCP 桥始终只监听回环地址，可选启用单用户登录。
 - **跨项目隔离**：专属主程只服务所属项目，记忆写入与文档读取按项目收窄。
 - **公开面**：[隐私扫描](scripts/privacy-scan.mjs)守住入库文件的公开面；公开导出树只读取提交内容，不含取证与内部审计件。
-- **常驻与自检**：macOS 可用 LaunchAgent 常驻内核。`--doctor` 只读检查 Node.js、构建产物、数据目录、注册表和引擎 CLI，见 [LaunchAgent 运维](docs/local-launchd-ops.md)。
+- **常驻与自检**：macOS 可用 LaunchAgent 常驻内核。`scripts/deploy-release.mjs` 把指定提交构建成独立的发布目录再切换，新版没有稳定应答时自动退回上一版本。`--doctor` 只读检查 Node.js、构建产物、数据目录、注册表和引擎 CLI，见 [LaunchAgent 运维](docs/local-launchd-ops.md)。
 
 ### 工作台前端
 
-工作台是 React 19 单页应用，通过 SSE 接收内核事件，按已持有快照的摘要经 `get-state` 请求增量更新看板与话题状态，并在首次加载、重连、视图切换、异常与定期对账时回退全量快照。桌面端支持指针拖拽与键盘调节侧栏宽度、输入框高度和任务卡抽屉宽度（自动按视口重夹并本机记忆）；侧栏默认静默隐藏话题编号 `T-xx`（悬停、聚焦或右键可见）并展示故障红点、未读回复圆点与「待看」筛选，聊天头以话题名称为主（归属入口收敛至侧栏右键菜单）并提供一键复制排障信息。任务详情包含概览与门禁、差异页和会话记录，差异页提供行号、增删列与换行开关。额度页在消耗超前时显示警示，绑定 GitHub 仓库的项目显示 GitHub 标识和外链入口，Agent 配置的角色下拉可显示自定义角色。新建卡片、新建项目、目录选择器和待拍板收件箱等弹窗共用焦点管理，各页面共用同一套 Markdown 渲染。
+工作台是 React 19 单页应用，通过 SSE 接收内核事件，按已持有快照的摘要经 `get-state` 请求增量更新看板与话题状态，并在首次加载、重连、视图切换、异常与定期对账时回退全量快照。桌面端支持指针拖拽与键盘调节侧栏宽度、输入框高度和任务卡抽屉宽度（自动按视口重夹并本机记忆）；侧栏默认静默隐藏话题编号 `T-xx`（悬停、聚焦或右键可见）并展示故障红点、未读回复圆点与「待看」筛选，聊天头以话题名称为主（归属入口收敛至侧栏右键菜单）并提供一键复制排障信息。任务详情包含概览与门禁、差异页和会话记录，差异页提供行号、增删列与换行开关。额度页在消耗超前时显示警示，绑定 GitHub 仓库的项目显示 GitHub 标识和外链入口，Agent 配置的角色下拉可显示自定义角色。新建卡片、新建项目、目录选择器和许愿台等弹窗共用焦点管理，各页面共用同一套 Markdown 渲染。屏幕宽度不超过 860px 时改用手机布局，底部按钮在工作台、Agent、调度、知识库和额度之间切换，话题对话单独占一页，可用返回键退出。
 
 ### 版本演进
 
-| 常用操作 | 0.2.10（2026-12-20） | 0.2.11（2026-12-22） |
+| 常用操作 | 0.2.11（2026-12-22） | 0.2.12（2026-12-24） |
 | --- | --- | --- |
-| 回看总管对话 | 聊天区显示最近的消息 | 在顶部点「查看更早消息」，每次最多加载 40 条并保留阅读位置 |
-| 浏览知识库文档 | 先加载全部正文，再在浏览器分页 | 按页加载摘要，打开文档时再读取正文 |
-| 核对审查模型 | 可查看审查结论和模型名 | 任务详情还会说明为何选用该模型，可为每位审查官单独关闭跨家族审查 |
+| 答复待拍板的事 | 点「待拍板」先弹出审批箱，再逐项打开 | 点「待拍板」直接进入许愿台，左侧选卡、右侧回答，处理过的卡可以翻页和归档 |
+| 在手机上切换页面 | 从左上角菜单打开抽屉再选 | 点底部的五个按钮，话题对话可用返回键退出 |
+| 查看 Agent 做的网页 | 找到文件后自己用浏览器打开 | 在知识库「产物中心」预览、切换版本或下载 ZIP |
+| 备份数据库 | 停服后手动复制 | 内核每天自动备份，可用脚本校验和恢复 |
 
 完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -272,6 +275,7 @@ WishRun 的内核是单个 Node.js 进程：HTTP 服务、任务编排、会话�
 | `--trust-proxy` / `INFINITE_CODE_TRUST_PROXY=1` | 关 | 信任代理的 `X-Forwarded-Proto` 和 `X-Forwarded-For`，仅在可信代理后开启 |
 | `INFINITE_CODE_FOLLOW_LOCAL=0` | 跟随 | 关闭[引擎跟随本机版本](harnesses/README.md#本机版本跟随)：npx 清单引擎按固定版本启动，运行中的引擎进程不随本机更新切换。仅作回退开关，重启后生效 |
 | `INFINITE_CODE_AUTO_COMPACT=1` | 关 | 开启后在总管话题回合结束、队列为空且上下文达警告阈值时后台自动压缩，默认关闭 |
+| `INFINITE_CODE_MERGE_TRAIN_MAX` | `4` | 同一仓库排队的卡最多几张共用一次全量测试一起合入，上限 16。设为 1 时逐张测试、逐张合入，重启后生效 |
 
 ## 开发与测试
 
@@ -285,9 +289,13 @@ node scripts/redact-evidence.mjs
 
 `web/dist/` 不入库。内核开始监听前和 `npm test` 的 `pretest` 都会运行[产物检查](scripts/ensure-web-dist.mjs)。当 `index.html`、`app.js`、`app.css` 缺失、为空或比前端源码、构建配置、锁文件、`src/shared/` 更旧时，检查程序使用当前 Node.js 同步构建，失败则退出。单次 CLI 命令不触发构建。
 
-`npm test` 仍跑全量。按文件分层时，`npm run test:unit` 跑源码不含 `renderTest(` 的文件，`npm run test:render` 跑含 `renderTest(` 的文件。两层合起来覆盖全量清单，每个文件只运行一次。
+`npm test` 跑全量。每个测试文件的第一行用 `// @tier unit`、`// @tier integration` 或 `// @tier render` 写明属于单元、集成还是渲染测试，三轨同时跑，每个文件只运行一次。只跑其中一轨用 `npm run test:unit`、`npm run test:integration` 或 `npm run test:render`。漏写或写错时 [分轨检查](scripts/test-tiers.mjs)会失败，并提示该写哪一种。
 
-用 `npm run test:affected -- --list` 预览 Git 差异影响的测试文件，用 `npm run test:affected` 执行。默认从当前提交与 `main` 的共同祖先比较到工作树，包含未跟踪文件。影响范围不明时回退全量，执行时清单为空则返回退出码 2。
+`npm run test:smoke` 用约 20 秒跑一小组核心路径，适合改动途中随手自查。冒烟通过不等于全量通过，不能代替合入前的全量测试。
+
+`npm run test:cached` 也是全量，但输入没有变化的单元和集成测试沿用上次通过的结果，渲染测试始终实跑。[结果缓存](scripts/test-cache.mjs)默认关闭，结尾会写明实跑和沿用各多少个文件。
+
+用 `npm run test:affected -- --list` 预览 Git 差异影响的测试文件，用 `npm run test:affected` 执行。默认从当前提交与 `main` 的共同祖先比较到工作树，包含未跟踪文件。改动代码时总会带上冒烟测试。牵连过多测试的改动，渲染测试只跑关系最近的一部分，`--json` 报告的 `strategy` 写明按哪种范围选的。影响范围不明时回退全量，执行时清单为空则返回退出码 2。
 
 用 `npm run test:profile` 查看[耗时画像](scripts/test-profile.mjs)。默认列出最慢的 20 个文件及通过、失败和跳过数，完整 JSON 写到系统临时目录。文件耗时包含等待渲染槽位的时间，并发文件的耗时会重叠。运行 `npm run test:profile -- --suite render --top 10 --out render.json` 可只测渲染层并指定报告路径。也可以在命令末尾传入测试文件，如 `npm run test:profile -- test/readme.test.mjs`。
 

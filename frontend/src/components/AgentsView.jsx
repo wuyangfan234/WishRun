@@ -566,7 +566,7 @@ export default function AgentsView({ state, catalogRevision = 0, onStateUpdated,
         {viewMode === 'overview' ? (
           <div className="ic-agents-overview" data-testid="agents-overview">
             <div className="ic-agents-topbar">
-              <div className="ic-agents-topbar-title">
+              <div className="ic-agents-topbar-title ic-page-head-text">
                 <div className="ic-eyebrow">AGENT TEAM</div>
                 <h1 className="ic-page-title">{translate('nav.agents')}</h1>
                 <div className="ic-hint">{translate('agents.chooseTheLeadOrACollaborator')}</div>

@@ -1,3 +1,4 @@
+// @tier integration @area files
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'

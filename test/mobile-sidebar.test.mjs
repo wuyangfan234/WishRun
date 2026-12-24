@@ -1,3 +1,4 @@
+// @tier render @area shell
 // IC_SIDEBAR_EVIDENCE=1 node --test test/mobile-sidebar.test.mjs saves the measured release build.
 import assert from 'node:assert/strict'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'

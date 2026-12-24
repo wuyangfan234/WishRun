@@ -1,3 +1,4 @@
+// @tier render @area cards
 // IC_K264_CAPTURE=before|after node scripts/run-tests.mjs test/k264-compare-toolbar-render.test.mjs
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'

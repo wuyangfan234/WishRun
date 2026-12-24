@@ -1,3 +1,4 @@
+// @tier render @area shell
 // Resizable desktop panes guard: sidebar width, composer height and card drawer width.
 // 1. Pure helpers in frontend/src/lib/pane-resize.js: bounds, the CSS re-clamp, storage round trip and fallbacks,
 //    keyboard steps and the click that follows a drag.

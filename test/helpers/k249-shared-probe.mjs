@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import {
-  copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync,
+  existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync,
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -12,6 +12,7 @@ import { waitUntil } from './deterministic.mjs'
 import {
   closeInProcessSharedBrowser, fetchBounded, findChromium, renderLockDir, renderQuotaDir, reserveProbeQuota, shutdownSharedBrowser,
 } from './real-render.mjs'
+import { copyWithImports } from './fake-worktree.mjs'
 import { makeTempRoot, removeTempRoot } from './temp-dir.mjs'
 import { CHROME_SINGLETON_NAME, processGroupAlive, readTempRegistry } from '../../src/shared/temp-registry.mjs'
 
@@ -365,21 +366,7 @@ export async function runMultiWorktreeSharedProbe(t) {
   mkdirSync(tmp)
   t.after(() => removeTempRoot(root))
 
-  const makeFakeWt = name => {
-    const wt = join(root, name)
-    for (const rel of [
-      'test/helpers/real-render.mjs',
-      'scripts/run-tests.mjs',
-      'src/harness/cli-process.mjs',
-      'src/shared/temp-registry.mjs',
-      'src/shared/safe-remove.mjs',
-      'src/lock.mjs',
-    ]) {
-      mkdirSync(dirname(join(wt, rel)), { recursive: true })
-      copyFileSync(join(REPO_ROOT, rel), join(wt, rel))
-    }
-    return wt
-  }
+  const makeFakeWt = name => copyWithImports(join(root, name), 'scripts/run-tests.mjs', 'scripts/test-profile-reporter.mjs')
 
   const wtA = makeFakeWt('wt-a')
   const wtB = makeFakeWt('wt-b')

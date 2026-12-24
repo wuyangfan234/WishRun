@@ -1,3 +1,4 @@
+// @tier integration @area merge todos
 // #51 P1: complete_todo bypassed the test gate, the independent review and the merge check.
 // Audit probe C (#46): the same code card (phase review, test gate failed, not merged) was refused by
 // merge_build, yet complete_todo marked it done with an empty mergeCommitSha.

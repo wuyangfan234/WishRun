@@ -1,3 +1,4 @@
+// @tier render @area todos quota
 // #196 Real Chromium render verification for ported public PR #19 + PR #20:
 // - PR #19: Task drawer Diff tab renders old/new line-number columns, a separate +/- sign column (so "+- item"
 //   renders sign "+" and code "- item"), a collapsed git header <details>, truncation/no-newline notes without

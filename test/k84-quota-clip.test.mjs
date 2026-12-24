@@ -1,3 +1,4 @@
+// @tier render @area quota
 // #84 / #172 Quota strip controls on phones (360-430px) and tablets/desktop (768/1024px), checked on a real render.
 //
 // #172 supersedes #84's multi-row wrap below 768px: on narrow viewports the strip stays on a single

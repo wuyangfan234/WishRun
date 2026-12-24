@@ -305,6 +305,16 @@ export function resolveReplyDuration(messages, index, runTimings) {
 }
 
 /**
+ * #333 What the length badge shows for a reply: prose only, so a chart's JSON never counts towards the limit.
+ * Messages stored before `proseChars` existed fall back to the whole-reply `charCount`.
+ */
+export function replyLengthInfo(meta) {
+  if (typeof meta?.charCount !== 'number') return null
+  const charCount = meta.proseChars ?? meta.charCount
+  return { charCount, visualBlocks: meta.visualBlocks || 0, replyLimit: meta.replyLimit, overLength: charCount > meta.replyLimit }
+}
+
+/**
  * One-line summary of a live run: `正在运行 · 3 个工具 · 已用 12s`.
  * `synced: false` = the page has not received the server snapshot yet (just (re)mounted); with nothing to show
  * the tool count reads `同步中…` instead of a made-up `0 个工具` (#70).

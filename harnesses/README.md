@@ -1,10 +1,10 @@
 # Harnesses 注册表与每引擎阶段超时表
 
-本目录存放所有已注册 harness（ACP 族与 #65 起的 stream-json 族）的清单文件 `harnesses/<id>/harness.json`。启动时由 `src/harness/registry.mjs` 扫描并经 `src/harness/manifest.mjs` 零依赖校验（未知字段、非正整数均抛 `HARNESS_MANIFEST_INVALID` 并指名字段路径）。
+本目录存放所有已注册 harness（ACP 族、#65 起的 stream-json 族和 #358 的 pi-rpc）的清单文件 `harnesses/<id>/harness.json`。启动时由 `src/harness/registry.mjs` 扫描并经 `src/harness/manifest.mjs` 零依赖校验（未知字段、非正整数均抛 `HARNESS_MANIFEST_INVALID` 并指名字段路径）。
 
 ## 当前接入方式
 
-注册表保留 15 个引擎，其中 11 个使用 ACP，4 个使用 stream-json。下文 K6、#58、#65 的实测表保留原版本记录。当前清单与[多引擎验收](../docs/engine-audit.md)优先。
+注册表保留 17 个引擎，其中 12 个使用 ACP，4 个使用 stream-json，Pi 使用它自己的 RPC 协议。下文 K6、#58、#65 的实测表保留原版本记录。当前清单与[多引擎验收](../docs/engine-audit.md)优先。
 
 | 引擎 | 运行命令 | 登录与模型 |
 | --- | --- | --- |
@@ -12,8 +12,53 @@
 | DeepSeek Harness | `dsh --profile acp` | `dsh` 登录。未指定模型且没设置 `DEEPSEEK_API_KEY` 时，若 ACP 提供账号线路并返回出厂 API 默认值，就仅为本会话选择账号 Flash |
 | Antigravity | `agy acp` | `agy login`。保留 `antigravity-cli` 标识，独立 Gemini CLI 已移除。可继续使用反重力提供的模型 |
 | Kimi Code | `kimi acp` | `kimi login`。支持 `~/.kimi-code/bin/kimi` 和 `INFINITE_CODE_KIMI_BIN` |
+| Grok Build | `grok --permission-mode default agent --no-leader stdio` | `grok login`，或设置 `XAI_API_KEY`。支持 `~/.grok/bin/grok` 和 `INFINITE_CODE_GROK_BIN` |
+| Pi | `pi --mode rpc`，其余参数由适配器固定 | 运行 `pi` 后输入 `/login`，或设置供应商的 API Key。支持 `INFINITE_CODE_PI_BIN` |
 
-四个引擎都接入每会话 HTTP MCP，沿用内核的角色权限和独立审查流程。切换模型走 `session/set_config_option`，不在聊天里发送斜杠命令。安装缺失时，DSH 可通过清单锁定的 npx 包启动。Codex 的适配器按清单版本启动，实际执行的是本机的 `codex`，见[本机版本跟随](#本机版本跟随)。登录配置由各 CLI 维护。
+六个引擎都接入每会话 HTTP MCP，沿用内核的角色权限和独立审查流程。前五个切换模型走 `session/set_config_option`，Pi 走 `set_model` 和 `set_thinking_level`，都不在聊天里发送斜杠命令。安装缺失时，DSH 可通过清单锁定的 npx 包启动。Codex 的适配器按清单版本启动，实际执行的是本机的 `codex`，见[本机版本跟随](#本机版本跟随)。登录配置由各 CLI 维护。
+
+### Grok Build 的版本与权限
+
+HTTP MCP 的最低版本声明为 **1.0.46**，依据 OAR 的 `grok/options.js`。本机实测 **1.0.62**，未单独验证 1.0.46。清单的 `version` 记录实测版本。运行时会检查 `initialize` 的 `mcpCapabilities.http` 和每个新会话的 `tools/list`。握手缺少 HTTP 支持时，请运行 `grok update`。
+
+清单固定使用 `--permission-mode default`，覆盖用户配置的自动批准模式。需要确认的操作通过 `session/request_permission` 交给内核，默认按角色判断并优先单次应答。`GROK_SUBAGENTS=0` 关闭 Grok 自带的子代理，守卫还会拒绝构建和审查会话的 `Task` 请求。
+
+用 Grok 1.0.62 在 macOS 沙箱中做了[两种启动参数](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/15-agent-mode.md)的对照。模拟模型请求同一个只读 MCP 工具，工具仅返回空列表，客户端策略固定为拒绝。两次都成功拉取工具列表。
+
+| 权限参数 | 客户端收到的权限请求 | 工具实际调用次数 |
+| --- | --- | --- |
+| `--permission-mode default` | 1 次，回复 `reject-once` | 0 |
+| `--always-approve`（仅对照） | 0 次 | 1 |
+
+审查角色只允许与内核只读白名单匹配的 MCP 请求，要求 `UseTool` 的标题与工具名一致。[实测帧](../test/fixtures/recorded/harness-frames/grok-acp.jsonl)在审查角色下回放时，`list_todos` 获准，`cp` 被拒。Grok 收到拒绝后可能以 `cancelled` 结束本轮。
+
+**Grok 没有工作目录只读硬锁。** 内核只能拦截收到的权限请求。[Grok 自行放行](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/22-permissions-and-safety.md)的操作、已记住的授权、用户或项目中 `.claude/settings*.json` 和 `.grok/config.toml` 的匹配放行规则，都可能跳过回调。使用前请检查这些规则。要求文件系统强制只读时，请选用支持只读硬锁的引擎。
+
+### Pi 的版本、权限与限制
+
+**真实 Pi 会话未实测，需安装 Pi 1.4.0 或更高版本后验证。** 协议按 npm 包 `@earendil-works/pi-coding-agent` 1.4.0 的文档和代码实现，并核对了 1.11.0 的 RPC 类型定义，两版相同。清单的 `version` 记录核对过的最新版本。自动测试使用按同一协议编写的[脚本化假 Pi](../test/fixtures/fake-pi.mjs)。
+
+最低版本是 **1.4.0**，低于它时拒绝启动并提示升级。每个会话一个进程，空闲 15 分钟后关闭，下一条消息用同一个 Pi 会话 id 重新打开。
+
+Pi 执行工具前不询问任何人，RPC 协议也没有审批消息。适配器因此固定用 `--extension` 加载 [`extension.mjs`](../src/harness/pi-rpc/extension.mjs)：每次工具调用先向内核请示，按角色判定，只有明确同意才执行。扩展出错、对话框被取消或会话已停止都按拒绝处理。扩展没有就绪时不开会话。
+
+| 工具 | 可写会话 | 只读会话（含审查） |
+| --- | --- | --- |
+| `read`、`grep`、`find`、`ls` | 允许 | 允许 |
+| `bash` | 允许 | 命中写操作规则的命令被拒绝 |
+| `edit`、`write` | 允许 | 拒绝 |
+| 内核 MCP 工具 | 允许 | 只允许只读工具，以及 `save_document`、`ask_user`、`propose_memory` |
+| 其他工具 | 允许 | 拒绝 |
+
+`INFINITE_CODE_PERMISSION=reject` 时全部拒绝。
+
+使用前请了解这些限制：
+
+- **没有工作目录只读硬锁。** 只读靠逐次判定，不是文件系统沙箱。
+- **不加载用户自己的 Pi 扩展、`mcp.json` 和项目里的 `.pi` 资源。** 启动参数固定带 `--no-extensions` 和 `--no-approve`，避免扩展在判定之后改写工具参数。由扩展提供的自定义供应商因此不可用。
+- **MCP 只支持 HTTP。** SSE 和 stdio 条目以 `HARNESS_MCP_UNSUPPORTED` 拒绝。
+- **模型列表在首次会话后才有。** 适配器带 `--offline` 启动，不联网刷新目录，需要时在终端运行 `pi update --models`。
+- **回合进行中不能插话。** 新消息排在当前回合之后。
 
 ### 后台模型发现
 
@@ -40,12 +85,12 @@ Hermes 优先使用 `-p` 或 `--profile` 指定的 profile，其次使用直接�
 | 引擎 | 启动的是什么 | 界面上的版本 | 本机没有时 |
 | --- | --- | --- | --- |
 | `hermes-acp` | 本机 `hermes acp --accept-hooks` | Hermes 安装戳（不执行 `hermes --version`） | 未安装 |
-| `kimi-acp`、`devin-acp`、`antigravity-cli` | 本机 `kimi acp`、`devin acp`、`agy acp` | 该命令的 `--version`；经 npm 安装的命令直接读其 `package.json` | 未安装 |
+| `kimi-acp`、`devin-acp`、`antigravity-cli`、`grok-acp` | 本机 `kimi acp`、`devin acp`、`agy acp`、`grok … agent … stdio` | 该命令的 `--version`；经 npm 安装的命令直接读其 `package.json` | 未安装 |
 | `dsh-acp`、`opencode-acp`、`qwen-acp`、`cline-acp`、`auggie-acp` | 本机 `dsh`、`opencode`、`qwen`、`cline`、`auggie`，参数取清单里 npx 条目的参数 | 同上 | 用清单锁定的 npx 包，界面标「固定版本」 |
 | `claude-acp` | 清单锁定的适配器 `claude-agent-acp`，并通过 `CLAUDE_CODE_EXECUTABLE` 把本机 `claude` 交给它 | 本机 `claude` 的版本，旁边另列「适配器 vX」 | 适配器用它自带的 Claude Code，界面显示清单版本 |
 | `codex-acp` | 清单锁定的适配器 `codex-acp`，并通过 `CODEX_PATH` 把本机 `codex` 交给它 | 本机 `codex` 的版本，旁边另列「适配器 vX」 | 适配器用它自带的 Codex，界面显示清单版本 |
 
-4 个 stream-json 引擎每个回合都新起本机命令，回合天然用当时的安装。它们缓存的版本号随安装变化重读。
+4 个 stream-json 引擎每个回合都新起本机命令，回合天然用当时的安装。它们缓存的版本号随安装变化重读。`pi-rpc` 在每次发消息前比对安装，变了就换新进程，接着同一个 Pi 会话。
 
 本机命令的查找顺序与安装检测一致：`INFINITE_CODE_<引擎>_BIN`，然后 `PATH`，然后各引擎自己的目录（如 `~/.kimi-code/bin`、`~/.claude/local`、`~/.hermes/bin`）和常见全局目录（`~/.local/bin`、`~/.npm-global/bin`、`~/.bun/bin`、`/opt/homebrew/bin`、`/usr/local/bin`），macOS 上最后是桌面应用自带的副本（Codex）。三条补充：
 
@@ -81,6 +126,8 @@ Hermes 优先使用 `-p` 或 `--profile` 指定的 profile，其次使用直接�
 
 设置 → 智能体与引擎，以及高级与诊断里的完整引擎能力矩阵，每行显示当前生效的版本。发生过切换的行多出「已切换 旧 → 新（北京时间）」，旧进程还在收尾时显示「旧版本收尾」及它还占着的回合、会话和待确认停止的数量。版本号的悬停提示是当前进程号和它在 `initialize` 里自报的版本。同样的数据在 `get-state` 的 `harnesses[].status.follow` 里，`--doctor` 的引擎行也按同一套解析显示命令。内核日志在切换、预检结果、旧进程退出时各记一行。
 
+`get-state` 里的安装状态是最近一次检测的结果（#347）。装上或卸掉引擎后，内核在后台发现变化并刷新页面，通常几秒内，最长约 20 秒；点「刷新检测」立即重新检测。尚未检测过的引擎显示为未知，不会显示为可用。
+
 验收用的取证脚本与结果在 `evidence/k229/`（端到端截图与时间线、本机解析结果、变异结果）。
 
 ### 关闭
@@ -91,7 +138,7 @@ Hermes 优先使用 `-p` 或 `--profile` 指定的 profile，其次使用直接�
 
 ### 引擎 Logo 本地静态资产
 
-设置 → 智能体与引擎，以及高级与诊断 → 引擎能力矩阵，为全部 15 个内置引擎与未知引擎提供本地矢量图标（`frontend/src/lib/engine-logos.js` + `frontend/src/components/EngineLogo.jsx` + `frontend/src/styles/tokens.css`）：
+设置 → 智能体与引擎，以及高级与诊断 → 引擎能力矩阵，为 15 个内置引擎提供专属的本地矢量图标，`grok-acp`、`pi-rpc` 与未知引擎显示通用终端图标（`frontend/src/lib/engine-logos.js` + `frontend/src/components/EngineLogo.jsx` + `frontend/src/styles/tokens.css`）：
 
 - **零外网依赖**：全部为仓内原创 24×24 几何抽象 SVG 徽章，不请求外链图标或 CDN；
 - **许可与商标声明**：图标源码随本仓协议（Apache-2.0）分发，均为原创几何抽象标识，非各厂商官方注册商标原图；各引擎名称与商标权利归属各自权利方；
@@ -106,7 +153,7 @@ Hermes 优先使用 `-p` 或 `--profile` 指定的 profile，其次使用直接�
 | `claude-acp` | npm `@anthropic-ai/claude-code` | 可写 npm 全局包 或 用户可写原生安装 | `npm install -g --prefix <prefix> @anthropic-ai/claude-code@latest` / `claude update` | `.app` / Homebrew / `CLAUDE_CODE_EXECUTABLE` / 只读目录 → 提示手动更新（`claude update` / `brew upgrade --cask claude-code`） |
 | `codex-acp` | npm `@openai/codex` | 可写 npm 全局包 | `npm install -g --prefix <prefix> @openai/codex@latest` | 独立二进制 / `Codex.app` / Homebrew / `CODEX_PATH` → 提示手动更新（`codex update` / `brew upgrade --cask codex`） |
 | `kimi-acp` | GitHub `MoonshotAI/kimi-code` | 用户可写原生安装 | `kimi upgrade --yes` | 只读目录 / `INFINITE_CODE_FOLLOW_LOCAL=0` → `kimi upgrade --yes` |
-| `dsh-acp`、`opencode-acp`、`qwen-acp`、`cline-acp`、`auggie-acp`、`amp-cli`、`qoder-cli` | 各自官方 npm 包 | 可写官方 npm 全局包 | `npm install -g --prefix <prefix> <pkg>@latest`（`cline` 附 `--registry https://registry.npmjs.org`） | `.app`（如 `DeepSeek Harness.app`）/ Homebrew / 非官方 npm 来源 / 只读目录 / 仅 pin 运行 → 提示手动更新并给出可复制命令 |
+| `dsh-acp`、`opencode-acp`、`qwen-acp`、`cline-acp`、`auggie-acp`、`grok-acp`、`pi-rpc`、`amp-cli`、`qoder-cli` | 各自官方 npm 包 | 可写官方 npm 全局包 | `npm install -g --prefix <prefix> <pkg>@latest`（`cline` 附 `--registry https://registry.npmjs.org`） | `.app`（如 `DeepSeek Harness.app`）/ Homebrew / 非官方 npm 来源 / 只读目录 / 仅 pin 运行 → 提示手动更新并给出可复制命令 |
 | `hermes-acp` | GitHub `NousResearch/hermes-agent` | 仅手动 | — | Git + Python 虚拟环境 + 网关服务，提示 `hermes update` |
 | `zcode-cli` | GitHub `zai-org/ZCode` | 仅手动 | — | 源码构建，提示 `git pull && pnpm bootstrap && pnpm build:zcode` |
 | `antigravity-cli`、`devin-acp`、`cursor-cli` | 无公开稳定 API（优雅降级为「未知」） | 仅手动 | — | 原生安装器 / 后台守护进程，提示 `agy update` / `devin update` / `cursor-agent update` |

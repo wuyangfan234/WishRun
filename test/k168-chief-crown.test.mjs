@@ -1,3 +1,4 @@
+// @tier render @area engine shell settings
 // k168 Agent Settings Chief Avatar Crown Ornament (星环王冠徽饰):
 // - WishRun Orbital Crown inline SVG emblem in BrandIllustrations.jsx (token-only, zero raw colors, unique ids, zero SMIL/JS timers)
 // - WCAG contrast verified across all 5 palettes x light/dark (crown body vs halo >= 3.0, inlaid star/orbit vs crown >= 4.5, role badge >= 4.5)

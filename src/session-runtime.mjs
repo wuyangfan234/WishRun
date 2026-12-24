@@ -7,11 +7,11 @@
 //     the next turn). A duplicate would settle twice.
 //   • is_running on getSession() and `resumed` on connect() — liveness probes are fail-closed: with neither, the
 //     workbench would assume a dead run is still working and the pipeline would stall silently.
-import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { DEFAULT_TIMEOUTS, isReadOnlySession, modelMatchesTarget, normalizeModelTarget } from './harness/acp/adapter.mjs'
+import { CONVERSATION_BUDGET, PAGE_OVERHEAD, jsonBytes, takeMessages, truncationNotice } from './shared/conversation-budget.mjs'
 import {
   collectModelWindowsMap,
   parseContextUsed,
@@ -30,6 +30,8 @@ import {
   resolveUsageScope,
   sanitizeUsageCycleState,
 } from './shared/usage-accounting.mjs'
+import { assertNoPendingRestore } from './core/restore-marker.mjs'
+import { openSupportedDatabase } from './core/database-failure.mjs'
 export const RUN_STATUS = Object.freeze({ queued: 'queued', running: 'running', completed: 'completed', failed: 'failed', stopped: 'stopped' })
 
 /**
@@ -327,6 +329,17 @@ function withKernelTx(db, fn) {
   }
 }
 
+function toolText(value) {
+  if (value == null) return ''
+  if (typeof value === 'string') return value
+  try { return JSON.stringify(value) || '' } catch { return '' }
+}
+
+// 最多看 400 个 UTF-16 单元就能取满前 200 个码点，避免把大参数整个展开为数组。
+function toolPreview(value) {
+  return Array.from(toolText(value).slice(0, 400)).slice(0, 200).join('')
+}
+
 function safeParseJson(raw) {
   if (!raw || typeof raw !== 'string') return null
   try {
@@ -341,9 +354,10 @@ function safeParseModelConfig(raw) {
   return parsed && typeof parsed === 'object' ? parsed : null
 }
 
-function openStore(dataDir) {
+function openStore(dataDir, connection) {
   mkdirSync(dataDir, { recursive: true })
-  const db = new DatabaseSync(join(dataDir, 'kernel.sqlite'))
+  assertNoPendingRestore(dataDir) // #355
+  const db = connection ?? openSupportedDatabase(join(dataDir, 'kernel.sqlite'))
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;')
   db.exec(`
     CREATE TABLE IF NOT EXISTS sessions (
@@ -408,6 +422,7 @@ function openStore(dataDir) {
 /**
  * @param {{
  *   dataDir: string,
+ *   connection?: import('node:sqlite').DatabaseSync,
  *   adapter?: object|null,
  *   adapters?: Map<string, object>|Record<string, object>|((engine: string) => object|null)|null,
  *   defaultAgent?: string,
@@ -420,6 +435,7 @@ function openStore(dataDir) {
  */
 export function createSessionRuntime({
   dataDir,
+  connection,
   adapter = null,
   adapters = null,
   defaultAgent = 'hermes',
@@ -450,7 +466,7 @@ export function createSessionRuntime({
     watchStops(target)
     return target
   }
-  const db = openStore(dataDir)
+  const db = openStore(dataDir, connection)
   // Reconcile orphaned running/queued runs left behind by a prior crash or restart so reused sessions
   // never replay stale pre-crash prompts ahead of new input or report phantom queue_length.
   // #254: if a topic run already recorded a user stop_intent before the crash, emit a durable outbox entry
@@ -581,7 +597,7 @@ export function createSessionRuntime({
   }
   watchStops(adapter)
   const hydratedSessions = new Set() // role, memory and history injected
-  const toolsByRun = new Map() // runId -> [{ id, name, input, result, error }]
+  const toolsByRun = new Map() // runId -> [{ id, name, input, resultBytes, error }]
   const toolStatus = new WeakMap() // tool entry -> 'running' | 'done' | 'failed' (live snapshot only, never persisted)
   const assistantByRun = new Map() // runId -> string[]
   const reasoningByRun = new Map() // runId -> string[]
@@ -1515,39 +1531,55 @@ export function createSessionRuntime({
     return Number(row?.n || 0)
   }
 
+  // 结算要读完整回复与真实调用数，不能从已裁剪的展示页推断。倒序迭代到最近的用户消息即停。
+  function settlementMessages(sessionId, limit) {
+    return db.prepare(`SELECT role, CASE WHEN role = 'assistant' THEN content END AS content,
+      CASE WHEN json_valid(tool_calls) THEN json_array_length(tool_calls) ELSE 0 END AS toolCallsCount
+      FROM messages WHERE session_id = ? ORDER BY seq DESC LIMIT ?`).iterate(String(sessionId), limit)
+  }
+
+  function* messageRows(sid, lim, off, tail) {
+    const rows = db.prepare(tail
+      ? 'SELECT * FROM messages WHERE session_id = ? ORDER BY seq DESC LIMIT ? OFFSET ?'
+      : 'SELECT * FROM messages WHERE session_id = ? ORDER BY seq ASC LIMIT ? OFFSET ?')
+    for (const r of rows.iterate(sid, lim, off)) {
+      const toolCalls = r.tool_calls ? safeParseJson(r.tool_calls) : null
+      yield {
+        id: r.id, role: r.role, content: r.content,
+        ...(r.reasoning ? { reasoning: r.reasoning } : {}),
+        ...(toolCalls !== null ? { tool_calls: toolCalls } : {}),
+        ...(r.tool_call_id ? { tool_call_id: r.tool_call_id } : {}),
+        ...(r.finish_reason ? { finish_reason: r.finish_reason } : {}),
+        timestamp: Math.floor(Number(r.timestamp) / 1000),
+      }
+    }
+  }
+
   function messages(sessionId, { limit = 50, offset = 0, tail = false } = {}) {
     const sid = String(sessionId)
     const row = getSessionRow(sid)
     if (!row) { const err = new Error(`session not found: ${sid}`); err.status = 404; throw err }
     const total = Number(db.prepare('SELECT COUNT(*) AS n FROM messages WHERE session_id = ?').get(sid)?.n || 0)
-    const lim = Math.max(1, Math.min(500, Number(limit) || 50))
-    const off = Math.max(0, Number(offset) || 0)
-    let rows
-    let effectiveOffset = off
-    let hasMore = off + lim < total
-    if (tail) {
-      rows = db.prepare(
-        'SELECT * FROM (SELECT * FROM messages WHERE session_id = ? ORDER BY seq DESC LIMIT ? OFFSET ?) ORDER BY seq ASC',
-      ).all(sid, lim, off)
-      effectiveOffset = Math.max(0, total - off - rows.length)
-      hasMore = effectiveOffset > 0
-    } else {
-      rows = db.prepare('SELECT * FROM messages WHERE session_id = ? ORDER BY seq ASC LIMIT ? OFFSET ?').all(sid, lim, off)
+    const lim = Math.max(1, Math.min(500, Math.floor(Number(limit) || 50)))
+    const off = Math.max(0, Math.floor(Number(offset) || 0))
+    const requested = Math.max(0, Math.min(lim, total - off))
+    let session = publicSession(row)
+    let room = CONVERSATION_BUDGET - PAGE_OVERHEAD - jsonBytes(session)
+    let omittedBytes = 0
+    if (room < PAGE_OVERHEAD) {
+      // 即使旧会话的 cwd 或 agent 异常长，也要能返回一条消息供翻页。
+      session = { id: sid, truncated: true }
+      if (jsonBytes(session) > PAGE_OVERHEAD) delete session.id
+      const available = CONVERSATION_BUDGET - PAGE_OVERHEAD - jsonBytes(session)
+      omittedBytes = available - room
+      room = available
     }
+    const page = takeMessages(messageRows(sid, lim, off, tail), room)
+    const n = page.messages.length
     return {
-      session: publicSession(row),
-      messages: rows.map(r => {
-        const toolCalls = r.tool_calls ? safeParseJson(r.tool_calls) : null
-        return {
-          id: r.id, role: r.role, content: r.content,
-          ...(r.reasoning ? { reasoning: r.reasoning } : {}),
-          ...(toolCalls !== null ? { tool_calls: toolCalls } : {}),
-          ...(r.tool_call_id ? { tool_call_id: r.tool_call_id } : {}),
-          ...(r.finish_reason ? { finish_reason: r.finish_reason } : {}),
-          timestamp: Math.floor(Number(r.timestamp) / 1000),
-        }
-      }),
-      total, offset: effectiveOffset, limit: lim, hasMore,
+      session, messages: tail ? page.messages.reverse() : page.messages,
+      total, offset: tail ? Math.max(0, total - off - n) : off, limit: lim, hasMore: off + n < total,
+      ...truncationNotice(requested - n, page.omittedBytes + omittedBytes),
     }
   }
 
@@ -1639,7 +1671,8 @@ export function createSessionRuntime({
         const list = toolsByRun.get(run.id)
         const callId = String(event.callId || `${run.id}:tool-${list.length}`)
         if (toolsById.has(callId)) return
-        const entry = { id: callId, name: event.name, input: event.input, result: null }
+        // 实时事件仍转发原值。回合缓冲区和待重试的终态事务只持有落库摘要。
+        const entry = { id: callId, name: event.name || 'tool', input: toolPreview(event.input), resultBytes: 0, error: null }
         toolsById.set(callId, entry)
         if (!event.callId) anonymous.add(callId)
         state.openTools += 1
@@ -1657,11 +1690,18 @@ export function createSessionRuntime({
           if (toolStatus.get(hit) !== 'running') return
           anonymous.delete(callId)
           state.openTools -= 1
-          if (event.type === 'tool.completed') hit.result = event.result; else hit.error = event.error
+          if (event.type === 'tool.completed') hit.resultBytes = Buffer.byteLength(toolText(event.result?.text ?? event.result))
+          else hit.error = toolPreview(event.error || 'tool call failed')
           toolStatus.set(hit, event.type === 'tool.completed' ? 'done' : 'failed')
         }
         emitConnect(sessionId, event.type, { run_id: run.id, call_id: callId, [event.type === 'tool.completed' ? 'result' : 'error']: event.type === 'tool.completed' ? event.result : event.error })
         emitPlugin(event.type === 'tool.completed' ? 'chat.tool.completed' : 'chat.tool.failed', { session_id: sessionId, run_id: run.id, call_id: callId, name: hit?.name || event.name || '' })
+      } else if (event.type === 'prompt.refused') {
+        // #339 No model has the prompt yet: the zero-output fast-fail must not blame (and cool down) the route for the wait.
+        state.promptStartedAt = now()
+      } else if (event.type === 'prompt.held') {
+        // #339 The engine is sending, but the adapter cannot show it before the reply: neither silent nor stalled.
+        state.promptStartedAt = state.lastActivityAt = now()
       } else if (event.type === 'status') {
         emitConnect(sessionId, 'status.update', { run_id: run.id, kind: event.phase, text: event.message || '' })
       } else if (event.type === 'usage') {
@@ -2483,7 +2523,7 @@ export function createSessionRuntime({
 
   return {
     db,
-    createSession, listSessions, getSession, liveSnapshot, messages, run, stop, waitForStop, pendingCancellation, connect,
+    createSession, listSessions, getSession, liveSnapshot, messages, settlementMessages, run, stop, waitForStop, pendingCancellation, connect,
     stopStatus, acknowledgeStop, pendingStopSessions,
     getRun, getLatestRunForSession, getOutboxEntry, listPendingOutbox, markOutboxApplied,
     commitExternalOutbox, hasPendingOutboxForTodo, removeTodoOutbox,
@@ -2496,9 +2536,11 @@ export function createSessionRuntime({
     reconciledOnBoot,
     pump, shutdown,
     close() {
-      try { flushPendingCommits() } catch {}
+      let flushed = false
+      try { flushed = flushPendingCommits().remaining === 0 } catch {}
       for (const runId of waiters.keys()) settleWaiter(runId)
-      try { db.close() } catch {}
+      try { db.close() } catch { return false }
+      return flushed
     },
   }
 }

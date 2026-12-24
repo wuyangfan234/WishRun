@@ -1,3 +1,4 @@
+// @tier integration
 // #72 scripts/export-public-tree.mjs: exclusion rules, README row drop, manifest, and the bidirectional verify.
 // Everything runs in a throwaway git repo under the OS temp dir; the real repo is only read for the rule check.
 // #152 the official site (site/**) and the tests / scripts / skill / probe that read it stay in the dev repo only.

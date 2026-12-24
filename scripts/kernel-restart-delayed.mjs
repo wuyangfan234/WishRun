@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 // Delayed macOS LaunchAgent kernel restart helper. Zero dependencies.
 //
+// Restarts whatever the LaunchAgent starts now, and does not look at the outcome. To put another version live, use
+// scripts/deploy-release.mjs (#361): it switches releases, watches the new process and rolls back.
+//
 //   node scripts/kernel-restart-delayed.mjs [--delay <秒>] [--dry-run]
 //   node scripts/kernel-restart-delayed.mjs --help
 //
@@ -29,6 +32,7 @@ export const HELP_TEXT = [
   '',
   '在 macOS 上以 detached 后台方式延迟重启常驻 WishRun 内核（LaunchAgent），',
   '避免内核关闭过早截断正在流式输出的交付报告。',
+  '只重启当前版本，不检查结果。部署新版本请用 scripts/deploy-release.mjs，它带观察与自动回滚。',
   '',
   '选项：',
   `  --delay <秒>   延迟秒数，整数，默认 ${DEFAULT_DELAY_SECONDS}，最小 ${MIN_DELAY_SECONDS}（支持 --delay=<秒>）`,

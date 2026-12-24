@@ -1,3 +1,4 @@
+// @tier integration @area quota
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'

@@ -1,3 +1,4 @@
+// @tier integration @area ops
 // #92 web/dist/ 移出版本控制：产物不入库、.gitignore 规则、ensure 新鲜/落后判定与 fail-closed、doctor 落后 warn。
 // 判定用例全部在临时目录里做（纯函数 + 注入 spawn）；只有「真实构建失败」一条起真子进程（临时仓无 node_modules）。
 import test from 'node:test'

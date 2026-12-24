@@ -1,3 +1,4 @@
+// @tier integration @area todos quota
 // #251 D4A 模型路由与审查选型：起跑前额度避让 + 跨家族审查软偏好 + 增量审查交接
 import { test } from 'node:test'
 import assert from 'node:assert/strict'

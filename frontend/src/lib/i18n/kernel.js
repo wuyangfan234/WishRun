@@ -129,6 +129,24 @@ export function reviewQuestion(question) {
   }
 }
 
+// The same built-in decision as a card on the Wish Desk.
+export function reviewCard(card) {
+  const [first, ...rest] = Array.isArray(card?.questions) ? card.questions : []
+  if (card?.kind !== 'decision' || !first) return card
+  const asked = { title: card.title, why: card.summary, recommendation: card.recommendation, options: first.options }
+  const { title, why, recommendation, options } = reviewQuestion(asked)
+  if (title === asked.title && options === asked.options) return card
+  return {
+    ...card, title, summary: why, recommendation,
+    questions: [{
+      ...first, options,
+      prompt: first.prompt === card.title ? title : first.prompt,
+      ...(first.why ? { why: first.why === card.summary ? why : first.why } : {}),
+      ...(first.recommendation ? { recommendation: first.recommendation === card.recommendation ? recommendation : first.recommendation } : {}),
+    }, ...rest],
+  }
+}
+
 // The schedule audit joins independently produced reasons with a full-width separator.
 export function scheduleDetail(value) {
   if (localeTag() !== 'en' || typeof value !== 'string') return value

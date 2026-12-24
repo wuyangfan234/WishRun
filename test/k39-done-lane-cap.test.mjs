@@ -1,3 +1,4 @@
+// @tier render @area board
 // IC_K39_EVIDENCE=1 node --test test/k39-done-lane-cap.test.mjs also records the actual board.
 import assert from 'node:assert/strict'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'

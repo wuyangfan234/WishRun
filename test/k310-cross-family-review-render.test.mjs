@@ -1,3 +1,4 @@
+// @tier render @area todos merge
 // #310 Real Chromium render: review routing notice and the reviewer's cross-family switch.
 // The data comes from the real orchestrator (fake runtime): a build on gpt (openai), a cross-family review that is
 // still running, a settled cross-family review and a review started while the switch was off.

@@ -11,7 +11,8 @@ import { isSqliteLockError } from './outbox-helpers.mjs'
 import { captureWorkspaceDelivery, describeWorkspaceDelivery, isWorkspaceProject } from './project-setup.mjs'
 import { isUserAbortedFailure, withProviderTail } from './runtime-events.mjs'
 import { canTransition, transitionPhase } from './state-machine.mjs'
-import { isCodeKind, isDeployKind, isNoCodeKind, isOpsKind, judgeTextDeliverable } from './text-deliverable.mjs'
+import { citedDocumentIds, isCodeKind, isDeployKind, isNoCodeKind, isOpsKind, judgeTextDeliverable, requiresSavedDocument } from './text-deliverable.mjs'
+import { affectedGateNote } from './two-stage-gate.mjs'
 
 // Run attributes come from the live run table and fall back to the durable outbox payload (replay, restart).
 export function resolveBuildActive({ runId = '', sessionId = '', active = null, payload = {} } = {}) {
@@ -50,12 +51,13 @@ export function textDeliverableWake(kind) {
 }
 
 // Wake text for a completed code build: repository code waits for an independent review, or for the UI card first.
-export function codeBuildWake({ hasRepoCode = false, uiConfirmAutoCard = false } = {}) {
-  return hasRepoCode
-    ? (uiConfirmAutoCard
-        ? '构建与测试门禁已完成，该项目已开启 UI 人工确认且检测到 UI 源码改动，已生成待拍板交付卡，待用户确认后再送独立审查'
-        : '构建与测试门禁已完成，已停靠待处理，请核验变更并调用 run_review 派发独立审查')
-    : '构建完成，请验收'
+export function codeBuildWake({ hasRepoCode = false, uiConfirmAutoCard = false, todo = null } = {}) {
+  if (!hasRepoCode) return '构建完成，请验收'
+  const note = affectedGateNote(todo?.testGate)
+  return (uiConfirmAutoCard
+    ? '构建与测试门禁已完成，该项目已开启 UI 人工确认且检测到 UI 源码改动，已生成待拍板交付卡，待用户确认后再送独立审查'
+    : '构建与测试门禁已完成，已停靠待处理，请核验变更并调用 run_review 派发独立审查')
+    + (note ? `。${note}` : '')
 }
 
 export function createBuildSettlement({
@@ -226,7 +228,12 @@ export function createBuildSettlement({
 
       // 1B. Non-code deliverable cards (`question` / `content` / `research` / `deploy` / `ops`)
       if (isNoCodeKind(todo.kind)) {
-        const judgment = judgeTextDeliverable({ text: reply, kind: todo.kind, toolCalls })
+        // First builds, message_todo follow-ups and boot replays all settle here, so they share one judgment (#348).
+        // Documents are looked up only when the spec orders one.
+        const evidence = requiresSavedDocument(todo.spec)
+          ? { hasDocument: db.listDocumentsPage({ todoId, limit: 1 }).total > 0 || citedDocumentIds(reply).some(id => db.getDocument(id)) }
+          : {}
+        const judgment = judgeTextDeliverable({ text: reply, kind: todo.kind, toolCalls, spec: todo.spec, ...evidence })
         const appliedAt = clock()
         const eventsToEmit = []
         let txResult
@@ -445,6 +452,7 @@ export function createBuildSettlement({
               command: project.testCommand,
               cwd: todo.worktreePath,
               bindGitHead: true,
+              affected: true,
               project,
               sessionId: sid,
               runId: rid,

@@ -1,3 +1,4 @@
+// @tier integration @area topics
 // #79 新建话题 AUTO 默认开启：settings.newTopicAutopilotDefault（默认开）+ createTopic 未显式传 autopilot 时回落到设置值。
 // 断言打真实入口：真 openCoreDb（关库重开验迁移幂等）、真 createCoreEngine.dispatchRpc（与前端同一 RPC 名）。
 import { test } from 'node:test'
@@ -113,7 +114,7 @@ test('#79 RPC：create-topic 回落设置；用户关掉 AUTO 后后续操作不
     assert.equal(saved.settings.newTopicAutopilotDefault, false)
     const { topic: t3 } = await engine.dispatchRpc('create-topic', { title: '新话题 3' })
     assert.equal(t3.autopilot, false)
-    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 48)
+    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 52)
   } finally {
     engine.dispose()
     rmSync(dir, { recursive: true, force: true })

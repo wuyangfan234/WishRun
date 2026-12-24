@@ -1,3 +1,4 @@
+// @tier integration @area runtime todos
 // #187 存储层折中档的行为与结构守卫：
 // 1. 核心库连接 synchronous = NORMAL（每次打开都设置；WAL / 外键 / busy_timeout / 页缓存不变）。
 // 2. 运行日志行存进 todo_run_log，卡片行的 build_chat_json 只留对话行；所有读路径拿到的 buildChat 与改前的单列

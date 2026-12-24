@@ -1,3 +1,4 @@
+// @tier integration @area knowledge
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createCoreEngine } from '../src/core/index.mjs'

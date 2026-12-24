@@ -1,3 +1,4 @@
+// @tier integration @area merge todos
 // #50 P0 fixes.
 // P0-1 cancel_build { discard: true } used removeWorktree without allowedRoot and with deleteBranch:true (-D):
 //      it deleted other tools' worktrees (with uncommitted work) and force-deleted unmerged branches, even

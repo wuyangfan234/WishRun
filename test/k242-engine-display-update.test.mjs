@@ -1,3 +1,4 @@
+// @tier integration @area engine
 // #242 Engine display & one-click update verification:
 //   - Local static engine logos (coverage of all 15 manifests, provenance/license, zero hex literals, SSR a11y & fallback)
 //   - Version comparison, declarative update specs, install-origin safety classification (npm/native/.app/homebrew/env/readonly/follow-off/pin)
@@ -159,13 +160,22 @@ exit 0
 // ============================================================================
 // 1. Engine logos: coverage, provenance, zero hex literals, SSR a11y & fallback
 // ============================================================================
-test('k242 logos: all 15 registered manifests have local vector logos with provenance, token colors, and SSR fallback', async () => {
+test('k242 logos: 15 of the 17 registered manifests have local vector logos with provenance, token colors, and SSR fallback; grok-acp and pi-rpc are on the fallback icon', async () => {
   const reg = createHarnessRegistry({ dir: HARNESSES_DIR, log: { info() {}, warn() {}, error() {} } })
   const manifests = reg.list()
-  assert.equal(manifests.length, 15)
+  assert.equal(manifests.length, 17)
 
   const seenKeys = new Set()
-  for (const m of manifests) {
+  // #356 and #358 added these without touching frontend/, so they show the generic terminal icon for now. Listed by
+  // name: adding its logo turns this red and the entry goes away; any other manifest still needs a logo of its own.
+  const LOGO_PENDING = ['grok-acp', 'pi-rpc']
+  for (const id of LOGO_PENDING) {
+    const m = manifests.find(x => x.id === id)
+    assert.ok(m, `${id} is not registered`)
+    assert.equal(ENGINE_LOGO_SPECS[id], undefined, `${id} has a logo now: remove it from LOGO_PENDING`)
+    assert.equal(resolveEngineLogoSpec({ harnessId: id, engine: m._meta['infinite-code'].engine }).isFallback, true)
+  }
+  for (const m of manifests.filter(x => !LOGO_PENDING.includes(x.id))) {
     const spec = ENGINE_LOGO_SPECS[m.id]
     assert.ok(spec, `missing logo spec for ${m.id}`)
     assert.ok(!seenKeys.has(spec.key), `duplicate logo key ${spec.key}`)
@@ -542,9 +552,12 @@ test('k242 check: npm/GitHub registry checks, graceful 429/timeout/offline degra
       return { status: 404, body: { cancel: async () => {} } }
     }
 
+    // The CLI lookup also searches fixed host directories such as /opt/homebrew/bin, so an engine really installed on
+    // this machine would add a fetch. Only the two engines faked above take part.
+    const faked = { ...reg, list: () => reg.list().filter(m => ['kimi-acp', 'qwen-acp'].includes(m.id)) }
     const svc = createHarnessUpdateService({
       dataDir,
-      registry: reg,
+      registry: faked,
       getAdapter: () => fakeAdapter,
       env: { PATH: bin, HOME: root },
       home: root,
@@ -637,7 +650,7 @@ async function bootTestKernel({ root, dataDir, ws, bin, home, env = {}, harnessU
     build: m => {
       const common = {
         cwd: ws,
-        mcpListed: ({ sessionId, since }) => bridge.toolsListedSince(sessionId, since),
+        mcpListed: ({ sessionId, since, waitMs, signal }) => bridge.whenToolsListed(sessionId, since, waitMs, { signal }),
         log: silentLog,
       }
       if (m.id === 'hermes-acp') {

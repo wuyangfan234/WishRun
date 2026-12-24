@@ -1,3 +1,4 @@
+// @tier integration @area cards
 // #261 Unit & Kernel Integration Verification:
 // - Auto-discovery of card worktree `evidence/k<N>-*/` (PNG/JPG/WebP) without manual card/doc registration
 // - Before/After pairing across naming styles (before-/after-, 01-before/02-after, before/ after/ subdirs, old/new)

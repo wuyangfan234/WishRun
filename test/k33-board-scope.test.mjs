@@ -1,3 +1,4 @@
+// @tier unit
 import { zhSource } from './helpers/zh-source.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'

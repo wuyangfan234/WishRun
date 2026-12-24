@@ -1,3 +1,4 @@
+// @tier integration @area todos
 // #304 Pure decisions pulled out of build, review and runtime event settlement, plus the run_id idempotency guard
 // inside each settlement factory (the public entries check it first, so only a direct call can reach the inner one).
 import assert from 'node:assert/strict'

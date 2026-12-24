@@ -1,3 +1,4 @@
+// @tier unit
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
@@ -45,6 +46,52 @@ test('#300 开启 UI 确认时主程门禁前请用户看图，门禁后总管�
   }
   assert.match(buildAutomatedWakePrompt({ trigger: 'build_completed', todo, project }), /uiConfirmPending.*等用户.*尚未送审.*run_review/)
   assert.match(buildReviewPrompt({ todo, project }), /before\/after 真渲染截图.*复用.*仍须独立只读审查/)
+})
+
+// #341 平台两段式门禁（#331）自动跑测试，主程只跑定向测试，不再默认重复全量。
+const gated = { id: 'proj-demo', name: 'demo', mode: 'repo', testCommand: 'npm test' }
+const testRules = prompt => prompt.split('\n').filter(line => /定向测试|全量/.test(line)).join('\n')
+
+for (const [role, build] of [
+  ['主程', buildWorkerPrompt],
+  ['方案', input => buildWorkerPrompt({ ...input, withPlan: true })],
+  ['返工', buildFollowUpPrompt],
+]) {
+  test(`#341 ${role}提示词要求跑相关定向测试并如实汇报，不得跳过或伪造`, () => {
+    for (const project of [gated, { ...gated, testCommand: '' }]) {
+      const prompt = build({ todo, project })
+      assert.match(prompt, /^- 完工前必须运行与本次改动相关的定向测试（.*`node --test <相关测试文件>`.*分层测试命令.*），确认真实通过，并如实汇报改动文件、执行命令与退出码；不得跳过测试或伪造结果。$/m)
+      assert.doesNotMatch(prompt, /完工前运行项目测试命令|修复问题、运行测试验证/)
+    }
+  })
+
+  test(`#341 ${role}提示词说明默认无需自跑全量，平台门禁分两段自动执行`, () => {
+    const rules = testRules(build({ todo, project: gated }))
+    assert.match(rules, /^- 默认无需自行运行全量测试（`npm test`），平台门禁会自动执行/m)
+    assert.match(rules, /`test:affected`.*审查前先跑受影响的测试（选不出时跑全量），否则审查前直接跑全量/)
+    assert.match(rules, /合入前内核确保待合入提交有全量通过记录，没有就补跑/)
+    assert.match(rules, /仅当任务书明确要求，或改动属于跨模块 \/ 基础设施、无法定位受影响的测试时才运行/)
+    assert.match(rules, /平台门禁是兜底，不能代替定向测试自验/)
+    assert.doesNotMatch(rules, /平台不会代跑全量/)
+    assert.match(testRules(build({ todo, project: { ...gated, testCommand: ' pytest -q ' } })), /全量测试（`pytest -q`）/)
+  })
+
+  test(`#341 ${role}提示词：项目没有可用的全量门禁时不得声称平台会代跑`, () => {
+    for (const testCommand of ['', undefined, '  ', 'npm run test:affected', 'npm test -- --list']) {
+      const rules = testRules(build({ todo, project: { ...gated, testCommand } }))
+      assert.match(rules, /平台不会代跑全量：定向测试通过后，请再运行项目的完整测试/, String(testCommand))
+      assert.doesNotMatch(rules, /默认无需自行运行全量|平台门禁会自动执行/, String(testCommand))
+    }
+  })
+}
+
+test('#341 非代码卡与文件夹项目的提示词不带代码测试分工', () => {
+  for (const build of [buildWorkerPrompt, buildFollowUpPrompt]) {
+    for (const kind of ['question', 'content', 'research', 'ops', 'deploy']) {
+      assert.doesNotMatch(build({ todo: { ...todo, kind }, project: gated }), /完工前必须运行|默认无需自行运行全量/, kind)
+    }
+    assert.doesNotMatch(build({ todo, project: { ...gated, mode: 'workspace' } }), /定向测试|全量测试/)
+  }
 })
 
 test('#233 主程提示词明确禁止裸跑 TMPDIR=$(mktemp -d) 并指引使用受管入口与带卡号前缀自删', () => {

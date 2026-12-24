@@ -1,3 +1,4 @@
+// @tier integration @area runtime server
 // Contract face 1/7 — host.sessions.create / get / list.
 // Historical contract origin (archived / 历史契约来源（已归档），非现役依赖): legacy plugin docs/HOST_API.md (sessions table, `create` and `get` rows) and orchestrator.mjs:1367-1373,
 // which reads `is_running` off sessions.get and is fail-closed without it.

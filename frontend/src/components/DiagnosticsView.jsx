@@ -11,6 +11,7 @@ import {
   Clock,
   Cpu,
   Database,
+  HeartPulse,
   MessageSquareText,
   RefreshCw,
   Search,
@@ -20,7 +21,9 @@ import { formatShanghaiTime, rpc } from '../lib/api.js'
 import { imeGuardProps } from '../lib/ime.js'
 import { DEFAULT_PAGE_SIZE, flattenTeamSkills, normalizePageSize, paginate, splitDoctorChecks } from '../lib/kb-governance.js'
 import {
+  PULSE_ROWS,
   defaultDiagnosticsDetailOpen,
+  formatPulseDuration,
   hasAnyDiagnosticsDetailOpen,
   summarizeDiagnosticsDetails,
   toggleAllDiagnosticsDetails,
@@ -69,10 +72,108 @@ function DiagDisclosure({
   )
 }
 
+const EXIT_REASONS = {
+  stopped: () => translate('diagnostics.exitStopped'),
+  incomplete: () => translate('diagnostics.exitIncomplete'),
+  uncaughtException: () => translate('diagnostics.exitUncaughtException'),
+  killed: () => translate('diagnostics.exitKilled'),
+  unrecorded: () => translate('diagnostics.exitUnrecorded'),
+}
+
+// #360 How the previous kernel run ended, and what held this one's event loop. Read by its own RPC, so it shows up
+// without waiting for the environment check.
+function RuntimePulsePanel({ pulse, loading }) {
+  const [showAll, setShowAll] = useState(false)
+  const exit = pulse?.lastExit
+  const events = pulse?.events || []
+  const time = ms => formatShanghaiTime(ms, { includeSeconds: true })
+  const hint = pulse && (
+    <span className="ic-hint" data-testid="diag-pulse-hint">
+      {translate('diagnostics.pulseHint', { uptime: formatPulseDuration(pulse.uptimeMs), seconds: (pulse.warnMs ?? 0) / 1000 })}
+    </span>
+  )
+  const facts = exit && [
+    exit.at
+      ? translate(exit.reason === 'incomplete' ? 'diagnostics.exitBeganAt' : 'diagnostics.exitAt', { time: time(exit.at) })
+      : translate('diagnostics.exitTimeUnknown', { time: time(exit.lastWriteAt) }),
+    exit.signal && translate('diagnostics.exitSignal', { signal: exit.signal }),
+    !exit.clean && exit.exitCode != null && translate('diagnostics.exitCode', { code: exit.exitCode }),
+  ].filter(Boolean)
+
+  return (
+    <div className="ic-diag-panel" data-testid="diag-runtime-pulse">
+      <div className="ic-card-head">
+        <div className="ic-diag-panel-title">
+          <HeartPulse size={15} className="ic-diag-icon" aria-hidden="true" />
+          <span>{translate('diagnostics.pulseTitle')}</span>
+        </div>
+        {exit && (
+          <span className={`ic-badge ${exit.clean ? 'success' : 'warn'}`} data-testid="diag-last-exit-status">
+            {exit.clean ? translate('diagnostics.lastExitClean') : translate('diagnostics.lastExitAbnormal')}
+          </span>
+        )}
+      </div>
+      {!pulse ? (
+        <div className="ic-inline-empty">{loading ? translate('diagnostics.loadingStatus') : '—'}</div>
+      ) : (
+        <>
+          <div className="ic-diag-check-item" data-testid="diag-last-exit">
+            <span className="ic-row">
+              {exit && (exit.clean
+                ? <CheckCircle2 size={15} className="ic-diag-status-pass" aria-hidden="true" />
+                : <AlertTriangle size={15} className="ic-diag-status-warn" aria-hidden="true" />)}
+              <strong>{exit ? (EXIT_REASONS[exit.reason] || EXIT_REASONS.unrecorded)() : translate('diagnostics.exitNone')}</strong>
+            </span>
+            {exit && <div className="ic-diag-check-summary">{facts.join(' · ')}</div>}
+            {exit?.fault && (
+              <div className="ic-hint ic-diag-check-fix" data-testid="diag-last-exit-fault">
+                {exit.reason !== 'uncaughtException' && `${translate('diagnostics.exitLastFault', { time: time(exit.fault.at) })} `}
+                <span className="ic-mono">{exit.fault.name}: {exit.fault.message}</span>
+              </div>
+            )}
+          </div>
+          {events.length === 0 ? (
+            <div className="ic-inline-empty">
+              <span><strong data-testid="diag-stalls-empty">{translate('diagnostics.noStalls')}</strong> {hint}</span>
+            </div>
+          ) : (
+            <div className="ic-diag-stack-sm">
+              {hint}
+              <ul className="ic-diag-stalls" data-testid="diag-stalls">
+                {(showAll ? events : events.slice(0, PULSE_ROWS)).map(event => (
+                  <li key={`${event.startedAt}-${event.suspectedSleep}`}>
+                    <span>{time(event.startedAt)}</span>
+                    <strong>{formatPulseDuration(event.durationMs)}</strong>
+                    <span className={`ic-badge ${event.suspectedSleep ? '' : 'warn'}`}>
+                      {event.suspectedSleep ? translate('diagnostics.suspectedSleep') : translate('diagnostics.kernelStall')}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              {events.length > PULSE_ROWS && (
+                <button
+                  type="button"
+                  className="ic-btn sm ghost ic-diag-doctor-toggle"
+                  onClick={() => setShowAll(v => !v)}
+                  aria-expanded={showAll}
+                  data-testid="diag-stalls-toggle"
+                >
+                  {showAll ? translate('diagnostics.showFewerStalls') : translate('diagnostics.showAllStalls', { count: events.length })}
+                </button>
+              )}
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  )
+}
+
 // #78: the quota half (providers, refresh, pause gate, token usage) moved to QuotaView.jsx (primary nav 额度与用量).
 // This view keeps the runtime diagnostics only and is embedded in Settings -> Advanced & Diagnostics.
 export default function DiagnosticsView({ notify, embedded = false }) {
   const [diag, setDiag] = useState(null)
+  const [pulse, setPulse] = useState(null)
   const [loading, setLoading] = useState(false)
   const [loadError, setLoadError] = useState('')
   const [detailOpen, setDetailOpen] = useState(defaultDiagnosticsDetailOpen)
@@ -81,7 +182,10 @@ export default function DiagnosticsView({ notify, embedded = false }) {
     setLoading(true)
     setLoadError('')
     try {
-      setDiag(await rpc('get-diagnostics', {}))
+      await Promise.all([
+        rpc('get-diagnostics', {}).then(setDiag),
+        rpc('get-runtime-pulse', {}).then(setPulse),
+      ])
     } catch (err) {
       const msg = String(err?.message || err)
       setLoadError(msg)
@@ -279,6 +383,8 @@ export default function DiagnosticsView({ notify, embedded = false }) {
             </div>
           )}
         </div>
+
+        <RuntimePulsePanel pulse={pulse} loading={loading} />
 
         {/* #142: Lightweight daily memory governance report (read-only counts from maintenance.daily) */}
         <div className="ic-diag-panel" data-testid="memory-governance-stats">
@@ -585,7 +691,7 @@ export default function DiagnosticsView({ notify, embedded = false }) {
                     {diag.chiefReplies.recent.slice(0, 10).map(r => (
                       <tr key={r.id}>
                         <td className="ic-mono ic-diag-nowrap">{formatShanghaiTime(r.createdAt, { includeSeconds: true })}</td>
-                        <td className="ic-mono ic-diag-nowrap">{r.charCount}</td>
+                        <td className="ic-mono ic-diag-nowrap">{r.proseChars ?? r.charCount}</td>
                         <td>
                           <span className="ic-diag-reply-status">
                             {r.overLength

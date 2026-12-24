@@ -1,3 +1,4 @@
+// @tier unit
 // #34 Chief stream helpers: tool strip window, live run reducer, reply duration, summary line.
 import test from 'node:test'
 import assert from 'node:assert/strict'

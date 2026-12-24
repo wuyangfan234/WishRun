@@ -1,3 +1,4 @@
+// @tier integration @area engine
 // #229 ACP engines follow the CLI installed on this host: after a local upgrade no new ACP call runs on the replaced
 // version, the replaced process only finishes what is already on its wire, and a new version that cannot start is
 // reported with its own reason instead of being papered over by the old one.
@@ -104,6 +105,7 @@ const SOURCES = {
   'hermes-acp': { kind: 'cli', bin: 'INFINITE_CODE_HERMES_BIN' },
   'kimi-acp': { kind: 'cli', bin: 'INFINITE_CODE_KIMI_BIN' },
   'devin-acp': { kind: 'cli', bin: 'INFINITE_CODE_DEVIN_BIN' },
+  'grok-acp': { kind: 'cli', bin: 'INFINITE_CODE_GROK_BIN' },
   'antigravity-cli': { kind: 'cli', bin: 'INFINITE_CODE_ANTIGRAVITY_BIN' },
   'dsh-acp': { kind: 'cli-over-pin', bin: 'INFINITE_CODE_DSH_BIN' },
   'opencode-acp': { kind: 'cli-over-pin', bin: 'INFINITE_CODE_OPENCODE_BIN' },
@@ -116,7 +118,7 @@ const SOURCES = {
 
 test('#229 every registered ACP harness has a local-version source in this matrix', () => {
   assert.deepEqual(ACP.map(m => m.id).sort(), Object.keys(SOURCES).sort())
-  assert.equal(ACP.length, 11)
+  assert.equal(ACP.length, 12)
 })
 
 for (const manifest of ACP) {
@@ -127,6 +129,8 @@ for (const manifest of ACP) {
     installCli(cli, '1.0.0')
     installNpx(box.bin)
     const env = { [source.bin]: cli, ...(source.kind === 'companion' ? { FAKE_ACP_VERSION_ENV: source.env } : {}) }
+    // An explicit host companion path would take precedence over the fake CLI in this matrix.
+    if (source.kind === 'companion') withProcessEnv(t, { [source.env]: '' })
     if (manifest.id === 'hermes-acp') withProcessEnv(t, { HERMES_HOME: join(box.dir, 'hermes-home'), [source.bin]: cli })
     const adapter = box.adapter(manifest, env)
 
@@ -354,18 +358,20 @@ test('#229 an instance replaced while it restarts its own process launches nothi
   const box = sandbox(t)
   const cli = installCli(join(box.dir, 'opt', 'plain'), '1.0.0')
   // The agent comes up without its MCP tools: after mcpListedMs the adapter stops the process, starts it again and
-  // opens the session once more (K6-1 self-check). Here the tools count as listed once a process other than the
-  // first has been asked for the session.
-  let pid1 = 0
+  // opens the session once more (K6-1 self-check). Here the first check stays open until the installation has been
+  // replaced and then finds nothing; every later one finds the tools.
+  const replaced = Promise.withResolvers()
+  let checks = 0
   const opened = () => box.frames().filter(f => f.method === 'session/new')
-  const adapter = box.adapter(plainManifest(cli, { timeouts: { mcpListedMs: 300 } }), {}, { mcpListed: () => Boolean(pid1) && opened().some(f => f.pid !== pid1) })
+  const adapter = box.adapter(plainManifest(cli), {}, { mcpListed: () => (++checks === 1 ? replaced.promise : true) })
   const mcpServers = [{ type: 'http', name: 'infinite-code', url: 'http://127.0.0.1:9/mcp/t' }]
   const opening = adapter.createSession({ sessionId: 's', cwd: box.dir, mcpServers })
-  await until(() => opened().length === 1, 'the first session/new')
-  pid1 = adapter.pid
+  await until(() => checks === 1, 'the first self-check')
+  const pid1 = adapter.pid
   // Replaced while that instance is still waiting for the listing: its own restart must not start anything.
   installCli(cli, '2.0.0')
   assert.equal(adapter.checkInstall(), true)
+  replaced.resolve(false)
   await opening
   const pids = [...new Set(box.frames().map(f => f.pid))]
   assert.equal(pids.length, 2, `one process per installation, got ${pids.length}`)

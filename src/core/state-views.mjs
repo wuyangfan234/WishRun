@@ -1,6 +1,7 @@
 // Workbench snapshots and task views share the kernel's live tables and per-request RPC view.
 import { UNCONFIRMED_STOP_HINT, UNCONFIRMED_TOPIC_STOP_HINT, unconfirmedStopText } from '../session-runtime.mjs'
 import { BRAND_NAME } from '../shared/brand.mjs'
+import { CONVERSATION_BUDGET, PAGE_OVERHEAD, takeMessages, truncationNotice } from '../shared/conversation-budget.mjs'
 import {
   collectModelWindowsMap,
   evaluateContextThreshold,
@@ -11,6 +12,7 @@ import {
 import { classifyHarnessFailure } from '../shared/failure-classifier.mjs'
 import { buildStateDelta, readStateDeltaRequest } from '../shared/state-delta.mjs'
 import { VERSION } from '../shared/version.mjs'
+import { resolveUserGate } from './cards.mjs'
 import {
   MAX_QUEUED_ITEMS_IN_VIEW,
   MAX_TIMELINE_EVENT_CHARS,
@@ -29,7 +31,7 @@ import { isTerminalPhase, TODO_PHASES } from './state-machine.mjs'
 export function createStateViews({
   db, clock, rpcView, runtime, adapters,
   activeTopicRuns, activeBuilds, activeReviews, sessionActivity, stallWatch,
-  gateOwnerFor, readTodoBaseDrift, topicSessionIds, maintenanceStopView, quotaGateSnapshot, listAvailableHarnesses,
+  gateOwnerFor, readTodoBaseDrift, topicSessionIds, maintenanceStopView, quotaGateSnapshot, snapshotHarnesses,
 }) {
   function collectKnownModelWindows() {
     const merged = { ...db.getModelWindows() }
@@ -219,6 +221,7 @@ export function createStateViews({
       lastErrorCode: diagnosis?.code || '',
       lastErrorRuleId: diagnosis?.matchedRuleId || '',
       gateOwner: gateOwnerFor(todo, project),
+      userGate: resolveUserGate({ todo, project }),
       stall: stallView(todo.id),
       liveActivity: liveActivityView(todo.id),
       blockedBy: db.getUnmetDependencies(todo),
@@ -232,25 +235,59 @@ export function createStateViews({
     return { todoId: todo.id, todo: fitTodoDetail(enriched) }
   }
 
-  async function getTodoConversation({ todoId, limit = 100 }) {
+  async function getTodoConversation({ todoId, limit = 100 }, measure = byteLen) {
     const todo = db.getTodo(todoId)
     if (!todo) throw new Error(`Todo not found: ${todoId}`)
-    const safeLimit = Math.max(1, Math.min(500, Number(limit) || 100))
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(Number(limit) || 100)))
     const buildPage = (todo.sessionId && runtime) ? runtime.messages(todo.sessionId, { limit: safeLimit, tail: true }) : null
     const reviewPage = (todo.reviewSessionId && runtime) ? runtime.messages(todo.reviewSessionId, { limit: safeLimit, tail: true }) : null
     const buildLive = (todo.sessionId && runtime?.getSession) ? (runtime.getSession(todo.sessionId)?.live || null) : null
     const reviewLive = (todo.reviewSessionId && runtime?.getSession) ? (runtime.getSession(todo.reviewSessionId)?.live || null) : null
-    return {
+    const data = {
       todoId: todo.id,
       sessionId: todo.sessionId,
       reviewSessionId: todo.reviewSessionId,
-      messages: buildPage?.messages || [],
       totalMessages: Number(buildPage?.total || 0),
-      reviewMessages: reviewPage?.messages || [],
       totalReviewMessages: Number(reviewPage?.total || 0),
+    }
+    const parts = {
+      messages: buildPage?.messages || [],
+      reviewMessages: reviewPage?.messages || [],
       ...(buildLive?.running ? { live: buildLive } : {}),
       ...(reviewLive?.running ? { reviewLive } : {}),
     }
+    // 预留字段名、截断说明和 RPC 包装。小段先按实扣除，剩余预算平分给大段，
+    // 避免一次构建挤掉审查结论，或长篇实时输出挤掉两侧的历史。
+    const metadataBytes = measure(data)
+    let room = CONVERSATION_BUDGET - PAGE_OVERHEAD * 2 - metadataBytes
+    let omittedBytes = (buildPage?.omittedBytes || 0) + (reviewPage?.omittedBytes || 0)
+    const sizes = Object.keys(parts).map(key => ({ key, bytes: measure(parts[key]) })).sort((a, b) => a.bytes - b.bytes)
+    if (room < PAGE_OVERHEAD * sizes.length) {
+      // 极端旧数据中的超长标识符不能挤掉全部会话内容。
+      delete data.todoId
+      delete data.sessionId
+      delete data.reviewSessionId
+      const saved = metadataBytes - measure(data)
+      omittedBytes += saved
+      room += saved
+    }
+    for (const [index, { key, bytes }] of sizes.entries()) {
+      const share = Math.floor(room / (sizes.length - index))
+      const part = parts[key]
+      if (bytes <= share) {
+        data[key] = part
+        room -= bytes
+        continue
+      }
+      const history = Array.isArray(part)
+      const page = takeMessages(history ? part.toReversed() : [part], share - 2, measure)
+      data[key] = history ? page.messages.reverse() : page.messages[0]
+      omittedBytes += page.omittedBytes
+      room -= measure(data[key])
+    }
+    const omitted = (buildPage?.omittedMessages || 0) + parts.messages.length - data.messages.length
+    const omittedReview = (reviewPage?.omittedMessages || 0) + parts.reviewMessages.length - data.reviewMessages.length
+    return { ...data, ...truncationNotice(omitted, omittedBytes, omittedReview) }
   }
 
   function sanitizeQuotaProviderForUi(row) {
@@ -425,7 +462,7 @@ export function createStateViews({
       watches: db.listTodoWatches(),
       schedules: db.listSchedules(),
       quotaProviders: db.listQuotaProviders().map(sanitizeQuotaProviderForUi),
-      harnesses: listAvailableHarnesses(),
+      harnesses: snapshotHarnesses(),
       activeBuilds: [...activeBuilds.keys()],
       activeReviews: [...activeReviews.keys()],
       // #130: maintenance sessions (memory tidy-up, harness probes) whose engine turn is unconfirmed; [] when none.

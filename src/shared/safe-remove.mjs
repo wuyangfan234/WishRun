@@ -23,6 +23,11 @@ export function protectedReason(realTarget, protect) {
   return ''
 }
 
+/** For paths built from an already resolved root. A changed parent must not redefine the allowed root. */
+export async function canonicalPathProblem(path) {
+  try { return await realpath(path) === path ? '' : 'outside-root' } catch { return 'realpath-failed' }
+}
+
 /** Apparent size of a tree without following symlinks; `budget.entries` bounds the walk (then approx: true). */
 export async function pathBytes(p, budget = { entries: 200_000 }) {
   let bytes = 0
@@ -50,7 +55,8 @@ export async function pathBytes(p, budget = { entries: 200_000 }) {
 /**
  * Remove `target` only if it is a direct child of `root` after resolving real paths, is not a symlink, has the
  * expected type and is not protected. rm() never follows symlinks inside the tree (links are unlinked, their
- * targets untouched). Returns { removed, wouldRemove?, bytes, approx?, reason?, error? }; never throws.
+ * targets untouched). With protect.requireCanonical, the supplied path must stay canonical through the size walk.
+ * Returns { removed, wouldRemove?, bytes, approx?, reason?, error? }; never throws.
  */
 export async function safeRemove(target, { root, protect, dryRun = false, expect = 'any', budget } = {}) {
   let st
@@ -67,9 +73,14 @@ export async function safeRemove(target, { root, protect, dryRun = false, expect
     return { removed: false, bytes: 0, reason: 'realpath-failed' }
   }
   if (dirname(realTarget) !== realRoot || realTarget === realRoot) return { removed: false, bytes: 0, reason: 'outside-root' }
+  if (protect?.requireCanonical && realTarget !== target) return { removed: false, bytes: 0, reason: 'outside-root' }
   const why = protectedReason(realTarget, protect)
   if (why) return { removed: false, bytes: 0, reason: why }
   const size = st.isDirectory() ? await pathBytes(realTarget, budget) : { bytes: st.size, approx: false }
+  if (protect?.requireCanonical && st.isDirectory()) {
+    const reason = await canonicalPathProblem(target)
+    if (reason) return { removed: false, bytes: 0, reason }
+  }
   const sized = { bytes: size.bytes, ...(size.approx ? { approx: true } : {}) }
   if (dryRun) return { removed: false, wouldRemove: true, ...sized }
   try {

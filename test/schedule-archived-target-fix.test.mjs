@@ -1,3 +1,4 @@
+// @tier render @area schedules
 // Schedules whose target is archived / gone: the edit dialog no longer fake-selects option 1, the backend refuses to
 // silently save an archived topic, retargeting moves projectId and clears a stale "target gone" auto-disable reason, and
 // card rules expose their managing topic's archived state. New exports are reached through namespace imports so a tree

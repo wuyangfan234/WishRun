@@ -118,17 +118,22 @@ export default function OnboardingModal({
     bodyRef.current?.querySelector('.ic-guide-step.current')?.scrollIntoView?.({ block: 'nearest' })
   }, [open, step])
 
+  // The listener stays registered while the reopened guide is open and reads the latest values from a ref: App passes a
+  // new onDismiss on every render, and a re-render landing mid-dispatch would otherwise drop the Esc (#328, #329).
+  const escStateRef = useRef(null)
+  escStateRef.current = { busy, pickerOpen, onDismiss }
   useEffect(() => {
     if (!open || isAutoOnboarding) return undefined
     const onKey = e => {
-      if (e.key !== 'Escape' || busy || pickerOpen) return
+      const latest = escStateRef.current
+      if (e.key !== 'Escape' || latest.busy || latest.pickerOpen) return
       if (document.querySelector('.ic-backdrop, .ic-drawer-backdrop, .ic-lightbox-backdrop, [role="dialog"], [role="alertdialog"]')) return
       e.preventDefault()
-      onDismiss?.()
+      latest.onDismiss?.()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [open, isAutoOnboarding, busy, pickerOpen, onDismiss])
+  }, [open, isAutoOnboarding])
 
   if (!mounted) return null
 

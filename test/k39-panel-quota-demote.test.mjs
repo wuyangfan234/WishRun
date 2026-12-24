@@ -1,3 +1,4 @@
+// @tier unit
 // #39 Panel hide/restore entry, workbench layout coordination, quota strip, and diagnostics demotion.
 import { zhSource } from './helpers/zh-source.mjs'
 import test from 'node:test'
@@ -119,7 +120,7 @@ test('quota strip: filters strictly to enabled providers, caps inline count at 4
       provider: 'grok',
       label: 'Grok / xAI',
       enabled: true,
-      status: { status: 'ok', windows: [{ name: '5h', remainingPct: 12 }, { name: '7d', remainingPct: 60 }] },
+      status: { status: 'ok', windows: [{ name: '7d', remainingPct: 6 }, { name: '5h', remainingPct: 12 }] },
     },
     {
       id: 'qp-gemini',
@@ -143,6 +144,7 @@ test('quota strip: filters strictly to enabled providers, caps inline count at 4
     ['qp-kimi', 'Kimi', '待探活', 'muted'],
     ['qp-grok', 'Grok', '12%', 'danger'],
   ])
+  assert.equal(res.visible[3].windowLabel, '5h', '#369: the metric is the shortest window, not the tightest')
   assert.match(res.visible[0].tooltip, /本地凭据/)
   assert.match(res.visible[0].tooltip, /wu\*\*\*@gmail\.com/)
 

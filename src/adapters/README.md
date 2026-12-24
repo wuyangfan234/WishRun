@@ -126,8 +126,9 @@ interface HarnessAdapter {
   `{name, command, args, env}`；`headers`/`env` 是 `[{name, value}]` 对象数组（`HttpHeader` / `EnvVariable`），传入对象映射时转换，
   传入 `[[k, v]]` 元组等其他形状一律拒绝。stdio 的 `command` 必须是绝对路径：裸命令名按 `PATH` 解析成绝对路径，解析不到或给的是
   相对路径就抛 `HARNESS_MCP_INVALID`，消息含 `mcpServers[i].command must be an absolute path`。
-- **工具清单自证与边界保护**：适配器拿到 `mcpListed({sessionId, since})`（`main.mjs` 接的是 `bridge.toolsListedSince`）且 manifest
-  `mcp.verifyListed` 为真、会话有 mcpServers 时，开会话后在 `timeouts.mcpListedMs` 内轮询：`session/new` 之后要看到新的
+- **工具清单自证与边界保护**：适配器拿到 `mcpListed({sessionId, since, waitMs, signal})`（`main.mjs` 接的是 `bridge.whenToolsListed`）且 manifest
+  `mcp.verifyListed` 为真、会话有 mcpServers 时，开会话后等它一次，最长 `timeouts.mcpListedMs`（#347 起由事件唤醒，不轮询；返回 `false`
+  即为最终结论，会话被移除时以 `revoked` 拒绝）：`session/new` 之后要看到新的
   `tools/list`，resume/load 之后该会话此前取过即可（Hermes 网关跨进程保留 MCP 客户端，resume 不再取，实测见
   `evidence/k6/20261209-k6-1-g13/mcp-listed.json`）。没看到就记警告：
   - 当时没有别的会话在执行 prompt 或正在开会话（`opening > 1`）时重启 agent：若本次原本来自 `reattach`（存在 `prev`），重启后

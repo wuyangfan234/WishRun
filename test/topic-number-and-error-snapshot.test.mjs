@@ -1,3 +1,4 @@
+// @tier integration @area topics notify
 // Topic numbers and the topic fault snapshot (kernel side): permanent T-xx numbers with an idempotent startup
 // migration and a monotonic counter, search by number, topics.last_error_json set on a failed / unstartable /
 // stall-aborted turn and cleared by the next reply, and the number on fault events, kernel log lines and webhook bodies.

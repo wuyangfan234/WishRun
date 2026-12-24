@@ -1,3 +1,4 @@
+// @tier integration @area engine ops
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'

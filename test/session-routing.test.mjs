@@ -1,3 +1,4 @@
+// @tier integration @area runtime engine
 // K6-3: per-session routing across multiple lazy-start adapters, HARNESS_NOT_INSTALLED on unregistered engines,
 // and defaultAgent propagation across createSessionRuntime and createAgentProvider.
 import { test } from 'node:test'

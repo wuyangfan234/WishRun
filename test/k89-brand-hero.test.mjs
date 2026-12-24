@@ -1,3 +1,4 @@
+// @tier integration @area shell
 // Orbital Saturn new-topic empty-state Brand hero (方案 A · 星环母星).
 // Locks: tokens only (no hex / rgb / hsl), pure CSS motion (no SMIL / JS timers), prefers-reduced-motion stop,
 // zero colliding SVG ids across sibling instances, WorkbenchView mounts the borderless hero stage & ambient aurora,

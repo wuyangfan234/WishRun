@@ -1,3 +1,4 @@
+// @tier integration @area topics runtime
 // #56: `compact-topic-session` RPC — manual compaction of a Chief topic's engine session through adapter.compact().
 // Paths pinned here: success (before/after figures + duration), unsupported (static + engine-reported + no-engine),
 // timeout (ACP_TIMEOUT → COMPACT_TIMEOUT, guard released), re-entry (one compaction per session at a time),

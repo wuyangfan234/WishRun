@@ -82,6 +82,18 @@
   --diff-hunk-bg: #e6f4fe;
   --diff-hunk-text: #0d4a7a;
 
+  /* --- Chart Series (k333; fixed order, shared by every palette: adjacent pairs stay apart for colour-blind readers) --- */
+  --viz-1: #257de0;
+  --viz-2: #f47230;
+  --viz-3: #00b894;
+  --viz-4: #f2a600;
+  --viz-5: #ee7fac;
+  --viz-6: #008a17;
+
+  /* --- Notification badge on the phone tab bar (shared by every palette, text >= 5:1) --- */
+  --badge-attention: #c2410c;
+  --badge-attention-text: #fcfcfd;
+
   /* --- Illustration & BrandMark Palette --- */
   --illust-leaf: #5b5bd6;
   --illust-deep: #5753c6;
@@ -187,6 +199,7 @@
   --radius-md: 10px;
   --radius-lg: 12px;
   --radius-xl: 16px;
+  --radius-card: 18px; /* grouped cards of the phone shell */
   --radius-full: 9999px;
 
   /* --- Layout Dimensions (#38 Sidebar mirrors the legacy plugin) --- */
@@ -197,6 +210,9 @@
   --sidebar-row-h: 32px;
   --guide-card-width: 416px;
   --topbar-height: 52px;
+  --phone-gutter: 16px;
+  --phone-head-h: 68px;
+  --phone-tabbar-h: 54px;
 
   /* --- Motion (unified durations, Tone UI spring physics & exit acceleration) --- */
   --motion-fast: 140ms;
@@ -353,6 +369,17 @@
   --diff-del-text: #ffa8a5;
   --diff-hunk-bg: rgba(13, 116, 206, 0.16);
   --diff-hunk-text: #93ccff;
+
+  /* --- Chart Series (k333; same hues stepped for dark surfaces) --- */
+  --viz-1: #338ced;
+  --viz-2: #e76624;
+  --viz-3: #00a888;
+  --viz-4: #d28e05;
+  --viz-5: #e24d8b;
+  --viz-6: #0aac23;
+
+  --badge-attention: #fb923c;
+  --badge-attention-text: #1c2024;
 
   /* --- Dark Illustration & BrandMark Palette --- */
   --illust-leaf: #5b5bd6;

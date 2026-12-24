@@ -1,3 +1,4 @@
+// @tier unit
 // #40 Workbench interaction alignment with the legacy plugin:
 // - Two-tier composer card + AUTO moved to composer toolbar + human-readable model display names
 // - Single-line 48px chat header aligned with board subtabs (removes .ic-chat-meta-row)

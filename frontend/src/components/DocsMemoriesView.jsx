@@ -1,12 +1,14 @@
 import { kernelText } from '../lib/i18n/kernel.js'
 import { localeTag, t as translate } from '../lib/i18n/index.js'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Archive, ArchiveRestore, BookOpen, Check, Combine, Copy, Download, Eye, FileText, FolderOpen, History, ImagePlus, Pencil, Plus, RefreshCw, RotateCcw, Search, Trash2, X } from 'lucide-react'
+import { AppWindow, Archive, ArchiveRestore, BookOpen, Check, Combine, Copy, Download, Eye, FileText, FolderOpen, History, ImagePlus, Pencil, Plus, RefreshCw, RotateCcw, Search, Trash2, X } from 'lucide-react'
 import { OrbitSparkIcon } from './Icons.jsx'
 import { usePresence, useRetainedValue } from '../lib/motion.js'
 import {
   MAX_ATTACHMENT_BYTES,
+  artifactArchiveUrl,
   copyText,
+  fetchArtifacts,
   formatFileSize,
   formatShanghaiTime,
   rpc,
@@ -46,9 +48,11 @@ import {
   NoMemoriesIllustration,
   NoSearchIllustration,
 } from './BrandIllustrations.jsx'
+import { topicDisplayTitle } from '../lib/topic-locator.js'
 import KbPager, { pageRange } from './KbPager.jsx'
 import { checkDocumentVersions, resetDocumentCache } from '../lib/doc-ref.js'
 import RichContent from './RichContent.jsx'
+import ArtifactPreviewDrawer from './ArtifactPreviewDrawer.jsx'
 import FilePreviewDrawer from './FilePreviewDrawer.jsx'
 import { buildLocalFileUrl, classifyLocalFile } from '../../../src/shared/local-file-kinds.mjs'
 
@@ -98,22 +102,49 @@ function artifactFile(file, baseDir) {
   }
 }
 
-function ArtifactCenter({ groups, query, sortOrder, openDetail, notify }) {
+// #359 Web pages published by agents, in the same list as the files and documents of their topic.
+function publishedPage(artifact) {
+  const [{ version, totalBytes }] = artifact.versions
+  return {
+    page: { id: artifact.id, version }, name: artifact.title, updatedAt: artifact.updatedAt, size: totalBytes,
+    fileLabel: `${translate('artifacts.webPage')} v${version}`, downloadUrl: artifactArchiveUrl(artifact.id, version),
+  }
+}
+
+const NO_ARTIFACT_FILTER = Object.freeze({ projectId: '', topicId: '' })
+const NO_PUBLISHED = Object.freeze({ artifacts: [], topics: [], total: 0 })
+
+function ArtifactCenter({ groups, published, filter, projectName, query, sortOrder, openDetail, notify }) {
   const [target, setTarget] = useState(null)
+  const [openPage, setOpenPage] = useState(null) // { id, version }
+  const opened = openPage && published.artifacts.find(a => a.id === openPage.id)
   const q = query.trim().toLowerCase()
-  const sections = groups.map(group => {
+  const byTopic = new Map(groups.filter(g => !filter.topicId || g.topicId === filter.topicId).map(g => [g.topicId, { ...g, pages: [] }]))
+  for (const artifact of published.artifacts) {
+    const { topicId } = artifact
+    if (!byTopic.has(topicId)) {
+      byTopic.set(topicId, { topicId, title: published.topics.find(t => t.id === topicId)?.title, files: [], documents: [], pages: [] })
+    }
+    byTopic.get(topicId).pages.push(publishedPage(artifact))
+  }
+  const sections = [...byTopic.values()].map(group => {
     const rows = [
+      ...group.pages,
       ...group.files.map(file => artifactFile(file, group.baseDir)),
       ...group.documents.map(doc => ({
         id: doc.id, name: doc.title, updatedAt: doc.updatedAt, fileLabel: translate('knowledge.artifact'),
         downloadUrl: `/api/documents/${encodeURIComponent(doc.id)}?download=1`,
       })),
     ].filter(row => !q || [group.title, group.topicId, row.name].some(s => s?.toLowerCase().includes(q)))
-    const items = sortByUpdated(rows, sortOrder)
-    return { ...group, items, updatedAt: items[0]?.updatedAt }
+    const sorted = sortByUpdated(rows, sortOrder)
+    // Pages come first: a topic can hold hundreds of files.
+    return { ...group, items: [...sorted.filter(row => row.page), ...sorted.filter(row => !row.page)], updatedAt: sorted[0]?.updatedAt }
   }).filter(group => group.items.length)
   return (
     <div data-testid="artifact-center">
+      {published.total > published.artifacts.length && (
+        <p className="ic-hint">{translate('artifacts.showingLatest', { count: published.artifacts.length, total: published.total })}</p>
+      )}
       {!sections.length && (
         <div className="ic-dashed-card ic-empty-state" data-testid="artifacts-empty">
           {q ? <NoSearchIllustration size={68} /> : <NoArtifactsIllustration size={76} />}
@@ -131,8 +162,9 @@ function ArtifactCenter({ groups, query, sortOrder, openDetail, notify }) {
           {group.items.map(item => (
             <div key={item.downloadUrl} className="ic-artifact-row">
               <button type="button" className="ic-artifact-open"
-                onClick={() => item.id ? openDetail('document', item.id) : setTarget(item)}>
-                {item.id ? <BookOpen size={16} /> : <FileText size={16} />}
+                onClick={() => item.page ? setOpenPage(item.page) : item.id ? openDetail('document', item.id) : setTarget(item)}
+                data-testid={item.page && `artifact-${item.page.id}`}>
+                {item.page ? <AppWindow size={16} /> : item.id ? <BookOpen size={16} /> : <FileText size={16} />}
                 <span>
                   <span className="ic-kb-row-title">{item.name}</span>
                   <span className="ic-kb-row-meta">
@@ -151,6 +183,14 @@ function ArtifactCenter({ groups, query, sortOrder, openDetail, notify }) {
           ))}
         </section>
       ))}
+      <ArtifactPreviewDrawer
+        artifact={opened || null}
+        version={openPage?.version || 0}
+        owner={opened ? [projectName(opened.projectId), topicDisplayTitle(published.topics.find(t => t.id === opened.topicId))].filter(Boolean).join(' · ') : ''}
+        onVersion={version => setOpenPage({ ...openPage, version })}
+        onClose={() => setOpenPage(null)}
+        notify={notify}
+      />
       <FilePreviewDrawer target={target} onClose={() => setTarget(null)} notify={notify}
         renderMarkdown={props => <RichContent {...props} notify={notify} />} />
     </div>
@@ -160,7 +200,7 @@ function ArtifactCenter({ groups, query, sortOrder, openDetail, notify }) {
 // Row summaries live in lib/knowledge-view.js (unit-tested); re-exported for existing importers.
 export { summarize }
 
-export default function DocsMemoriesView({ state, activeProject, initialTab = 'memories', initialFocus = null, notify, onStateUpdated }) {
+export default function DocsMemoriesView({ state, activeProject, initialTab = 'memories', initialFocus = null, artifactRevision = 0, notify, onStateUpdated }) {
   // #130: a tidy-up turn whose stop is unconfirmed holds further tidy-ups until confirmed here.
   const tidyHeld = (state?.maintenanceStopUnconfirmed || []).filter(item => item.kind === 'tidy')
   const [tab, setTab] = useState(initialTab)
@@ -171,6 +211,8 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
   const [docRevision, setDocRevision] = useState(0)
   const [detailDoc, setDetailDoc] = useState(null)
   const [artifacts, setArtifacts] = useState([])
+  const [published, setPublished] = useState(null)
+  const [artifactFilter, setArtifactFilter] = useState(NO_ARTIFACT_FILTER)
   const showArtifacts = tab === 'artifacts'
   const [memFilterStatus, setMemFilterStatus] = useState('')
   const [memFilterCategory, setMemFilterCategory] = useState('')
@@ -277,6 +319,21 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
   useEffect(() => {
     loadData()
   }, [loadData])
+
+  // #359 `artifactRevision` grows whenever an agent publishes, so an open list follows along.
+  useEffect(() => {
+    if (!showArtifacts) return undefined
+    const controller = new AbortController()
+    fetchArtifacts(artifactFilter, controller.signal).then(setPublished, err => {
+      if (controller.signal.aborted) return
+      setPublished(prev => prev || NO_PUBLISHED)
+      notify?.(String(err?.message || err), 'error')
+    })
+    return () => controller.abort()
+  }, [showArtifacts, artifactFilter, artifactRevision, docRevision, notify])
+
+  const artifactGroups = artifacts.filter(g => !artifactFilter.projectId || g.projectId === artifactFilter.projectId)
+  const artifactTopics = new Map([...artifactGroups.map(g => [g.topicId, g.title]), ...(published?.topics || []).map(t => [t.id, t.title])])
 
   // Prefetch a single page for the tab count. Typing in memories or artifacts never scans documents.
   const docQuery = tab === 'documents' ? query.trim() : ''
@@ -704,7 +761,7 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
     <div className="ic-page-scroll ic-kb-page">
       <div className="ic-page-inner">
         <header className="ic-kb-header" data-testid="kb-header">
-          <div className="ic-kb-title-block">
+          <div className="ic-kb-title-block ic-page-head-text">
             <div className="ic-eyebrow">KNOWLEDGE BASE</div>
             <h1 className="ic-page-title">{translate('nav.knowledge')}</h1>
           </div>
@@ -951,6 +1008,30 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
                 </select>
               </>
             )}
+            {showArtifacts && (
+              <>
+                <select
+                  className={`ic-select sm ic-kb-filter ${artifactFilter.projectId ? 'is-set' : ''}`}
+                  value={artifactFilter.projectId}
+                  onChange={e => setArtifactFilter({ projectId: e.target.value, topicId: '' })}
+                  aria-label={translate('artifacts.filterByProject')}
+                  data-testid="kb-artifact-project"
+                >
+                  <option value="">{translate('artifacts.allProjects')}</option>
+                  {projects.map(p => <option key={p.id} value={p.id}>{projectName(p.id)}</option>)}
+                </select>
+                <select
+                  className={`ic-select sm ic-kb-filter ${artifactFilter.topicId ? 'is-set' : ''}`}
+                  value={artifactFilter.topicId}
+                  onChange={e => setArtifactFilter({ ...artifactFilter, topicId: e.target.value })}
+                  aria-label={translate('artifacts.filterByTopic')}
+                  data-testid="kb-artifact-topic"
+                >
+                  <option value="">{translate('artifacts.allTopics')}</option>
+                  {[...artifactTopics].map(([id, title]) => id && <option key={id} value={id}>{title}</option>)}
+                </select>
+              </>
+            )}
             <select
               className="ic-select sm ic-kb-filter"
               value={sortOrder}
@@ -1077,8 +1158,8 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
           )
         )}
 
-        {showArtifacts && !loading && (
-          <ArtifactCenter groups={artifacts} query={query} sortOrder={sortOrder} openDetail={openDetail} notify={notify} />
+        {showArtifacts && !loading && published && (
+          <ArtifactCenter groups={artifactGroups} published={published} filter={artifactFilter} projectName={projectName} query={query} sortOrder={sortOrder} openDetail={openDetail} notify={notify} />
         )}
         {tab === 'documents' && (
           docPaged.items.length === 0 ? (

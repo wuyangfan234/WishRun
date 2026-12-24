@@ -1,3 +1,4 @@
+// @tier integration @area todos
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -103,7 +104,14 @@ test('#126 repro (deploy card): mid-run message_todo never clobbers active run a
     const { project } = await engine.dispatchRpc('add-project', { name: 'polaris', repoPath: repoDir, ownerAgentId: builder.id })
     const topic = engine.db.createTopic({ title: '部署话题', projectId: project.id, chiefAgentId: chief.id, autopilot: true })
     const { todo } = await engine.dispatchRpc('create-todo', { projectId: project.id, topicId: topic.id, title: '#126 部署上线', kind: 'deploy', agentId: builder.id })
-    await engine.dispatchRpc('todo-action', { todoId: todo.id, action: 'start_build', humanApproved: true })
+    // #350 The redline is released on its card; the page cannot start past it.
+    const deployCard = engine.db.findActiveCard({ todoId: todo.id, kind: 'delivery' })
+    await assert.rejects(engine.dispatchRpc('todo-action', { todoId: todo.id, action: 'start_build', humanApproved: true }), err => (
+      err.code === 'CARD_GATE_PENDING' && err.status === 409 && err.cardId === deployCard.id
+    ))
+    // Released without the page: a decision on the card also wakes the Chief, whose run is not what this test counts.
+    await engine.orchestrator.approveDeploy({ todoId: todo.id })
+    await engine.dispatchRpc('todo-action', { todoId: todo.id, action: 'start_build' })
 
     assert.equal(runs.length, 1, 'Turn 1 started')
     const turn1 = runs[0]

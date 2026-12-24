@@ -1,3 +1,4 @@
+// @tier integration @area engine
 // Regression & integration tests for #199:
 // dsh-acp catalog-to-live-connection consistency detection, safe idle reconnect/resume,
 // in-flight turn protection, -32602/ModelRejected self-heal & rollback, and conservative resume recovery.

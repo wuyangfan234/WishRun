@@ -1,3 +1,4 @@
+// @tier integration @area todos knowledge
 // Regression coverage for Orca-inspired soul/memory upgrades, multi-agent dispatch, and P0/P1 stability fixes.
 import test from 'node:test'
 import assert from 'node:assert/strict'

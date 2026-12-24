@@ -1,3 +1,4 @@
+// @tier render @area projects
 // #198 Real Chromium render verification for ported public PR #22:
 // "Show a GitHub mark next to projects bound to a GitHub repo"
 // Covers all 5 mount sites across desktop (1440x900) and mobile (390x844), zh light & en dark:

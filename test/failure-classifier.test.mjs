@@ -1,3 +1,4 @@
+// @tier integration @area quota runtime
 // Tests for Todo #31: errors.mjs remedy invariants, ordered classifyHarnessFailure rules,
 // 4 mandatory harness/provider special cases, priority ordering, unknown fallback, and
 // end-to-end run.failed -> timeline / topic message / get-todo-detail remedy propagation.
@@ -153,6 +154,49 @@ test('agent JSON-RPC numeric codes act as wrappers (rules first, registry fallba
   assert.equal(unmatchedRpc.code, '-32601')
   assert.equal(unmatchedRpc.matchedRuleId, 'K_METHOD_NOT_FOUND')
   assert.equal(unmatchedRpc.remedy, getErrorEntry(-32601).remedy)
+})
+
+test('#339 R27: Kimi ACP turn.agent_busy is a known failure and takes nothing from other rules', () => {
+  const message = 'Invalid request: another turn is already in progress'
+  // The recorded reply, the same as a client Error, code only, text only (lastError in a card), any case.
+  for (const sample of [
+    { code: -32600, message, data: { code: 'turn.agent_busy' } },
+    Object.assign(new Error(message), { code: -32600, data: { code: 'turn.agent_busy' } }),
+    { code: -32600, message: 'Invalid request', data: { code: 'turn.agent_busy' } },
+    message,
+    message.toUpperCase(),
+  ]) {
+    const res = classifyHarnessFailure(sample)
+    assert.deepEqual([res.code, res.matchedRuleId], ['agent_busy', 'R27_agent_busy'], JSON.stringify(sample))
+    assert.match(res.remedy, /未结束回合.*自动重试/)
+  }
+  assert.equal(HARNESS_FAILURE_RULES.at(-1).id, 'R27_agent_busy')
+  assert.equal(HARNESS_FAILURE_RULES.length, 27)
+
+  // A provider cause in the same text wins; near misses stay where they were.
+  assert.equal(classifyHarnessFailure(`API Error: 429 rate limit; ${message}`).code, 'provider_rate_limited')
+  assert.equal(classifyHarnessFailure('Too Many Requests').matchedRuleId, 'R14_provider_rate_limited')
+  assert.equal(classifyHarnessFailure({ code: -32600, message: 'Invalid request' }).matchedRuleId, UNKNOWN_FAILURE_RULE_ID)
+  assert.equal(classifyHarnessFailure('the agent is busy').matchedRuleId, UNKNOWN_FAILURE_RULE_ID)
+  // Other string data.code values are still not read, so their classification does not move.
+  for (const code of ['session.occupied', 'rate_limit_error', 'insufficient_quota', 'invalid_api_key']) {
+    assert.equal(classifyHarnessFailure({ code: -32600, message: 'Invalid request', data: { code } }).matchedRuleId, UNKNOWN_FAILURE_RULE_ID, code)
+  }
+})
+
+// -32600 is registered because the resend decision reads it. That must not become a diagnosis of its own.
+test('#339: a registered INVALID_REQUEST (-32600) is no fallback: text and the unknown rule decide as before', () => {
+  assert.equal(getErrorEntry(-32600).name, 'INVALID_REQUEST')
+  const rule = input => { const { code, matchedRuleId } = classifyHarnessFailure(input); return [code, matchedRuleId] }
+  for (const code of [-32600, '-32600']) {
+    assert.deepEqual(rule({ code, message: 'Invalid request' }), ['unknown', 'R99_unknown'])
+    assert.deepEqual(rule({ code, message: 'Invalid request', data: { code: 'session.occupied' } }), ['unknown', 'R99_unknown'])
+    assert.deepEqual(rule({ code, message: 'Invalid request: upstream said ACP_TIMEOUT after 60 s' }), ['ACP_TIMEOUT', 'K_ACP_TIMEOUT'])
+    assert.deepEqual(rule({ code, message: 'Invalid request: another turn is already in progress' }), ['agent_busy', 'R27_agent_busy'])
+    assert.deepEqual(rule({ code, message: 'Invalid request: 429 Too Many Requests' }), ['provider_rate_limited', 'R14_provider_rate_limited'])
+  }
+  // The other registered numeric codes keep their fallback.
+  assert.deepEqual(rule({ code: -32602, message: 'whatever' }), ['-32602', 'K_INVALID_PARAMS'])
 })
 
 test('narrowed rules (R09/R12/R16) and documented priority order (rules precede text-scanned kernel codes)', () => {

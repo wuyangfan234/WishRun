@@ -20,7 +20,7 @@ import {
   EXCLUDED_TEMP_NAME, OWNED_TEMP_NAME, canonicalPath, findChromeSingletonDir, makeRegisteredTemp, processGroupAlive,
   registerTemp, releaseGoneTemps, systemTempRoots, unregisterTemp,
 } from '../../src/shared/temp-registry.mjs'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import {
   closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync,
@@ -32,6 +32,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { inspect } from 'node:util'
+import { isInstalledBrowser, tierForbidsBrowser } from './tier-guard.mjs'
 
 const T0 = Date.now()
 // #318: every step also lands in a small in-memory ring. A lock holder publishes it inside its claim marker, so a
@@ -92,9 +93,12 @@ function recordStep(msg) {
 //   <quota root>/infinite-code-render-<uid>-global.lock.queue     machine-wide FIFO queue of slot holders
 //
 // Worktree slot first, quota second. Both FIFO waits share one budget. A warm Chromium keeps a separate
-// <token>.host marker until its process group exits. The head waiter prefers its own warm slot, then unused
-// capacity. Under pressure it asks one idle host to retire and waits for that host to exit before proceeding.
-// No cross-worktree CDP, reading another gate's profile, or signalling a PID supplied by a quota file.
+// <token>.host marker until its process group exits or the process that launched it is gone. The head waiter prefers
+// its own warm slot, then unused capacity. Under pressure it asks one idle host to retire and waits for that host to
+// exit before proceeding.
+// No cross-worktree CDP or reading another gate's profile. A PID supplied by a quota file is signalled in one case only
+// (#365): the process that launched the browser is gone and the process table still shows that browser's own
+// --user-data-dir on that process group (reapOrphanBrowser).
 // Every claim marker holds a holder.json (pid, worktree, test file and name, recent steps) and every ticket a short
 // JSON of the same, both read only to explain a timeout.
 const STALE_MS = 150_000
@@ -109,6 +113,8 @@ const MAX_RENDER_SLOTS = 16
 const QUOTA_SLOT_CAP = 4
 // A worktree slot held while waiting for a quota token is re-stamped long before a peer may reclaim it as expired.
 const RESTAMP_MS = 30_000
+// How long a stress probe with a private quota waits for room on the real machine before it runs anyway (#365).
+export const PROBE_QUOTA_WAIT_MS = 30_000
 const HOLDER_FILE = 'holder.json'
 const LOCK_PREFIX = `infinite-code-render-${process.getuid?.() ?? 'local'}-`
 const QUOTA_NAME = `${LOCK_PREFIX}global.lock`
@@ -375,16 +381,41 @@ function pidGone(pid) {
   try { process.kill(pid, 0); return false } catch (err) { return err.code === 'ESRCH' }
 }
 
-// Browser lifetime can span many tests (and exceed STALE_MS). Only the host releases its own generation,
-// or a peer after confirming that both the spawning process and the Chromium group have disappeared.
+/** #365: end the Chromium that a killed test process left behind; true when it was signalled. The recorded pid alone
+ *  proves nothing (it may be reused), the random profile path in the command line does. Records written before #365
+ *  have no such path, and their browser is left alone. */
+function reapOrphanBrowser(owner, { browserPid, userDataDir }) {
+  if (process.platform === 'win32' || !userDataDir) return false
+  let table
+  try {
+    table = execFileSync('ps', ['-axww', '-o', 'pgid=,command='], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000, maxBuffer: 64 * 1024 * 1024,
+    })
+  } catch { return false }
+  const profile = ` --user-data-dir=${userDataDir} `
+  const ours = table.split('\n').some(line => {
+    const [, pgid, command] = /^\s*(\d+)\s(.*)$/.exec(line) || []
+    return Number(pgid) === browserPid && `${command} `.includes(profile)
+  })
+  if (!ours) return false
+  trace(`lock quota reap orphan browser=${browserPid} owner=${owner}`)
+  try { process.kill(-browserPid, 'SIGKILL') } catch {}
+  return true
+}
+
+// Browser lifetime can span many tests (and exceed STALE_MS). Only the host releases its own generation, or a peer
+// once the process that launched the browser is gone. Such a host is never returned, whatever became of its browser:
+// nobody is left to answer a retire request, so it would hold its token, and every waiter's request, forever (#365).
 function readResident(dir) {
   const [owner] = listDir(dir)
   if (!owner) return
   const marker = join(dir, owner)
   const info = readJsonQuiet(join(marker, HOLDER_FILE))
   const pid = Number(owner.split('-')[0])
-  const chrome = info?.browserPid
-  if (validPid(pid) && pidGone(pid) && (!validPid(chrome) || (pidGone(chrome) && !processGroupAlive(chrome)))) {
+  if (validPid(pid) && pidGone(pid)) {
+    const chrome = info?.browserPid
+    const running = validPid(chrome) && (!pidGone(chrome) || processGroupAlive(chrome))
+    if (running && !reapOrphanBrowser(owner, info)) trace(`lock quota dropped dead host owner=${owner}, browser=${chrome} left running`)
     dropClaim(dir, owner)
     return
   }
@@ -869,8 +900,12 @@ function lostSlotError(slot) {
 
 /** #249/#253 exercise fixed-size barriers in private quota roots. Charge their peak to the real machine too.
  * A barrier needs a single FIFO position even when it requires more than one browser.
- * On a smaller machine the probe runs alone, with its explicit fixture capacity (e.g. the 4-way barrier). */
-export async function reserveProbeQuota(count, { signal, label } = {}) {
+ * On a smaller machine the probe runs alone, with its explicit fixture capacity (e.g. the 4-way barrier).
+ * #365: this only keeps the load down, nothing a probe asserts depends on it. When other gates keep the machine full
+ * past `waitMs`, the probe gives back what it got and runs, instead of failing on somebody else's load. */
+export async function reserveProbeQuota(count, {
+  signal, label, waitMs = Number(process.env.IC_RENDER_PROBE_WAIT_MS) || PROBE_QUOTA_WAIT_MS,
+} = {}) {
   if (!Number.isInteger(count) || count < 1) throw new RangeError('probe quota count must be a positive integer')
   const quota = renderQuota()
   if (!quota) return () => {}
@@ -878,13 +913,15 @@ export async function reserveProbeQuota(count, { signal, label } = {}) {
   const release = () => { for (const token of tokens.splice(0)) token.release() }
   try {
     await waitForSlot({
-      ...quota, stage: 'quota', holder: holderBase(label), signal, start: performance.now(), timeoutMs: renderLockWaitMs(),
+      ...quota, stage: 'quota', holder: holderBase(label), signal, start: performance.now(), timeoutMs: waitMs,
       batch: { count: Math.min(count, quota.slots), tokens },
     })
     return release
   } catch (err) {
     release()
-    throw err
+    if (!err.renderLock) throw err
+    trace(`lock quota probe gave up after ${waitMs}ms, running without tokens label=${label}`)
+    return release
   }
 }
 
@@ -1883,7 +1920,7 @@ async function launchChromiumDirect({ binary, debugPort, userDataDir, extraArgs 
   }
   if (resident) {
     proc.resident = resident
-    writeHolderInfo({ ...resident, holder: { ...host.holder, pid: process.pid, browserPid: proc.pid, claimedAt: Date.now() } })
+    writeHolderInfo({ ...resident, holder: { ...host.holder, pid: process.pid, browserPid: proc.pid, userDataDir, claimedAt: Date.now() } })
   }
   proc.gracefulStop = true
   proc.processGroup = process.platform !== 'win32'
@@ -1917,6 +1954,10 @@ async function launchChromiumDirect({ binary, debugPort, userDataDir, extraArgs 
  *  Pass `isolatedBrowser: true` (here or on renderTest) to force a dedicated cold Chromium process. */
 export async function launchChromium(options = {}) {
   const { binary, debugPort, userDataDir, extraArgs = [], tempRoots, isolatedBrowser = false, sharedBrowser } = options
+  // #367: also reached from the child processes of a test, where the guard itself is not loaded.
+  if (tierForbidsBrowser() && isInstalledBrowser(binary || findChromium())) {
+    throw new Error(`a test of tier ${process.env.IC_TEST_TIER} starts a real browser; its first line must be "// @tier render"`)
+  }
   const hasCustomTempRoots = tempRoots !== undefined
   const ctx = renderContext.getStore()
   if (shouldUseSharedBrowser({ binary, extraArgs, isolatedBrowser, sharedBrowser, hasCustomTempRoots, ctx })) {

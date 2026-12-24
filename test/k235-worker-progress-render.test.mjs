@@ -1,3 +1,4 @@
+// @tier render @area todos board
 // IC_K235_EVIDENCE=1 node --test test/k235-worker-progress-render.test.mjs
 // #235 真渲染：真内核（SQLite / RPC / SSE）+ 真 MCP 桥 + 真无头 Chromium。
 // 验证：
@@ -269,13 +270,17 @@ renderTest('#235 真渲染：看板卡片 10 字以内单行摘要 + 卡片详�
     const r4 = await mcpCall(workerUrl, 'update_todo_progress', { progress: longProgress2 }, 6)
     assert.equal(r4.isError, false, r4.text)
 
+    // #372 A phone opens ?topic= on the chat; the board is one step back.
+    const openPhoneBoard = async () => {
+      await wait(`innerWidth === 390 && !!document.querySelector('[data-testid="chat-back"]')`)
+      await evaluate(`document.querySelector('[data-testid="chat-back"]').click()`)
+      await wait(`!!document.querySelector('[data-testid="phone-board"]')`)
+      await evaluate(`document.querySelector('[data-testid="phone-board"]').click()`)
+    }
     await evaluate(`localStorage.setItem('infinite-code:locale', 'zh')`)
     await page.send('Emulation.setDeviceMetricsOverride', MOBILE)
     await page.send('Page.navigate', { url: `${base}/?theme=light&welcome=0&topic=${encodeURIComponent(topic.id)}` })
-    await wait(`innerWidth === 390 && (!!document.querySelector('[data-testid="phone-board"]') || !!document.querySelector('[data-testid="todo-card-' + ${q(activeCard.id)} + '"]'))`)
-    if (await evaluate(`!!document.querySelector('[data-testid="phone-board"]')`)) {
-      await evaluate(`document.querySelector('[data-testid="phone-board"]')?.click()`)
-    }
+    await openPhoneBoard()
     await wait(`document.querySelector('[data-testid="todo-card-progress-text-' + ${q(activeCard.id)} + '"]')?.innerText?.trim() === ${q(longSummary2)}`)
     await evaluate(`document.querySelector('[data-testid="todo-card-progress-' + ${q(activeCard.id)} + '"]')?.scrollIntoView({ block: 'center' })`)
     await waitCssSettled(evaluate, `[data-testid="todo-card-progress-${activeCard.id}"]`, { label: 'mobile light board settled' })
@@ -288,10 +293,7 @@ renderTest('#235 真渲染：看板卡片 10 字以内单行摘要 + 卡片详�
 
     // Mobile 390×844 dark drawer -> full progress text inside drawer
     await page.send('Page.navigate', { url: `${base}/?theme=dark&welcome=0&topic=${encodeURIComponent(topic.id)}` })
-    await wait(`innerWidth === 390 && (!!document.querySelector('[data-testid="phone-board"]') || !!document.querySelector('[data-testid="todo-card-' + ${q(activeCard.id)} + '"]'))`)
-    if (await evaluate(`!!document.querySelector('[data-testid="phone-board"]')`)) {
-      await evaluate(`document.querySelector('[data-testid="phone-board"]')?.click()`)
-    }
+    await openPhoneBoard()
     await wait(`!!document.querySelector('[data-testid="todo-card-' + ${q(activeCard.id)} + '"]')`)
     await evaluate(`document.querySelector('[data-testid="todo-card-' + ${q(activeCard.id)} + '"]')?.click()`)
     await wait(`document.querySelector('[data-testid="todo-progress-text"]')?.innerText?.trim() === ${q(longProgress2)}`)

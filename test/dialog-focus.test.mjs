@@ -1,3 +1,4 @@
+// @tier render @area cards shell
 // Shared dialog focus: focus moves in on open, Tab / Shift+Tab stay inside, Esc closes the new-card dialog
 // (with the unsaved-content guard), focus returns to the trigger, and none of it fights the enter / exit
 // presence animation (a closing dialog is inert, never refocused, and a reopen mid-exit starts over cleanly).
@@ -147,20 +148,18 @@ test('wiring: new-card, project, directory picker and approval inbox share useDi
     'CreateTodoModal.jsx': /useDialogFocus\(dialogRef, \{ open, onEscape: \(\) => escapeRef\.current\?\.\(\) \}\)/,
     'ProjectModal.jsx': /useDialogFocus\(dialogRef, \{ open \}\)/,
     'DirectoryPickerModal.jsx': /useDialogFocus\(dialogRef, \{ open \}\)/,
-    'ApprovalInbox.jsx': /useDialogFocus\(popoverRef, \{ open, trap: false, bodySelector: '\.ic-inbox-list' \}\)/,
+    'CardDeckStage.jsx': /useDialogFocus\(stageRef, \{\s*open,\s*onEscape: handleEscape,\s*trap: true,\s*restoreFocus: true,/,
   }
   for (const [file, re] of Object.entries(wiring)) {
     const src = read(`frontend/src/components/${file}`)
     assert.match(src, /^import useDialogFocus from '\.\/useDialogFocus\.js'$/m, file)
     assert.match(src, re, file)
-    assert.match(src, /ref=\{(?:dialogRef|popoverRef)\}/, file)
+    assert.match(src, /ref=\{(?:dialogRef|stageRef)\}/, file)
     assert.match(src, /usePresence\(open, /, `${file}: the presence animation is untouched`)
   }
-  // Esc handlers the project dialog, the picker and the inbox already had stay as they were
+  // Esc handlers the project dialog and the picker already had stay as they were
   assert.match(read('frontend/src/components/ProjectModal.jsx'), /if \(e\.key === 'Escape' && !e\.defaultPrevented && !saving\) \{/)
   assert.match(read('frontend/src/components/DirectoryPickerModal.jsx'), /window\.addEventListener\('keydown', onKey, true\)/)
-  assert.match(read('frontend/src/components/ApprovalInbox.jsx'), /const onKey = e => \{ if \(e\.key === 'Escape'\) setOpen\(false\) \}/)
-  assert.match(read('frontend/src/components/ApprovalInbox.jsx'), /tabIndex=\{-1\}/)
   const create = read('frontend/src/components/CreateTodoModal.jsx')
   assert.match(create, /escapeRef\.current = \(\) => \{\s*if \(saving\) return\s*if \(!isDirty\) \{ onClose\?\.\(\); return \}/, 'clean form closes on Esc at once')
   assert.match(create, /notify\?\.\(translate\('newCard\.unsavedCardPressEscAgain'\), 'info'\)/, 'unsaved form asks for a second Esc')
@@ -168,7 +167,7 @@ test('wiring: new-card, project, directory picker and approval inbox share useDi
   assert.equal(en['newCard.unsavedCardPressEscAgain'], 'Unsaved card. Press Esc again or select Cancel to discard changes.')
 })
 
-renderTest('real render: focus in / Tab trap / Esc / focus back for the new-card dialog, the project dialog with its nested directory picker and the approval inbox, including the exit animation and a reopen mid-exit', {
+renderTest('real render: focus in / Tab trap / Esc / focus back for the new-card dialog, the project dialog with its nested directory picker and the wish desk, including the exit animation and a reopen mid-exit', {
   skip: !binary && !evidence && 'Chromium or Chrome not found', timeout: 120_000,
 }, async signal => {
   const root = makeTempRoot('ic-dialog-focus-')
@@ -354,42 +353,29 @@ renderTest('real render: focus in / Tab trap / Esc / focus back for the new-card
       assert.equal(await evaluate(`document.activeElement === ${editBtn}`), true, `${where}: focus back on the sidebar edit button`)
       runLog.projectAndPicker = { pickerExit: exit, restoredToBrowse: true, projectStayedOpen: true, restoredToEditBtn: true }
 
-      // ⑤ approval inbox (non-modal): focus to the first item; Esc returns it to the button; a click elsewhere does not; Tab is not trapped
+      // ⑤ the wish desk, one click from the topbar (#350): focus on the selected row, Tab trapped, Esc back to the button
       await evaluate("document.querySelector('[data-testid=\"approval-inbox-btn\"]').focus()")
       await evaluate("document.querySelector('[data-testid=\"approval-inbox-btn\"]').click()")
-      await waitFor(() => inside('[data-testid="approval-inbox-popover"]'), `${where}: focus inside the inbox`)
-      const firstInboxItem = await activeId()
-      assert.match(firstInboxItem, /^approval-item-/, `${where}: first pending item focused`)
-      await snap(`05-approval-inbox-${tag}`)
-      await watchExit('[data-testid="approval-inbox-popover"]')
+      await waitFor(() => inside('[data-testid="card-deck-stage"]'), `${where}: focus inside the desk`)
+      await waitFor(async () => /^deck-row-/.test(await activeId()), `${where}: first pending card focused`)
+      const firstRow = await activeId()
+      assert.equal(await evaluate("!!document.querySelector('[data-testid=\"approval-inbox-popover\"]')"), false, `${where}: no popover on the way`)
+      await snap(`05-wish-desk-${tag}`)
+      for (let i = 0; i < 30; i++) {
+        await tab(i % 5 === 4)
+        assert.equal(await inside('[data-testid="card-deck-stage"]'), true, `${where}: Tab #${i + 1} trapped in the desk`)
+      }
+      await watchExit('[data-testid="card-deck-stage"]')
       await esc()
-      await waitFor(() => evaluate("!document.querySelector('[data-testid=\"approval-inbox-popover\"]')"), `${where}: inbox closed`)
-      const inboxExit = await evaluate('window.__exitLog')
-      assert.ok(inboxExit.closingFrames > 0, `${where}: inbox played its exit ${JSON.stringify(inboxExit)}`)
-      assert.equal(inboxExit.focusInsideWhileClosing, 0, `${where}: focus never inside inbox during exit ${JSON.stringify(inboxExit)}`)
-      assert.equal(inboxExit.notInert, undefined, `${where}: closing inbox is inert ${JSON.stringify(inboxExit)}`)
-      assert.equal(await activeId(), 'approval-inbox-btn', `${where}: focus back on the inbox button`)
-
-      // Non-modal: outside click does not steal focus back
-      await evaluate("document.querySelector('[data-testid=\"approval-inbox-btn\"]').click()")
-      await waitFor(() => inside('[data-testid="approval-inbox-popover"]'), `${where}: inbox again`)
-      const spot = await evaluate("(() => { const r = document.querySelector('.ic-kanban-col-head .ic-kanban-col-title-text').getBoundingClientRect(); return { x: r.left + 4, y: r.top + r.height / 2 } })()")
-      for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, x: spot.x, y: spot.y, button: 'left', clickCount: 1 })
-      await waitFor(() => evaluate("!document.querySelector('[data-testid=\"approval-inbox-popover\"]')"), `${where}: outside click closes the inbox`)
-      assert.notEqual(await activeId(), 'approval-inbox-btn', `${where}: an outside click keeps the focus it chose`)
-
-      // Non-modal: Tab is not trapped inside the popover
-      await evaluate("document.querySelector('[data-testid=\"approval-inbox-btn\"]').focus()")
-      await evaluate("document.querySelector('[data-testid=\"approval-inbox-btn\"]').click()")
-      await waitFor(() => inside('[data-testid="approval-inbox-popover"]'), `${where}: inbox third open for non-modal Tab check`)
-      await tab()
-      assert.equal(await inside('[data-testid="approval-inbox-popover"]'), false, `${where}: non-modal inbox does not trap Tab`)
-      await esc()
-      await waitFor(() => evaluate("!document.querySelector('[data-testid=\"approval-inbox-popover\"]')"), `${where}: inbox closed after Tab check`)
+      await waitFor(() => evaluate("!document.querySelector('[data-testid=\"card-deck-stage\"]')"), `${where}: desk closed`)
+      const deskExit = await evaluate('window.__exitLog')
+      assert.equal(deskExit.focusInsideWhileClosing, 0, `${where}: focus never inside the desk during exit ${JSON.stringify(deskExit)}`)
+      assert.equal(deskExit.notInert, undefined, `${where}: closing desk is inert ${JSON.stringify(deskExit)}`)
+      assert.equal(await activeId(), 'approval-inbox-btn', `${where}: focus back on the topbar button`)
 
       const docOverflowX = await evaluate('document.documentElement.scrollWidth - document.documentElement.clientWidth')
       assert.ok(docOverflowX <= 1, `${where}: no horizontal overflow (${docOverflowX})`)
-      runLog.approvalInbox = { firstItem: firstInboxItem, exit: inboxExit, escRestoredToBtn: true, outsideClickKeptTarget: true, tabNotTrapped: true }
+      runLog.wishDesk = { firstRow, exit: deskExit, escRestoredToBtn: true, tabTrapped: true }
       runLog.docOverflowX = docOverflowX
       report.runs.push(runLog)
     }

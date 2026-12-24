@@ -1,3 +1,4 @@
+// @tier integration @area knowledge
 // #140 记忆读取范围：list_memories / get_memory 按调用会话绑定的项目与 Agent 过滤，readOnly 不构成访问授权。
 import test from 'node:test'
 import assert from 'node:assert/strict'

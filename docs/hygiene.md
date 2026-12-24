@@ -30,6 +30,9 @@ WishRun 运行和开发时会留下可再生产物：卡片工作树、测试与
 | launchd 日志、部署脚本 | launchd、人工 | `<KERNEL_HOME>/logs/*.log` 等 | 无 | 外部持有 | 只计入容量视图，不改名不删除 |
 | 裁剪备份 | `trim-storage`（`trim-<时间戳>.jsonl`） | `<dataDir>/backups` | 无 | 内核自有根 + 文件名 | 备份保留策略 |
 | SQLite 快照 | 迁移和部署前的人工 `.backup`、快照目录 | `<KERNEL_HOME>/backups` | 无 | 内核备份目录 + 文件头 `SQLite format 3` | 备份保留策略；`-wal`、`-shm`、`-journal` 与主文件同组处理 |
+| 双库备份组（#355） | `src/core/backup.mjs`（每日定时器、`scripts/backup-now.mjs`、原地恢复前的备份） | `<KERNEL_HOME>/backups/db-sets/<类别>-<UTC 时间>-<随机>`；数据目录不属于该 home 时在 `<数据目录>/backups/db-sets` | 备份成功后按类别修剪：每日、部署前、手动各 3 组，恢复前 2 组 | 组名 + `manifest.json` | 清扫不按年龄删，报告里计入 `managed`。原地恢复留下的 `raw-<UTC 时间>-<随机>` 同样计入 `managed`，只能手工删除 |
+| 双库备份的临时目录（#355） | 同上（`.tmp-<组名>`） | 同一备份目录 | 正常结束、失败、取消时自删；进程被杀会残留 | 固定命名 + 备份目录里的 `.backup.lock` | 锁的持有者还在运行就跳过（`backup-in-flight`），与目录年龄无关；持有者退出后，下次备份或清扫时删除。锁超过 2 小时视为进程号被复用 |
+| 发布目录（#361） | `scripts/deploy-release.mjs` | `<KERNEL_HOME>/releases/<提交号>`，每个约 20 MB；构建中为 `<提交号>.staging-<进程号>-<随机>` | 构建失败时自删；部署成功后只留 3 个，当前与上一版本必留，进程已退出的 staging 一并删除 | 目录名为提交号 + `.release-meta.json` | 清扫不碰。`reports/` 下每次部署一份约 2 KB 的报告，不清理 |
 | 附件 | 上传 | `<dataDir>/attachments` | 保留清理只删过期且未引用的附件 | — | 不变，列为保护路径 |
 | 话题与临时卡工作区 | `<workspace>/adhoc/*` | 工作区 | 设计上保留，需人工清理 | 用户文件 | 不在本卡范围，列为保护路径 |
 | Agent 手工 scratch | 主程、审查、验证会话自行创建（`/tmp/ic-*`、`mktemp -t` 形状的 `ic-*.XXXXXXXX`、裸 `mktemp -d` 的 `tmp.*` 无前缀目录） | `/tmp`、系统临时目录 | 无（已禁止裸跑 `TMPDIR=$(mktemp -d) ...`，统一改用 `.agents/tools/run-with-temp` / `scripts/run-with-temp.mjs`） | 不经本仓代码创建；名字形状与上面 shell、Python 脚本的产物相同，无法区分，归属无法确认 | 只报告，见第 6 节 |
@@ -63,7 +66,8 @@ WishRun 运行和开发时会留下可再生产物：卡片工作树、测试与
 清扫范围：
 
 - **日志**：按大小轮转、`.1` 过期删除、硬上限。三步的计划都从同一份文件清单算出，dry-run 在模拟的「本轮轮转之后」状态上算上限，所以和实删的计划一致。当前 `.jsonl` 不按年龄删，只会因大小或上限被轮转；非 JSONL 文件不碰。`overCap` 只在文件操作失败时保持为真。
-- **备份**：`<dataDir>/backups` 和 `<KERNEL_HOME>/backups`。每类（SQLite 快照、裁剪备份）最新 N 份始终保留，其余超过保留天数才删。认 SQLite 看文件头，不看扩展名；快照目录必须只含 SQLite 文件及其伴随文件。主文件已不在的伴随文件超期后删除。其余文件和目录列为 unknown，不删。
+- **备份**：`<dataDir>/backups` 和 `<KERNEL_HOME>/backups`。每类（SQLite 快照、裁剪备份）最新 N 份始终保留，其余超过保留天数才删。认 SQLite 看文件头，不看扩展名；快照目录必须只含 SQLite 文件及其伴随文件。主文件已不在的伴随文件超期后删除。其余文件和目录列为 unknown，不删。双库备份组由 `src/core/backup.mjs` 自己按数量保留，清扫不删，只清理中断备份留下的 `.tmp-*`。
+  - `backups` 根目录或内部条目为指向外部的软链时，清扫不跟随、不清理其目标，也保留软链本身。根目录是软链时整根跳过。直接子项（含 `db-sets`）是软链时列入 `unknown`。两种情况都在跳过统计中记为 `symlink`。遍历和删除前若发现真实路径已改变或无法确认，也会跳过并记录原因。
 - **孤儿工作树**：`<dataDir>/worktrees` 下没有任何卡（含归档卡）引用的目录。只删除满年龄阈值、`git status --porcelain --untracked-files=all --ignored=matching` 为空的 Git 工作树，经所属仓库 `git worktree remove` 移除，分支保留。有未提交改动的记为 `dirty`；有被 Git 忽略的文件或目录（本机笔记、配置、构建产物）的记为 `ignored`，同样跳过，因为它们无法从 Git 恢复。唯一不算数的忽略项是 WishRun 自己放进去的依赖链接（bootstrap 软链：`node_modules`、`.venv`、`venv`，且指向所属仓库内；与 `removeWorktree` 用的是同一个判定），删除工作树时只解除链接，目标不动。读不了 Git 的、普通目录、软链都跳过并报告；空目录直接删除。本仓卡片的工作树跑过 `npm test` 后会有 `web/dist/`（被忽略的构建产物），因此会以 `ignored` 跳过，需要时按第 6 节手工处理。有卡正在准备工作树时整段跳过。终态卡仍存在的工作树只列入 `terminalResidue`。
 - **临时目录**：只删除有效登记项（见第 1 节）；未登记的条目一律只报告。归属活跃卡（`getActivity` 给出的卡 ID 与工作树）的登记项在启动、每日、手动三个入口都以 `card-active` 跳过。`/tmp` 在 macOS 上只计数。
 
@@ -77,7 +81,7 @@ WishRun 运行和开发时会留下可再生产物：卡片工作树、测试与
 | `tempMinAgeHours` | 24 | 1–8760 | 未登记的同形状目录顶层多久没变化，在报告里算作「人工清理候选」（不触发删除） |
 | `registeredMinAgeMinutes` | 10 | 1–10080 | 登记项的最短年龄（持有者全部退出之外的额外条件） |
 | `logMaxTotalMB` | 256 | 16–1048576 | JSONL 日志家族硬上限 |
-| `backupKeep` | 3 | 1–100 | 每类备份始终保留的最新份数 |
+| `backupKeep` | 3 | 1–100 | 每类备份始终保留的最新份数（不含双库备份组） |
 | `backupRetentionDays` | 0 | 0–3650 | 0 表示跟随设置里的保留天数（默认 30） |
 | `orphanWorktreeMinAgeHours` | 24 | 1–8760 | 孤儿工作树多久没变化才可删 |
 

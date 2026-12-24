@@ -1,3 +1,4 @@
+// @tier integration @area todos cards knowledge
 // #139 执行者提示词与总管写工具 ACL 对齐：buildWorkerPrompt 不再要求执行者调用 update_topic_brief，
 // 也不出现其它执行者调不了的总管写工具指令；总管提示词保留简报纪律；update_topic_brief 仍仅总管可写。
 // 总管写工具集合从真实 registerNativeMcpTools 的权限守卫推导（卡片会话调用即「无权调用总管写工具」），不手抄清单。

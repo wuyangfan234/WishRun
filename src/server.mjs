@@ -26,6 +26,8 @@ import {
   safeJoin,
 } from './http.mjs'
 import { createAuthGate } from './auth.mjs'
+import { runningCommit } from './release-meta.mjs'
+import { HOST_PAGE_CSP, createArtifactRoutes } from './artifact-routes.mjs'
 import { VERSION } from './shared/version.mjs'; import { BRAND_NAME } from './shared/brand.mjs'
 import { DOCUMENT_ID_RE } from './shared/reply-length.mjs'
 import { guardRequestHandler } from './shared/runtime-faults.mjs'; import { MAX_META_PREVIEW_BYTES, serveLocalFileRequest } from './local-files.mjs'; import { classifyLocalFile } from './shared/local-file-kinds.mjs'; import { MAX_PROJECT_AVATAR_BYTES, MAX_PROJECT_AVATAR_MB, assertProjectAvatarMutable, isValidProjectIdSegment, loadProjectAvatar, resetProjectAvatar, saveProjectAvatar } from './project-avatars.mjs'
@@ -54,9 +56,11 @@ function toAllowedHostSet(allowedHosts) {
 async function sendFile(res, file) {
   try {
     const body = await readFile(file)
+    const ext = extname(file).toLowerCase()
     res.writeHead(200, {
-      'content-type': MIME[extname(file).toLowerCase()] || 'application/octet-stream',
+      'content-type': MIME[ext] || 'application/octet-stream',
       'cache-control': 'no-store',
+      ...(ext === '.html' ? { 'content-security-policy': HOST_PAGE_CSP } : {}),
     })
     res.end(body)
   } catch {
@@ -363,6 +367,9 @@ export function createStandaloneServer({
     for (const client of [...sseClients]) { try { client.cleanup() } catch {} }
     sseClients.clear()
   }
+  // #361 Read once: what this process runs cannot change under it.
+  const up = { ok: true, pid: process.pid, sha: runningCommit(), startedAt: new Date(performance.timeOrigin).toISOString() }
+  const artifactRoutes = createArtifactRoutes({ db: core.db, dataDir, sendJson })
   const auth = createAuthGate({ db: core.db, trustProxy: Boolean(trustProxy), log, onSessionsRevoked: closeAllStreams })
 
   const broadcast = evt => {
@@ -400,6 +407,12 @@ export function createStandaloneServer({
         if (rawHost !== undefined && !isAllowedHost(rawHost, guardPolicy)) {
           return sendJson(res, 403, { ok: false, error: 'forbidden host', code: 'HTTP_ORIGIN_FORBIDDEN' })
         }
+        // #359 A no-cors GET from another site, or from a sandboxed artifact, carries no Origin header. Browsers mark
+        // it here instead (on HTTPS and localhost only, so this adds to the checks above and replaces none).
+        if (String(req.headers['sec-fetch-site'] || '').toLowerCase() === 'cross-site') {
+          res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
+          return sendJson(res, 403, { ok: false, error: 'forbidden cross-site request', code: 'HTTP_ORIGIN_FORBIDDEN' })
+        }
         // #72: identity check, independent of (and after) the Host/Origin guard. Config is read per request, so
         // turning login on/off or changing the password applies at once. Disabled → nothing is gated.
         const authCheck = auth.check(req, path)
@@ -408,6 +421,15 @@ export function createStandaloneServer({
         }
         if (await auth.handle(req, res, path, authCheck, { readJsonBody, sendJson })) return
       }
+
+      // #361 Liveness for scripts/deploy-watchdog.mjs, which has no login cookie. Outside the /api guard on purpose, so it
+      // says nothing but this. main.mjs listens only once both databases passed their checks and migrations.
+      if (req.method === 'GET' && rawPath === '/up') return sendJson(res, 200, up)
+
+      // #359 Published artifacts. Previews sit outside the /api guard and carry their own signed credential.
+      if (rawPath.startsWith('/api/artifacts')) {
+        if (await artifactRoutes.serveApi(req, res, rawPath, url.searchParams)) return
+      } else if (await artifactRoutes.servePublic(req, res, rawPath)) return
 
       // Static SPA & brand assets
       if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
@@ -827,7 +849,7 @@ export function createStandaloneServer({
           const error = String(err?.message || err)
           log?.warn?.(`[server] rpc ${rpcMatch[1]} failed after ${Date.now() - started}ms`, { error: error.slice(0, 300) })
           if (typeof err?.code === 'string' && err.code) {
-            return sendJson(res, status, { ok: false, error, code: err.code })
+            return sendJson(res, status, { ok: false, error, code: err.code, ...(err.cardId ? { cardId: err.cardId } : {}) })
           }
           if (status === 404) return sendJson(res, 404, { ok: false, error, code: 'RPC_NOT_FOUND' })
           if (status === 400) return sendJson(res, 400, { ok: false, error, code: 'RPC_BAD_INPUT' })

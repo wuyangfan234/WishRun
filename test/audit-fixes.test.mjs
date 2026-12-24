@@ -1,3 +1,4 @@
+// @tier integration @area merge server schedules files todos
 // Regression locks for the full-repo deep bug audit (B1–B18 and companion hardening checks).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -198,7 +199,7 @@ test('B3: requestChanges during reviewing stops reviewer and ignores late stale 
   }
 }))
 
-test('B4: concurrent mergeBuild rejects duplicate same-card and same-repo calls synchronously with 409', withTempDir(async dir => {
+test('B4: concurrent mergeBuild rejects a duplicate same-card call with 409 and queues another card of the same repo', withTempDir(async dir => {
   const repo = join(dir, 'repo')
   const wt1 = join(dir, 'wt-1')
   const wt2 = join(dir, 'wt-2')
@@ -228,7 +229,7 @@ test('B4: concurrent mergeBuild rejects duplicate same-card and same-repo calls 
     core.db.updateTodo(td1.id, { phase: 'review', worktreePath: wt1, branchName: 'feat-1', reviewSha: sha1, review: { verdict: 'APPROVED' } })
     core.db.updateTodo(td2.id, { phase: 'review', worktreePath: wt2, branchName: 'feat-2', reviewSha: sha2, review: { verdict: 'APPROVED' } })
 
-    const [same1, same2, crossRepo] = await Promise.allSettled([
+    const [same1, same2, sameRepo] = await Promise.allSettled([
       core.orchestrator.mergeBuild({ todoId: td1.id, caller: 'user' }),
       core.orchestrator.mergeBuild({ todoId: td1.id, caller: 'user' }),
       core.orchestrator.mergeBuild({ todoId: td2.id, caller: 'user' }),
@@ -236,17 +237,17 @@ test('B4: concurrent mergeBuild rejects duplicate same-card and same-repo calls 
     assert.equal(same1.status, 'fulfilled')
     assert.equal(same2.status, 'rejected')
     assert.equal(same2.reason?.status, 409)
-    assert.equal(crossRepo.status, 'rejected')
-    assert.equal(crossRepo.reason?.status, 409)
+    // #365: the other card waits for its turn instead of being sent away.
+    assert.equal(sameRepo.status, 'fulfilled', sameRepo.reason?.message)
 
     const after1 = core.db.getTodo(td1.id)
     assert.equal(after1.phase, 'done')
     assert.equal((after1.timeline || []).filter(e => String(e.event).includes('开始合入分支')).length, 1)
-    assert.equal(core.db.getTodo(td2.id).phase, 'review')
-
-    // Subsequent merge on td2 succeeds once the repo lock is released.
-    const later = await core.orchestrator.mergeBuild({ todoId: td2.id, caller: 'user' })
-    assert.equal(later.todo.phase, 'done')
+    const after2 = core.db.getTodo(td2.id)
+    assert.equal(after2.phase, 'done')
+    // Serial: td2 landed on a main that already contained td1.
+    assert.equal(git(repo, 'merge-base', '--is-ancestor', sha1, 'main'), '')
+    assert.deepEqual(git(repo, 'log', '--first-parent', '--format=%P', '-2', 'main').split('\n').map(line => line.split(' ')[1]), [sha2, sha1])
   } finally {
     core.dispose()
   }

@@ -79,6 +79,7 @@ const report = {
     wouldRemove: { count: backups.wouldRemove.length, bytes: backups.bytesWouldFree, names: pick(backups.wouldRemove) },
     kept: backups.kept,
     unknown: withNames ? backups.unknown.map(u => u.name) : backups.unknown.length,
+    skipped: countReasons(backups.skipped),
   },
   logs: {
     rotate: rotated.rotated.length,
@@ -96,7 +97,7 @@ if (args.has('--json')) {
   console.log(`hygiene report (dry run, ${report.at})`)
   console.log(`temp:     ${t.before.entries} entries / ${mb(t.before.bytes)}${t.before.approx ? ' (approx)' : ''} in ${t.roots} root(s); would remove ${t.wouldRemove.count} dirs / ${mb(t.wouldRemove.bytes)} ${JSON.stringify(t.wouldRemove.byRule)}`)
   console.log(`          report only: ${t.reportOnly.unconfirmedName.count} unregistered dirs with an owned-looking name (${t.reportOnly.unconfirmedName.untouchedPastThreshold} untouched ≥ ${cfg.tempMinAgeHours} h), ${t.reportOnly.chromeSingletonDirs} unregistered Chromium singleton dirs, ${t.reportOnly.handMadeScratch} hand-made scratch entries; skipped ${JSON.stringify(t.skipped)}`)
-  console.log(`backups:  would remove ${report.backups.wouldRemove.count} / ${mb(report.backups.wouldRemove.bytes)}; kept ${report.backups.kept}; unknown ${Array.isArray(report.backups.unknown) ? report.backups.unknown.length : report.backups.unknown}`)
+  console.log(`backups:  would remove ${report.backups.wouldRemove.count} / ${mb(report.backups.wouldRemove.bytes)}; kept ${report.backups.kept}; unknown ${Array.isArray(report.backups.unknown) ? report.backups.unknown.length : report.backups.unknown}; skipped ${JSON.stringify(report.backups.skipped)}`)
   console.log(`logs:     rotate ${report.logs.rotate}; expire ${report.logs.expire.count} / ${mb(report.logs.expire.bytes)}; cap ${mb(report.logs.cap.totalBefore)} → ${mb(report.logs.cap.totalAfter)} (cap ${mb(report.logs.cap.maxTotalBytes)}, delete ${report.logs.cap.wouldDelete})`)
   console.log(`worktrees: ${report.worktrees.dirs} dirs (${report.worktrees.note})`)
   if (withNames) console.log(JSON.stringify({ temp: t.wouldRemove.names, reportOnly: t.reportOnly.names, backups: report.backups.wouldRemove.names }, null, 2))

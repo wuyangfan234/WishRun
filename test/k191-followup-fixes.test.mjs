@@ -1,3 +1,4 @@
+// @tier integration @area todos topics
 // #191 修复 #186 后续发现四项：
 //  A. 审查意见摘要截断显式化（保留 2000 字上限，落库记录 summaryFullChars / summaryTruncated，返工与唤醒显式指向 get_todo_conversation）
 //  B. 新增只读 MCP 工具 get_topic_messages（完整原文、seq/cursor 翻页、字节预算、meta 脱敏、#140 作用域隔离、ACP 白名单）
@@ -314,7 +315,7 @@ test('#191-A 走真实编排器 settleReviewRun：落库截断元数据、唤醒
 // Part B: 只读 MCP 工具 get_topic_messages（完整原文 + 翻页 + 字节预算 + 脱敏 + #140 权限隔离 + ACP 白名单）
 // ============================================================================
 
-test('#191-B get_topic_messages：注册计数 48、ACP 白名单、完整原文、双向翻页、字节预算与 meta 脱敏', async t => {
+test('#191-B get_topic_messages：注册计数 52、ACP 白名单、完整原文、双向翻页、字节预算与 meta 脱敏', async t => {
   const { root, defer } = tempDir(t, 'ic-k191-mcp-')
   const runtime = createSessionRuntime({ dataDir: root, adapter: { createSession() {}, onUpdate() { return () => {} }, async prompt() {} }, log: quiet })
   defer(() => runtime.close())
@@ -322,7 +323,7 @@ test('#191-B get_topic_messages：注册计数 48、ACP 白名单、完整原文
   defer(() => engine.dispose())
   const { db, tools } = engine
 
-  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 48)
+  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 52)
   assert.ok(NATIVE_MCP_TOOL_NAMES.includes('get_topic_messages'))
   assert.equal(tools.get('get_topic_messages')?.readOnly, true)
   assert.ok(REVIEWER_KERNEL_MCP_READ_TOOLS.includes('get_topic_messages'))

@@ -1,3 +1,4 @@
+// @tier unit
 // #44 Four behaviour fixes: done-lane empty state under a filter, save bar clearing after clamped saves,
 // rollback of immediate-save selects on failure, and exact number search.
 import test from 'node:test'

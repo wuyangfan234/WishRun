@@ -1,3 +1,4 @@
+// @tier render @area knowledge ops
 // #154 知识库文档自动注入（预算受控索引摘要 + 作用域隔离 + 读工具）与每日维护文档自动清理策略。
 // IC_K154_EVIDENCE=1 node --test test/k154-doc-index-retention.test.mjs writes browser screenshots & report.json
 // to evidence/k154-doc-index/.
@@ -299,7 +300,7 @@ test('#154 提示词与编排注入：总管冷/热增量/自回声抑制/拒答
 
 test('#154 MCP list_documents / get_document 权限隔离（真 MCP 桥 + ACP 审查员只读白名单）', async t => {
   const { db, engine, runtime, tools } = makeHarness(t, 'ic-k154-mcp-')
-  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 48)
+  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 52)
   assert.equal(tools.get('list_documents')?.readOnly, true)
   assert.equal(tools.get('get_document')?.readOnly, true)
   assert.ok(REVIEWER_KERNEL_MCP_READ_TOOLS.includes('list_documents'))

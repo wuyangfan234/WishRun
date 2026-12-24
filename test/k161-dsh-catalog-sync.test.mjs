@@ -1,3 +1,4 @@
+// @tier integration @area engine
 // Regression tests for #161: dsh-acp automatic local model catalog sync, first-session auto-caching,
 // authoritative stale-row cleanup (e.g. removed deepseek-official/deepseek-v4-flash), and failure/empty fallback.
 import { test } from 'node:test'

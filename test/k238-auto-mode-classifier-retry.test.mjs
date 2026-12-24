@@ -1,3 +1,4 @@
+// @tier integration @area engine
 // #238: Bounded single automatic retry & observability for transient auto-mode classifier
 // "unable to evaluate" blocks (upstream Claude Code auto-mode classifier).
 //

@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  常驻内核的 LaunchAgent 模板，从发布目录的 current 启动。
+  用法见 docs/local-launchd-ops.md 第 8 节。launchd 不展开 ~ 和环境变量，
+  请把 YOUR_USER 和 node 的路径换成本机的绝对路径。
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>ai.infinite-code.kernel</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>/Users/YOUR_USER/.infinite-code/releases/current/main.mjs</string>
+    <string>--host</string>
+    <string>127.0.0.1</string>
+    <string>--port</string>
+    <string>47100</string>
+    <string>--mcp-port</string>
+    <string>47101</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/YOUR_USER/.infinite-code/releases/current</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/YOUR_USER</string>
+    <key>PATH</key>
+    <string>/Users/YOUR_USER/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Users/YOUR_USER/.hermes/bin</string>
+    <key>INFINITE_CODE_HOME</key>
+    <string>/Users/YOUR_USER/.infinite-code</string>
+    <key>INFINITE_CODE_DATA_DIR</key>
+    <string>/Users/YOUR_USER/.infinite-code/data</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>PathState</key>
+    <dict>
+      <key>/Users/YOUR_USER/.infinite-code/autostart.disabled</key>
+      <false/>
+    </dict>
+  </dict>
+  <!-- 两次拉起至少间隔 30 秒。只限制刚启动就退出的进程：运行超过 30 秒后退出的会立即拉起。 -->
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>16384</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/Users/YOUR_USER/.infinite-code/logs/kernel.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/YOUR_USER/.infinite-code/logs/kernel.err.log</string>
+</dict>
+</plist>

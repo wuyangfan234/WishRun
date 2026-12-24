@@ -1,3 +1,4 @@
+// @tier render @area engine settings
 // #257 Hide primary UI "适配器 vX / adapter vX" display (moved into Advanced & Diagnostics)
 // and rewrite kernel.*Adapter* / update error & remedy copy into engine-oriented wording.
 // Set IC_K257_EVIDENCE=1 to save screenshots + report.json to evidence/k257-hide-adapter-ui/.

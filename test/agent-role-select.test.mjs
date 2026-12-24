@@ -1,3 +1,4 @@
+// @tier unit
 // The agent editor's "system role" select must show every role the kernel stores. The built-in assistant is seeded
 // with role `custom`, which had no <option>: React then rendered the first option, so the form claimed the agent was
 // the workspace lead. Known roles now map to their own option (including `custom`), unknown values to an explicit

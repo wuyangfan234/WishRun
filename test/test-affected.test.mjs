@@ -1,3 +1,4 @@
+// @tier integration @area ops
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
@@ -127,7 +128,7 @@ test('#319 读 web/dist 的测试依赖前端构建入口，预览不执行构�
   assert.equal(result.fallback, false)
 })
 
-test('#319 全局文件即使有精确引用也兜底，混入未知文件、重命名或基准不可用都跑全量', t => {
+test('#319 混入未知文件、重命名或基准不可用都跑全量，全局文件即使有精确引用也跑全部非渲染测试', t => {
   const { root, write, git, report } = fixture(t)
   const fallback = (...args) => {
     const result = report(...args)
@@ -136,13 +137,18 @@ test('#319 全局文件即使有精确引用也兜底，混入未知文件、重
     assert.ok(result.reason)
   }
   fallback('--base', 'missing-ref')
+  // 共用的测试辅助模块按依赖图选用到它的测试（#367），没人用的仍是未知文件。
   write('test/helpers/load.mjs', 'export {}')
-  fallback()
+  assert.deepEqual(report().files, [contract])
   write('test/helpers/load.mjs', "import '../../src/entry.mjs'")
+  write('test/helpers/unused.mjs', 'export {}')
+  fallback()
+  renameSync(join(root, 'test/helpers/unused.mjs'), join(root, 'unused.ignored'))
   write(direct, "import '../package.json'\nimport '../scripts/run-tests.mjs'\nimport '../test/setup.mjs'")
   for (const file of ['package.json', 'scripts/run-tests.mjs', 'test/setup.mjs']) {
     write(file, '{}\n')
-    fallback()
+    const result = report()
+    assert.deepEqual([result.strategy, result.fallback, result.files], ['non-render', false, all], file)
     if (file === 'package.json') write(file, '{}')
     else renameSync(join(root, file), join(root, file + '.ignored'))
   }

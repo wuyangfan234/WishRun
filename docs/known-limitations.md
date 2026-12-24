@@ -19,6 +19,78 @@ Hermes v1.0.4 把回合放在网关里执行，`hermes acp` 进程退出或 Wish
 
 回滚到不含 #130 的版本不能直接 revert。旧代码不认识 `sessions.inflight_acp_prompt` 和编排库的 `kv_state.maintenance_turns`，还会把 `session/resume` 成功当作已停止的证据：旧 adapter 一次 resume 成功（verified）就会清掉新库里留下的 `pending_acp_stop`，旧编排层随即续跑、重派或另开会话。旧代码还把任何带数值错误码的回包、缺 `stopReason` 的成功回包都当作原回合已结束。因此 adapter、运行时（`session-runtime`）和编排层只能整组回滚到同一版本，不能只回其中一部分；回滚也沿用 fail-closed：下面的核对没有清空就不回滚，宁可推迟。回滚前请先处理全部未确认停止：在引擎侧核实后，在卡片、话题、记忆页和设置页逐一点「确认已停止」，直到这些提示都消失；再核对运行库 `kernel.sqlite` 中 `SELECT id FROM sessions WHERE pending_acp_stop IS NOT NULL OR inflight_acp_prompt IS NOT NULL` 没有结果，话题库 `infinite-code.sqlite` 的 `kv_state` 里没有 `maintenance_turns`。
 
+## Kimi 会在 end_turn 之后自行续跑（#339）
+
+**上游行为**（对照 Kimi Code 2.10.1 源码与现场 ACP 帧）：后台任务结束时，Kimi 把完成通知插入（steer）正在运行的回合。这时它先用 `end_turn` 回掉原来的 `session/prompt`（`prompt.steered` 与 `prompt.completed` 竞态），再另起一个不属于任何 prompt 的内部回合处理通知。内部回合运行期间：
+
+- 正文、推理和工具更新仍发在同一个 ACP 会话上，但已在原回包之后；
+- 新的 `session/prompt` 在启动前就被拒绝：`-32600`，`data.code = "turn.agent_busy"`，`another turn is already in progress`；
+- `session/cancel` 对它无效，只能取消由 prompt 发起的回合。
+
+修复前的表现是回复被截断，紧接着下一条消息报 `another turn is already in progress`。
+
+**WishRun 的兜底**（`src/harness/acp/agent-turns.mjs`，由清单 `_meta["infinite-code"].agentTurns` 开启，目前只有 `kimi-acp`；删掉该字段并重启内核即回到原行为）：
+
+- 收到 `end_turn` 后不立即结束本轮，继续把内部回合的输出写进同一条回复。期间会话保持忙，新消息排队。
+- 工具转入后台后，Kimi 不再为它发结束帧。因此回包时仍未结束的工具视为后台任务，本轮会等它的完成通知，并在会话里提示。
+- Kimi 每个回合结束都会发一次 `usage_update`。回包后的第一条属于原回合，再来一条即内部回合结束，本轮随之收口。
+- 内部回合的工具结束后，按 `quietMs` 重新计算收口时间，不会继续按“工具未结束”等到 `maxMs`。
+- 收到 `turn.agent_busy` 时等会话空闲后重发原消息。只认启动前的拒绝：错误码为 `-32600`，且 `data.code` 是 `turn.agent_busy`；没有 `data.code` 时，原文须正好是 `Invalid request: another turn is already in progress`。其他错误即使带有相同文字也不重发，避免重复执行已经开始的回合；等待时间也不计入「零首字」超时，不会因此冷却线路或切换模型。
+- 停止、进程退出和关停会立即结束等待。
+- 停止后进入隔离：收到的输出一律丢弃，权限请求在读到的那一刻就答取消。隔离分两部分，都不会因为等得够久而放行：
+  - **被停止的回合**：新消息发出时已确认它结束，或更早发出的新消息得到了自己回合的正常回包，即解除。确认结束是指收到过它的结束信号，或停止时没有内部回合在跑，等待窗口（`handoffMs` / `unfinishedMs`）过后也没有出现。被拒绝、被取消、出错和斜杠命令的回包都不能证明 Kimi 已受理。
+  - **停止时未结束的后台任务**：单独记录，不随新消息回包而解除，要等它自己的通知回合结束。新消息自己的 `usage_update` 不算它的结束信号。
+- 隔离期间发出的新消息：旧回合结束信号之前的输出丢弃，之后的输出随回包按顺序显示，权限请求答取消。回包之后不再等待内部回合，本轮立即结束。
+
+| 参数 | 默认值 | 含义 |
+| --- | ---: | --- |
+| `handoffMs` | `1000` | 回合以正文结尾时，等待后续回合出现的时间，也是普通回合增加的延迟 |
+| `unfinishedMs` | `15000` | 回合停在工具或推理上，或没有输出任何内容时的等待时间（实测首字最长 9.8 秒） |
+| `backgroundMs` | `900000` | 还有后台任务未通知时的等待时间，每次续跑后重新计时（与测试门禁上限 900 秒一致；现场实测一次为 163 秒） |
+| `quietMs` | `60000` | 内部回合中没有未结束工具时，静默多久视为结束（仅在缺少结束信号时起作用） |
+| `maxMs` | `3600000` | 收到 `end_turn` 后继续承接的总上限 |
+| `busyRetryMs` | `1000` | `turn.agent_busy` 后首次重发间隔，逐次翻倍，最多 8 倍 |
+| `busyMaxMs` | `600000` | 重发总时限，超过后不再发送，以 `agent_busy` 失败；压缩的所有重发共用一个 `compactMs` 预算 |
+
+**规避建议**：别让 Kimi 执行全盘 `find` 这类超过 60 秒的命令，它会自动转入后台并触发上述竞态。请限定目录、加 `-maxdepth`，或改用 `rg`。
+
+**仍存在的边界**：
+
+- **超过 `backgroundMs` 才结束的后台任务**：本轮收口之后才启动的内部回合没有运行中的轮次承接，输出不会进入会话记录。此时发新消息会先等它结束；等待期间它的输出会并入新消息的回复。
+- **不会自己结束的后台任务**：例如让 Kimi 在后台启动开发服务器。启动它的那一轮会保持运行到 `backgroundMs`，期间新消息排队，可点「停止」立即结束等待。一个内部回合同时处理多个后台任务时，也会多等到这个上限。
+- **停止只在 WishRun 侧立即生效**：Kimi 没有取消内部回合的接口，它可能继续运行到自然结束。停止后 WishRun 不再批准它的权限请求，也不再采纳它的输出，但不需要权限的工具仍可能执行。
+- **回合停在工具上却没有后续**：这类正常结束会多等 `unfinishedMs`（15 秒）。
+- **依赖上游实现**：结束信号取自 Kimi 2.10.1 的行为，不是 ACP 协议约定。上游若不再发送，会退回到 `quietMs` 静默判定，输出仍保留，收口变慢。模型没有登记上下文上限时，Kimi 本来就不发 `usage_update`，也属于这种情况。
+- **停止时还有后台任务，之后的消息都会受限，直到该任务的通知回合结束**：Kimi 的帧里没有标记能区分“后台任务的通知回合”和“新消息的回合”，只能在回包时确认。所以这段时间里，每条消息的输出都在回包后一次显示，需要权限的操作都会被取消；任务的通知本身不会显示。通知回合结束后，下一条消息完全恢复。
+  - 停止的后台任务不会自己结束（例如开发服务器），或 Kimi 用一个通知回合同时处理了多个后台任务（每个通知回合只抵消一个）时，限制会一直持续，请改用新会话。
+  - 受限期间，新消息又留下后台任务时，两者的通知同样无法区分：本轮不等待它的结果并在会话里提示，所有任务都通知完才恢复。
+- **旧回合没有结束信号**：停止时内部回合正在运行，或停止后出现了后台任务的通知回合，却一直收不到它的 `usage_update` 时，下一条消息的输出无法确认归属，会丢弃并在会话里提示，再发一条即恢复。
+- **旧回合确认结束后，Kimi 又自行启动新回合**：此时发出的消息按普通消息处理，在收到 `turn.agent_busy` 之前无法区分两者的输出和权限请求；拒绝到达后立即恢复隔离，重发的消息同样受隔离，直到收到结束信号。
+- **未知的消息类型**：`session_message` 与 `session_message_chunk` 只用来判断内部回合是否仍在活动，内容不会显示。
+
+## Kimi 的上下文用量与压缩（#362）
+
+**上游行为**（对照 Kimi Code 2.10.1 源码；用量上报另经真机核对）：
+
+- 用量和窗口只出现在每轮结束后的 `usage_update` 里，`session/new` 与模型列表都不带窗口。
+- `/compact` 立即回 `end_turn`，压缩在后台进行，结果随后以正文发出：`Compaction completed.` 或 `Compaction cancelled.`。被拒绝时正文以 `/compact failed:` 开头。
+
+**WishRun 的处理**：`kimi-acp` 清单声明 `usage: true`，收到的窗口会按模型缓存。压缩要等到上述结果正文才结束，与回包共用一个 `compactMs` 预算。
+
+**仍存在的边界**：
+
+- **首轮结束前窗口未知**：某个 Kimi 模型第一次使用时，要等第一轮结束才有窗口和已用量。模型没有登记上下文上限时，Kimi 不发 `usage_update`，两项一直显示未知。
+- **压缩后的用量要等下一轮**：Kimi 压缩后不发 `usage_update`，已用量先显示未知，下一轮对话结束后更新。
+- **压缩失败看不到原因**：Kimi 压缩中途失败时也只发 `Compaction cancelled.`，WishRun 无法区分失败和取消。
+- **依赖上游文案**：判断结果靠上面几句固定英文。上游改动开始提示的文案时，会退回到收到回包即算完成；只改动结果文案时，会等到 `compactMs` 后报超时。
+
+## 可交互产物的隔离与存储（#359）
+
+- **WebRTC 能外发数据**：产物里的脚本可以用 `RTCPeerConnection` 向外部地址发 UDP 包，CSP 拦不住。在 macOS 的 Chromium 上实测，带着产物的完整 CSP 仍能把 STUN 请求发到本地攻击端口，加上 `webrtc 'block'` 指令也没有变化。产物读不到工作台数据，能带走的只有它自己的内容和用户在页面里填的信息。请只预览可信 Agent 发布的产物，不要在里面填写密码。
+- **只在 Chromium 上验证过**：`fetch`、图片、beacon、新窗口和自导航的拦截没有在 Safari 和 Firefox 上实测。DNS 预解析等间接渠道没有测。
+- **局域网 HTTP 少一层防护**：浏览器只在 HTTPS 和 localhost 下发送 `Sec-Fetch-*`。经局域网 HTTP 访问时，`/api/*` 的跨站检查只剩 Host、Origin 和登录，直接打开 `/preview/` 地址也不会转到外壳页。这时页面仍在沙箱里，但可以跳转到外站。界面复制和打开的都是外壳页地址。
+- **占用空间只增不减**：没有删除产物的入口，每个版本保存一份文件和一份 ZIP。数据库备份不含产物文件，迁移机器时要一并复制 `<dataDir>/artifacts`。
+
 ## 会话结算的四项已知限制
 
 #57 的四轮审查已验证成功、失败、中断和停止的正常路径。以下四项问题仅在运行库（`kernel.sqlite`）与话题库（`infinite-code.sqlite`）结算不同步的极端时序下观察到，包括话题库或运行库遇到写锁、跨库写入期间重启、停止回执迟到或丢失。#57 已停止，未合入 `main`。下文的「当前行为」仅指 #57 分支 `e1e1c38` 的审查结果（知识库内审查文档），不代表主线已复现或已修复。
@@ -28,7 +100,7 @@ Hermes v1.0.4 把回合放在网关里执行，`hermes acp` 进程退出或 Wish
 - **OPT-5 切片 1（#254，话题回合与停止暂停意图）**：在 `kernel.sqlite` 新增 `settlement_outbox`（与 `runs` 终态、助手回复和 `stop_intent` 单事务原子落盘），在 `infinite-code.sqlite` 新增 `applied_settlements` 按 `run_id` 幂等消费，并在启动对账时先重放未消费 outbox、以 `runs.session_id` 核对归属且读取终态以运行库为准。下方四项在话题回合路径上已闭环并配有故障注入与单点变异回归。
 - **OPT-5 切片 2（#256，任务卡构建 / 独立审查 / 合入终态与重启对账）**：将同一套 `settlement_outbox` + `applied_settlements`（按 `run_id` 幂等）扩展到任务卡生命周期终态：
   - 构建（`build`）与独立审查（`review`）的助手回复、工具计数、`runs` 终态与 `settlement_outbox` 在 `kernel.sqlite` 单事务内原子落盘（写锁时整体回滚并入缓冲，未落盘前编排层绝不提前消费）；合入与非 Git 验收收口在 Git 合入 / 收口完成或合入失败后经 `commitExternalOutbox` 单事务写入 `settlement_outbox`（Git 合入成功按 `merge:<todoId>:<mergeCommitSha>` 稳定键去重）。
-  - 编排层在 `infinite-code.sqlite` 单事务（`withTransaction` / 嵌套保存点）内原子写入卡片状态、回复聊天记录、门禁/审查结论、交付/摘要卡、完工流水待同步记录与 `applied_settlements`，再回标 `applied_at`；保留 `reviewSha` 绑定与脏工作树失效校验、`enqueueRepoAutoMerge` 同仓串行合入锁及 `#130` 未确认停止的 fail-closed 占位；启动对账先检核并重放未消费任务卡 outbox（核对 `runs.session_id` / `todo_id` 归属并兼容旧库无 outbox 已完成运行恢复），再处理真正被中断的孤儿运行，避免重启/强杀/写锁下丢失终态或重复派发/重复合入/重复收取审查结论。
+  - 编排层在 `infinite-code.sqlite` 单事务（`withTransaction` / 嵌套保存点）内原子写入卡片状态、回复聊天记录、门禁/审查结论、交付/摘要卡、完工流水待同步记录与 `applied_settlements`，再回标 `applied_at`；保留 `reviewSha` 绑定与脏工作树失效校验、同仓合入队列（`merge-queue.mjs`，#365）及 `#130` 未确认停止的 fail-closed 占位；启动对账先检核并重放未消费任务卡 outbox（核对 `runs.session_id` / `todo_id` 归属并兼容旧库无 outbox 已完成运行恢复），再处理真正被中断的孤儿运行，避免重启/强杀/写锁下丢失终态或重复派发/重复合入/重复收取审查结论。
 - **当前明确保留的边界（未覆盖项）**：
   - **Git 合入与写 outbox 之间强杀**：Git 仓库变更与 `kernel.sqlite` 无法组成单个 ACID 事务；若进程恰好在 `git merge` 已推进基准分支之后、`commitExternalOutbox` 写入 `kernel.sqlite` 之前被强杀，库内尚无 `merge_completed` outbox，重启对账将按 `#52` 将该卡退回 `failed` 并提示合入前核对基准分支。
   - **断电**：与 `#130` 一节相同，macOS 上 SQLite 未开启 `PRAGMA fullfsync`，系统断电时最近一次提交仍可能丢失。

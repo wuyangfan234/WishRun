@@ -90,6 +90,10 @@ export const fetchAuthState = () => authFetch('/api/auth/state')
 export const fetchUpdateCheck = (force, signal) => authFetch(force ? '/api/update-check/refresh' : '/api/update-check', {
   method: force ? 'POST' : 'GET', signal, withSettingsVersion: true,
 })
+/** #359 Published artifacts. A preview link carries its own credential and lasts an hour. */
+export const fetchArtifacts = (filter, signal) => authFetch(`/api/artifacts?${new URLSearchParams(filter)}`, { signal })
+export const createArtifactPreview = (id, version, signal) => authFetch(`/api/artifacts/${id}/versions/${version}/preview`, { method: 'POST', body: {}, signal })
+export const artifactArchiveUrl = (id, version) => `/api/artifacts/${id}/versions/${version}/archive`
 export const login = async (username, password) => {
   authMutationSeq += 1
   const res = await authFetch('/api/login', { method: 'POST', body: { username, password } })
@@ -142,6 +146,7 @@ export async function rpc(name, input = {}, { signal } = {}) {
       const err = new Error(kernelText(data.error) || translate('api.rpcFailedHttp', { name, status: res.status }))
       err.code = data.code || ''
       err.status = res.status
+      if (data.cardId) err.cardId = data.cardId
       throw err
     }
     const snapshot = data.result?.state ?? data.result
@@ -185,6 +190,11 @@ const wbStatusListeners = new Set()
 let wbSource = null
 let wbRetryTimer = null
 let wbStatus = 'disconnected'
+
+// A source can already be closed before the next status notification reaches React.
+export function workbenchStreamDisconnected() {
+  return !wbSource || wbSource.readyState === EventSource.CLOSED
+}
 
 function broadcastWbStatus(next) {
   wbStatus = next
@@ -355,14 +365,16 @@ export function shanghaiYear(ms) {
   return Number.isFinite(date.getTime()) ? Number(yearFormatter.format(date)) : NaN
 }
 
-// Relative years use the Shanghai calendar. Only schedules opt in to 'auto'.
-export function formatShanghaiTime(ms, { includeSeconds = false, dateOnly = false, year = 'never', nowMs = Date.now() } = {}) {
-  const n = Number(ms)
-  const date = new Date(n)
-  if (!(date.getTime() > 0)) return '—'
-  try {
-    const withYear = year === 'always' || (year === 'auto' && shanghaiYear(n) !== shanghaiYear(nowMs))
-    const opts = dateOnly
+// #349 Building an Intl.DateTimeFormat costs far more than using one, and every message on screen formats a time on
+// every render. One instance per locale and shape is enough (at most a handful of keys).
+const shanghaiFormatters = new Map()
+
+function shanghaiFormatter({ dateOnly, withYear, includeSeconds }) {
+  const tag = localeTag()
+  const key = `${tag}|${dateOnly ? 'date' : `${withYear ? 'year' : ''}|${includeSeconds ? 'seconds' : ''}`}`
+  let formatter = shanghaiFormatters.get(key)
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(tag, dateOnly
       ? { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }
       : {
           timeZone: 'Asia/Shanghai',
@@ -373,8 +385,20 @@ export function formatShanghaiTime(ms, { includeSeconds = false, dateOnly = fals
           minute: '2-digit',
           ...(includeSeconds ? { second: '2-digit' } : {}),
           hourCycle: 'h23',
-        }
-    return new Intl.DateTimeFormat(localeTag(), opts).format(date)
+        })
+    shanghaiFormatters.set(key, formatter)
+  }
+  return formatter
+}
+
+// Relative years use the Shanghai calendar. Only schedules opt in to 'auto'.
+export function formatShanghaiTime(ms, { includeSeconds = false, dateOnly = false, year = 'never', nowMs = Date.now() } = {}) {
+  const n = Number(ms)
+  const date = new Date(n)
+  if (!(date.getTime() > 0)) return '—'
+  try {
+    const withYear = year === 'always' || (year === 'auto' && shanghaiYear(n) !== shanghaiYear(nowMs))
+    return shanghaiFormatter({ dateOnly, withYear, includeSeconds }).format(date)
   } catch {
     return date.toISOString().slice(0, 16).replace('T', ' ')
   }

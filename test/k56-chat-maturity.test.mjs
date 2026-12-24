@@ -1,3 +1,4 @@
+// @tier unit
 // #56 frontend: context ring model (never a made-up 0), compaction summaries, ⌘⇧E / ⌘Enter keys, tool argument
 // summaries and the static wiring of the ring button, panel, long-text editor and tool strip toggles.
 import { zhSource } from './helpers/zh-source.mjs'

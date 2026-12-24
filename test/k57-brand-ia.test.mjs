@@ -1,3 +1,4 @@
+// @tier integration @area ops shell
 // #57 品牌与信息架构：顶栏去版本号（保留实时流状态点）、去顶栏「添加项目」、句内产品名（#79 起为 WishRun）、
 // 项目头像组件（首字 + accent，四处统一）。源码文本断言 + lib 纯函数断言 + 已提交 web/dist 断言；
 // 若本机装了 frontend/node_modules，再对 ProjectAvatar 做一次真 SSR（react-dom/server）。

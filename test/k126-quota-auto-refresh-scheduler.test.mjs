@@ -1,3 +1,4 @@
+// @tier unit
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createQuotaAutoRefresh, mergeQuotaRows } from '../frontend/src/lib/quota-auto-refresh.js'

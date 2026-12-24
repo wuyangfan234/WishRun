@@ -1,3 +1,4 @@
+// @tier integration @area runtime topics
 // #254 (OPT-5 Slice 1): Dual-DB Outbox Settlement Transaction (Topic Turns + Stop/Pause Intent)
 // Covers:
 //   T1. kernel.sqlite single-transaction atomicity (messages + runs + settlement_outbox + stop_intent) & lock rollback/buffer

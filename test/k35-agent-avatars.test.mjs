@@ -1,3 +1,4 @@
+// @tier unit
 // #35 Agent Avatar Regression + Visual Picker + Commercial Master-Detail AgentsView:
 // - Deterministic Notion-style SVG portrait derivation (empty avatar -> agent.id)
 // - Consistent avatar across AgentsView list/detail, ChatStream, WorkbenchView header/@mention/cards, TodoDetailDrawer

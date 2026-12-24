@@ -20,7 +20,7 @@ export async function openWithPreferences({ send, evaluate }, url, preferences, 
     const { errorText } = await send('Page.navigate', { url })
     if (errorText) throw new Error(errorText)
     await waitUntil(() => evaluate(`window.__matrixVisit === ${mark} &&
-      !!document.querySelector('.ic-shell[data-ic-ready="true"] .ic-topbar') &&
+      !!document.querySelector('.ic-shell[data-ic-ready="true"] :is(.ic-topbar, .ic-chat-header)') &&
       document.documentElement.lang.startsWith(${JSON.stringify(preferences.locale)})`),
     { label: `应用就绪 ${url} (${preferences.locale})`, timeoutMs: 10_000, signal })
   } finally {

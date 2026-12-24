@@ -1,3 +1,4 @@
+// @tier integration @area todos
 // #45 任务卡删除安全化：停运行 + 清 worktree 与分支 + 8 张 todo_id 表级联（+ attachments 按归属）。
 // #47 documents 改 detach（todo_id 置空、文档保留），与 the legacy plugin deleteTodoCascade 不碰 documents 对齐。
 // Must fail on the old single-table implementation (`case 'delete': db.deleteTodo(todoId)`).
@@ -24,6 +25,8 @@ const TODO_TABLES = {
   memory_tokens: 'todo_id',
   work_journal: 'todo_id',
   work_journal_pending: 'todo_id',
+  artifacts: 'todo_id',
+  artifact_versions: 'todo_id',
 }
 const quiet = { info() {}, warn() {}, error() {} }
 
@@ -108,6 +111,7 @@ function seedTodoRows(db, { projectId, todoId, topicId }) {
   db.db.prepare('INSERT INTO work_journal_pending (idempotency_key, todo_id, entry_json) VALUES (?, ?, ?)')
     .run(`${todoId}:completed:1`, todoId, JSON.stringify({ projectId, topicId, eventKind: 'completed', finalStatus: 'done' }))
   db.issueMemoryToken({ projectId, todoId })
+  db.artifacts.addVersion({ title: 'card page', projectId, todoId, topicId, files: [], totalBytes: 0, archiveBytes: 0, at: Date.now(), versionFloor: () => 0, place() {} })
   db.saveMemory({ scope: 'project', scopeId: projectId, title: 'pending', content: 'waits for review', status: 'pending', sourceTodoId: todoId })
   return db.saveMemory({ scope: 'project', scopeId: projectId, title: 'approved', content: 'project knowledge', status: 'approved', sourceTodoId: todoId })
 }
@@ -216,6 +220,7 @@ test('#45 deleting a running card stops it, removes its worktree + merged branch
     assert.equal(report.detached.usage_records, 1, 'usage kept for the quota views, card id cleared')
     assert.equal(report.detached.work_journal, 1, 'work journal kept as history, card id cleared')
     assert.equal(report.detached.work_journal_pending, 1, 'pending journal entries also survive detached')
+    assert.deepEqual([report.detached.artifacts, report.detached.artifact_versions], [1, 1], 'published pages are kept, card id cleared')
     for (const t of ['todo_watches', 'schedules', 'wake_log', 'memory_tokens']) assert.equal(report.cascade[t], before[t], `${t} rows deleted`)
     // #47: documents are detached, never deleted (the legacy plugin's deleteTodoCascade does not touch documents).
     assert.equal(before.documents, 2, 'fixture: the card has two documents')

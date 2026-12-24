@@ -1,3 +1,4 @@
+// @tier render @area board cards
 // IC_WAITING_EVIDENCE=1 node --test test/waiting-overflow.test.mjs
 import assert from 'node:assert/strict'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
@@ -22,7 +23,7 @@ async function seed(root) {
   try {
     await core.startupRecovery
     core.db.updateSettings({ onboardingCompleted: true })
-    const { id } = core.db.createTopic({ title: '星图收藏迁移' })
+    const { id } = core.db.createTopic({ id: 'moving', title: '星图收藏迁移' })
     core.db.appendTopicMessage(id, { role: 'user', content: '帮我把收藏的星图迁移到新版离线地图。' })
     await core.orchestrator.askUser({
       topicId: id, title: '新版离线地图上线后，旧版星图中收藏的观测位置、历史记录和备注是否需要一起迁移？',
@@ -39,29 +40,25 @@ async function measure() {
   await document.fonts.ready
   await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
   const card = document.querySelector('.ic-waiting-card')
-  const row = card.querySelector('.ic-row')
-  const size = el => ({ scrollWidth: el.scrollWidth, clientWidth: el.clientWidth })
+  const pane = card.closest('.ic-chat-pane')
+  // A text node has no box: its sizes stay undefined, only its lines count.
+  const size = el => ({ scrollWidth: el.scrollWidth, clientWidth: el.clientWidth, clientHeight: el.clientHeight, scrollHeight: el.scrollHeight })
   const textSize = el => {
     const range = document.createRange()
     range.selectNodeContents(el)
-    return { ...size(el), lines: new Set([...range.getClientRects()].map(r => r.top)).size }
+    return { ...size(el), text: el.textContent, lines: new Set([...range.getClientRects()].map(r => r.top)).size }
   }
-  const options = [...row.querySelectorAll('button.ic-btn.sm')].map(el => {
-    const { x, y, width, height } = el.getBoundingClientRect()
-    return {
-      ...textSize(el), y, clientHeight: el.clientHeight, scrollHeight: el.scrollHeight,
-      text: el.textContent, className: el.className,
-      reachable: el.contains(document.elementFromPoint(x + width / 2, y + height / 2)),
-    }
-  })
+  const open = card.querySelector('[data-testid="decision-open-desk"]')
+  const { x, y, width, height } = open.getBoundingClientRect()
   return {
-    width: innerWidth, height: innerHeight, theme: document.documentElement.dataset.theme,
-    pane: size(card.closest('.ic-chat-pane')), card: size(card), title: textSize(card.querySelector('strong')),
-    why: textSize(card.querySelector('.ic-between + div')), row: size(row), options,
+    width: innerWidth, height: innerHeight, theme: document.documentElement.dataset.theme, cardId: card.dataset.cardId,
+    controls: card.querySelectorAll('button, input, textarea').length, aurora: document.querySelector('.ic-chief-aurora').dataset.state,
+    pane: size(pane), card: size(card), title: textSize(card.querySelector('strong')), brief: textSize(card.querySelector('.ic-decision-notice-brief')),
+    open: { ...size(open), lines: textSize(open.lastChild).lines, reachable: open.contains(document.elementFromPoint(x + width / 2, y + height / 2)) },
   }
 }
 
-renderTest('#86 待决策长选项完整换行，短选项同行，推荐答复保留原文', {
+renderTest('#86 / #346 聊天区的等待卡只放摘要与去许愿台的入口：长文本不撑破；暂搁后不再催，拍板后消失', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 60000,
 }, async signal => {
   const [port, mcpPort, debugPort] = await freePorts(3)
@@ -76,28 +73,23 @@ renderTest('#86 待决策长选项完整换行，短选项同行，推荐答复�
     page = await openPage(debugPort)
     const { send, evaluate } = page
     const checks = []
-    for (const [width, height] of [[1440, 900], [390, 844]]) {
+    for (const [width, height] of [[1440, 900], [1280, 720], [390, 844]]) {
       await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width === 390 })
       for (const theme of ['light', 'dark']) {
-        await send('Page.navigate', { url: kernel.base + '/?theme=' + theme })
+        await send('Page.navigate', { url: kernel.base + '/?theme=' + theme + (width === 390 ? '&topic=moving' : '') })
         await waitFor(() => evaluate(`document.documentElement.dataset.theme === '${theme}' &&
           document.querySelector('.ic-waiting-card')?.offsetWidth > 0`), 'waiting card')
         const check = await evaluate('(' + measure + ')()')
-        const { pane, card, title, why, row, options } = check
+        const { pane, card, title, brief, open } = check
         const where = JSON.stringify(check)
         assert.deepEqual([check.width, check.height, check.theme], [width, height, theme], where)
-        for (const el of [card, title, why, row, pane, ...options]) {
-          assert.ok(el.clientWidth > 0 && el.scrollWidth <= el.clientWidth, where)
-        }
-        assert.deepEqual(options.map(o => o.text), ['★ ' + labels[0], ...labels.slice(1)])
-        assert.match(options[0].className, /\bprimary\b/)
-        for (const o of options) {
-          assert.match(o.className, /\bic-waiting-option\b/)
-          assert.ok(o.reachable && o.scrollHeight <= o.clientHeight, where)
-        }
-        assert.ok([title, why, options[0], options[1]].every(el => el.lines > 1), where)
-        assert.ok(options[2].lines === 1 && options[3].lines === 1, where)
-        assert.equal(options[2].y, options[3].y, where)
+        for (const el of [card, title, brief, open, pane]) assert.ok(el.clientWidth > 0 && el.scrollWidth <= el.clientWidth, where)
+        assert.ok(title.lines > 1 && title.text.includes('观测位置、历史记录和备注是否需要一起迁移'), where)
+        assert.match(brief.text, /StarAtlasSavedObservationLocationsAndPersonalNotesFromDesktop/)
+        assert.equal(check.controls, 1, 'the chat offers no answer and no way to drop the question')
+        assert.ok(open.reachable && open.lines === 1, where)
+        assert.ok(card.clientHeight <= height / 2 && card.scrollHeight <= card.clientHeight, where)
+        assert.equal(check.aurora, 'waiting')
         if (evidence) {
           mkdirSync(evidence, { recursive: true })
           check.file = width + '-' + theme + '.png'
@@ -107,24 +99,48 @@ renderTest('#86 待决策长选项完整换行，短选项同行，推荐答复�
         }
       }
     }
-    await evaluate("document.querySelector('.ic-waiting-option.primary').click()")
+    await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+    await send('Page.navigate', { url: kernel.base + '/?theme=light' })
+    const click = async id => {
+      const selector = JSON.stringify(`[data-testid="${id}"]`)
+      await waitFor(() => evaluate(`!!document.querySelector(${selector}) && !document.querySelector(${selector}).disabled`), id)
+      await evaluate(`document.querySelector(${selector}).click()`)
+    }
+    const { cardId } = await (async () => {
+      await waitFor(() => evaluate("document.querySelector('.ic-waiting-card')?.offsetWidth > 0"), 'waiting card again')
+      return evaluate('(' + measure + ')()')
+    })()
+    const toCard = async () => {
+      await click('decision-open-desk')
+      await waitFor(() => evaluate(`document.querySelector('[data-testid="deck-active-card"]')?.dataset.cardId === ${JSON.stringify(cardId)}`), 'the desk shows the same card')
+    }
+    const closeDesk = async () => {
+      await click('deck-close-btn')
+      await waitFor(() => evaluate("!document.querySelector('[data-testid=\"card-deck-stage\"]')"), 'desk closed')
+    }
+    const state = "[document.querySelector('.ic-waiting-card')?.classList.contains('is-put-aside'), document.querySelector('.ic-chief-aurora').dataset.state].join()"
+
+    await toCard()
+    await click('deck-btn-put-aside')
+    await waitFor(() => evaluate(state + " === 'true,idle'"), 'put aside: the chat no longer asks')
+    assert.match(await evaluate("document.querySelector('.ic-waiting-card strong').textContent"), /^已暂搁：/)
+    await closeDesk()
+    await toCard()
+    await click('deck-btn-reopen')
+    await waitFor(() => evaluate(state + " === 'false,waiting'"), 'reopened: the chat asks again')
+    await waitFor(() => evaluate("document.querySelector('[data-testid=\"card-deck-stage\"]').dataset.deckTab"), 'desk tab')
+    await closeDesk()
+    await toCard()
+    await click('deck-opt-q-1-opt-1')
+    await click('deck-btn-submit')
     const topic = await waitFor(async () => {
       const [current] = (await rpc(kernel.base, 'get-state', { full: true })).result.topics
       return current.queue.length && current
     }, 'queued reply')
     assert.equal(topic.waiting, null)
-    assert.deepEqual(topic.queue.map(item => item.text), [labels[0]])
-
-    // A full set of four 120-character options must not push the last choice off a short desktop.
-    const options = labels.map(label => label.padEnd(120, '星图迁移'))
-    await rpc(kernel.base, 'update-topic', { id: topic.id, waiting: { title: '迁移策略', why: '请选择保留范围。', options } })
-    await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false })
-    await send('Page.navigate', { url: kernel.base + '/?theme=light' })
-    await waitFor(() => evaluate("document.querySelector('.ic-waiting-option')?.textContent.length === 120"), 'four long options')
-    await evaluate("const card = document.querySelector('.ic-waiting-card'); card.scrollTop = card.scrollHeight")
-    const stress = await evaluate('(' + measure + ')()')
-    assert.ok(stress.options[3].reachable, '滚动卡片后应能点击最后一个选项')
-    assert.ok(stress.options.every(o => o.scrollWidth <= o.clientWidth && o.scrollHeight <= o.clientHeight))
+    assert.equal(topic.queue.length, 1)
+    assert.ok(topic.queue[0].text.includes(labels[0]), topic.queue[0].text)
+    await waitFor(() => evaluate("!document.querySelector('.ic-waiting-card')"), 'answered: the summary is gone')
     if (evidence) writeFileSync(join(evidence, 'render-report.json'), JSON.stringify(checks, null, 2) + '\n')
   } finally {
     unwatch()

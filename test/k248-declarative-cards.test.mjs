@@ -1,3 +1,4 @@
+// @tier integration @area cards
 // #248 (OPT-1 Slice 1): Declarative Decision/Delivery Cards backend protocol,
 // backward-compatible ask_user multi-question extension, and host-authoritative delivery snapshot aggregation.
 import { test } from 'node:test'
@@ -372,13 +373,14 @@ test('#248-3 ask_user 向后兼容 + 多题/取舍/推荐不预选/行内手写�
   assert.ok(legacyState.question.offerId)
   assert.ok(legacyState.question.lifecycleId)
 
-  // Legacy todo-action answer_question (no offerId) still works and syncs the linked card to resolved.
-  const legacyAnswer = await rpcPost(baseUrl, 'todo-action', {
-    todoId: legacyTodo.id,
-    action: 'answer_question',
-    optionId: 'opt-1',
-    note: '保持一致',
-  })
+  // todo-action answer_question answers a plain single question and closes its card. #351: like an extended card, it has
+  // to name the offer it answers, through the RPC and in the kernel alike.
+  const legacyInput = { todoId: legacyTodo.id, action: 'answer_question', optionId: 'opt-1', note: '保持一致' }
+  const noOffer = await rpcPost(baseUrl, 'todo-action', legacyInput)
+  assert.deepEqual([noOffer.status, noOffer.body.code], [400, ERROR_CODES.CARD_SCHEMA_INVALID])
+  await assert.rejects(engine.orchestrator.answerQuestion({ todoId: legacyTodo.id, optionId: 'opt-1' }), { code: ERROR_CODES.CARD_SCHEMA_INVALID })
+  assert.deepEqual([engine.db.getTodo(legacyTodo.id).phase, engine.db.getCard(legacyState.question.cardId).status], ['confirm', 'open'])
+  const legacyAnswer = await rpcPost(baseUrl, 'todo-action', { ...legacyInput, offerId: legacyState.question.offerId })
   assert.equal(legacyAnswer.status, 200)
   const afterLegacy = engine.db.getTodo(legacyTodo.id)
   assert.equal(afterLegacy.question.answeredOptionId, 'opt-1')
@@ -673,8 +675,8 @@ test('#248-4 角色权限边界（fail-closed）：总管/主程/审查官/话�
   await bridge.listen(0)
 
   // Tool registry & ACP reviewer read-only allowlist invariants.
-  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 48)
-  assert.equal(engine.tools.size, 48)
+  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 52)
+  assert.equal(engine.tools.size, 52)
   for (const readTool of ['list_cards', 'get_card', 'get_delivery_snapshot']) {
     assert.equal(engine.tools.get(readTool)?.readOnly, true)
     assert.equal(REVIEWER_KERNEL_MCP_READ_TOOLS.includes(readTool), true)

@@ -1704,7 +1704,7 @@ export default function SettingsView({
     try {
       const days = Math.max(1, Math.min(365, Number(drafts.retentionDays) || 30))
       const res = await rpc('run-retention-cleanup', { retentionDays: days })
-      notify?.(translate('settings.archivedCardsClearedLogsAndAttachments', { archivedTodos: res.archivedTodos || 0, wakeDeleted: res.wakeDeleted || 0, documentsDeleted: res.documentsDeleted || 0, attachmentsDeleted: res.attachmentsDeleted || 0 }), 'success')
+      notify?.(translate('settings.archivedCardsClearedLogsAndAttachments', { archivedTodos: res.archivedTodos || 0, cardsArchived: res.cardsArchived || 0, wakeDeleted: res.wakeDeleted || 0, documentsDeleted: res.documentsDeleted || 0, attachmentsDeleted: res.attachmentsDeleted || 0 }), 'success')
       const next = await rpc('get-retention-status', {})
       setRetentionInfo(next)
       const st = await rpc('get-state', {})
@@ -1792,7 +1792,7 @@ export default function SettingsView({
           </>
         ) : (
           <>
-            <div className="ic-settings-head">
+            <div className="ic-settings-head ic-page-head-text">
               <h1 className="ic-page-title">{translate('nav.settings')}</h1>
               <div className="ic-hint">{currentTab.desc}</div>
             </div>
@@ -1912,6 +1912,19 @@ export default function SettingsView({
                   onChange={v => saveNow({ newTopicAutopilotDefault: v }, v ? translate('settings.autoOnForNewTopics') : translate('settings.autoOffForNewTopics'))}
                   label={translate('settings.enableAutoForNewTopics')}
                   testId="switch-new-topic-autopilot-default"
+                />
+              </Row>
+              <Row
+                title={translate('settings.chiefVisualBlocks')}
+                desc={translate('settings.chiefVisualBlocksDesc')}
+                hint={translate('settings.chiefVisualBlocksHint')}
+              >
+                <Switch
+                  checked={settings.chiefVisualBlocksEnabled !== false}
+                  disabled={savingKey === 'chiefVisualBlocksEnabled'}
+                  onChange={v => saveNow({ chiefVisualBlocksEnabled: v }, v ? translate('settings.chiefVisualBlocksOn') : translate('settings.chiefVisualBlocksOff'))}
+                  label={translate('settings.chiefVisualBlocks')}
+                  testId="switch-chief-visual-blocks"
                 />
               </Row>
             </Section>

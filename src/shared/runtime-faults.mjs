@@ -10,7 +10,7 @@
 //   confined to its own promise chain, while exiting would drop every running build/review session);
 //   an uncaught exception is logged + recorded and then the process exits non-zero via `onFatal`,
 //   because after a synchronous throw escapes to the event loop Node's state is undefined.
-import { appendFileSync, mkdirSync } from 'node:fs'
+import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { redactText } from './redact.mjs'
 
@@ -65,6 +65,40 @@ export function createFaultLog({ limit = 50, file = null, clock = () => Date.now
         fileError,
       }
     },
+  }
+}
+
+// Quoted text may be a piece of the input, a long run with digits may be a key. The full entry stays in the fault log.
+function publicMessage(message) {
+  const line = String(message ?? '').trim().split('\n')[0].slice(0, 1000)
+    .replace(/(?<!\w)(["'`]).*?(?:\1|$)/g, '$1…$1')
+    .replace(/(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[\w-]{16,}/g, '…')
+  return line.length > 200 ? line.slice(0, 200) + '…' : line
+}
+
+/** #360 The newest process-level fault among `entries` (newest first), short enough for the shutdown record. */
+export function processFaultSummary(entries) {
+  const entry = entries.find(e => e?.source === 'uncaughtException' || e?.source === 'unhandledRejection')
+  return entry
+    ? { source: entry.source, at: new Date(entry.at).getTime(), name: String(entry.name).slice(0, 60), message: publicMessage(entry.message) }
+    : null
+}
+
+/** #360 Entries appended to the fault log file since `since` (ms), newest first. Reads the last 256 KB at most. */
+export function readRecentFaults(file, since) {
+  let fd
+  try {
+    fd = openSync(file, 'r')
+    const { size } = fstatSync(fd)
+    const tail = Buffer.alloc(Math.min(size, 256 * 1024))
+    readSync(fd, tail, 0, tail.length, size - tail.length)
+    return tail.toString('utf8').split('\n').flatMap(line => {
+      try { return [JSON.parse(line)] } catch { return [] } // the cut first line, the empty last one
+    }).filter(entry => Date.parse(entry?.at) >= since).reverse()
+  } catch {
+    return [] // no fault was ever logged
+  } finally {
+    if (fd !== undefined) closeSync(fd)
   }
 }
 

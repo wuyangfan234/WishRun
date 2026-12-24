@@ -1,3 +1,4 @@
+// @tier render @area board cards
 // IC_K188_EVIDENCE=1 node --test test/k188-state-sync-render.test.mjs
 // #188 真渲染：真内核（SQLite / RPC / SSE）+ 真浏览器。密集事件下工作台只发增量请求；通知、待答复、活动遥测、
 // 删除、乱序 / 重复 / 丢帧、不认识的事件、SSE 重连、第二个标签页、不支持增量的旧内核，页面都与数据库一致。
@@ -315,6 +316,8 @@ renderTest('#188 真渲染：密集事件只发增量；通知 / 活动 / 删除
     assert.equal(await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, 'phone: no horizontal overflow')
     await capture('mobile-chat')
     // The board panel of the phone layout follows the same deltas.
+    await page.evaluate("document.querySelector('[data-testid=chat-back]').click()")
+    await wait("!!document.querySelector('[data-testid=phone-board]')")
     await page.evaluate("document.querySelector('[data-testid=phone-board]').click(); for (const close of document.querySelectorAll('.ic-toast button')) close.click()")
     db.updateTodo(building, { title: '导入观测点 手机看板实时' })
     frame('core.todo.updated', { todoId: building })

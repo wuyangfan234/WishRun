@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { createHarnessRegistry, engineOf, protocolOf } from '../src/harness/registry.mjs'
 import { createAcpAdapter } from '../src/harness/acp/adapter.mjs'
 import { createStreamJsonAdapter } from '../src/harness/stream-json/adapter.mjs'
+import { createPiRpcAdapter } from '../src/harness/pi-rpc/adapter.mjs'
 import { createHermesAcpAdapter } from '../src/adapters/hermes-acp.mjs'
 import { createMcpBridge } from '../src/mcp-bridge.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
@@ -48,10 +49,10 @@ const bridge = createMcpBridge({
   tools, log, serverName: 'infinite-code',
   makeRun: identity => ({ identity, signal: AbortSignal.timeout(RUN_TIMEOUT_MS) }),
 })
-const common = { cwd, log, mcpListed: ({ sessionId, since }) => bridge.toolsListedSince(sessionId, since) }
+const common = { cwd, log, mcpListed: ({ sessionId, since, waitMs, signal }) => bridge.whenToolsListed(sessionId, since, waitMs, { signal }) }
 const adapter = manifest.id === 'hermes-acp'
   ? createHermesAcpAdapter({ ...common, command: manifest.launch.command, args: manifest.launch.args })
-  : (report.protocol === 'acp' ? createAcpAdapter : createStreamJsonAdapter)({ manifest, ...common })
+  : { acp: createAcpAdapter, 'stream-json': createStreamJsonAdapter, 'pi-rpc': createPiRpcAdapter }[report.protocol]({ manifest, ...common })
 let runtime, sid, url
 async function turn(prompt) {
   const result = await runtime.run(sid, prompt, { wait: true })

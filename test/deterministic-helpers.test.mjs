@@ -1,3 +1,4 @@
+// @tier integration @area runtime
 // #237 Unit & real-process tests for shared deterministic test helpers and fake-acp-agent gates.
 import test from 'node:test'
 import assert from 'node:assert/strict'

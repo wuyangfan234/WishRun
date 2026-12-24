@@ -1,3 +1,4 @@
+// @tier integration @area server
 // E2/E3 locks (#240): the error-code registry (src/shared/errors.mjs) matches docs/errors.md and every code
 // literal in src/ via line-independent symbol anchors (`src/<path>.mjs#<symbol>`), and the kernel's version
 // comes from package.json only (src/shared/version.mjs) and reaches the wire.
@@ -110,7 +111,7 @@ test('E2: wire values the business layer branches on are pinned', () => {
   // Changing any of these breaks callers (e.g. runtime.test asserts -32001 for a rejected token).
   assert.deepEqual(
     Object.fromEntries(ERRORS.filter(e => e.kind === 'jsonrpc').map(e => [e.name, e.code])),
-    { MCP_TOKEN_INVALID: -32001, ACP_SESSION_NOT_FOUND: -32002, METHOD_NOT_FOUND: -32601, INVALID_PARAMS: -32602, INTERNAL_ERROR: -32603, PARSE_ERROR: -32700 },
+    { MCP_TOKEN_INVALID: -32001, ACP_SESSION_NOT_FOUND: -32002, INVALID_REQUEST: -32600, METHOD_NOT_FOUND: -32601, INVALID_PARAMS: -32602, INTERNAL_ERROR: -32603, PARSE_ERROR: -32700 },
   )
 })
 

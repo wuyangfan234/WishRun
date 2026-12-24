@@ -1,3 +1,4 @@
+// @tier render @area quota
 // #74 Antigravity compliance notice. Detection attaches a structured notice to the Antigravity row only;
 // the source is still listed, addable and checkable. Detection stays offline and never runs `agy`.
 import { test } from 'node:test'

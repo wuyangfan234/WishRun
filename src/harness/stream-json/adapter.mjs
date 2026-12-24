@@ -129,7 +129,7 @@ const turnError = (message, extra = {}) => Object.assign(new Error(message), { c
 /**
  * @param {{
  *   manifest: object, cwd?: string, env?: Record<string,string>, log?: object, frameLog?: string|null,
- *   mcpListed?: (o: { sessionId: string, since: number }) => boolean|Promise<boolean>,
+ *   mcpListed?: (o: { sessionId: string, since: number, waitMs: number, signal: AbortSignal }) => boolean|Promise<boolean>,
  *   spawnImpl?: typeof spawnCli, maxLineBytes?: number,
  * }} opts
  */
@@ -347,7 +347,7 @@ export function createStreamJsonAdapter({
     ]
     const dialect = createDialect(m.dialect)
     const spawnedAt = Date.now()
-    const turn = { text: [], tools: [], cancelled: false, timedOut: '', mcpRefused: false, result: null, notices: [], stdoutText: [], stderr: '', initSeen: false, mcpCheck: false, child: null }
+    const turn = { text: [], tools: [], cancelled: false, timedOut: '', mcpRefused: false, mcpRevoked: false, result: null, notices: [], stdoutText: [], stderr: '', initSeen: false, mcpCheck: false, child: null }
     entry.running = turn
 
     return new Promise((resolve, reject) => {
@@ -355,11 +355,13 @@ export function createStreamJsonAdapter({
       let initTimer = null
       let idleTimer = null
       let graceTimer = null
+      const listWait = new AbortController()
       const clearTimers = () => { clearTimeout(initTimer); clearTimeout(idleTimer); clearTimeout(graceTimer) }
       const finish = (err, value) => {
         if (settled) return
         settled = true
         clearTimers()
+        listWait.abort()
         entry.running = null
         const assistant = turn.text.join('')
         const outcome = err ? 'failed' : (value?.stopReason === 'cancelled' ? 'cancelled' : 'completed')
@@ -392,17 +394,14 @@ export function createStreamJsonAdapter({
 
       const verifyMcp = async () => {
         if (!entry.mcpServers.length || !m.verifyListed || typeof mcpListed !== 'function') return
-        const deadline = Date.now() + m.timeouts.mcpListedMs
-        for (;;) {
-          let ok = false
-          try { ok = Boolean(await mcpListed({ sessionId: kernelId, since: spawnedAt })) } catch {}
-          if (ok || settled) return
-          if (Date.now() >= deadline) break
-          await new Promise(r => { const t = setTimeout(r, 100); t.unref?.() })
-        }
-        if (settled) return
+        // Asked once (bridge.whenToolsListed): true when the listing happens, false after waitMs or when the turn ends.
+        let listed = false
+        try {
+          listed = Boolean(await mcpListed({ sessionId: kernelId, since: spawnedAt, waitMs: m.timeouts.mcpListedMs, signal: listWait.signal }))
+        } catch (err) { turn.mcpRevoked = err?.revoked === true }
+        if (listed || settled) return
         turn.mcpRefused = true
-        log.warn?.(`[stream-json] ${m.id}: the CLI did not fetch tools/list within ${m.timeouts.mcpListedMs} ms; killing the turn`)
+        log.warn?.(`[stream-json] ${m.id}: ${turn.mcpRevoked ? 'the session was removed before the CLI fetched tools/list' : `the CLI did not fetch tools/list within ${m.timeouts.mcpListedMs} ms`}; killing the turn`)
         killTree(child)
       }
 
@@ -475,7 +474,8 @@ export function createStreamJsonAdapter({
         if (turn.cancelled) { finish(null, { stopReason: 'cancelled', usage: null }); return }
         if (turn.mcpRefused) {
           const err = Object.assign(new Error(`${m.id}: the CLI did not fetch tools/list from the session's MCP server within ${m.timeouts.mcpListedMs} ms; refusing to run without tools`), { code: 'HARNESS_MCP_NOT_LISTED' })
-          failHealth(err, 'mcp')
+          // A session removed meanwhile says nothing about the harness.
+          if (!turn.mcpRevoked) failHealth(err, 'mcp')
           finish(err)
           return
         }

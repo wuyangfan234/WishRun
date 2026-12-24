@@ -280,16 +280,6 @@ export function gateLabel(td, kind = todoGateKind(td)) {
 const ts = x => Number(x?.updatedAt || 0)
 const plain = (text, max) => String(text || '').replace(/[#*`>_~\[\]]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max)
 
-function shortHash(text) {
-  let h = 2166136261
-  const s = String(text || '')
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i)
-    h = Math.imul(h, 16777619)
-  }
-  return (h >>> 0).toString(36)
-}
-
 function lastAssistant(topic) {
   const list = Array.isArray(topic?.messages) ? topic.messages : []
   for (let i = list.length - 1; i >= 0; i--) {
@@ -337,12 +327,7 @@ export function collectCompletionEvents(prevState, nextState) {
     const wait = openWaiting(tp)
     const oldWait = openWaiting(old)
     if (wait && (!oldWait || Number(oldWait.askedAt || 0) !== Number(wait.askedAt || 0))) {
-      events.push({ id: `topic-wait:${tp.id}:${Number(wait.askedAt || 0) || ts(tp)}`, kind: 'topic-wait', tone: 'attention', title: translate('notifications.leadNeedsYourDecision', { name }), body: plain(decisionTitle(wait.title) || wait.why, 120), topicId: tp.id })
-    }
-    const briefWait = String(tp.brief?.waitingOnYou || '').trim()
-    const oldBriefWait = String(old.brief?.waitingOnYou || '').trim()
-    if (briefWait && !oldBriefWait) {
-      events.push({ id: `topic-brief-wait:${tp.id}:${shortHash(briefWait)}`, kind: 'topic-wait', tone: 'attention', title: translate('notifications.actionNeeded2', { name }), body: plain(briefWait, 120), topicId: tp.id })
+      events.push({ id: `topic-wait:${tp.id}:${Number(wait.askedAt || 0) || ts(tp)}`, kind: 'topic-wait', tone: 'attention', title: translate('notifications.leadNeedsYourDecision', { name }), body: plain(decisionTitle(wait.title) || wait.why, 120), topicId: tp.id, cardId: wait.cardId || '' })
     }
     const reply = lastAssistant(tp)
     const oldReply = lastAssistant(old)

@@ -1,3 +1,4 @@
+// @tier integration @area topics engine
 // Tests for Todo #33: context window extraction (_meta.totalContextTokens), DB persistence,
 // get-state exposure, configurable threshold advisory (without auto-compaction), and unknown handling.
 import { test } from 'node:test'

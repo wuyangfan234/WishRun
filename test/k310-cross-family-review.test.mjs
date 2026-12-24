@@ -1,3 +1,4 @@
+// @tier integration @area todos merge
 // #310 Reviewer cross-family switch and review routing notice.
 //  - failover: the switch (default on) keeps the #251 soft preference; off → configured order on every path
 //    (start, cooling, quota, failover); an explicit pin wins either way; agents without the field read as on

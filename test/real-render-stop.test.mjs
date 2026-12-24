@@ -1,3 +1,4 @@
+// @tier integration
 import assert from 'node:assert/strict'
 import { rmSync, readFileSync, existsSync, mkdirSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'

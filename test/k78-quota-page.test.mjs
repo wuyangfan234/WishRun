@@ -1,3 +1,4 @@
+// @tier render @area quota
 // #78 额度与用量 is its own primary-nav page: every click on the workbench quota strip lands there (not in
 // Settings), the page owns the full provider / refresh / edit / usage feature set, and Settings → 运行环境 only
 // keeps a one-line summary + link. Static wiring checks, pure helper checks, and one real render over CDP
@@ -149,7 +150,7 @@ test('#78 helpers: rows, remedies, reset time, summary line, edit payload', () =
 
 // ── real render ────────────────────────────────────────────────────────────────────────────────────────────
 const CHROMIUM = findChromium()
-const ON_QUOTA = `!!document.querySelector('[data-testid="quota-view"]') && !document.querySelector('.ic-set-section') && document.querySelector('.ic-topbar-title')?.textContent.trim() === '额度与用量'`
+const ON_QUOTA = `!!document.querySelector('[data-testid="quota-view"]') && !document.querySelector('.ic-set-section') && document.querySelector('.ic-topbar-title, .ic-phone-head-title')?.textContent.trim() === '额度与用量'`
 
 renderTest('#78 real render: every strip target, the rail, the mobile drawer and the settings link open 额度与用量',
   { skip: CHROMIUM ? false : 'no Chromium/Chrome binary found (set INFINITE_CODE_CHROMIUM)', timeout: 120000 },

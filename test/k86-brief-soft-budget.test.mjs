@@ -1,3 +1,4 @@
+// @tier integration @area topics
 // #86 简报写入侧软预算：BRIEF_SOFT_LIMITS / findOversizedBriefFields + update_topic_brief oversized 提示
 // + 总管执行准则「话题简报要短」（#139 起 worker 改为「简报由总管维护」）。覆盖真实 createCoreEngine + createMcpBridge HTTP JSON-RPC 与真实会话 prompt。
 import { test } from 'node:test'
@@ -177,7 +178,7 @@ test('#86 diff-budget: BRIEF_SOFT_LIMITS exported & frozen, clampBrief 2000/2001
   )
 })
 
-test('#86 MCP update_topic_brief over real createMcpBridge: returns oversized hints without rejecting or mutating content; tool count stays 48', async () => {
+test('#86 MCP update_topic_brief over real createMcpBridge: returns oversized hints without rejecting or mutating content; tool count stays 52', async () => {
   const root = makeTempRoot('ic-k86-mcp-')
   const runtime = createFakeRuntime()
   const engine = createCoreEngine({
@@ -196,15 +197,15 @@ test('#86 MCP update_topic_brief over real createMcpBridge: returns oversized hi
   })
 
   try {
-    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 48)
-    assert.equal(engine.tools.size, 48)
+    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 52)
+    assert.equal(engine.tools.size, 52)
 
     await bridge.listen(0)
     const token = bridge.issueToken({ sessionId: 'chief-k86', userId: 1, profile: 'default' })
     const url = bridge.urlFor(token)
 
     const listRes = await mcpPost(url, 'tools/list', {}, 1)
-    assert.equal(listRes.result.tools.length, 48)
+    assert.equal(listRes.result.tools.length, 52)
     const toolMeta = listRes.result.tools.find(t => t.name === 'update_topic_brief')
     assert.ok(toolMeta, 'update_topic_brief is registered')
     assert.match(toolMeta.description, /goal ≤200.*progress ≤400.*next ≤100/)

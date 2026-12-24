@@ -1,3 +1,4 @@
+// @tier integration @area ops todos
 // #59 规模与生命周期：Keyset 分页边界、看门狗轻量投影 + 索引、get-state 分页视图、话题自动归档（选卡规则 / 审计 /
 // 恢复 / 不唤醒）、每日维护节流、保留裁剪先备份、前端分页视图纯函数。断言打真实入口：真 openCoreDb、真 createCoreEngine
 // （dispatchRpc / tickWatchdog / tickMaintenance），前端纯函数直接 import。

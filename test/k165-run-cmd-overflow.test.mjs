@@ -1,3 +1,4 @@
+// @tier render @area todos runtime
 // k165 Card detail drawer "Runs" tab & sibling overflow audit:
 // 1. Tool rows in RunLogPanel (.ic-runlog-tool-name) had flex: 0 0 auto without min-width/overflow/ellipsis, so long
 //    command titles (both with spaces like "Run node ..." / "File .../AgentsView.jsx" and unbroken paths) overflowed
@@ -7,7 +8,7 @@
 //    - DiffFileCard header (.ic-diff-file-path-wrap / .ic-diff-file-path / .ic-diff-file-stats) in drawer & RepoBrowser
 //    - Drawer overview mobile single-column grid (minmax(0, 1fr)), .ic-gate-failures, .ic-drawer-checklist
 //    - Drawer timeline failed/remedy row (flex: '1 1 160px' prevents 4px vertical column crush on 360/390px phones)
-//    - Chief ToolStrip single oversized pill (flex: 0 1 auto keeps +N and Expand all visible), ApprovalInbox badge, KB row meta time
+//    - Chief ToolStrip single oversized pill (flex: 0 1 auto keeps +N and Expand all visible), KB row meta time
 // IC_K165_EVIDENCE=1 node --test test/k165-run-cmd-overflow.test.mjs writes screenshots + report.json to
 // evidence/k165-run-cmd-overflow/ (IC_K165_EVIDENCE=before writes to evidence/k165-run-cmd-overflow/before/).
 import test from 'node:test'
@@ -80,14 +81,12 @@ test('k165 静态守卫：运行页工具名/参数/等待条/实时行、差异
   }
   assert.match(ruleBody(css, '.ic-diff-file-stats'), /flex-shrink:\s*0;/)
 
-  // 5. Drawer overview mobile grid, gate failures, acceptance checklist, inbox badge & KB meta time
+  // 5. Drawer overview mobile grid, gate failures, acceptance checklist & KB meta time
   const mobileGridAt = css.indexOf('.ic-grid-2,\n  .ic-grid-3,')
   assert.ok(mobileGridAt > 0, 'mobile stacked grid rule exists')
   assert.match(css.slice(mobileGridAt, css.indexOf('}', mobileGridAt)), /grid-template-columns:\s*minmax\(0,\s*1fr\);/, 'mobile grids must use minmax(0, 1fr)')
   assert.match(ruleBody(css, '.ic-gate-failures'), /overflow-wrap:\s*anywhere;/)
   assert.match(ruleBody(css, '.ic-drawer-checklist'), /overflow-wrap:\s*anywhere;/)
-  assert.match(ruleBody(css, '.ic-inbox-item-title'), /min-width:\s*0;/)
-  assert.match(ruleBody(css, '.ic-inbox-item-top > .ic-badge'), /flex-shrink:\s*0;/)
   assert.match(ruleBody(css, '.ic-kb-row-meta > :first-child'), /overflow:\s*hidden;/)
   assert.match(ruleBody(css, '.ic-kb-row-time'), /flex-shrink:\s*0;/)
   assert.match(ruleBody(css, '.ic-set-row-desc'), /overflow-wrap:\s*anywhere;/)
@@ -205,7 +204,7 @@ function seed(dataDir) {
         { role: 'run', type: 'tool', seq: 7, runId: 'run-live', src: 'build', at: baseAt + 7000, callId: 'w1', name: LONG_UNBROKEN_NAME, args: '', sig: 'wait-sig', status: 'running' },
       ],
     })
-    // Pending confirm card with a very long unbroken title so ApprovalInbox popover renders a real item.
+    // Pending confirm card with a very long unbroken title so the wish desk list renders a real row.
     db.createTodo({
       projectId: 'proj-demo',
       topicId: topic.id,
@@ -582,22 +581,21 @@ renderTest('k165 真渲染：运行页长命令/无空格路径不遮挡耗时�
       }
     }
 
-    // Sibling surface checks (360/390/1440): ApprovalInbox real popover, Knowledge view real doc row, ToolStrip CSS + live bar CSS
+    // Sibling surface checks (360/390/1440): wish desk list, Knowledge view real doc row, ToolStrip CSS + live bar CSS
     await viewport(390, 844)
     await send('Page.navigate', { url: `${kernel.base}/?theme=light&welcome=0` })
     await waitFor(() => evaluate('!!document.querySelector("[data-testid=\\"approval-inbox-btn\\"]")'), 'inbox btn')
     await evaluate('document.querySelector("[data-testid=\\"approval-inbox-btn\\"]").click(); true')
-    await waitFor(() => evaluate('!!document.querySelector(".ic-inbox-item")'), 'inbox item')
-    const inboxM = await evaluate(`(() => {
-      const item = document.querySelector('.ic-inbox-item')
-      const title = item.querySelector('.ic-inbox-item-title')
-      const badge = item.querySelector('.ic-inbox-item-top .ic-badge')
-      const tb = title.getBoundingClientRect(), bb = badge.getBoundingClientRect(), ib = item.getBoundingClientRect()
-      return { titleR: +tb.right.toFixed(1), badgeL: +bb.left.toFixed(1), badgeR: +bb.right.toFixed(1), itemR: +ib.right.toFixed(1), badgeSw: badge.scrollWidth, badgeCw: badge.clientWidth }
+    await waitFor(() => evaluate('!!document.querySelector(".ic-deck-row")'), 'desk row')
+    const deskM = await evaluate(`(() => {
+      const row = document.querySelector('.ic-deck-row'), list = document.querySelector('.ic-deck-list')
+      const box = el => { const r = el.getBoundingClientRect(); return { l: +r.left.toFixed(1), t: +r.top.toFixed(1), r: +r.right.toFixed(1), b: +r.bottom.toFixed(1) } }
+      return { row: box(row), title: box(row.querySelector('.ic-deck-row-title')), meta: box(row.querySelector('.ic-deck-row-meta')), listOver: list.scrollWidth - list.clientWidth }
     })()`)
-    if (inboxM.badgeSw > inboxM.badgeCw + 0.5) problems.push(`inbox: badge clipped (${inboxM.badgeSw} > ${inboxM.badgeCw})`)
-    if (inboxM.titleR > inboxM.badgeL + 0.5) problems.push(`inbox: title overlaps badge (${inboxM.titleR} > ${inboxM.badgeL})`)
-    report.siblings.push({ name: 'approval-inbox-390', ...inboxM })
+    if (deskM.listOver > 0) problems.push(`desk: list scrolls sideways by ${deskM.listOver}`)
+    for (const part of ['title', 'meta']) if (deskM[part].r > deskM.row.r + 0.5) problems.push(`desk: ${part} leaves the row (${deskM[part].r} > ${deskM.row.r})`)
+    if (deskM.title.b > deskM.meta.t + 0.5) problems.push(`desk: title overlaps the second line (${deskM.title.b} > ${deskM.meta.t})`)
+    report.siblings.push({ name: 'wish-desk-row-390', ...deskM })
 
     // Real <DocsMemoriesView /> document list: long project name must not push .ic-kb-row-time out of .ic-kb-row-meta.
     await viewport(1440, 900)

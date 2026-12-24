@@ -1,3 +1,4 @@
+// @tier integration @area server files
 // Regression locks for docs/adversarial-audit-round1.md (#73 adversarial audit, round 1).
 // Each test was run on the pre-fix code first and failed there; see evidence/k73-adversarial-audit/.
 import { test } from 'node:test'

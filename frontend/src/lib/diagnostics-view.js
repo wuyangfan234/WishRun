@@ -1,4 +1,13 @@
 // Pure helpers for DiagnosticsView progressive disclosure and summary state (no JSX so node:test can import directly).
+import { formatDuration } from './chat-stream.js'
+
+/** #360 Stalls listed before "show all". */
+export const PULSE_ROWS = 5
+
+/** #360 `2.4s` below a minute, `1m 9s` / `8h 2m` above. */
+export function formatPulseDuration(ms) {
+  return ms < 60_000 ? `${(ms / 1000).toFixed(1)}s` : formatDuration(ms)
+}
 
 export const DIAGNOSTICS_DETAIL_KEYS = Object.freeze(['runtime', 'skills', 'wakes', 'replies'])
 

@@ -1,3 +1,4 @@
+// @tier render @area shell
 // k181 Slowed & feathered light/dark theme transition verification:
 // - Unit tests: timing/feather constants, computeFeatherWidth, supportsFeatheredViewTransition,
 //   CSS & compiled web/dist/app.css feathered mask / fallback veil / reduced-motion guards,

@@ -17,6 +17,7 @@ import { isWorkspaceProject } from './project-setup.mjs'
 import { IMAGE_ATTACHMENT_MIMES, MAX_ATTACHMENT_BYTES, attachmentHref } from '../shared/attachment-types.mjs'
 import { isAllowedWorktreeAssetPath } from '../attachments.mjs'
 import { documentUrl } from '../shared/reply-length.mjs'
+import { isAffectedGate, mergeEligibility, pendingMergeFailure, selectionScale, snapshotBlockers } from './two-stage-gate.mjs'
 
 export const CARD_SCHEMA_VERSION = 1
 export const CARD_KINDS = Object.freeze(['decision', 'delivery', 'plan', 'note'])
@@ -60,6 +61,7 @@ export const MAX_CARD_AFTER_STEP_CHARS = 300
 export const MAX_CARD_RISK_REASON_CHARS = 100
 export const MAX_CARD_NOTE_CHARS = 4000
 export const MAX_CARD_CUSTOM_TEXT_CHARS = 2000
+export const MAX_ACKNOWLEDGE_CARDS = 200 // one page of `list-cards`
 const MAX_SCHEMA_DEPTH = 10
 
 const CARD_KIND_SET = new Set(CARD_KINDS)
@@ -163,6 +165,22 @@ export function cardAlreadyClosedError(card) {
   return Object.assign(
     new Error(`卡片当前已处于终态（${card?.status || 'closed'}），不可重复操作`),
     { code: 'CARD_ALREADY_CLOSED', status: 409, cardId: card?.id || '', cardStatus: card?.status || '' },
+  )
+}
+
+/** A user instruction would close a decision nobody answered. Carries the card to answer, or to give up explicitly. */
+export function cardDecisionPendingError(card) {
+  return Object.assign(
+    new Error(`这张任务卡还有未答的决策「${card?.title || ''}」，发送会关闭它；请先到许愿台处理，或确认「发送并关闭这张卡」`),
+    { code: 'CARD_DECISION_PENDING', status: 409, cardId: card?.id || '' },
+  )
+}
+
+/** #350 A user write would approve a gate past its open card. Carries the card to approve it on. */
+export function cardGatePendingError(card) {
+  return Object.assign(
+    new Error(`这一步要在许愿台拍板：「${card?.title || ''}」还没有处理，请打开这张卡核对后再决定`),
+    { code: 'CARD_GATE_PENDING', status: 409, cardId: card?.id || '' },
   )
 }
 
@@ -735,12 +753,103 @@ export function normalizeCardInput(raw = {}, {
   }
 }
 
+// Distinct non-empty texts, in order. Objects are no text.
+function storedTexts(...values) {
+  const texts = values.map(v => (v && typeof v === 'object' && !Array.isArray(v) ? '' : (Array.isArray(v) ? v.join('；') : String(v ?? '')).trim()))
+  return texts.filter((text, i) => text && texts.indexOf(text) === i)
+}
+
+/**
+ * #346 The card input of a question an older kernel or page stored without a card. Reads the field names of those
+ * records. A card has shorter texts and fewer options than such a record may have: whatever does not fit its field is
+ * repeated in full in the body, where the user reads it before answering, and `truncated` names the field. The caller
+ * keeps the record itself as it is.
+ */
+export function cardInputFromStoredQuestion(stored) {
+  const truncated = new Set()
+  const full = []
+  // The first text is the field. A text that is cut there, and every further text, goes to the body.
+  const field = (name, heading, max, ...values) => {
+    const texts = storedTexts(...values)
+    const cut = texts.length > 0 && texts[0].length > max
+    if (cut) truncated.add(name)
+    const rest = cut ? texts : texts.slice(1)
+    if (rest.length) full.push(`**${heading}**\n\n${rest.join('\n\n')}`)
+    return texts[0] || ''
+  }
+  const optionsOf = (list, heading, hasField = true) => {
+    const options = (Array.isArray(list) ? list : []).map((raw, idx) => {
+      const opt = isPlainObject(raw) ? raw : { label: raw }
+      const text = (...values) => storedTexts(...values)[0] || ''
+      const option = {
+        id: text(opt.id) || `opt-${idx + 1}`,
+        label: text(opt.label, opt.title, opt.id),
+        description: text(opt.description, opt.detail),
+        pro: text(opt.pro, opt.gain),
+        con: text(opt.con, opt.cost, opt.tradeoff),
+        recommended: Boolean(opt.recommended),
+        default: Boolean(opt.default ?? opt.isDefault),
+        asBuilt: Boolean(opt.asBuilt ?? opt.as_built),
+      }
+      if (option.label || !(option.description || option.pro || option.con)) return option
+      return { ...option, label: `选项 ${idx + 1}` }
+    }).filter(option => option.label)
+    const over = options.length > MAX_CARD_OPTIONS_PER_QUESTION
+    if ((!hasField && options.length) || over || options.some(o => o.label.length > MAX_CARD_OPTION_LABEL_CHARS || [o.description, o.pro, o.con].some(v => v.length > MAX_CARD_PRO_CON_CHARS))) {
+      truncated.add(hasField ? 'options' : 'questions')
+      const hint = hasField && over ? `（按钮只列出前 ${MAX_CARD_OPTIONS_PER_QUESTION} 项，要选其余选项，请用「其他 / 手写说明」写明）` : ''
+      full.push([`**${heading}**${hint}\n`, ...options.flatMap((o, i) => [
+        `${i + 1}. ${o.label}${o.recommended ? '（推荐）' : ''}`,
+        ...[['说明', o.description], ['得到', o.pro], ['代价', o.con]].filter(([, v]) => v).map(([k, v]) => `   - ${k}：${v}`),
+      ])].join('\n'))
+    }
+    return options
+  }
+
+  const title = field('title', '标题', MAX_CARD_TITLE_CHARS, stored.title, stored.waitingTitle, stored.question, stored.prompt) || '需要决策'
+  const why = field('why', '说明', MAX_CARD_SUMMARY_CHARS, stored.summary, stored.why, stored.waitingOnYou)
+  const recommendation = field('recommendation', '建议', MAX_CARD_SUMMARY_CHARS, stored.recommendation, stored.waitingRecommendation)
+  const ids = new Set()
+  const questions = (Array.isArray(stored.questions) ? stored.questions : []).filter(isPlainObject).map((q, i) => {
+    const name = `第 ${i + 1} 题`
+    let [id = `q-${i + 1}`] = storedTexts(q.id)
+    if (ids.has(id)) id = `q-${i + 1}-${ids.size + 1}`
+    ids.add(id)
+    if (i === MAX_CARD_QUESTIONS) truncated.add('questions')
+    // A question beyond the limit has no field at all.
+    const room = i < MAX_CARD_QUESTIONS ? MAX_CARD_SUMMARY_CHARS : 0
+    return {
+      id,
+      prompt: field('questions', `${name}题目`, room, q.prompt, q.title, q.question) || name,
+      why: field('questions', `${name}说明`, room, q.why, q.context),
+      recommendation: field('questions', `${name}建议`, room, q.recommendation),
+      multiSelect: Boolean(q.multiSelect ?? q.multi_select),
+      customPlaceholder: storedTexts(q.customPlaceholder, q.custom_placeholder)[0] || '',
+      options: optionsOf(q.options, `${name}全部选项`, i < MAX_CARD_QUESTIONS),
+    }
+  }).slice(0, MAX_CARD_QUESTIONS)
+  const options = questions.length ? [] : optionsOf([stored.options, stored.waitingOptions].find(list => Array.isArray(list) && list.length), '全部选项')
+  // Tied to a card and its scope, not to the question: only the record and the audit trail keep them.
+  for (const name of ['evidence', 'risk']) if (isPlainObject(stored[name]) || stored[name]?.length) truncated.add(name)
+
+  const [ownBody = ''] = storedTexts(stored.body)
+  let body = [ownBody, full.length ? `以下是这个历史问题在卡片字段里放不下的原文。\n\n${full.join('\n\n')}` : ''].filter(Boolean).join('\n\n---\n\n')
+  if (body.length > MAX_CARD_BODY_CHARS) {
+    truncated.add('body')
+    const note = '\n\n（正文超出卡片上限，完整原文保存在本卡的审计记录里。）'
+    body = clampText(body, MAX_CARD_BODY_CHARS - note.length) + note
+  }
+  return {
+    input: { title, why, recommendation, body, ...(questions.length ? { questions } : { options }) },
+    truncated: [...truncated],
+  }
+}
+
 /**
  * Returns true if a decision card uses extended OPT-1 features (multi-question, multi-select,
  * custom question IDs, option pro/con/default/asBuilt/description metadata, evidence, risk, or body).
- * Extended decision cards MUST enforce current `offerId` and full answer validation on every
- * resolution path (including legacy `answer_question`), whereas legacy single-question cards keep
- * backward-compatible no-offer resolution.
+ * Every question of an extended card must be answered, on every resolution path (including `answer_question`).
+ * A plain single-question card may also be answered with a note alone. Both need the current `offerId`.
  */
 export function isExtendedDecisionCard(card) {
   if (!card || typeof card !== 'object') return false
@@ -914,11 +1023,12 @@ export function formatDecisionText({
   if (usedLegacySingleShorthand && questions.length <= 1 && !customText) {
     return [primaryOptionId ? `选择: ${primaryOptionId}` : '', rawNote].filter(Boolean).join('；')
   }
+  // Whoever reads the answer may only see this text, and a generated id (`opt-1`) says nothing: name the option too.
+  const chosen = a => a.optionIds.map((id, j) => (a.optionLabels[j] && a.optionLabels[j] !== id ? `${id} (${a.optionLabels[j]})` : id)).join(', ')
   if (answers.length === 1) {
     const a = answers[0]
     const parts = []
-    if (a.optionIds.length === 1) parts.push(`选择: ${a.optionIds[0]}`)
-    else if (a.optionIds.length > 1) parts.push(`选择: ${a.optionIds.join(', ')}`)
+    if (a.optionIds.length) parts.push(`选择: ${chosen(a)}`)
     if (a.customText) parts.push(`手写补充: ${a.customText}`)
     if (note) parts.push(note)
     return parts.join('；')
@@ -926,9 +1036,7 @@ export function formatDecisionText({
   if (answers.length > 1) {
     const lines = answers.map((a, idx) => {
       const chunks = []
-      if (a.optionIds.length) {
-        chunks.push(a.optionIds.map((id, j) => (a.optionLabels[j] && a.optionLabels[j] !== id ? `${id} (${a.optionLabels[j]})` : id)).join(', '))
-      }
+      if (a.optionIds.length) chunks.push(chosen(a))
       if (a.customText) chunks.push(`手写: ${a.customText}`)
       return `${idx + 1}. [${a.questionId}] ${a.prompt} -> ${chunks.join('；')}`
     })
@@ -1744,6 +1852,7 @@ export function buildDeliverySnapshot({
   const gateOwner = (isDeployKind(todo.kind) && requireHumanForDeploy) ? 'human' : 'chief'
   const autoMergeAfterReview = Boolean(project?.autoMergeAfterReview)
   const unreviewedMergePending = Boolean(todo.unreviewedMergeAskSha)
+  const mergeFailure = pendingMergeFailure(todo)
 
   // Live vs stored HEAD SHA
   const liveHeadSha = String(liveBinding?.headSha || '')
@@ -1771,6 +1880,20 @@ export function buildDeliverySnapshot({
     failures: Array.isArray(rawGate?.failures) ? rawGate.failures.slice(0, 8).map(f => clampText(String(f || ''), 200)) : [],
     aborted: Boolean(rawGate?.aborted),
     timedOut: Boolean(rawGate?.timedOut),
+    // #331 what the recorded run covered. `affected`: the pre-review subset; the kernel still owes a full run on the
+    // same commit before the merge. `partial`: the testCommand was a selection or preview, which proves nothing about
+    // the whole suite. Records without a scope predate the two stages and were full runs.
+    scope: gateExecuted ? (rawGate.scope || 'full') : '',
+    // #367 test files that really ran, and those that took over an earlier pass on the same inputs.
+    ...(rawGate?.testFiles ? { testFiles: rawGate.testFiles } : {}),
+    ...(isAffectedGate(rawGate) ? {
+      selectedFiles: Number(rawGate.selection?.files || 0),
+      totalFiles: Number(rawGate.selection?.total || 0),
+      ...(rawGate.selection?.strategy ? { selectionStrategy: rawGate.selection.strategy } : {}),
+      ...(rawGate.selection?.tiers ? { selectedTiers: rawGate.selection.tiers } : {}),
+      ...(rawGate.selection?.smoke ? { smokeFiles: rawGate.selection.smoke } : {}),
+      fullRunBeforeMerge: true,
+    } : {}),
   }
 
   // 2. Independent review authoritative facts
@@ -1787,7 +1910,7 @@ export function buildDeliverySnapshot({
   const reviewStale = Boolean(rawRev?.stale || worktreeInvalidatedReview)
   const reviewStaleReason = rawRev?.staleReason
     || (worktreeInvalidatedReview
-      ? (!liveClean ? '审查后工作树存在未提交改动' : '审查后工作树 HEAD 已变化')
+      ? (!liveHeadSha ? '工作树状态不可读' : !liveClean ? '审查后工作树存在未提交改动' : '审查后工作树 HEAD 已变化')
       : '')
   const reviewApproved = Boolean(
     rawRev?.verdict === 'APPROVED'
@@ -1892,29 +2015,37 @@ export function buildDeliverySnapshot({
     if (!requiresMerge && !deployPending) reasons.push('ready_to_complete')
   }
 
-  const blockingReasons = []
-  if (deployPending) blockingReasons.push('deploy_redline_pending')
-  if (requiresMerge && todo.phase !== 'done') {
-    if (testGate.configured && !testGate.passed) blockingReasons.push('test_gate_not_passed')
-    if (gateHeadMatchesCurrent === false) blockingReasons.push('test_gate_sha_mismatch')
-    if (liveClean === false) blockingReasons.push('worktree_dirty')
-    if (!review.approved) {
-      if (review.stale) blockingReasons.push('review_stale')
-      else if (reviewHeadMatchesCurrent === false) blockingReasons.push('head_sha_mismatch')
-      else blockingReasons.push('review_not_approved')
-    }
-  } else if (!requiresMerge && todo.phase === 'review' && todo.deliverable && todo.deliverable.delivered === false) {
+  // #331 readiness is the merge guard's own judgement (mergeEligibility), asked for the user this card is shown to: a
+  // click on the merge confirms the UI, a missing review still blocks. The snapshot may be stricter than the guard
+  // (SNAPSHOT_BLOCKERS), never more lenient.
+  const mergeVerdict = requiresMerge && todo.phase !== 'done'
+    ? mergeEligibility({
+        gate: rawGate,
+        testCommand: project?.testCommand,
+        headSha: liveBinding ? liveHeadSha : null,
+        clean: liveClean,
+        dirtyCount: Number(liveBinding?.dirtyCount ?? dirtyFiles.length),
+        baseBranch: todo.baseBranch || project?.defaultBranch || 'main',
+        baseTip: String(baseDrift?.baseTipSha || ''),
+        review: rawRev,
+        reviewSha,
+        deployPending,
+        uiConfirmPending,
+        caller: 'user',
+      })
+    : null
+  const blockingReasons = mergeVerdict ? snapshotBlockers(mergeVerdict) : []
+  if (!mergeVerdict && deployPending) blockingReasons.push('deploy_redline_pending')
+  if (!requiresMerge && todo.phase === 'review' && todo.deliverable && todo.deliverable.delivered === false) {
     blockingReasons.push('deliverable_insufficient')
   }
+  const testCommandBlockers = blockingReasons.filter(reason => reason.startsWith('test_command_'))
 
   const readyToMerge = Boolean(
     todo.phase === 'review'
-    && requiresMerge
-    && !deployPending
-    && (!testGate.configured || testGate.passed)
-    && gateHeadMatchesCurrent !== false
-    && liveClean !== false
-    && review.approved,
+    && mergeVerdict
+    && (mergeVerdict.ok || mergeVerdict.needsFullRun)
+    && !blockingReasons.length,
   )
   const readyToComplete = Boolean(
     todo.phase === 'review'
@@ -1965,12 +2096,15 @@ export function buildDeliverySnapshot({
     uiConfirmPending,
     hasUiChanges,
     unreviewedMergeAskSha: todo.unreviewedMergeAskSha || '',
+    ...(mergeFailure ? { mergeFailure } : {}),
     deliverableDelivered: todo.deliverable ? Boolean(todo.deliverable.delivered) : null,
     headSha: effectiveHeadSha,
     worktreeClean: liveClean,
     gateExecuted: testGate.executed,
     gateExitCode: testGate.exitCode,
     gateHeadSha: testGate.headSha,
+    ...(testGate.scope && testGate.scope !== 'full' ? { gateScope: testGate.scope } : {}),
+    ...(testCommandBlockers.length ? { testCommandBlockers } : {}),
     reviewVerdict: review.verdict,
     reviewSha: review.reviewSha,
     reviewStale: review.stale,
@@ -2029,6 +2163,15 @@ export function buildDeliverySnapshot({
       readyToMerge,
       readyToComplete,
       blockingReasons,
+      ...(mergeFailure ? { mergeFailure: { ...mergeFailure, message: clampText(mergeFailure.message, 400) } } : {}),
+      ...(mergeVerdict ? {
+        mergeCheck: {
+          ok: mergeVerdict.ok,
+          reasonCode: mergeVerdict.reasonCode,
+          message: mergeVerdict.message,
+          needsFullRun: mergeVerdict.needsFullRun,
+        },
+      } : {}),
     },
     testGate,
     review,
@@ -2058,13 +2201,51 @@ function formatDurationShort(ms) {
   return `${(n / 60_000).toFixed(1)}m`
 }
 
+// Why a merge stays refused even with the user's go-ahead for a missing review ('' = the go-ahead is enough).
+function unreviewedMergeRefusal(check) {
+  if (!check?.message || check.needsFullRun || String(check.reasonCode || '').startsWith('review_')) return ''
+  return check.message
+}
+
+/**
+ * The gate of a task that a delivery card decides: 'deploy' | 'unreviewed_merge' | 'ui' | 'merge' | 'merge_failed' |
+ * 'complete', '' when there is none. Without `onDemand` only gates that nobody but the user can pass count, so ordinary
+ * cards in review do not flood the desk. `onDemand` (#350) adds the ones the user may pass without being asked: a merge
+ * without a review, a merge ahead of the auto-merge, accepting a delivery.
+ */
+export function resolveDeliveryGate({ todo, snapshot, onDemand = false }) {
+  if (!todo || !snapshot || todo.phase === 'done' || todo.phase === 'closed') return ''
+  const ds = snapshot.deliveryState || {}
+  const approved = Boolean(snapshot.review?.approved)
+  if (ds.deployPending) return 'deploy'
+  if (ds.unreviewedMergePending && !approved) return 'unreviewed_merge'
+  if (todo.phase === 'failed') return ds.mergeFailure ? 'merge_failed' : ''
+  if (todo.phase !== 'review') return ''
+  if (ds.uiConfirmPending) return 'ui'
+  const accept = ds.requiresMerge ? 'merge' : 'complete'
+  if (ds.autoMergeAfterReview && ds.mergeFailure) return ds.requiresMerge ? 'merge_failed' : accept
+  if (approved && !ds.autoMergeAfterReview) return accept
+  if (!onDemand) return ''
+  return approved || !ds.requiresMerge ? accept : 'unreviewed_merge'
+}
+
+/** What the task waits for the user with, for the pages: 'question' | 'plan' | a delivery gate | ''. No Git access. */
+export function resolveUserGate({ todo, project = null }) {
+  if (!todo) return ''
+  if (todo.phase === 'confirm') {
+    if (todo.question && !todo.question.answeredAt) return 'question'
+    if (todo.plan) return 'plan'
+  }
+  return resolveDeliveryGate({ todo, snapshot: buildDeliverySnapshot({ todo, project }), onDemand: true })
+}
+
 /**
  * Pure declarative synthesis of a pending-approval delivery card from host-authoritative snapshot (D3A / #255).
- * Returns null if the task card does not currently require human approval on the deck.
+ * Returns null if the task card does not currently require human approval on the deck (see resolveDeliveryGate).
  */
-export function buildAutoDeliveryCardSpec({ todo, project = null, snapshot }) {
-  if (!todo || !snapshot) return null
-  if (todo.phase === 'done' || todo.phase === 'closed') return null
+export function buildAutoDeliveryCardSpec({ todo, project = null, snapshot, onDemand = false }) {
+  const userGate = resolveDeliveryGate({ todo, snapshot, onDemand })
+  if (!userGate) return null
   const ds = snapshot.deliveryState || {}
   const gate = snapshot.testGate || {}
   const rev = snapshot.review || {}
@@ -2072,25 +2253,6 @@ export function buildAutoDeliveryCardSpec({ todo, project = null, snapshot }) {
   const images = Array.isArray(snapshot.evidence?.images) ? snapshot.evidence.images : []
   const numTag = todo.number ? `#${todo.number} ` : ''
   const projName = project ? (project.displayName || project.name || '') : (snapshot.todo?.projectName || '')
-
-  const needsDeploy = Boolean(ds.deployPending)
-  const needsUnreviewed = Boolean(ds.unreviewedMergePending)
-  const needsUi = Boolean(todo.phase === 'review' && ds.uiConfirmPending)
-  const needsManualMerge = Boolean(
-    todo.phase === 'review'
-    && ds.requiresMerge
-    && !ds.autoMergeAfterReview
-    && rev.approved,
-  )
-  const needsManualWorkspaceComplete = Boolean(
-    todo.phase === 'review'
-    && !ds.requiresMerge
-    && !ds.autoMergeAfterReview
-    && rev.approved,
-  )
-  if (!needsDeploy && !needsUnreviewed && !needsUi && !needsManualMerge && !needsManualWorkspaceComplete) {
-    return null
-  }
 
   const autoEvidence = buildAutoVisualEvidence(images)
   const pairedEvidence = autoEvidence.filter(e => e.kind === 'before_after')
@@ -2100,7 +2262,7 @@ export function buildAutoDeliveryCardSpec({ todo, project = null, snapshot }) {
   const actions = []
   const bodyLines = []
 
-  if (needsDeploy) {
+  if (userGate === 'deploy') {
     titlePrefix = '部署放行确认'
     summary = todo.phase === 'review'
       ? '部署任务已产出报告并受部署人工红线保护，需由你确认放行后方可收口。'
@@ -2114,14 +2276,17 @@ export function buildAutoDeliveryCardSpec({ todo, project = null, snapshot }) {
       bodyLines.push('### 部署报告摘要')
       bodyLines.push(clampText(todo.deliverable.text, 2400))
     }
-  } else if (needsUnreviewed) {
+  } else if (userGate === 'unreviewed_merge') {
     titlePrefix = '未审合入确认'
     const shortSha = String(diff.headSha || todo.unreviewedMergeAskSha || '').slice(0, 8) || '未知'
     summary = `分支 ${todo.branchName || ''}（${shortSha}）尚未通过独立审查（APPROVED），按 confirmUnreviewedMerge 安全阀需由你再次确认后方可合入。`
     actions.push({ id: 'approve_merge' }, { id: 'request_changes' })
     bodyLines.push('### 为什么需要你拍板')
     bodyLines.push('- **未审合入安全阀（`confirmUnreviewedMerge`）**：当前代码尚未获得独立审查 `APPROVED` 裁决，请核对下方宿主权威事实条与改动范围后决定是否放行未审合入，或要求先补审查/修改。')
-  } else if (needsUi) {
+    if (rev.verdict === 'CHANGES_REQUESTED') bodyLines.push('- **最近一次独立审查要求修改**：合入前请先看审查意见。')
+    const refusal = unreviewedMergeRefusal(ds.mergeCheck)
+    if (refusal) bodyLines.push(`- **暂时不能合入**：${refusal}`)
+  } else if (userGate === 'ui') {
     titlePrefix = rev.approved ? 'UI 确认与合入' : 'UI 改动待确认'
     if (ds.requiresMerge) {
       if (rev.approved) {
@@ -2148,18 +2313,59 @@ export function buildAutoDeliveryCardSpec({ todo, project = null, snapshot }) {
     if (!rev.approved && ds.requiresMerge) {
       bodyLines.push('- **后续流程**：确认 UI 后将驱动独立审查官执行只读审查（不跳过审查与门禁）。')
     }
-  } else if (needsManualMerge) {
-    titlePrefix = '待手动合入'
-    summary = `独立审查已通过（APPROVED${rev.reviewSha ? ` · ${rev.reviewSha.slice(0, 8)}` : ''}），当前项目已关闭自动合入，请拍板是否合入 ${todo.baseBranch || 'main'}。`
-    actions.push({ id: 'approve_merge' }, { id: 'request_changes' })
-    bodyLines.push('### 为什么需要你拍板')
-    bodyLines.push(`- **项目关闭自动合入（\`autoMergeAfterReview = false\`）**：测试门禁与独立审查均已留痕，等待你一键确认合入 \`${todo.baseBranch || 'main'}\`。`)
+  } else if (userGate === 'merge' || userGate === 'merge_failed') {
+    const base = todo.baseBranch || 'main'
+    const approvedNote = `独立审查已通过（APPROVED${rev.reviewSha ? ` · ${rev.reviewSha.slice(0, 8)}` : ''}）`
+    if (userGate === 'merge_failed') {
+      titlePrefix = ds.autoMergeAfterReview ? '自动合入未完成' : '合入未完成'
+      summary = `${rev.approved ? `${approvedNote}，但` : ''}合入 ${base} 没有完成，请决定重新合入，或退回修改。`
+      actions.push({ id: 'approve_merge', label: '重新合入' }, { id: 'request_changes' })
+      bodyLines.push('### 为什么需要你拍板')
+      bodyLines.push(`- **没有合入的原因**：${ds.mergeFailure.message || '内核没有记录原因'}`)
+      if (!rev.approved) bodyLines.push('- **当前提交尚未通过独立审查**，未审合入需要再次确认。')
+      if (ds.mergeFailure.stage === 'failed') bodyLines.push('- **重新合入会再跑一遍合入检查**：原因没有消除时会再次失败；代码冲突或测试失败请选择要求修改。')
+    } else {
+      titlePrefix = '待手动合入'
+      summary = ds.autoMergeAfterReview
+        ? `${approvedNote}，自动合入还没有执行，你可以现在就合入 ${base}。`
+        : `${approvedNote}，当前项目已关闭自动合入，请拍板是否合入 ${base}。`
+      actions.push({ id: 'approve_merge' }, { id: 'request_changes' })
+      bodyLines.push('### 为什么需要你拍板')
+      bodyLines.push(ds.autoMergeAfterReview
+        ? `- **由你提前合入**：测试门禁与独立审查均已留痕，确认后合入 \`${base}\`。`
+        : `- **项目关闭自动合入（\`autoMergeAfterReview = false\`）**：测试门禁与独立审查均已留痕，等待你一键确认合入 \`${base}\`。`)
+    }
+    const check = ds.mergeCheck || {}
+    if (ds.readyToMerge && check.needsFullRun) {
+      bodyLines.push(`- **确认后先补跑全量测试**：${check.message}。全量通过后自动合入，失败则不合入并转回修复。`)
+    } else if (check.needsFullRun) {
+      bodyLines.push(`- **旧的门禁结果不能用于合入**：${check.message}。发起合入后，内核先补跑全量，通过后才合入。`)
+    } else if (check.message) {
+      bodyLines.push(`- **暂时不能合入**：${check.message}`)
+    }
   } else {
     titlePrefix = '待验收完成'
-    summary = '独立审查已通过，当前项目关闭自动收口，请确认是否验收完成。'
+    summary = !rev.approved
+      ? '任务已交付，等你验收。确认完成后任务收口，需要补充就要求修改。'
+      : ds.mergeFailure
+        ? '独立审查已通过，但自动收口没有完成，请确认是否验收完成。'
+        : ds.autoMergeAfterReview
+          ? '独立审查已通过，自动收口还没有执行，你可以现在就验收完成。'
+          : '独立审查已通过，当前项目关闭自动收口，请确认是否验收完成。'
     actions.push({ id: 'complete' }, { id: 'request_changes' })
     bodyLines.push('### 为什么需要你拍板')
-    bodyLines.push('- 独立审查已通过，请核对下方权威事实与交付物后确认完成。')
+    bodyLines.push(rev.approved
+      ? '- 独立审查已通过，请核对下方权威事实与交付物后确认完成。'
+      : '- 这类任务没有代码要合入，由你核对交付内容后确认完成。')
+    if (rev.approved && ds.mergeFailure) bodyLines.push(`- **没有自动收口的原因**：${ds.mergeFailure.message || '内核没有记录原因'}`)
+    if (todo.deliverable?.delivered === false) {
+      bodyLines.push(`- **暂时不能验收**：交付内容还不完整${todo.deliverable.reason ? `（${todo.deliverable.reason}）` : ''}，请要求补充。`)
+    }
+    if (!rev.approved && todo.deliverable?.text) {
+      bodyLines.push('')
+      bodyLines.push('### 交付内容摘要')
+      bodyLines.push(clampText(todo.deliverable.text, 2400))
+    }
   }
 
   bodyLines.push('')
@@ -2167,7 +2373,10 @@ export function buildAutoDeliveryCardSpec({ todo, project = null, snapshot }) {
   if (projName) bodyLines.push(`- 项目：${projName}${todo.branchName ? ` · 分支 \`${todo.branchName}\` → \`${todo.baseBranch || 'main'}\`` : ''}`)
   if (gate.configured) {
     const dur = gate.durationMs != null ? `，耗时 ${formatDurationShort(gate.durationMs)}` : ''
-    bodyLines.push(`- 测试门禁：${gate.passed ? `通过（rc=0${dur}）` : gate.executed ? `失败（rc=${gate.exitCode}）` : '未执行 / Skipped（不算通过）'}`)
+    const range = gate.fullRunBeforeMerge
+      ? `，受影响的测试 ${selectionScale({ files: gate.selectedFiles, total: gate.totalFiles, tiers: gate.selectedTiers, smoke: gate.smokeFiles })}，合入前补跑全量`
+      : (gate.scope === 'partial' ? '，执行的是选测或预览命令，不算全量' : '')
+    bodyLines.push(`- 测试门禁：${gate.passed ? `通过（rc=0${dur}${range}）` : gate.executed ? `失败（rc=${gate.exitCode}）` : '未执行 / Skipped（不算通过）'}`)
   }
   if (rev.present) {
     bodyLines.push(`- 独立审查：${rev.verdict || '未知'}${rev.reviewSha ? `（绑定 SHA \`${rev.reviewSha.slice(0, 8)}\`）` : ''}${rev.stale ? ` · 已失效：${rev.staleReason || '工作树已变动'}` : ''}`)

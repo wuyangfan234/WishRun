@@ -10,8 +10,8 @@
                                 模型故障转移与冷却、墙钟定时调度、额度探针、原生 MCP 工具集）
         ↕ Runtime / MCP         src/session-runtime.mjs（kernel.sqlite、每会话串行队列、终态只发一次、usage 归一化）
                                 src/mcp-bridge.mjs（Streamable HTTP MCP 桥、每会话独立令牌身份、120s 预算）
-        ↕ Harness 适配层         src/harness/registry.mjs + src/harness/{acp,stream-json}/adapter.mjs + harnesses/*/harness.json
-引擎进程（外部 CLI/npx）          15 个已注册 harness（11 个 ACP 族 + 4 个 stream-json 族，默认 hermes-acp，详见 harnesses/README.md）
+        ↕ Harness 适配层         src/harness/registry.mjs + src/harness/{acp,stream-json,pi-rpc}/adapter.mjs + harnesses/*/harness.json
+引擎进程（外部 CLI/npx）          17 个已注册 harness（12 个 ACP 族 + 4 个 stream-json 族 + 1 个 pi-rpc，默认 hermes-acp，详见 harnesses/README.md）
 ```
 
 **核心设计原则：**
@@ -27,6 +27,7 @@
 | 运行快照（#70） | `resumed` 首帧另带 `snapshot { runId, running, startedAt, text, textLength, tools[{id,name,status}] }`，`getSession` 同值放在 `live`；数据取自运行中写入的内存态（`toolsByRun` / `assistantByRun`），无运行时为空快照。前端 `lib/chat-stream.js` 以快照为底、工具按 `call_id` 去重、文本按 `message.delta.offset` 去重，忽略他 run 的帧；断线由 `openSessionStream` 关源后退避重开，每次重连都走「快照 + 增量」 | 离开会话页再回来、断线重连时工具数与文本不从 0 开始；注册监听与取快照在同一同步步骤内，二者之间不会漏帧 |
 | 看板状态增量（#188） | 工作台 SSE 事件只是"该问一次了"的提示，载荷不被采信：前端每 180 ms 一个窗口，调用 `get-state { delta: { known } }`，`known` 是本页所持**每张卡片、每个话题行**（按列表顺序）与其余各栏目的摘要（`src/shared/state-delta.mjs`，内核与前端同一实现）。卡片摘要含看板渲染的全部字段（含活动行），只排除纯时钟字段（`liveActivity.updatedAt`、`stall.silentMs` / `since`）。内核照常按当前视图构建并按预算裁剪快照，再只回摘要不同的行与栏目，外加与对方不一致时的列表顺序（`delta.todoOrder` / `topicOrder`）和对方多出的栏目（`delta.gone`）；前端合并进所持快照（`frontend/src/lib/state-sync.js`），结果再走原来的 `applySnapshot`。因此"所持快照 + 增量"恒等于同一时刻的全量快照（上述时钟字段除外）；新增快照栏目或行字段自动纳入比对，无需改协议，但带时钟的派生字段必须从摘要排除，否则每次都会回传。同时只有一个请求在途，答案只合并到它提问时所对的那份快照上。首次加载、SSE 重连、视图变化、不认识的事件、请求失败之后、答案合不上、内核不回增量（旧内核忽略 `delta`）以及合并过增量后每 60 秒一次的对账，仍取全量 `get-state`。内核无会话状态；不带 `delta` 的调用行为不变 | 密集事件下不再每 180 ms 整份重取并重建页面状态；事件重复、乱序、丢失、重连、多标签页、别处直接改库（含已完成页）都不会让页面偏离数据库 |
 | 终态只发一次 | 每个 `run_id` 只发一次 `chat.run.completed / failed / stopped`（以及 connect 流对应终态） | 重复终态会导致编排结算（测试门禁、审查派发、记忆写入）重入 |
+| 合入前全量门禁（#331、#365） | 配置了测试命令的 Git 代码卡，须同时满足两条才能合入：按项目现行 `testCommand` 对即将落仓的合并提交跑完全量且退出码为 0；独立审查 `APPROVED` 并绑定分支的当前提交。落仓的就是测过的那个合并提交。全量通过不能代替审查，未审合入只认用户本人对该提交的确认。总管合入和自动合入还须没有待人工确认的事项。补跑全量后全部重核。排队的卡可以共用一次全量，每张仍各自满足以上全部条件，落仓后基准分支指向的就是测过的提交（#367）。选测或预览命令不算全量，配成 `testCommand` 时拒绝合入。合入守卫与交付快照共用 `mergeEligibility` 的判定 | 审查前只跑受影响的测试，不能代替全量结论。选测和预览命令没跑测试也会以 0 退出。全量耗时长，期间配置、审查和确认状态都可能变化 |
 | 每会话串行队列 | 同一会话同时最多 1 个在途 prompt；新请求返回 `queued` + `queue_id` | 避免同会话并发污染上下文 |
 | 总管待发队列 | 新指令由运行时接收后才进入话题历史。排队时只保存在 `topic_queue`，相邻自动提醒可以合并。出队启动失败时保留原顺序并暂停 | 冷启动不能读取撤回的指令或提前执行后续要求 |
 | 停止与续发 | 停止确认后清除待发自动提醒，保留并暂停人工消息。关闭 AUTO 只移除待发自动提醒。引擎拒绝停止时仍跟踪本轮 | 用户可检查待发内容，再点击「继续发送」 |
@@ -61,20 +62,25 @@
 | `src/doctor.mjs` | 纯只读环境自检（Node 版本、`web/dist/` 产物 `checkWebBundle`：缺失 fail、落后于源码 warn、数据目录护栏、Harness 注册表与 CLI 可用性） |
 | `src/lock.mjs` | G22 `dataDir` 单实例 `O_EXCL` 文件锁与死进程陈旧锁恢复 |
 | `src/http.mjs` | 纯 HTTP 安全护栏（`isAllowedHost` / `isAllowedOrigin` / `isLanHostname` / `parseAllowedHosts` / `safeJoin` / `MIME` / `listLanUrls`） |
-| `src/server.mjs` | 独立 HTTP/SSE/FS 服务：`web/dist/` 静态托管、`/api/system/info`、`/api/fs/list`、`/api/messages` SSE、`/api/sessions/*` REST+SSE、`/api/documents/:id`（文档 Markdown 原文）、`/api/rpc/:name` |
+| `src/server.mjs` | 独立 HTTP/SSE/FS 服务：`web/dist/` 静态托管、免登录的存活接口 `/up`（进程号、提交号，见 `src/release-meta.mjs`）、`/api/system/info`、`/api/fs/list`、`/api/messages` SSE、`/api/sessions/*` REST+SSE、`/api/documents/:id`（文档 Markdown 原文）、`/api/rpc/:name` |
+| `src/artifact-routes.mjs` | 可交互产物的预览、外壳页、列表与 ZIP 下载路由，以及 CSP（#359） |
 | `src/core/` | 原生多 Agent 编排后端：`index.mjs`、`orchestrator.mjs`、`db.mjs`、`state-machine.mjs`、`git-engine.mjs`、`gate-runner.mjs`、`failover.mjs`、`schedule-engine.mjs`、`quota-engine.mjs`、`diff-budget.mjs`、`prompts.mjs`、`mcp-tools.mjs` |
 | `src/session-runtime.mjs` | 每会话串行队列、SQLite 会话与消息持久化、多引擎路由（`HARNESS_NOT_INSTALLED`）、终态事件分发 |
 | `src/mcp-bridge.mjs` | 每会话 Streamable HTTP MCP 桥（默认 `serverName = 'infinite-code'`，G15 120s 预算，G18 协议协商与回环校验） |
 | `src/events.mjs` | 内存事件总线（精确名 / `前缀.*` / `*`） |
 | `src/shared/` | 公共基础模块：`errors.mjs`（E2 错误码登记表）、`limits.mjs`（G15 120s 常量）、`logger.mjs`（结构化日志）、`redact.mjs`（G17 凭据脱敏）、`version.mjs`（E3 版本单源）、`reply-length.mjs`（#73 总管回复字数上限与文档引用语法，前后端共用） |
 | `src/acp/client.mjs` | ACP stdio JSON-RPC 客户端（帧日志与 stderr 脱敏、进程退出回调） |
-| `src/harness/` | 两个适配器族：ACP（`acp/adapter.mjs`、`acp/map-update.mjs`）与 stream-json（`stream-json/adapter.mjs`、`dialects.mjs`、`lines.mjs`，#65）；`manifest.mjs`、`registry.mjs`（`protocolOf` / `createProtocolAdapterBuilder` 按 `protocol` 选族，缺省 `acp`）、`status.mjs`、`types.d.ts` |
+| `src/harness/` | 三个适配器族：ACP（`acp/adapter.mjs`、`acp/map-update.mjs`）、stream-json（`stream-json/adapter.mjs`、`dialects.mjs`、`lines.mjs`，#65）与 pi-rpc（`pi-rpc/adapter.mjs`、`process.mjs`、`frames.mjs`，以及由 Pi 加载的 `extension.mjs`，#358）；`manifest.mjs`、`registry.mjs`（`protocolOf` / `createProtocolAdapterBuilder` 按 `protocol` 选族，缺省 `acp`）、`status.mjs`、`types.d.ts` |
 | `src/adapters/` | `hermes-acp.mjs`（Hermes ACP 薄封装：默认继承当前 profile，支持 Agent 级非空 `profile` 独立进程隔离） |
-| `harnesses/<id>/harness.json` | 已注册 harness 清单（11 个 ACP 族 + 4 个 stream-json 族，共 15 个，详见 `harnesses/README.md`） |
+| `harnesses/<id>/harness.json` | 已注册 harness 清单（12 个 ACP 族 + 4 个 stream-json 族 + 1 个 pi-rpc，共 17 个，详见 `harnesses/README.md`） |
 | `frontend/` | React 19 工作台前端源码与 esbuild 构建脚本 |
 | `web/` | 品牌图标 `web/logo.svg`（入库）与构建产物 `web/dist/{index.html,app.js,app.css}`（不入库，启动前自动构建） |
+| `scripts/deploy-release.mjs`、`scripts/deploy-watchdog.mjs` | 把指定提交构建成独立发布目录并备份双库；独立进程切换 `current`、观察 `/up`，失败时回滚（#361，见[运维文档](local-launchd-ops.md)第 8 节） |
 | `scripts/ensure-web-dist.mjs` | `web/dist/` 新鲜度判定（mtime）与按需同步构建；`main.mjs` 监听前与 `npm test` 的 `pretest` 共用 |
-| `scripts/run-tests.mjs`、`scripts/test-profile.mjs` | `npm test` 运行器（共享 Chromium 属主、渲染锁清扫；`--suite all/unit/render` 按源码静态分层，含 `renderTest(` 的文件归 render，供 `npm run test:unit` / `test:render`）与 `npm run test:profile` 逐文件耗时画像（top-N 表 + JSON，默认写系统临时目录，#317） |
+| `scripts/run-tests.mjs`、`scripts/test-profile.mjs` | `npm test` 运行器（同仓库全量串行、三轨并行、共享 Chromium 属主、渲染锁清扫；`--suite all/unit/integration/render/smoke`）与 `npm run test:profile` 逐文件耗时画像（top-N 表 + JSON，默认写系统临时目录，#317）。分轨、选测和缓存见[测试分轨与选测](#测试分轨与选测367) |
+| `scripts/test-tiers.mjs`、`scripts/test-tracks.mjs`、`scripts/test-areas.mjs` | 三轨声明的解析与静态检查、冒烟清单；一次运行怎样分成几轨；子系统与枢纽登记表 |
+| `scripts/test-affected.mjs`、`scripts/test-graph.mjs` | 按 Git 差异选测；选测和缓存共用的静态依赖图 |
+| `scripts/test-cache.mjs`、`scripts/test-cache-trace.mjs` | 测试结果缓存（默认关闭）；记录测试运行时真正读过的文件，决定结果能否入库 |
 | `test/` | 全量 `node --test` 自动化测试套件与合约测试（`test/contracts/`） |
 | `scripts/` | 运维与取证脚本（`smoke-card.mjs`、`smoke-engine.mjs`、`evidence.sh`、`a3-screenshot.py`、`redact-evidence.mjs` 等） |
 | `evidence/` | 历史与实测脱敏取证归档 |
@@ -120,21 +126,21 @@
 ### 第四阶段的 outbox 公共辅助与合入结算（#303）
 
 - [`outbox-helpers.mjs`](../src/core/outbox-helpers.mjs) 按会话或任务卡串行处理结算，核对运行归属、终态和停止意图。实时处理、重试和启动回放共用编排器的运行表与冲突记录。运行库仍在缓冲的结果须等落盘后再消费。已结算话题收到迟到的停止意图时，只补做自动提醒清理和人工队列暂停，保留原回复与回执时间。
-- [`merge-settlement.mjs`](../src/core/merge-settlement.mjs) 记录合入开始，调用注入的 [Git 引擎](../src/core/git-engine.mjs) 执行合入及受保护的工作树、分支清理。成功按任务 ID 和合入 SHA 生成 `run_id`，失败和非 Git 完成按每次操作生成。回放只消费已记录的结果。冲突和失败保留错误码与 `baseDrift`，不解锁下游。
+- [`merge-settlement.mjs`](../src/core/merge-settlement.mjs) 记录合入开始，调用注入的 [Git 引擎](../src/core/git-engine.mjs) 执行合入及受保护的工作树、分支清理。一趟合入列车一次快进落仓，再逐张结算。成功按任务 ID 和合入 SHA 生成 `run_id`，失败和非 Git 完成按每次操作生成。回放只消费已记录的结果。冲突和失败保留错误码与 `baseDrift`，不解锁下游。
 - 合入结果先写入 `kernel.sqlite` 的 `settlement_outbox`。编排库在同一个 `todo_merge_settlement` 事务中查重，写任务状态、时间线、待同步流水、下游解锁与相关卡片，并记录 `applied_settlements`。提交后才回写运行库的 `applied_at`，同步完工流水并安排清理。实时成功路径依次广播解锁、相关卡片和合入事件，再由编排器唤醒话题、处理队列。写锁导致回滚时不广播，启动回放也保持静默。
 
-编排器仍持有任务卡与仓库锁，执行部署放行、门禁和审查 SHA 校验。实时合入在释放任务卡锁后检查构建队列。运行中重放先退出任务卡结算临界区，再按 `drainAfter` 决定是否出队。可用 [结算时序测试](../test/k303-outbox-merge.test.mjs)、[话题回放测试](../test/k254-settlement-outbox.test.mjs) 和 [合入一致性测试](../test/k64-merge-consistency.test.mjs) 复核。
+编排器仍持有任务卡锁和仓库合入队列的队首，执行部署放行、门禁和审查 SHA 校验。实时合入在释放任务卡锁后检查构建队列。运行中重放先退出任务卡结算临界区，再按 `drainAfter` 决定是否出队，整轮重放结束后才执行自动合入，避免合入前的全量测试拖住其他卡的结算（#331）。可用 [结算时序测试](../test/k303-outbox-merge.test.mjs)、[话题回放测试](../test/k254-settlement-outbox.test.mjs) 和 [合入一致性测试](../test/k64-merge-consistency.test.mjs) 复核。
 
 ### 第五阶段的构建、审查结算与运行时事件结算（#304）
 
 三个工厂在 `createStateViews` 之后、组装编排器对象之前各创建一次，均不反向导入编排器。运行表按引用传入，不复制状态。关停标志通过 `isDisposed()`、`isStopping()` 读取当前值。事务名称、事件顺序和错误语义保持不变：提交后先回写运行库，再广播事件、唤醒话题。启动回放不广播，写锁回滚时丢弃本批事件，并安排结算重试。
 
-- [`build-settlement.mjs`](../src/core/build-settlement.mjs) 中，`createBuildSettlement` 返回 `consumeBuildSettlement` 和 `settleLiveBuildRun`。它接收 `db`、`runtime`、`clock`、`emit`、`log`、提交与快照用的 Git 函数、`runTrackedTestGate`，以及运行表、结算辅助函数、唤醒、出队、派发、卡片和额度函数。完成分支有两条路径：代码卡依次提交工作树、运行门禁（复用 `pendingBuildGateCache`），再停靠待审或生成 UI 确认卡；文本卡判定交付。失败分支负责诊断、额度计数和换模重试，停止分支把卡片退回待开始。纯函数包括 `resolveBuildActive`、`reportedModelStatePatch`、`textDeliverableWake` 和 `codeBuildWake`。
+- [`build-settlement.mjs`](../src/core/build-settlement.mjs) 中，`createBuildSettlement` 返回 `consumeBuildSettlement` 和 `settleLiveBuildRun`。它接收 `db`、`runtime`、`clock`、`emit`、`log`、提交与快照用的 Git 函数、`runTrackedTestGate`，以及运行表、结算辅助函数、唤醒、出队、派发、卡片和额度函数。完成分支有两条路径：代码卡依次提交工作树、运行门禁（仓库代码卡先跑受影响的测试，见[两段式测试门禁](#两段式测试门禁331)；复用 `pendingBuildGateCache`），再停靠待审或生成 UI 确认卡；文本卡判定交付。失败分支负责诊断、额度计数和换模重试，停止分支把卡片退回待开始。纯函数包括 `resolveBuildActive`、`reportedModelStatePatch`、`textDeliverableWake` 和 `codeBuildWake`。
 - [`review-settlement.mjs`](../src/core/review-settlement.mjs) 中，`createReviewSettlement` 返回 `consumeReviewSettlement`、`executeApprovedAutoMerge` 和 `settleLiveReviewRun`。
   - 审查结论绑定派审时的 `targetHeadSha`。工作树前进或有未提交文件时，`isStaleReviewBinding` 判定结论失效，不写 `reviewSha`。
   - 缺少 VERDICT 时，内核只自动追问一次，并按原 `run_id` 去重。
   - `nextReworkStep` 规定：返工次数等于上限时仍自动返工，超过上限才转待拍板。
-  - 审查通过后返回合入计划，由调用方在离开任务卡结算链后执行 `executeApprovedAutoMerge`，经 `enqueueRepoAutoMerge` 按仓库串行合入。
+  - 审查通过后返回合入计划，由调用方在离开任务卡结算链并检查构建队列后执行 `executeApprovedAutoMerge`，经 `mergeBuild` 进入仓库的合入队列，按序合入。启动回放不返回计划，由启动恢复按时间线标记续做。
 - [`runtime-events.mjs`](../src/core/runtime-events.mjs) 提供以下纯函数：
   - 新增的 `liveTerminalEvent`、`findRunBySession`、`withProviderTail`；
   - 从编排器原样移入的 `isUserAbortedFailure`、`extractToolCommand`、`mergeAppliedModelState` 和 `formatModelStateTimeline`。
@@ -241,6 +247,160 @@
 
 启动恢复工厂接收 53 个依赖，自主循环 32 个，每日维护 12 个。如果把运行表收拢成一个对象传入，参数会明显减少，但这会同时改动第一至第六阶段的全部工厂签名，适合单独开卡。
 
+## 两段式测试门禁（#331）
+
+接入 Git 仓库的代码卡分两段过门禁。审查前跑受影响的测试，尽早送审。合入前对合并后的结果跑项目的完整 `testCommand`，退出码为 0 才合入。规则集中在 [`two-stage-gate.mjs`](../src/core/two-stage-gate.mjs)，能否合入只由其中的 `mergeEligibility` 判定，执行与阶段迁移在编排器的 `runTrackedTestGate` 和 [`merge-train.mjs`](../src/core/merge-train.mjs)。文件夹项目不走 Git 合入，仍在构建后跑一次全量。
+
+| 时机 | 阶段变化 | 时间线标记 |
+| --- | --- | --- |
+| 构建完成，受影响的测试通过 | `building` → `review` | 无 |
+| 审查通过，项目开启自动合入 | `reviewing` → `review`，进入合入队列 | `merge.queued` |
+| 用户或总管要求合入，同仓库正有卡在合入 | 保持 `review`，进入合入队列 | `merge.queued` |
+| 轮到本卡，开始跑全量 | `review` → `merging`，尚未操作 Git | `merge.gate` |
+| 排在后面的卡搭上队首的合入列车 | `review` → `merging`，与队首共用一次全量 | `merge.gate` |
+| 乘客下车：条件变化，或列车拆分后不在先测的一半 | `merging` → `review`，回到原来的队位 | `merge.queued` |
+| 全量通过 | 保持 `merging`，随即执行 Git 合入，成功后进入 `done` | `merge.start` |
+| 单独一张卡的全量首次失败 | 保持 `merging`，不让出队位，原地重跑 1 次 | `merge.gate` |
+| 重跑仍失败 | `merging` → `failed`，以 `gate_failed` 唤醒总管一次，记录含两次的失败摘要 | `merge.failed` |
+| 停止任务卡、结果作废或超过重跑上限 | `merging` → `review`，审查结论保留 | `merge.stopped` |
+| 全量期间内核重启 | 启动对账时 `merging` → `review`，审查结论保留 | `merge.interrupted` |
+
+**审查前**　内核在工作树执行 `npm run --silent test:affected -- --base <共同祖先> --json` 取得清单，再运行同一命令的执行形式。以下情况改跑全量：没有基线、选择命令失败、结果无法解析、选择器要求回退、清单为空、清单已是全部测试，以及子集未能执行（退出码 2、126 或 127）。`package.json` 没有 `test:affected` 时直接跑全量。
+
+本仓的选择器是 `scripts/test-affected.mjs`，怎样由改动选出测试见[测试分轨与选测](#测试分轨与选测367)。证据和叙述文档很少被测试点名引用，但有测试整目录扫描它们，所以按 `CONTENT_SCANS` 映射到扫描它们的测试，不因无人引用而回退全量：
+
+| 改动的文件 | 加跑的测试 |
+| --- | --- |
+| `evidence/` 新增的截图 | 没有测试读取内容，随代码提交时不加跑。只新增截图时跑 `evidence-redaction`，避免清单为空 |
+| `evidence/` 的报告、日志和数据 | `evidence-redaction` |
+| `evidence/` 的脚本 | `evidence-redaction` 和 `browser-launch-mute-audio` |
+| `docs/*.md`、`docs/archive/*.md` 和 `CHANGELOG.md` | `readme` 和 `privacy-scan` |
+
+被测试点名引用或按子目录扫描的文件，另按依赖图选中对应测试。修改已有截图时，除非有测试点名引用它，否则回退全量，未跟踪的截图算新增。删除或重命名的文件，以及表外无法映射的路径，照旧回退全量。新增整目录扫描 `evidence/` 或 `docs/` 的测试时，要在 `CONTENT_SCANS` 登记。
+
+**合入队列**　自动合入、看板确认和 `merge_build` 都从 `mergeBuild` 进入[合入队列](../src/core/merge-queue.mjs)，每个主仓库一条，先到先合。队首从第一次核对到落仓或放弃为止独占仓库，全量测试期间也不让出，所以排在后面的卡不会让它测过的结果作废。排队的卡搭上列车之前不加任务卡锁，仍可停止或退回修改。位次写在 `progress`，例如「合入队列第 2 位（共 3 张），等待 #a，轮到后自动合入」。用户和总管的请求在入队前先核对一次，当时就能拒绝的当场拒绝，不等到轮到时才说。
+
+队列本身在内存里，恢复所需的信息都在卡片时间线上：`merge.queued` 和 `merge.gate` 标记携带入队时间、发起方、绑定的提交和是否经未审确认。重启后按入队时间重新排队，见下文「重启」。
+
+**合并提交**　轮到本卡时，内核用 `git merge-tree --write-tree` 在对象库里算出分支与基准分支合并后的文件树，再用 `git commit-tree` 生成合并提交，不动主仓库的文件（需要 Git 2.38 以上）。全量测试跑的就是这个提交：文件树与分支相同时直接在本卡工作树里跑，否则检出到临时工作树 `worktrees/merge-<任务 ID>`，依赖目录链接自本卡工作树和主仓库，测完即删。通过后以 `git merge --ff-only` 把同一个提交落仓。仓库外的操作在此期间推进了基准分支时，Git 拒绝快进，内核重新生成合并提交；文件树没变就不重测，变了再测，一次合入最多测 3 个。
+
+**合入列车**　队首要跑全量、后面又有卡在排队时，内核把能合的卡接在后面，一次最多 4 张（`INFINITE_CODE_MERGE_TRAIN_MAX`，设为 1 就是逐张合入）。各卡的合并提交按队序首尾相接，全量只在最后一个上跑一次，通过后一次 `git merge --ff-only` 全部落仓。基准分支因此只移动一次，移到的就是测过的提交。中间几个合并提交没有单独测过，基准分支也从未指向它们，留着是为了让每张卡有自己的合入记录和回滚点。
+
+- **上车**　同一项目、同一基准分支，卡片停在 `review`，按 `mergeEligibility` 除全量记录外什么都不缺，而且接在前车后面没有冲突。不满足的留在原位，轮到自己时再按自己的规则答复。
+- **落仓前重核**　全量跑完后，每张卡都用当时的数据再判一次。审查提交变了、出现待确认事项或被用户停止的卡下车，剩下的文件树已经不同，所以重新测过再落仓。全量期间有乘客被停止时，当场中止这次测试。
+- **失败**　整趟没通过时不给任何一张卡记失败，只写时间线。内核把列车对半拆开，先测前一半，后一半回到原来的队位，查出坏卡之前这几张只在彼此之间编组。拆到单独一张时按单卡规则重跑一次，仍不过才判 `gate_failed` 并唤醒总管，其余的卡照常落仓。4 张里有 1 张坏卡时，最多比逐张合入多跑 1 次。
+- **落仓受阻**　Git 拒绝整趟时，主仓库保持不动，队首单独重试，其余回到队位。基准分支被外部推进时整趟换新的合并提交，文件树变了就重测，次数上限与单卡相同。
+- **重启**　列车本身不落库。每张卡都有自己的 `merge.gate` 标记和入队时间，启动对账把它们按原来的顺序放回队列，再重新编组。
+
+分支因此不需要为了跟上基准分支而合并或变基，审查绑定的提交也就不会因此失效。`reviewSha` 必须等于分支当前提交这条规则没有例外：哪怕只是合并了一次基准分支，也要重新审查。
+
+合并冲突照旧拒绝，只有 `CHANGELOG.md` 例外。双方都只是在同一处新增完整的列表条目时，内核保留两边的条目，本卡的在前，相同的只留一条，并在时间线记下合并了几条。改动已有条目、增删标题或段落、同一条目写法不同，仍按冲突处理。规则见 [`changelog-merge.mjs`](../src/core/changelog-merge.mjs)。
+
+**判定**　`mergeBuildLocked` 每一轮都重新读取工作树、基准分支、任务卡、项目配置和设置，交给纯函数 `mergeEligibility` 判定，再按结果执行。跑完全量后用最新数据再判一次，通过后直接开始 Git 合入，其间不再等待任何异步操作。
+
+| 判定结果 | 含义 | 守卫的动作 |
+| --- | --- | --- |
+| `ok: true` | 什么都不缺 | 开始 Git 合入 |
+| `needsFullRun: true` | 没有拒绝原因，只缺当前有效的全量记录 | 补跑 `fullCommand`，然后重新判定 |
+| 两者都为 `false` | 有补跑全量也解决不了的问题 | 拒绝，`reasonCode` 和 `message` 说明原因 |
+
+判定核对以下三项：
+
+1. 审查。`APPROVED` 且 `reviewSha` 等于当前提交，工作树干净。否则只有用户本人能合入，确认绑定当时的提交，提交变化后须重新确认。总管和自动合入没有例外，关闭 `confirmUnreviewedMerge` 也一样：该设置只决定用户合入未审提交时要不要再确认一次。没有有效审查时不会先补跑全量。
+2. 待人工确认的事项。总管合入和自动合入核对部署红线（`deployPending`）和 UI 确认（`uiConfirmPending`），自动合入另核对项目仍开启自动合入。用户本人点击合入视为已确认 UI。
+3. 门禁记录。`testCommand` 是选测或预览命令，或者配置已清空而记录还欠全量时，直接拒绝。其余情况下，以下任一条不满足就补跑全量：
+   - 记录覆盖全量，且实际执行过。
+   - 记录对应的 `testCommand` 与项目现行配置一致。
+   - 记录的 `headSha` 等于当前提交。
+   - 记录测的文件树就是即将落仓的文件树。没有生成合并提交时（例如交付快照），改看记录的基准分支提交是否仍是当前的。
+
+前两项不满足时卡片留在或退回 `review`。有待确认的事项时，内核更新交付卡；自动合入和已转后台的合入还会唤醒总管，直接调用 `merge_build` 则当场收到错误。
+
+在某条 `testCommand` 下留下记录的卡，清空配置不能免去全量：此时无法补跑，内核报「testCommand 已变更」并拒绝合入，恢复配置后再补跑。全量失败后退回重试也保留这笔欠账。换成另一条全量命令时，旧记录作废，按新命令补跑。从构建到合入一直没有配置测试命令的项目，仍按审查结论合入。
+
+**哪些命令不算全量**　`isNonFullTestCommand` 只看命令文本。命令中任何一段符合下列情况，整条就不算全量，也不会被拿去补跑：
+
+- 运行 `test:affected` 脚本或 `test-affected` 文件，不论经由 npm、pnpm、yarn 还是 `node`。
+- 带有只列清单、只出报告的参数：`--json`、`--list`、`--listTests`、`--list-tests`、`--collect-only`、`--help`，或 `--` 之后的 `--version`、`-h`。
+
+判断前先按 shell 规则拆分引号、注释和多条命令，`sh -c` 里的命令也会检查。宁可从严：`npm audit --json && npm test` 同样会被拒绝，把前一段移出 `testCommand` 即可。文本里看不出来的情况不在此列，例如 `package.json` 的脚本内部再调用预览命令、`npm test || true`，或只传入部分测试文件。
+
+同一提交已有失败记录时直接拒绝合入，`retry_merge` 会恢复审查前的记录，使下次合入重跑全量。
+
+**门禁记录**　`todo.testGate` 新增以下字段，原有字段含义不变。
+
+| 字段 | 含义 |
+| --- | --- |
+| `scope` | `affected`：内核选出的子集。`full`：能算全量的命令实际执行过，并有退出码。`partial`：其余情况，例如 `testCommand` 是预览命令。旧记录没有此字段，按全量读取 |
+| `selection` | 子集的文件数、总数和对比基线，选测范围 `strategy`、各轨选中数 `tiers`、冒烟文件数 `smoke`，或改跑全量的原因 |
+| `testFiles` | 测试命令是本仓运行器时才有。`executed` 实跑的文件数，`cacheHits` 沿用缓存的文件数，`uncachedRuns` 实跑里没有留下可沿用结果的文件数 |
+| `stage` | 合入前全量的记录为 `merge` |
+| `merge` | 测试时的合并提交、文件树和基准分支提交。`headSha` 仍是分支提交。共用全量的卡另有 `train`，按顺序列出同车每张卡的编号、分支提交和合并提交 |
+| `firstFailure` | 原地重跑过时，首次失败的退出码和摘要 |
+| `preReview` | 被合入前记录替换掉的审查前记录 |
+| `testCommandDigest` | 当时项目 `testCommand` 的摘要，子集记录也写。旧记录没有此字段，不核对命令 |
+
+**交付快照**　`readyToMerge` 和 `blockingReasons` 由同一次 `mergeEligibility` 判定推导，按用户本人点击合入计算。快照可以比守卫更严，不会更松。`deliveryState.mergeCheck` 带有判定的 `ok`、`reasonCode`、`message` 和 `needsFullRun`。对应关系见 `SNAPSHOT_BLOCKERS`：
+
+| 判定的 `reasonCode` | 快照的 `blockingReasons` |
+| --- | --- |
+| `deploy_pending` | `deploy_redline_pending` |
+| `test_command_not_full`、`test_command_cleared`、`test_command_changed` | 同名，#331 新增 |
+| `gate_failed`、`gate_missing` | `test_gate_not_passed` |
+| `gate_sha_mismatch` | `test_gate_sha_mismatch` |
+| `worktree_dirty`、`worktree_unreadable` | `worktree_dirty` |
+| `review_outdated`、`review_stale` | `review_stale` |
+| `review_sha_mismatch` | `head_sha_mismatch` |
+| `review_missing` | `review_not_approved` |
+| `gate_not_full`、`gate_base_moved`、`gate_unbound` | 不阻断，合入时由内核补跑全量 |
+
+换成另一条全量命令后，守卫允许补跑，快照则给出 `test_command_changed`，交付卡的合入按钮不可用。此时从任务卡详情点合入，或由总管调用 `merge_build`。命令变化也会使已打开的旧交付卡失效，点击时返回 409 并换成当前事实。
+
+交付快照的 `testGate.scope` 取值相同。范围为 `affected` 时另带 `selectedFiles`、`totalFiles`、`selectionStrategy`、`selectedTiers`、`smokeFiles` 和 `fullRunBeforeMerge: true`。`testFiles` 与门禁记录相同。`core.todo.gate.started` 事件也带 `scope`。子集未能执行而改跑全量时，内核更新实时命令，并以 `scope: full` 再发一次该事件。
+
+**重启**　启动后按最后一条合入标记处理。仍处于批准状态且提交未变的卡，若标记是 `merge.queued` 或 `merge.interrupted`，内核按原来的入队时间重新排队并继续合入，自动和手动发起的都一样。用户确认过的未审合入不自动续做，须重新确认。遗留的 `merge-*` 临时工作树一并清除。续做同样执行上面三项核对，重启前后新出现的待确认事项会让卡片停在 `review`。同一提交被打断的次数超过 `restartResumeMax` 后也交还总管。标记为 `merge.start` 的卡可能已操作 Git，仍按合入失败处理。
+
+**发起合入的一方不等全量**　总管调用 `merge_build` 最多等待 90 秒，超时返回 `mergePending: true`，还在排队时一并说明位次。用户在看板确认合入时，全量一开始运行或需要排队就返回，卡片显示「合入中」或位次。合入都在后台继续，结果更新到看板，并唤醒话题。
+
+**同时只跑一场全量**　[`run-tests.mjs`](../scripts/run-tests.mjs) 在跑整套测试、整个集成轨或整个渲染轨之前，先取得本仓库的全量锁，同一仓库的所有工作树共用一把，先到先跑，选测只要没有选满集成轨或渲染轨就不排队。锁放在系统临时根目录，不受门禁私有 `TMPDIR` 影响；持有者退出、被终止或被强杀后，下一场接着跑。默认最多等 60 分钟（`IC_FULL_TEST_WAIT_MS` 可改），超时按失败退出，不会无锁运行。排队时间写入 `IC_GATE_QUEUED_FILE`，内核据此顺延门禁超时。`testCommand` 填 `npm test` 即可，不需要外部的串行包装脚本。
+
+真渲染测试另有全机共用的 Chromium 配额。启动浏览器的测试进程被强杀后，没有人会归还它的配额，所以后来的等待者一发现启动进程已不存在，就收回这份配额。留下的 Chromium 只在进程表里该进程组的 `--user-data-dir` 与记录完全一致时才结束；记录里没有这个路径的（旧格式）只收回配额，不动进程。压测使用私有配额，对全机配额只礼让 30 秒，不会因别的门禁占满配额而失败。
+
+[合入队列测试](../test/k365-merge-queue.test.mjs)、[合入列车测试](../test/k367-merge-train.test.mjs)、[全量锁测试](../test/k365-full-run-lock.test.mjs)和[两段式门禁测试](../test/k331-two-stage-gate.test.mjs)覆盖以上路径，两段式门禁和合入列车各有变异清单，逐处去掉守卫，核对用例会变红。
+
+## 测试分轨与选测（#367）
+
+**三轨**　每个测试文件的第一行声明自己属于哪一轨，没有集中登记的清单，两张卡同时加测试不会改到同一处。
+
+| 轨 | 允许的内容 | 不允许 |
+| --- | --- | --- |
+| `unit` | 纯逻辑，可以用隔离的 SQLite 文件，单个文件 2 秒以内 | 子进程、监听端口、内核、浏览器 |
+| `integration` | 内核、SQLite、HTTP、MCP、门禁、Git 和 CLI 子进程、假 Agent | 真浏览器 |
+| `render` | 真 Chromium，不论直接还是间接启动 | 无 |
+
+声明要过两道检查。[`auditTiers`](../scripts/test-tiers.mjs) 静态核对源码和 import 闭包，漏写、写错、重复都会让 `test/k367-test-tiers.test.mjs` 失败并提示该写什么。[`tier-guard.mjs`](../test/helpers/tier-guard.mjs) 在运行时守着单元和集成测试，越界的那一刻就失败，测试自己吞掉错误也不会算通过。三轨互斥，合起来恰好是 `collectDefaultTestFiles()`。
+
+`npm test` 给每一轨开一个 `node --test`，同时跑。渲染轨的并发比渲染槽多 1，多出的那个先启动内核。全量占用的渲染槽比选测多，但总给其他卡的门禁留一份机器配额，显式设置的 `IC_RENDER_SLOTS` 始终优先。报到的文件少于清单时，即使退出码为 0 也算失败。核数少于 4 的机器上三轨依次跑，`IC_TEST_TRACKS=0` 退回单个进程。#367 之前的 `--suite unit` 包含现在的单元和集成两轨。
+
+**冒烟**　`SMOKE_TESTS` 是三轨里挑出的 16 个文件，覆盖合入队列、派发与状态机、数据库迁移和锁、HTTP 与 MCP 鉴权、前端产物，以及 3 个真渲染文件。冒烟通过只说明基本路径没断，从不当作全量。
+
+**选测**　依赖图只认真正加载或读取文件的写法，不再把提到路径当成依赖。`src/core/orchestrator.mjs`、`frontend/src/main.jsx` 这类枢纽几乎被所有测试引用，沿着它们扩散等于全选。所以扩散到枢纽就停，改由枢纽后面用 `@area` 声明了同一子系统的测试代表。改动枢纽本身时，由改动行所在的函数判断子系统，判断不出就选中枢纽后面的全部测试。内核函数的改动还往上看两层调用者：源码里点名用到其中任何一个函数的测试一律选中，调用者所属的子系统也算在内。登记表是 [`test-areas.mjs`](../scripts/test-areas.mjs)。报告里的 `strategy` 写明走到哪一步：
+
+| `strategy` | 什么时候 | 跑什么 |
+| --- | --- | --- |
+| `affected` | 牵连的测试不多 | 受影响的测试和冒烟。只改证据或文档时跑扫描它们的测试，不带冒烟 |
+| `wide` | 单个模块或整次改动牵连至少 25 个文件且占 35% 以上 | 受影响的非渲染测试、关系最近的 24 个渲染测试和冒烟 |
+| `non-render` | 改了测试运行器、依赖清单或 CI 等全局文件 | 全部非渲染测试、关系最近的渲染测试和冒烟 |
+| `full` | 未知文件、删除、重命名、Git 或依赖图异常 | 全量 |
+
+前三种都可能漏掉合入前全量才会发现的失败，代价是多一次返工，不是带病合入。它们的门禁记录一律是 `scope: affected`。改过的渲染测试，以及改了共享浏览器夹具 `real-render.mjs` 时的全部渲染测试，不受 24 个的限制。
+
+**结果缓存**　`npm run test:cached`、`--cache` 或 `IC_TEST_CACHE=1` 打开，默认关闭。它按测试文件记录上次真实通过的结果，键覆盖测试文件和依赖闭包的内容（含未跟踪文件）、运行器、Node、系统、Git、前端安装清单、命令行参数和环境变量。入库前还要核对运行时真正读过的路径：读了闭包以外的文件，或在仓库里起了看不见输入的子进程，结果就不入库。渲染测试、失败和有跳过的结果从不入库，Git 状态异常时整场实跑。每次默认随机抽 3 个命中项实跑核对（`--verify-hits N`），不符则整场失败。记录存在 `~/.infinite-code/cache/test-results`（`IC_TEST_CACHE_DIR` 可改），保留 7 天，最多 10,000 条。
+
+打开缓存不改变门禁的 `scope`：沿用的结果意味着同样的输入已经真实通过过。实跑和沿用各多少，写在摘要和 `testFiles` 里。
+
+实测报告记录了阈值的依据、按注入失败量出的漏选率、缓存命中率和变异检查结果。
+
 ## 外部通知
 
 在「设置 → 通知」配置飞书自定义机器人或 [Server酱](notifications-serverchan.md)（微信推送），打开通道并选择事件后生效。两个通道共用事件开关，初始全部关闭。看板地址默认取保存时的浏览器地址，手机接收时应填写手机可达的工作台地址。通用 Webhook 通道已在 #77 下线：库中旧配置原样保留但不再发送，设置页显示下线提示，`channel: 'webhook'` 或保存 `webhook` 字段返回 400 `NOTIFY_CHANNEL_RETIRED`。
@@ -257,26 +417,49 @@
 - 每次请求超时 5 秒，失败后分别等待 1、2、4 秒重试。手动测试仅使用已保存的地址发送一次，忽略事件开关、间隔和静默。更换通道配置或关闭通道会取消旧队列。重启后保留去重记录，未完成的内存队列标为已取消。
 - `settings.notifications_json` 存储可用的通道凭据，请保护本机数据库及备份。专用用户 RPC 为 `get-notifications`、`save-notifications` 和 `test-notification`。通过 `GET /api/notifications` 也可读取掩码配置（SendKey 回显为 `SCT****`）、只读标记 `legacyWebhookConfigured` 与最近 20 项投递元数据。保存时保留原掩码可沿用凭据，更换飞书地址须重新填写签名密钥。通道配置不进入看板快照、MCP、事件流或投递日志。
 
-## 原生 MCP 工具（48 个）
+## 原生 MCP 工具（52 个）
 
-`src/core/mcp-tools.mjs` 的 `NATIVE_MCP_TOOL_NAMES` 是唯一清单，工具数由 `test/core-orchestrator-mcp.test.mjs`（`tools/list` 长度）与 `test/k73-reply-length.test.mjs` 等断言为 48。
+`src/core/mcp-tools.mjs` 的 `NATIVE_MCP_TOOL_NAMES` 是唯一清单，工具数由 `test/core-orchestrator-mcp.test.mjs`（`tools/list` 长度）与 `test/k73-reply-length.test.mjs` 等断言为 52。
 
 | 分组 | 工具 |
 | --- | --- |
 | 项目 / Agent | `list_projects` `inspect_project_repo` `list_agents` `configure_agent` `delete_agent` `release_agent_cooldown` `configure_project` `import_github_project` |
-| 任务卡 | `list_todos` `create_todo` `update_todo` `update_todo_progress` `run_build` `get_todo_conversation` `get_todo_detail` `get_todo_diff` `run_review` `ask_user` `confirm_plan` `message_todo` `merge_build` `retry_merge` `watch_todos` `cancel_build` `complete_todo` `delete_todo` |
+| 任务卡 | `list_todos` `create_todo` `update_todo` `update_todo_progress` `write_todos` `run_build` `get_todo_conversation` `get_todo_detail` `get_todo_diff` `run_review` `ask_user` `confirm_plan` `message_todo` `merge_build` `retry_merge` `watch_todos` `cancel_build` `complete_todo` `delete_todo` |
 | 话题 | `rename_topic` `update_topic_brief` `set_topic_project` `get_topic_messages` |
 | 系统 | `get_system_config` `configure_chief` |
 | 记忆 | `list_memories` `get_memory` `manage_memory` `propose_memory` `curate_memories` |
 | 定时 | `list_schedules` `create_schedule` `update_schedule` `delete_schedule` |
 | 文档（#73、#154） | `save_document` `list_documents` `get_document` |
 | 声明式卡片（#248） | `list_cards` `get_card` `create_card` `get_delivery_snapshot` |
+| 可交互产物（#359） | `publish_artifact` `list_artifacts` `read_artifact` |
 
 `list_todos` 按更新时间倒序返回任务卡摘要，含依赖、阻塞、排队与执行者进展信息。每页默认 50 张，`limit` 可设为 1–100。若 `hasMore` 为真，沿用筛选条件，把 `nextCursor` 作为下一次的 `cursor`。单卡详情和对话分别用 `get_todo_detail` 和 `get_todo_conversation` 读取。列表不携带整批对话和差异，避免大项目触发 Hermes 的 10 MiB HTTP 响应上限。依赖信息过多时，每页可能少于 `limit` 张，是否还有下一页以 `hasMore` 为准。
 
 `update_todo_progress`（#235）仅对正在执行（`phase=building`）的任务卡构建会话开放，只允许写入当前所属卡片的 `progress` 字段（上限 200 字、自动脱敏凭据并记录 `progressUpdatedAt`），实时经 `core.todo.progress` 事件同步至看板（卡片外展示 10 字以内单行摘要，超出截断加省略号）、卡片详情抽屉（完整进展与更新时间）与总管视角（在飞工作态快照、`list_todos`、`get_todo_detail` 与自动唤醒摘要）。越权跨卡、传入额外字段、总管会话、话题执行会话、已退役会话及只读审查会话均 fail-closed 拒绝；卡片合入/完成/关闭/取消/重启新构建时清空旧进展，失败/待决策/待审阶段保留最后进展便于排障与验收。
 
-声明式决策/交付卡片协议（#248，OPT-1 切片 1）持久化在 `cards` 与仅追加的 `card_observations` 表（纯声明式 JSON Schema，严禁 HTML/JS/CSS/iframe、预选选项或调用方伪造 `facts`），每张卡持有不可变 `lifecycle_id` 与随每次修订轮换的 `offer_id`，支持 `decision | delivery | plan | note` 四类及 `open | put_aside | resolved | declined` 四态。`ask_user` 向后兼容扩展 `questions[]`（多题、选项 `pro`/`con` 取舍、`recommended`/`default` 仅标记不预选、每题行内手写兜底）、`evidence[]` 与可选 7 维 `risk` 自评并保持 `todo.question`/`topic.waiting` 契约不变。拍板/暂搁/重开/拒绝仅通过工作台用户 RPC（`resolve-card` / `put-aside-card` / `reopen-card` / `decline-card`）执行且强制校验 `offerId` 防陈旧误点（陈旧返回 409 `CARD_STALE_OFFER`）；`get-delivery-snapshot` / `get_delivery_snapshot` 为 `review`（UI 确认/手动合入）、部署红线与完成卡提供来自内核真实记录的宿主权威事实快照。
+`write_todos`（#364）让同一个构建会话维护本卡的结构化待办清单，权限校验与 `update_todo_progress` 共用 `reportingCard`。
+
+- **写入**：每次传完整清单并整份替换，空数组表示清空。最多 30 项，每项只有 `content`（1–200 字，自动脱敏凭据）和 `status`（`pending` / `in_progress` / `completed`），同一时刻最多 1 项 `in_progress`。任何一项不合格时整份拒绝，不写库。返回 `todos`、`state.todos` 与各状态计数。
+- **存储**：只存在 `todos.agent_todos_json`，对外字段为 `agentTodos`。`get-todo-detail` RPC、`get_todo_detail` 工具和状态快照的卡片行都带这个字段，`list_todos` 只带由它同步出的一句话进展。返工、失败、合入、完成和关闭都不清空，只有丢弃工作树并删除分支时随差异一起清空。
+- **同步进展**：有进行中的步骤时，把该步骤写入 `progress`；没有时写「待办已完成 x/N 项」，全部完成时写「全部 N 项待办已完成」。清空清单不改 `progress`。事件沿用 `core.todo.progress`，多带 `agentTodos`。
+- **每轮提醒**：`buildAgentTodosPromptBlock` 把固定的使用说明和当前清单拼进每一轮构建提示词。首轮、自动重试和重启续跑经 `buildWorkerPrompt`，补充指令、返工、答复和排队续跑经 `launchOrFallbackResume`。结算记录里的 `instructions` 不含这一段，重启后按当时的清单重新生成。审查会话不注入。
+
+声明式决策/交付卡片协议（#248，OPT-1 切片 1）持久化在 `cards` 与仅追加的 `card_observations` 表（纯声明式 JSON Schema，严禁 HTML/JS/CSS/iframe、预选选项或调用方伪造 `facts`），每张卡持有不可变 `lifecycle_id` 与随每次修订轮换的 `offer_id`，支持 `decision | delivery | plan | note` 四类及 `open | put_aside | resolved | declined` 四态。`ask_user` 向后兼容扩展 `questions[]`（多题、选项 `pro`/`con` 取舍、`recommended`/`default` 仅标记不预选、每题行内手写兜底）、`evidence[]` 与可选 7 维 `risk` 自评并保持 `todo.question`/`topic.waiting` 契约不变。拍板/暂搁/重开/拒绝仅通过工作台用户 RPC（`resolve-card` / `acknowledge-cards` / `put-aside-card` / `reopen-card` / `decline-card`）执行且强制校验 `offerId` 防陈旧误点（陈旧返回 409 `CARD_STALE_OFFER`）；`get-delivery-snapshot` / `get_delivery_snapshot` 为 `review`（UI 确认/手动合入）、部署红线与完成卡提供来自内核真实记录的宿主权威事实快照。
+
+### 拍板只在许愿台（#346）
+
+任务详情和聊天区只显示决策摘要，并带用户到许愿台的同一张卡。`todo.question` 与 `topic.waiting` 是决策卡的投影，由内核维护。
+
+- **每个待答问题都有卡**：返工到上限时，内核在结算事务内建 `decision` 卡，选项编号为 `continue` 和 `review`。启动恢复给旧数据补卡，范围是没有活跃卡的问题，以及从未有过卡的待批方案、部署放行和未审合入。结果写入启动报告的 `cardsBackfilled`，重复启动不会再建。
+- **等待状态不接受页面写入**：`create-topic` 与 `update-topic` 带 `waiting` 时返回 400。`clear-topic-waiting` 已删除，关闭等待要拍板或拒绝对应的卡。
+- **用户指令不会静默关卡**：任务还有未答决策卡时，`todo-action` 的 `message_todo` 与 `request_changes` 返回 409 `CARD_DECISION_PENDING` 和 `cardId`。用户确认后，页面在 `closeCardIds` 里写明这张卡再发一次。总管经 MCP 调用 `message_todo` 不受此限。
+- **答案送达可核对**：话题卡拍板后，`resolve-card` 返回 `replyDelivered`。答案没送到话题时为 `false`，并记在卡的 `resolution` 与审计记录里。`resend-card-reply` 只补送已存的答案，不会再次拍板。
+- **列表与计数**：`list-cards` 的 `kinds` 可一次指定多个类型。页面把未处理的决策、交付、方案卡取全，说明卡和已处理卡只取数量。顶栏数字、话题角标与许愿台「待处理」都只数未处理的非说明卡，与许愿台翻到第几页无关。
+- **页码（#370）**：`list-cards` 带 `page` 时按页码返回，`pageSize` 为 1–200，默认 50，结果含 `total`、`totalPages`、`hasMore`，超出末页时 `cards` 为空。`counts` 与列表使用同一组筛选条件，但不受 `status` 影响。`order: 'desk'` 按许愿台的显示顺序分页，规则与 `frontend/src/lib/card-deck.js` 相同，改一处须同步另一处。`locateCardId` 返回该卡所在的那一页，链接直达别页的卡靠它。不带 `page` 时仍按 `cursor` 翻页，返回字段不变。
+- **归档（#370）**：`cards.archived_at` 大于 0 表示已归档，它不是第五种状态，卡仍是 `resolved` 或 `declined`。`archive-card` 与 `unarchive-card` 只供用户调用，未处理的卡返回 400。归档只写这一列和一条审计，不改正文、答案和 `updated_at`。每日维护归档 `updated_at` 早于保留期的已处理卡，返回 `cardsArchived`；用户恢复过的卡，从恢复时起再留一个保留期。列表和计数默认不含已归档，`includeArchived` 一并返回，`archivedOnly` 只看已归档，`get-card` 不受影响。MCP 只有 `list_cards` 的 `include_archived`，没有归档工具。
+- **说明卡已读（#351）**：已读就是 `kind='note'`、`status='resolved'`、`resolution.action='acknowledge'`，没有单独的列。`acknowledge-cards` 只供用户调用，入参为 `{ items: [{ cardId, offerId }] }`，一次最多 200 条。空清单、超过上限、缺 `offerId`、卡不存在或混入非说明卡时，整批拒绝，一条都不写。通过校验后逐卡加锁处理，返回卡 ID 数组：`read` 本次读掉，`already` 之前已关闭，`changed` 已被修订、保持未读，另带一次 `state`。每条 `read` 发一个 `core.card.resolved`。「全部已读」提交点击那一刻当前页上的说明，有多页时按钮写作「本页已读」。之后到达的和其他页的仍是未读，完成提示会写明条数。
+
+`todo-action` 的 `answer_question` 供 API 调用方使用，页面不再调用。所有决策卡都必须携带当前 `offerId`：缺少返回 400，版本不符返回 409，任务没有对应的卡返回 404。
 
 ### 构建中的 UI 确认
 
@@ -429,9 +612,10 @@ const report = await core.dispatchRpc('get-injection-diagnostics', {
 ### 总管回复长度纪律与 `save_document`（#73）
 
 - **提示词**：`src/core/prompts.mjs` `buildChiefInstructions()` 在「执行准则」之后固定输出「回复长度纪律」一节（`buildReplyDisciplineSection`），上限取设置 `chiefReplyMaxChars`（默认 1200，范围 400–10000，可在「设置 → 高级与诊断 → 运行阈值与安全阀」调整）；同一会话的后续每轮在用户输入后追加一行 `[回复纪律]` 提醒（`buildReplyDisciplineReminder`），防止长会话或压缩后丢失。
+- **会话可视块（#334）**：设置 `chiefVisualBlocksEnabled`（默认开启，「设置 → 常规 → 对话默认」）打开时，首轮提示词在「回复长度纪律」之后加入 `CHIEF_VISUAL_BLOCK_RULES`，说明 `bar`、`line`、`steps` 三种 `wishrun-visual` 代码块的用法，多方案对比只用 Markdown 表格。规则正文由测试用 SHA-256 锁定，改字须重新实测。规则计入 `computeChiefInstructionsKey`，切换开关后现存会话在下一轮收到规则更新：开启时补发全文，关闭时说明停用。关闭时首轮提示词不含任何可视块内容。主程与审查官的提示词不受影响，MCP 不提供修改这个开关的入口。
 - **`save_document`** 只要求 `title` 和 `content`（Markdown，正文上限 200000 字符，超限拒绝）。总管和任务卡会话新建文档默认 `kind=report`，传 `document_id` 更新时保留原类型。可选 `tags` 存入 `meta.tags`。显式传入的 `project_id`、`topic_id` 优先，省略时按 `todo_id` 指定的卡片确定归属。未传 `todo_id` 时，更新沿用原文档归属，新建沿用调用会话归属。
 - **引用语法**：`reference` 是普通 Markdown 链接 `[标题](/api/documents/<id> "N 字")`，源码可读、复制到外部不失真；`GET /api/documents/<id>` 返回 `text/markdown` 原文（`?download=1` 带下载头，不存在返回 404 `DOCUMENT_NOT_FOUND`）。前端 `RichContent` 把指向该路径的链接渲染成文档卡片（标题 + 字数 + 打开），点开为抽屉预览，可复制正文与下载 `.md`。
-- **度量**：每条总管回复落库时写 `topic_messages.meta = { charCount, replyLimit, overLength, docRefs }`（软提醒，不截断、不拦截）；`get-diagnostics.chiefReplies` 汇总近 50 条（超限次数、引用文档条数、最长/平均字数），在会话气泡操作栏与「诊断与额度」页可见。
+- **度量**：每条总管回复落库时写 `topic_messages.meta = { charCount, proseChars, visualBlocks, replyLimit, overLength, docRefs }`（软提醒，不截断、不拦截）。`charCount` 是全文字数，`proseChars` 是去掉可视块后的正文字数，是否超限只看正文；`get_topic_messages` 返回的 `meta` 同样带这几项。`get-diagnostics.chiefReplies` 汇总近 50 条（超限次数、引用文档条数、最长/平均正文字数），在会话气泡操作栏与「诊断与额度」页可见。
 
 ### 知识库文档自动索引与保留清理（#154）
 
@@ -440,6 +624,19 @@ const report = await core.dispatchRpc('get-injection-diagnostics', {
 - **只读文档读取工具**：新增只读 MCP 工具 `list_documents`（仅返回摘要与元数据）和 `get_document`（按 ID 返回全文），同时加入 `REVIEWER_KERNEL_MCP_READ_TOOLS`。鉴权沿用 #140 原则：`readOnly` 不放宽读取范围；总管可读全部，任务卡构建/审查会话仅可读本卡所属项目与本卡关联文档，执行会话仅可读本话题产物，已退役/未绑定/未识别会话 fail-closed 返回空或统一 `Document not found: <id>`（与不存在 ID 返回相同错误，防止跨项目探测）。
 - **显式检索（#293）**　MCP 的 `list_documents`、`list_memories` 与只读 RPC 的 `list-documents`、`list-memories`、`search-workspace`（仅文档和记忆部分）共用 [检索逻辑](../src/core/knowledge-search.mjs)。传入非空 `query` 可混查中文、标识符、路径、ID 和 `#卡号`。先按结构化条件和调用者权限收窄，再分别为文档和记忆计分、统计总数并分页。默认 `ranking=lexical`，也可用 `bm25` 或以 `literal` 恢复原子串查询。前两种模式保留原字段，另附命中片段 `snippet`、匹配字段 `matchedFields` 和来源 `source`。空查询沿用原行为。详见[查询契约和离线对照](recall-baseline.md#显式混合检索293)。
 - **每日维护文档保留清理**：`db.runRetentionCleanup` 在归档过期完成卡之后、回收过期附件之前，清理 `kind IN ('report', 'artifact', 'plan')` 且 `updated_at < cutoff`（默认按 `settings.retentionDays` = 30 天）且不受保护的过期文档，结果（`documentsDeleted`、`documentsBytesFreed`、`documentsSkipped`、`documentsSkippedReasons`）写入 `maintenance.daily` 并通过 `get-retention-status`（含 `documentCount`）与设置页展示。以下过期文档强制跳过保留：人工在知识库手写的 `kind=note` 文档（`manual_note`）；`meta.pinned === true`（`pinned`）；关联未归档或未完成任务卡（`active_todo`）；关联置顶、运行中、有未答复决策/排队/启用定时任务/未完成卡或保留窗口内有活动的话题（`active_topic`）；以及被活跃/未归档任务卡、生效记忆、保留窗口内消息、受保护话题消息/简报或未过期/直接受保护文档按文档 ID 精确引用的文档（`referenced`）。闲置归档话题中的过期历史自引用不阻止清理；删卡解绑（`todo_id=''`）或已删话题的过期自动产物文档可被正常回收；清理从不删除或归档 `memories`。
+
+### 可交互产物（#359）
+
+Agent 用 `publish_artifact` 把工作目录里的静态网页目录发布为产物，用户在知识库「产物中心」预览、切换版本和下载 ZIP。产物与话题里的文件、文档按话题列在一起，排在最前。WishRun 只托管现成的静态文件，不编译 React 等源码，也没有公开分享。
+
+- **发布**：目录根下必须有 `index.html`，默认最多 5,000 个文件、共 100 MiB。`.git`、`node_modules` 和 `.DS_Store` 会跳过，符号链接、凭据文件和 HTML、CSS 里的外链脚本或样式会被拒绝，报错码 `ARTIFACT_INVALID`。写法特殊的外链可能查不出来，预览时由 CSP 拦下。
+- **能发布什么**：构建会话只能发布本卡工作目录里的目录，执行会话限本话题的工作目录，总管限话题所属项目的仓库，没有仓库时用默认工作目录。构建会话只能给本卡的产物追加版本，执行会话只能给自己在本话题里发布的产物追加版本，审查会话不能发布。读取范围与 `list_documents` 相同，范围外一律答「不存在」。
+- **存储**：文件放在 `<dataDir>/artifacts/<产物 ID>/<版本>/`，内有 `files/` 和发布时生成的 `archive.zip`。先写到暂存目录，全部成功后原子改名，再在同一事务里登记 `artifacts` 和 `artifact_versions`。版本号递增，已发布的版本不再修改。删除任务卡或项目只解除关联，产物仍保留。
+- **预览地址**：`/preview/<产物 ID>/<凭据>/` 直接给出文件，`/artifact/<产物 ID>/<凭据>` 是「新标签打开」用的外壳页。凭据形如 `<版本>.<到期毫秒>.<HMAC-SHA256>`，1 小时有效，密钥在 `<dataDir>/artifact-preview.key`（权限 0600）。签名不对、已过期和文件不存在都返回同一个 404。持有地址的人不登录也能打开，直到过期。
+- **隔离**：产物响应带 CSP `sandbox`，没有 `allow-same-origin` 和 `allow-popups`，因此脚本处于独立来源，读不到工作台的 Cookie、存储和页面。CSP 拦下发往外部的 `fetch`、图片和 beacon，sandbox 拦下新窗口。iframe 跳转到外站由外层页面的 `frame-src 'self'` 拦截，所以工作台首页和外壳页都带这一条。`test/k359-artifacts-render.test.mjs` 在 Chromium 里用本地攻击端口验证这些渠道，并以不带防护的同一页面作对照。
+- **跨站请求**：`/api/*` 拒绝 `Sec-Fetch-Site: cross-site`。浏览器只在 HTTPS 和 localhost 下发送这个请求头，原有的 Host、Origin 和登录检查照旧。
+
+未覆盖的外发渠道、局域网和备份方面的限制见 [known-limitations.md](known-limitations.md)。
 
 ### 收口即沉淀（#59）
 
@@ -454,7 +651,7 @@ const report = await core.dispatchRpc('get-injection-diagnostics', {
 | 结果 | 合入提交 SHA（`mergeCommitSha`）和本次收口事件的时间（`timeline` 中对应的 `at` 转为北京时间） |
 | 审查裁决 | `review.verdict` 原值 |
 | 合入方式 | 依记录填写审查通过合入、用户确认未审合入、无 Git 合入或强制完成 |
-| 测试门禁 rc | 仅在 `testGate.executed=true` 时记 `testGate.exitCode`。跳过须标明，即使返回 0 也不算通过 |
+| 测试门禁 rc | 仅在 `testGate.executed=true` 时记 `testGate.exitCode`。跳过须标明，即使返回 0 也不算通过。`testGate.scope=affected` 须写明只跑了受影响的测试 |
 | 交付正文摘要 | 取 `deliverable.text`，超过 2000 字时保留前 2000 字并注明截断 |
 
 保存成功后把返回的 `reference` 原样贴进回复。保存失败时在同一回复中说明失败原因，不得声称已入库。补写时沿用同一 `todo_id`，勿重复执行合入或完成操作。
@@ -462,10 +659,12 @@ const report = await core.dispatchRpc('get-injection-diagnostics', {
 ## Harness 插件化与多引擎路由
 
 - **声明与校验**：`harnesses/<id>/harness.json` 是 harness 的唯一声明源，由 `src/harness/manifest.mjs` 零依赖校验，`src/harness/registry.mjs` 扫描建表（非法条目跳过并记录 `skipped`，重复 `id`/`engine` 抛 `HARNESS_REGISTRY_DUPLICATE`）。
-- **懒启动与 profile 隔离**：`main.mjs` 通过 `createHarnessAdapters` 为每个已注册 manifest 构建适配器（`hermes-acp` 走 `createHermesAcpAdapter`：Agent `profile` 为空时直接继承当前默认 Hermes profile / `HERMES_HOME`，非空时按 Hermes 规则解析并拉起对应 profile 的独立子进程隔离运行；其余按清单协议选择 `createAcpAdapter` 或 `createStreamJsonAdapter`）。模型发现与会话运行分开，`--no-engine` 时不创建适配器。
+- **懒启动与 profile 隔离**：`main.mjs` 通过 `createHarnessAdapters` 为每个已注册 manifest 构建适配器（`hermes-acp` 走 `createHermesAcpAdapter`：Agent `profile` 为空时直接继承当前默认 Hermes profile / `HERMES_HOME`，非空时按 Hermes 规则解析并拉起对应 profile 的独立子进程隔离运行；其余按清单协议选择 `createAcpAdapter`、`createStreamJsonAdapter` 或 `createPiRpcAdapter`）。模型发现与会话运行分开，`--no-engine` 时不创建适配器。
 - **按会话路由**：`createSessionRuntime` 按 `sessions.agent` 路由到对应适配器；未注册引擎抛 `HARNESS_NOT_INSTALLED` 并按终态只发一次口径落库。
 - **stream-json 族（#65）**：一回合一个 CLI 进程，逐行 JSON 经方言映射成同一套 HarnessEvent；无会话恢复，续跑=新进程+上文摘要（能力矩阵 `checkpoint="restart"`、`interject=false`）；`--version` 为握手，`initializeMs`/`idleMs` 超时与取消均杀进程组（SIGTERM→SIGKILL）；错误码 `HARNESS_STREAM_ERROR`（包裹型）/`HARNESS_STREAM_TIMEOUT` 走共享 failure-classifier；每会话 MCP 只经清单 `streamJson.mcpArgs` 注入，没有注入方式的清单开会话即以 `HARNESS_MCP_UNSUPPORTED` 拒绝。`session-runtime.mjs` 未改：它只依赖 `createSession/prompt/cancel/onUpdate`。
-- **MCP 自检**：通用 ACP 适配器在开会话后校验引擎确实调用了该会话 MCP 桥的 `tools/list`（`bridge.toolsListedSince`），缺失时重启重试一次，仍缺失则抛 `HARNESS_MCP_NOT_LISTED` 拒绝盲跑。
+- **pi-rpc 族（#358）**：每个会话一个 `pi --mode rpc` 进程，stdin/stdout 逐行 JSON。`pi --version` 低于 1.4.0 抛 `HARNESS_VERSION_UNSUPPORTED`，首个 `get_state` 的应答作为握手。Pi 会话 id 由内核会话 id 派生，进程退出或空闲关闭后用同一个 id 接着原会话。回合只以 `agent_settled` 结束。Pi 执行工具前不询问任何人，由随启动参数加载的 `extension.mjs` 逐次向内核请示，经 `evaluatePermissionPolicy` 判定，扩展没有就绪就不开会话。取消先发 `abort`，`cancelMs` 内没停就结束进程和它启动的命令。错误码 `HARNESS_RPC_EXIT`、`HARNESS_RPC_ERROR`（包裹型）和 `HARNESS_RPC_TIMEOUT`。
+- **MCP 自检**：通用 ACP 适配器在开会话后校验引擎确实调用了该会话 MCP 桥的 `tools/list`，缺失时重启重试一次，仍缺失则抛 `HARNESS_MCP_NOT_LISTED` 拒绝盲跑。等待由桥的事件唤醒（`bridge.whenToolsListed`，#347），不轮询：引擎取到工具表即继续，到 `mcpListedMs` 仍没取到才算缺失。会话被移除或适配器关停时等待立即结束，既不重启共享进程，也不记为引擎故障。
+- **引擎检测与快照分离（#347）**：查找本机 CLI 要做上千次同步文件系统调用，`get-state` 因此只读上次的检测结果（`src/harness/install-detections.mjs`），会话健康、模型目录和更新状态仍取实时值。内核启动时检测一次，之后由快照触发（结果超过 5 秒时）或随 20 秒监视轮询在后台复查，有变化就推送 `core.harnesses.updated`。手动刷新、探测、更新和诊断照旧当场检测。从未检测过的引擎显示未知且未安装，不会显示为可用。
 
 ## 软件工程卫生（#150）
 

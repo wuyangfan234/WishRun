@@ -1,3 +1,4 @@
+// @tier unit
 // #71 默认四角色：新库种入总管 / 主程 / 审查官 / 日常助理，已有库不重复种入。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'

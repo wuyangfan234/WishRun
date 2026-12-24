@@ -1,3 +1,4 @@
+// @tier integration @area knowledge
 // #326 SQLite without FTS5 (Node 22.13, the lowest supported version), covered on every Node: the #298 suite runs
 // once more as on such a build, and a database that a build with FTS5 has indexed keeps working on one without.
 import test from 'node:test'

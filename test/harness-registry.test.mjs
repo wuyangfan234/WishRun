@@ -1,3 +1,4 @@
+// @tier integration @area engine
 // K6-2: harness.json schema check (src/harness/manifest.mjs), registry (src/harness/registry.mjs), the Hermes
 // manifest as a file (harnesses/hermes-acp/harness.json), agents.list driven by the registry, and G11.
 import { test } from 'node:test'
@@ -262,7 +263,7 @@ test('registry (acceptance 3): duplicate engine throws HARNESS_REGISTRY_DUPLICAT
 test('registry: the shipped harnesses/ directory registers the original three plus the #58 ACP family with explicit stage timeouts and nothing skipped', () => {
   const reg = createHarnessRegistry({ log: silentLog() })
   assert.equal(reg.dir, HARNESSES_DIR)
-  const shipped = ['antigravity-cli', 'auggie-acp', 'claude-acp', 'cline-acp', 'codex-acp', 'devin-acp', 'dsh-acp', 'hermes-acp', 'kimi-acp', 'opencode-acp', 'qwen-acp']
+  const shipped = ['antigravity-cli', 'auggie-acp', 'claude-acp', 'cline-acp', 'codex-acp', 'devin-acp', 'dsh-acp', 'grok-acp', 'hermes-acp', 'kimi-acp', 'opencode-acp', 'qwen-acp']
   // #65: the stream-json family is checked in test/k65-stream-json.test.mjs.
   assert.deepEqual(reg.list().filter(m => (m._meta['infinite-code'].protocol || 'acp') === 'acp').map(m => m.id), shipped)
   assert.deepEqual(reg.skipped(), [])

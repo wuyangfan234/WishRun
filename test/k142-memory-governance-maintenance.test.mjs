@@ -1,3 +1,4 @@
+// @tier render @area knowledge ops settings
 // #142 tickMaintenance 轻量记忆治理统计：每日重复/陈旧/非法作用域报告与只读展示。
 // IC_K142_EVIDENCE=1 node --test test/k142-memory-governance-maintenance.test.mjs writes browser screenshots
 // & report.json into an isolated evidence directory (evidence/k142-memory-gov/ or temp fallback).

@@ -1,3 +1,4 @@
+// @tier integration @area merge
 // #239 基准分支前进提示与防假性删除 diff（真实 Git 夹具 + 提示词 + 编排器/MCP 端到端集成测试）
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -216,7 +217,7 @@ test('#239 git fixture: 分叉场景 (diverged) — 无冲突与有冲突 merge-
     assert.equal(snap.baseDrift.mergeable, true)
     assert.deepEqual(snap.baseDrift.conflictFiles, [])
     assert.equal(snap.baseDrift.conflictCount, 0)
-    assert.match(snap.baseDrift.notice, /基准分支 main 已前进 2 提交.*落后 2 提交、领先 1 提交，预检合并无冲突.*建议同步\/合并 main/)
+    assert.match(snap.baseDrift.notice, /基准分支 main 已前进 2 提交.*落后 2 提交、领先 1 提交，预检合并无冲突.*合入时内核会对合并后的结果跑全量测试，无需为此同步 main/)
     assert.deepEqual(snap.diffs.map(d => [d.status, d.path]), [['A', 'src/card-only.mjs']])
 
     // checkConflict: false skips merge-tree check

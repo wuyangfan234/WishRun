@@ -1,3 +1,4 @@
+// @tier integration @area projects
 // #71 首启向导：引擎体检纯函数（真实诊断形状）、示例项目种子（真内核 RPC）、组件不变量。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'

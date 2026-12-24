@@ -1,3 +1,4 @@
+// @tier render
 // #253 OPT-3 slice 2: configurable multi-slot render semaphore (IC_RENDER_SLOTS), per-slot shared
 // Chromium concurrency, FIFO fairness, non-zero slot crash recovery, multi-slot sweep/teardown,
 // multi-worktree isolation and render-lock-trace observability.
@@ -15,9 +16,11 @@ import {
   runMultiSlotSigtermProbe,
   runMultiWorktreeMultiSlotProbe,
   runPerSlotCrashIsolationProbe,
+  runSaturatedMachineProbe,
+  runKilledWorkerQuotaProbe,
 } from './helpers/k253-slots-probe.mjs'
 import {
-  acquireRenderLock, defaultRenderSlots, findChromium, renderLockDir, requestRetirement, resolveRenderSlots,
+  PROBE_QUOTA_WAIT_MS, acquireRenderLock, defaultRenderSlots, findChromium, renderLockDir, requestRetirement, resolveRenderSlots,
   shouldRetryEnqueueError, shutdownSharedBrowser, slotLockDir, sweepRenderLocks,
 } from './helpers/real-render.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
@@ -438,36 +441,50 @@ test('#328 macOS: retirement requests racing real host exits hit EINVAL and neve
 
 test('#253 multi-slot real Chromium: IC_RENDER_SLOTS=2 runs concurrent BrowserContexts, reuses 2 hosts, leaves 0 leftovers and accurate trace', {
   skip: binary ? false : 'Chromium unavailable',
-  timeout: 90_000,
+  timeout: PROBE_QUOTA_WAIT_MS + 90_000,
 }, async t => {
   await runMultiSlotConcurrentProbe(t)
 })
 
 test('#253 multi-slot crash isolation: SIGKILLing peer slot Chromium leaves concurrent slot unaffected and respawns cleanly', {
   skip: (!binary && 'Chromium unavailable') || (process.platform === 'win32' && 'POSIX signals'),
-  timeout: 90_000,
+  timeout: PROBE_QUOTA_WAIT_MS + 90_000,
 }, async t => {
   await runPerSlotCrashIsolationProbe(t)
 })
 
 test('#253 multi-slot SIGTERM teardown: scripts/run-tests.mjs reaps all concurrent slot Chromium hosts within 1500ms grace', {
   skip: (!binary && 'Chromium unavailable') || (process.platform === 'win32' && 'POSIX signals'),
-  timeout: 90_000,
+  timeout: PROBE_QUOTA_WAIT_MS + 90_000,
 }, async t => {
   await runMultiSlotSigtermProbe(t)
 })
 
 test('#253 multi-worktree x multi-slot isolation: 2 concurrent worktrees with IC_RENDER_SLOTS=2 under shared TMPDIR stay isolated with 0 leftovers', {
   skip: binary ? false : 'Chromium unavailable',
-  timeout: 90_000,
+  timeout: PROBE_QUOTA_WAIT_MS + 90_000,
 }, async t => {
   await runMultiWorktreeMultiSlotProbe(t)
 })
 
 test('#318 machine-wide quota with real Chromium: 3 worktrees x 2 slots render at most 3 at once, hand tokens over in FIFO order and leave 0 leftovers', {
   skip: binary ? false : 'Chromium unavailable',
-  timeout: 150_000,
+  timeout: PROBE_QUOTA_WAIT_MS + 150_000,
 }, async t => {
   const result = await runCrossWorktreeQuotaProbe(t)
   if (result?.samples) t.diagnostic(JSON.stringify({ samples: result.samples, handoffs: result.handoffs, distinctChromium: result.distinctChromium }))
+})
+
+test('#365 the multi-slot probe passes with unchanged assertions while other gates hold every machine-wide token', {
+  skip: binary ? false : 'Chromium unavailable',
+  timeout: PROBE_QUOTA_WAIT_MS + 90_000,
+}, async t => {
+  await runSaturatedMachineProbe(t)
+})
+
+test('#365 a SIGKILLed worker leaves a real Chromium holding the only token: the next waiter reclaims it', {
+  skip: (!binary && 'Chromium unavailable') || (process.platform === 'win32' && 'POSIX process groups'),
+  timeout: PROBE_QUOTA_WAIT_MS + 90_000,
+}, async t => {
+  await runKilledWorkerQuotaProbe(t)
 })

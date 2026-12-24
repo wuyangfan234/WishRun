@@ -1,3 +1,4 @@
+// @tier render @area settings ops
 // k166 Settings -> Advanced & Diagnostics UI restructure:
 // - Sticky in-page section jump nav (overview / config / storage / diagnostics)
 // - Unified card/disclosure design system tokens (no nested card-in-disclosure chrome)

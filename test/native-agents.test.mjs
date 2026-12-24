@@ -1,3 +1,4 @@
+// @tier integration @area engine
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { rmSync, writeFileSync } from 'node:fs'

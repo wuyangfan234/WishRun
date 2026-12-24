@@ -43,7 +43,38 @@ function formatProviderTitle(p, shortName) {
   return String(quotaName(p) || shortName || p?.provider || 'Provider').trim()
 }
 
-export function summarizeQuotaProvider(provider) {
+const FIVE_HOURS = 300
+const WEEK = 7 * 1440
+
+/** Window length in minutes; id / name only decide when the kernel gave no length. Infinity when unknown. */
+function quotaWindowMinutes(w) {
+  const minutes = Number(w?.windowMinutes)
+  if (minutes > 0) return minutes
+  // Bounded on both sides, so a model such as "gemini-3.5-high" or "15h" is not read as 5h.
+  const text = `${w?.id || ''} ${w?.name || w?.label || ''}`.toLowerCase()
+  if (/(?:^|[^\d.])5[\s_-]?(?:h|hours?|\u5c0f\u65f6)(?![a-z])|five[\s_-]?hour/.test(text)) return FIVE_HOURS
+  if (/(?:^|[^\d.])7[\s_-]?(?:d|days?|\u5929)(?![a-z])|seven[\s_-]?day|week|\u5468(?!\u671f)/.test(text)) return WEEK
+  return Infinity
+}
+
+/** Compact chip label of a window length: 5h, 24h, wk, mo, 3d; '' when unknown. */
+function quotaWindowLabel(minutes) {
+  if (!Number.isFinite(minutes)) return ''
+  if (minutes < 60) return `${Math.round(minutes)}m`
+  if (minutes < 2 * 1440) return `${Math.round(minutes / 6) / 10}h`
+  const days = Math.round(minutes / 1440)
+  if (days === 7) return translate('quotaStrip.weekShort')
+  if (days >= 28 && days <= 31) return translate('quotaStrip.monthShort')
+  return `${days}d`
+}
+
+/**
+ * Name, metric, tone and tooltip of one provider.
+ * By default the metric is the tightest window, which the quota page badge and the settings error count rely on.
+ * With `shortestWindow` (the workbench strip, #369) it is the shortest reported window: 5h when there is one,
+ * otherwise the week, and so on. Windows of equal length fall back to the tightest of them.
+ */
+export function summarizeQuotaProvider(provider, { shortestWindow = false } = {}) {
   const p = provider && typeof provider === 'object' ? provider : {}
   const key = String(p.provider || '').trim().toLowerCase()
   const shortName = PROVIDER_SHORT_NAMES[key] || String(p.label || p.provider || p.id || 'Provider').trim()
@@ -66,21 +97,27 @@ export function summarizeQuotaProvider(provider) {
     if (wins.length > 0) {
       const scored = wins
         .filter(w => w?.usageReported !== false)
+        // A window without any figure must not win as the shortest one and show a made-up 100%.
+        .filter(w => !shortestWindow || (w?.remainingPct ?? w?.usedPct ?? null) !== null)
         .map(w => {
           const rem = w?.remainingPct !== undefined && w?.remainingPct !== null
             ? clampPct(w.remainingPct)
             : clampPct(100 - Number(w?.usedPct ?? 0))
-          return rem === null ? null : { name: String(quotaWindowName(w) || translate('quota.window')), rem }
+          return rem === null ? null : { name: String(quotaWindowName(w) || translate('quota.window')), rem, minutes: shortestWindow ? quotaWindowMinutes(w) : 0 }
         })
         .filter(Boolean)
       if (scored.length > 0) {
-        const tightest = scored.reduce((a, b) => (b.rem < a.rem ? b : a), scored[0])
-        const tone = tightest.rem <= 15 ? 'danger' : tightest.rem <= 40 ? 'warn' : 'ok'
-        const detail = scored.map(w => translate('quotaStrip.left', { name: w.name, rem: w.rem })).join(' · ')
+        const shown = scored.reduce((a, b) => (b.minutes < a.minutes || (b.minutes === a.minutes && b.rem < a.rem) ? b : a))
+        const tone = shown.rem <= 15 ? 'danger' : shown.rem <= 40 ? 'warn' : 'ok'
+        const detail = scored.map(w => {
+          const left = translate('quotaStrip.left', { name: w.name, rem: w.rem })
+          return shortestWindow && w === shown ? translate('quotaStrip.shownWindow', { left }) : left
+        }).join(' · ')
         return {
           shortName,
-          metric: `${tightest.rem}%`,
-          pct: tightest.rem,
+          ...(shortestWindow ? { windowLabel: quotaWindowLabel(shown.minutes) } : {}),
+          metric: `${shown.rem}%`,
+          pct: shown.rem,
           tone,
           tooltip: `${fullName}${st.plan ? ` (${kernelText(st.plan)})` : ''} · ${detail}`,
         }
@@ -180,7 +217,7 @@ export function selectVisibleQuotaProviders(providers, limit = QUOTA_STRIP_LIMIT
   return {
     visible: enabled.slice(0, safeLimit).map(p => ({
       id: p.id || p.provider,
-      ...summarizeQuotaProvider(p),
+      ...summarizeQuotaProvider(p, { shortestWindow: true }),
     })),
     extraCount: Math.max(0, enabled.length - safeLimit),
     totalEnabled: enabled.length,

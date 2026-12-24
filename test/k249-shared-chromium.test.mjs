@@ -1,3 +1,4 @@
+// @tier render
 // #249 OPT-3 slice 1: slot-level shared headless Chromium + anonymous BrowserContext isolation.
 // Covers: opt-out guards, sweepRenderLocks for .browser.json, cross-process reuse & cleanup,
 // localStorage/cookie isolation, same-context newTab & Target.createTarget injection,

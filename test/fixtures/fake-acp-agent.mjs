@@ -71,6 +71,10 @@
 // (two answers + Skip; "clarify-open" only Skip, "clarify-noskip" answers only), "modelwarn" Hermes' guarded-model card,
 // and "elicit" an elicitation/create form (Hermes clarify for a client that declared elicitation.form), each echoing
 // the answer; anything else echoes `pid=<pid> echo:<text>`.
+// "agentturn=<path>" models Kimi Code's agent-started turn (#339): the prompt ends on a tool call, and one stdout write
+// carries its end_turn, the first frames of a turn no prompt owns, and only then the answered turn's usage_update. Until
+// <path> exists the session refuses every session/prompt with turn.agent_busy and ignores session/cancel; then the turn
+// finishes its tool, thinks, says "trail-end" and sends the usage_update that ends every Kimi turn.
 import { appendFileSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 
@@ -100,6 +104,7 @@ let seq = 0
 let nextOwnId = 1000
 const waiting = new Map() // our request id -> resolve
 const held = new Map() // sessionId -> prompt request id
+const agentTurns = new Set() // sessions running a turn no prompt owns (agentturn=)
 const sessionModels = new Map() // sessionId -> { currentModelId, currentEffort, availableModels }
 
 // A request to the client; `onResult` gets its result.
@@ -350,6 +355,9 @@ rl.on('line', line => {
     case 'session/prompt': {
       const sid = f.params.sessionId
       const t = f.params.prompt.map(p => p.text || '').join('')
+      if (agentTurns.has(sid)) {
+        return send({ jsonrpc: '2.0', id: f.id, error: { code: -32600, message: 'Invalid request: another turn is already in progress', data: { code: 'turn.agent_busy' } } })
+      }
       const ready = /ready=(\S+)/.exec(t)
       if (ready) {
         const tmp = `${ready[1]}.${process.pid}.tmp`
@@ -511,6 +519,36 @@ rl.on('line', line => {
       const answerEcho = () => {
         text(sid, `pid=${process.pid}${declaredVersion ? ` v=${declaredVersion}` : ''} echo:${t}`)
         reply({ stopReason: 'end_turn', usage: promptUsage })
+      }
+      const agentTurn = /agentturn=(\S+)/.exec(t)
+      if (agentTurn) {
+        const write = frames => process.stdout.write(frames.map(fr => JSON.stringify(fr) + '\n').join(''))
+        const note = u => ({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: u } })
+        const say = (kind, value) => note({ sessionUpdate: kind, content: { type: 'text', text: value } })
+        const usage = note({ sessionUpdate: 'usage_update', used: 10, size: 100 })
+        agentTurns.add(sid)
+        write([
+          say('agent_message_chunk', 'lead;'),
+          note({ sessionUpdate: 'tool_call', toolCallId: '1:a', title: 'Bash', rawInput: { command: 'find /' } }),
+          note({ sessionUpdate: 'tool_call_update', toolCallId: '1:a', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'ok' } }] }),
+          { jsonrpc: '2.0', id: f.id, result: { stopReason: 'end_turn' } },
+          say('agent_message_chunk', 'trail-1;'),
+          note({ sessionUpdate: 'tool_call', toolCallId: '2:b', title: 'Read', rawInput: { path: 'a' } }),
+          usage,
+        ])
+        const timer = setInterval(() => {
+          if (rl.closed) return clearInterval(timer)
+          if (!existsSync(agentTurn[1])) return
+          clearInterval(timer)
+          agentTurns.delete(sid)
+          write([
+            note({ sessionUpdate: 'tool_call_update', toolCallId: '2:b', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'file' } }] }),
+            say('agent_thought_chunk', 'trail-thought'),
+            say('agent_message_chunk', 'trail-end'),
+            usage,
+          ])
+        }, 15)
+        return
       }
       const slow = /slow(\d+)/.exec(t)
       if (slow) {

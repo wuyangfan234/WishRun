@@ -1,3 +1,4 @@
+// @tier render @area quota
 import assert from 'node:assert/strict'
 import { rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'

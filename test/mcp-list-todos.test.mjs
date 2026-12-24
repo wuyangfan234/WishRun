@@ -1,3 +1,4 @@
+// @tier integration @area todos
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { rmSync } from 'node:fs'
@@ -62,7 +63,7 @@ test('#89 large project stays readable over HTTP before and after the bridge iss
       assert.equal(get.status, 405)
       await get.text()
       const { tools } = (await post('tools/list')).result
-      assert.equal(tools.length, 48)
+      assert.equal(tools.length, 52)
       const result = (await post('tools/call', params)).result
       assert.equal(result.isError, false)
       const { todos } = JSON.parse(result.content[0].text)

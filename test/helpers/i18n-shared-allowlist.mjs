@@ -1,5 +1,9 @@
 // Exact frontend/src module sets, reviewed per key. A new caller needs its own review.
 export const allowedSharedKeys = {
+  // 顶栏入口与已解绑、待删除的旧弹层（#350）指同一件事：许愿台上有几项待拍板
+  // 许愿台左栏的行与右栏的卡显示同一张卡的「已拒绝」状态
+  'deck.statusDeclined': ['components/CardDeckList.jsx', 'components/CardDeckStage.jsx'],
+  'deck.statusRead': ['components/CardDeckList.jsx', 'components/CardDeckStage.jsx'],
   // 设置页记忆面板与知识库共享相同的表单字段、审核动作与状态。
   'memory.readOnly': ['components/DocsMemoriesView.jsx', 'components/MemorySettings.jsx'],
   'common.archive': ['components/DocsMemoriesView.jsx', 'components/MemorySettings.jsx'],
@@ -51,6 +55,9 @@ export const allowedSharedKeys = {
   'agents.workspaceWrite': ['components/AgentsView.jsx', 'lib/agent-avatar.js'],
   // 两处解释同一种无 Git 文件夹工作区限制
   'app.folderWorkspaceWithoutGitWorktreesBranches': ['App.jsx', 'components/TodoDetailDrawer.jsx'],
+  // 手机根页的页头与聊天详情头，开合的是同一个导航抽屉（#372）
+  'app.closeNavigation': ['App.jsx', 'components/MobilePageHead.jsx'],
+  'app.openNavigation': ['App.jsx', 'components/MobilePageHead.jsx'],
   // 快捷键入口与弹窗标题对应
   'app.keyboardShortcuts': ['App.jsx', 'components/ShortcutsDialog.jsx'],
   // 同一新建总管话题动作
@@ -60,9 +67,10 @@ export const allowedSharedKeys = {
   // 两种配色切换入口共用成功提示
   'app.switchedPaletteTo': ['App.jsx', 'components/SettingsView.jsx'],
   // 缺少话题标题时的单项占位
-  'app.untitledTopic': ['App.jsx', 'lib/approvals.js', 'lib/command-palette.js', 'lib/topic-scope.js'],
+  'app.untitledTopic': ['App.jsx', 'components/MobileHome.jsx', 'lib/command-palette.js', 'lib/topic-scope.js'],
   // 缺少任务标题时的单项占位
-  'approvals.untitledTask': ['lib/approvals.js', 'lib/composer-draft.js'],
+  // 许愿台按钮与手机概览卡显示同一个待拍板数（#372）
+  'approvalInbox.pending': ['App.jsx', 'components/MobileHome.jsx'],
   // 岗位快选与内置主程岗位为同一职能
   'avatar.fullStackDeveloper': ['lib/agent-avatar.js', 'lib/i18n/kernel.js'],
   // 岗位快选与内置审查岗位为同一职能
@@ -70,9 +78,10 @@ export const allowedSharedKeys = {
   // 卡片与详情均标识需要人工批准
   'board.approvalRequired': ['components/KanbanBoard.jsx', 'components/TodoDetailDrawer.jsx'],
   // 待答复在看板和待办收件箱均是状态
-  'board.awaitingReply': ['components/KanbanBoard.jsx', 'lib/approvals.js'],
   // 按钮、命令和弹窗均指创建一张任务卡
   'board.newCard': ['components/CreateTodoModal.jsx', 'components/KanbanBoard.jsx', 'components/Sidebar.jsx', 'components/WorkbenchView.jsx', 'lib/command-palette.js'],
+  // 看板范围与手机概览的统计范围都是全部项目（#372）
+  'board.scope.all': ['components/MobileHome.jsx', 'components/WorkbenchView.jsx'],
   // 没有归属项目时的空值，包括统计维度
   'board.noProject': ['components/KanbanBoard.jsx', 'components/Sidebar.jsx', 'components/TokenUsageDashboard.jsx'],
   // 任务和对话使用同一推理等级格式
@@ -281,7 +290,7 @@ export const allowedSharedKeys = {
   // 构建阶段实时状态
   'phase.building': ['App.jsx', 'components/TodoDetailDrawer.jsx', 'lib/api.js', 'lib/todo-delete.js'],
   // 阶段与引导步骤均已完成
-  'phase.completed': ['components/OnboardingModal.jsx', 'lib/api.js'],
+  'phase.completed': ['components/MobileHome.jsx', 'components/OnboardingModal.jsx', 'lib/api.js'],
   // 待用户确认的阶段或审查状态
   'phase.confirm': ['components/KanbanBoard.jsx', 'lib/api.js'],
   // 任务合入进行态
@@ -374,6 +383,19 @@ export const allowedSharedKeys = {
   'sidebar.unassigned': ['components/Sidebar.jsx', 'components/TokenUsageDashboard.jsx', 'lib/topic-scope.js'],
   // 删除指定话题的操作入口
   'topic.delete': ['App.jsx', 'components/Sidebar.jsx'],
+  // 手机话题首页与侧栏是同一份话题列表：标题、计数、分页、空态、行内状态逐项相同（#372）
+  'sidebar.activeCards': ['components/MobileHome.jsx', 'components/Sidebar.jsx'],
+  'sidebar.leadSessionRunning': ['components/MobileHome.jsx', 'components/Sidebar.jsx'],
+  'sidebar.leadTopics': ['components/MobileHome.jsx', 'components/Sidebar.jsx'],
+  'sidebar.leadTopics2': ['components/MobileHome.jsx', 'components/Sidebar.jsx'],
+  'sidebar.loadMore': ['components/MobileHome.jsx', 'components/Sidebar.jsx'],
+  'sidebar.newTopic': ['components/MobileHome.jsx', 'components/Sidebar.jsx'],
+  'sidebar.noTopics': ['components/MobileHome.jsx', 'components/Sidebar.jsx'],
+  'sidebar.pending': ['components/MobileHome.jsx', 'components/Sidebar.jsx'],
+  'sidebar.pinned2': ['components/MobileHome.jsx', 'components/Sidebar.jsx'],
+  'topicUnread.unreadReply': ['components/MobileHome.jsx', 'components/Sidebar.jsx'],
+  // 顶栏与手机页头的同一个实时流状态点（#372）
+  'stream.status': ['App.jsx', 'components/MobilePageHead.jsx'],
   // 引擎不支持上下文压缩的提示
   'workbench.engineDoesNotSupportCompaction': ['components/WorkbenchView.jsx', 'lib/context-ring.js'],
   // 对话滚动到底部的动作

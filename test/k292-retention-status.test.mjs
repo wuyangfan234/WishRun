@@ -1,3 +1,4 @@
+// @tier render @area ops knowledge
 // IC_K292_CAPTURE=before|after with the corresponding revision built. No maintenance tick or manual cleanup.
 import assert from 'node:assert/strict'
 import { mkdirSync, writeFileSync } from 'node:fs'

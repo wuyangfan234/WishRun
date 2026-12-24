@@ -1,3 +1,4 @@
+// @tier integration @area knowledge
 // #62 记忆治理：SQL 过滤 + 注入预算与截断告知 + 归档（不注入、可恢复、不破坏待审队列）+ 合并保留来源 + 旧 query 兼容。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -196,7 +197,7 @@ test('#62 old query shapes still work (positive control, green on old code too)'
     assert.deepEqual(engine.db.listMemories({ status: 'approved' }).map(m => m.title), ['G'])
     assert.deepEqual(engine.db.listMemories({ scope: 'project', scopeId: p1.id }).map(m => m.title), ['P'])
     assert.deepEqual(engine.db.listMemories({ query: 'G' }).map(m => m.title), ['G'])
-    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 48, 'expected native MCP tool count')
+    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 52, 'expected native MCP tool count')
   })
 })
 

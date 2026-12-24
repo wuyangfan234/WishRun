@@ -1,3 +1,4 @@
+// @tier render @area topics board
 // #272. For paired captures, use IC_K272_CAPTURE=before|after with the corresponding web/dist build.
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -10,7 +11,7 @@ import { createStandaloneServer } from '../src/server.mjs'
 import zh from '../frontend/src/lib/i18n/zh.js'
 import en from '../frontend/src/lib/i18n/en.js'
 import * as locator from '../frontend/src/lib/topic-locator.js'
-import { isTopicWaiting, topicAttentionCounts } from '../frontend/src/lib/topic-unread.js'
+import { topicAttentionCounts } from '../frontend/src/lib/topic-unread.js'
 import { settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
@@ -30,14 +31,15 @@ test('#272 总管当前话题沿用永久编号格式，缺号保持原文，编
 test('#272 待看合并未读、待决、故障，兼容旧消息，跳过运行和归档故障', () => {
   const lastError = { error: 'HTTP 500', errorCode: 'provider_http_500' }
   const topics = [
-    { id: 'plain' }, { id: 'fault', lastError }, { id: 'pending', waiting: {} },
-    { id: 'both', lastError, waiting: {} }, { id: 'unread', lastError },
+    { id: 'plain' }, { id: 'fault', lastError }, { id: 'pending' },
+    { id: 'both', lastError }, { id: 'unread', lastError },
     { id: 'running', lastError, running: true }, { id: 'archived', lastError, archived: true },
     { id: 'legacy', messages: [{ role: 'system', meta: { kind: 'run_failed', error: 'failed' } }] },
   ]
   const unreadOf = tp => tp.id === 'unread'
-  const base = Object.freeze(topicAttentionCounts(topics, unreadOf))
-  const counts = locator.foldTopicErrorsIntoAttention(base, topics, { attended: tp => unreadOf(tp) || isTopicWaiting(tp) })
+  const waitingOf = tp => ['pending', 'both'].includes(tp.id)
+  const base = Object.freeze(topicAttentionCounts(topics, unreadOf, waitingOf))
+  const counts = locator.foldTopicErrorsIntoAttention(base, topics, { attended: tp => unreadOf(tp) || waitingOf(tp) })
   assert.deepEqual(counts, { unread: 1, waiting: 2, error: 4, attention: 5 })
   assert.deepEqual(locator.foldTopicErrorsIntoAttention(base, []), { ...base, error: 0 })
 })
@@ -72,7 +74,7 @@ renderTest('#272 待看真渲染 · 故障与待决去重、运行优先、清�
   }
   db.createTodo({ title: 'Build', projectId: project.id, topicId: ids.building, phase: 'building', kind: 'code' })
   db.updateTopic(ids.running, { running: true })
-  for (const id of [ids.both, ids.pending]) db.updateTopic(id, { waiting: { question: 'Publish?', askedAt: Date.now() } })
+  for (const id of [ids.both, ids.pending]) db.createCard({ kind: 'decision', projectId: project.id, topicId: id, title: 'Publish?', questions: [{ id: 'publish', prompt: 'Publish?', options: [{ id: 'y', label: 'Yes' }] }] })
   for (const id of [ids.fault, ids.both, ids.running, ids.building]) db.setTopicLastError(id, { error: 'HTTP 500', errorCode: 'provider_http_500' })
   const web = createStandaloneServer({ core, runtime })
   defer(() => web.close())

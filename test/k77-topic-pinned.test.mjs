@@ -1,3 +1,4 @@
+// @tier integration @area topics
 // #77 话题置顶：topics.pinned 幂等补列 + listTopics 置顶优先 + set-topic-pinned RPC + 侧栏排序/按钮。
 // 断言打真实入口：真 openCoreDb（关库重开验迁移幂等）、真 createCoreEngine.dispatchRpc（与前端同一 RPC 名）、
 // 前端纯函数 scopeTopics 直接 import。
@@ -139,8 +140,8 @@ test('#77 RPC set-topic-pinned：写库后返回更新后的话题 + state；非
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('#77 不新增 pin 相关 MCP 工具（总计 48 个），且没有任何 MCP 工具名含 pin', () => {
-  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 48)
+test('#77 不新增 pin 相关 MCP 工具（总计 52 个），且没有任何 MCP 工具名含 pin', () => {
+  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 52)
   assert.equal(NATIVE_MCP_TOOL_NAMES.filter(n => /pin/i.test(n)).length, 0)
 })
 

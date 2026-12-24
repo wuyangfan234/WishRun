@@ -1,3 +1,4 @@
+// @tier render @area cards
 // IC_K261_EVIDENCE=1 node --test test/k261-delivery-visual-render.test.mjs
 // #261 Real-render verification: real kernel (SQLite + Git worktree + HTTP/RPC + SSE) + headless Chromium.
 // Verifies:

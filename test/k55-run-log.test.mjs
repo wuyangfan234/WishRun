@@ -1,3 +1,4 @@
+// @tier integration @area runtime todos
 // #55 Run log: build/review session text + tool calls are persisted into buildChat (role 'run', capped by
 // clampBuildChat), streamed as incremental RUN_LOG_EVENT frames, replayable after a restart, and aggregated into
 // the loop-watch summary the drawer's 「运行」 tab shows.

@@ -19,6 +19,7 @@ export const ACP_PROTOCOL_VERSION = 1
  *   onNotification?: (method: string, params: any) => void,
  *   onRequest?: (method: string, params: any) => Promise<any>,
  *   onExit?: (err: Error) => void, inheritEnv?: boolean, redactPatterns?: Array<string|RegExp>,
+ *   spawnAgent?: typeof spawnCli,
  * }} opts
  */
 export function createAcpClient({
@@ -33,6 +34,7 @@ export function createAcpClient({
   onExit = () => {}, // G13: the adapter drops its session table and client on this
   inheritEnv = true, // false = the child gets `env` only (a manifest envAllowlist already picked from process.env)
   redactPatterns = [],
+  spawnAgent = spawnCli, // tests hand in a child whose stdout they write themselves, chunk by chunk
 } = {}) {
   let child = null
   let nextId = 1
@@ -59,10 +61,12 @@ export function createAcpClient({
     child.stdin.write(JSON.stringify(frame) + '\n')
   }
 
-  function request(method, params, { timeoutMs = 0 } = {}) {
+  // `onReply(frame)` runs synchronously when the response line is read, before any line after it is handled. The
+  // promise settles only once the whole stdout chunk has been processed (#339).
+  function request(method, params, { timeoutMs = 0, onReply = null } = {}) {
     const id = nextId++
     const frame = { jsonrpc: '2.0', id, method, params }
-    const entry = { ...Promise.withResolvers(), method, sessionId: params?.sessionId, timer: null }
+    const entry = { ...Promise.withResolvers(), method, sessionId: params?.sessionId, timer: null, onReply }
     pending.set(id, entry)
     if (timeoutMs > 0) {
       entry.timer = setTimeout(() => {
@@ -99,6 +103,7 @@ export function createAcpClient({
         acknowledge(frame) // the caller decides whether this answer ends the turn (#130 round 8)
         return
       }
+      pending.get(frame.id)?.onReply?.(frame)
       settle(frame.id, entry => frame.error ? entry.reject(Object.assign(new Error(String(frame.error.message || 'ACP error')), { code: frame.error.code, data: frame.error.data })) : entry.resolve(frame.result))
       return
     }
@@ -109,8 +114,11 @@ export function createAcpClient({
     }
     // Request from the agent (e.g. session/request_permission) — must always answer, or the prompt hangs
     if (frame.id !== undefined && frame.method) {
-      Promise.resolve()
-        .then(() => onRequest(frame.method, frame.params || {}))
+      // Entered here, in wire order: what the handler decides from (is a stopped turn still running?) must not be changed
+      // first by a later frame of the same chunk (#339). Only the answer is asynchronous.
+      let answer
+      try { answer = Promise.resolve(onRequest(frame.method, frame.params || {})) } catch (err) { answer = Promise.reject(err) }
+      answer
         .then(result => write({ jsonrpc: '2.0', id: frame.id, result: result === undefined ? null : result }))
         .catch(err => write({ jsonrpc: '2.0', id: frame.id, error: { code: -32601, message: String(err?.message || err).slice(0, 300) } }))
         // #48: write() throws once the agent is gone; that must not become an unhandledRejection.
@@ -121,7 +129,7 @@ export function createAcpClient({
   async function start() {
     if (child) return
     closed = false
-    const proc = spawnCli(command, args, { cwd, env: inheritEnv ? { ...process.env, ...env } : { ...env }, stdio: ['pipe', 'pipe', 'pipe'] })
+    const proc = spawnAgent(command, args, { cwd, env: inheritEnv ? { ...process.env, ...env } : { ...env }, stdio: ['pipe', 'pipe', 'pipe'] })
     child = proc
     const rl = createInterface({ input: child.stdout })
     rl.on('line', handleLine)

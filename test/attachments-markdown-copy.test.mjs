@@ -1,3 +1,4 @@
+// @tier integration @area files topics
 // Unit & integration tests for Todo #30:
 // - Zero-dependency image attachment upload/retrieval, validation, dedupe, traversal/SVG guards
 // - Read-only project repo image asset serving & symlink containment

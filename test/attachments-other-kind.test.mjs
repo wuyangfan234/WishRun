@@ -1,3 +1,4 @@
+// @tier integration @area files
 // #75 "其它文件" fallback: types outside the image / document tables are stored as `other` (octet-stream, forced
 // download, CSP sandbox, never previewed); executables / installers are refused with 415 ATTACHMENT_BLOCKED_TYPE;
 // extension-less names land in `other` (or image when the bytes are an image) and never 500.

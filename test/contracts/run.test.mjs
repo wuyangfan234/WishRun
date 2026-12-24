@@ -1,3 +1,4 @@
+// @tier integration @area runtime server
 // Contract face 2/7 — host.sessions.run (wait:false / wait:true) and the per-session serial queue.
 // Historical contract origin (archived / 历史契约来源（已归档），非现役依赖): legacy plugin docs/HOST_API.md:44 「默认 wait=false，返回 accepted/queued 的 session_id、可用 run_id/queue_id；
 // wait=true 返回终态结果」; orchestrator.mjs:3546,7114 read `launched.run_id || launched.queue_id`.

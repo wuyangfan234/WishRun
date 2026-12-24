@@ -33,11 +33,11 @@ import {
   isTopicRunning,
   projectTopicCount,
   scopeTopics,
-  topicCardStats,
+  topicStats,
   topicOwnership,
   topicStatsTitle,
 } from '../lib/topic-scope.js'
-import { isTopicUnread, isTopicWaiting, latestTopicReply, newerReply, topicAttentionCounts } from '../lib/topic-unread.js'
+import { isTopicUnread, latestTopicReply, newerReply, topicAttentionCounts } from '../lib/topic-unread.js'
 
 /**
  * #38 Unified left sidebar (aligned with the legacy plugin's Sidebar):
@@ -57,6 +57,7 @@ export default function Sidebar({
   activeTopicId,
   readCursors = null,
   topicReplies = null,
+  pendingByTopic = null,
   rail,
   isMobile,
   mobileOpen,
@@ -130,15 +131,7 @@ export default function Sidebar({
   const liveTopics = useMemo(() => pageTopics.filter(t => !t.archived), [pageTopics])
   const totals = topicPage ? topicTotals({ topics, page: { topics: topicPage } }) : topicTotals({ topics })
   const liveTotal = Math.max(totals.live, liveTopics.length)
-  const statsByTopic = useMemo(() => {
-    const map = topicCardStats(todos)
-    // done/closed cards may be paged out: total and done come from the kernel's counts when it sent them.
-    for (const [tid, c] of Object.entries(todoCounts?.byTopic || {})) {
-      const cur = map.get(tid) || { active: 0, human: 0, done: 0, total: 0 }
-      map.set(tid, { ...cur, done: Number(c.done || 0), total: Math.max(cur.total, Number(c.total || 0)) })
-    }
-    return map
-  }, [todos, todoCounts])
+  const statsByTopic = useMemo(() => topicStats(todos, todoCounts?.byTopic), [todos, todoCounts])
   const activeProjectObj = projects.find(p => p.id === activeProjectId) || null
   const activeProjectLabel = activeProjectObj ? (activeProjectObj.displayName || activeProjectObj.name) : ''
   const projectScopeCount = Math.max(projectTopicCount(pageTopics, activeProjectId), Number(topicPage?.byProject?.[activeProjectId] || 0))
@@ -346,7 +339,9 @@ export default function Sidebar({
 
   const tipAttr = label => (isRail ? { 'data-tip': label } : {})
   const runningTopics = liveTopics.filter(t => isTopicRunning(t, statsByTopic.get(t.id))).length
-  const waitingTopics = liveTopics.filter(t => t.waiting).length
+  // #350 Counted from the Wish Desk's cards, not from `topic.waiting`, which stays set while its card is put aside.
+  const waitingOf = tp => Boolean(pendingByTopic?.get(tp.id))
+  const waitingTopics = liveTopics.filter(waitingOf).length
   // Unread replies (looking at the topic clears them) are separate from pending decisions (answering clears them).
   // A running topic keeps its pulse dot and never counts as unread.
   const unreadIds = useMemo(() => {
@@ -358,10 +353,10 @@ export default function Sidebar({
     return ids
   }, [liveTopics, readCursors, topicReplies, statsByTopic])
   const unreadOf = tp => unreadIds.has(tp.id)
-  const attended = tp => unreadOf(tp) || isTopicWaiting(tp)
+  const attended = tp => unreadOf(tp) || waitingOf(tp)
   // Match the row's red mark, including the running state of its cards.
   const faultedOf = tp => showsTopicErrorMark(tp, { running: isTopicRunning(tp, statsByTopic.get(tp.id)) })
-  const attention = foldTopicErrorsIntoAttention(topicAttentionCounts(liveTopics, unreadOf), liveTopics, { faulted: faultedOf, attended })
+  const attention = foldTopicErrorsIntoAttention(topicAttentionCounts(liveTopics, unreadOf, waitingOf), liveTopics, { faulted: faultedOf, attended })
   // The topic open on the workbench stays listed while the filter is on: it has just become read by being looked at.
   const listRows = attentionOnly
     ? topicRows.filter(r => (r.topic.id === activeTopicId && view === 'workbench') || attended(r.topic) || faultedOf(r.topic))
@@ -480,9 +475,9 @@ export default function Sidebar({
     const isActive = activeTopicId === tp.id && view === 'workbench'
     const stats = statsByTopic.get(tp.id) || EMPTY_TOPIC_STATS
     const running = isTopicRunning(tp, stats)
-    const waiting = Boolean(tp.waiting)
+    const waiting = waitingOf(tp)
     const own = topicOwnership(tp, projects)
-    const statsTitle = topicStatsTitle(stats)
+    const statsTitle = topicStatsTitle({ ...stats, human: pendingByTopic?.get(tp.id) || 0 })
     const assigned = own.kind === 'project'
     const runTitle = running ? (stats.active > 0 ? translate('sidebar.activeCards', { active: stats.active }) : translate('sidebar.leadSessionRunning')) : ''
     const unread = unreadOf(tp)
@@ -562,7 +557,7 @@ export default function Sidebar({
               </button>
               {!tp.pinned && pinButton}
             </span>
-            {tp.waiting && <span className="ic-badge warn">{translate('sidebar.pending')}</span>}
+            {waiting && <span className="ic-badge warn">{translate('sidebar.pending')}</span>}
             {tp.pinned && pinButton}
             <button
               type="button"
@@ -1014,8 +1009,8 @@ export default function Sidebar({
                     <span className="ic-rail-topic-tail">
                       {code && <span className="ic-topic-code">{code}</span>}
                       {tp.pinned && <OrbitPinIcon size={11} strokeWidth={1.9} filled className="ic-topic-pin-mark" label={translate('sidebar.pinned2')} />}
-                      {tp.waiting && <span className="ic-badge warn">{translate('sidebar.pending')}</span>}
-                      {!tp.waiting && running && <span className="ic-topic-run">{translate('common.running')}</span>}
+                      {waitingOf(tp) && <span className="ic-badge warn">{translate('sidebar.pending')}</span>}
+                      {!waitingOf(tp) && running && <span className="ic-topic-run">{translate('common.running')}</span>}
                     </span>
                   </button>
                 )

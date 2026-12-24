@@ -1,3 +1,4 @@
+// @tier integration @area ops server
 // Tests for --init, G22 dataDir single-instance lock, standalone infinite-code.sqlite persistence,
 // infinite-code MCP server naming, remove(sid) MCP token revocation, and adapter usage event fallback.
 import { test } from 'node:test'

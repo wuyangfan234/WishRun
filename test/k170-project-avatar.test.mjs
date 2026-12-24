@@ -1,3 +1,4 @@
+// @tier render @area projects
 // #170 项目自定义头像：单源校验/魔数/大小与尺寸上限/鉴权与项目存在性/替换与重置及删项目清理/重启持久化/
 // 破图回退默认色块/前后端全处展示一致性与响应式真渲染（1440 / 390 / 360，中英 × 明暗）。
 // IC_K170_EVIDENCE=1 node --test test/k170-project-avatar.test.mjs 输出前后截图与测量报告到 evidence/k170-project-avatar/。

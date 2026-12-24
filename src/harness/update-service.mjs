@@ -415,8 +415,11 @@ export function createHarnessUpdateService({
   }
 
   function effectiveVersion(manifest, launch, adapter = null) {
-    const local = currentVersionFromLaunch(manifest, launch)
-    if (local) return local
+    return currentVersionFromLaunch(manifest, launch) || liveVersion(adapter)
+  }
+
+  /** The version the adapter reports, when no file on this host names one. */
+  function liveVersion(adapter) {
     const live = typeof adapter?.followStatus === 'function' ? adapter.followStatus() : null
     if (live?.companion?.version) return String(live.companion.version)
     if (live?.version) return String(live.version)
@@ -424,19 +427,24 @@ export function createHarnessUpdateService({
     return ''
   }
 
+  /** #347 What statusFor reads from disk (launch, who owns the install, recorded version), for a caller that keeps it. */
+  function inspectInstall(manifest, launch = resolveLaunch(manifest)) {
+    return { launch, capability: capabilityOf(manifest, launch), localVersion: currentVersionFromLaunch(manifest, launch) }
+  }
+
   /**
    * Synchronous, side-effect-free status object for `get-state.harnesses[].status.update`.
    * Contains NO per-read clocks (compliant with #188 state-delta quiet invariant).
+   * With `install` (a kept inspectInstall() result) nothing is read from disk.
    */
-  function statusFor(manifest, { launch: providedLaunch = null, currentVersion: providedVersion = '', adapter = null } = {}) {
+  function statusFor(manifest, { install = null, launch: providedLaunch = null, currentVersion: providedVersion = '', adapter = null } = {}) {
     if (!manifest?.id) return null
     const id = manifest.id
-    const launch = providedLaunch || resolveLaunch(manifest)
-    const cap = capabilityOf(manifest, launch)
+    const { launch, capability: cap, localVersion } = install || inspectInstall(manifest, providedLaunch || undefined)
     const rec = records.get(id) || null
     const liveUpdate = updating.get(id) || null
     const liveCheck = checking.has(id)
-    const currentVersion = String(providedVersion || effectiveVersion(manifest, launch, adapter) || '')
+    const currentVersion = String(providedVersion || localVersion || liveVersion(adapter))
     const latestVersion = String(rec?.latestVersion || '')
     const cmp = currentVersion && latestVersion ? compareHarnessVersions(latestVersion, currentVersion) : null
     const updateAvailable = cmp === 1
@@ -786,6 +794,7 @@ export function createHarnessUpdateService({
   }
 
   return {
+    inspectInstall,
     statusFor,
     checkUpdates,
     updateHarness,

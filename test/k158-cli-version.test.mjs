@@ -1,3 +1,4 @@
+// @tier integration @area engine
 // #158 Installed version of launch-only harness CLIs (status.installedVersion): one background `--version` per binary
 // identity, never a session, never the manifest record or an old binary's answer; npx/uvx pins and Hermes untouched.
 import { test } from 'node:test'

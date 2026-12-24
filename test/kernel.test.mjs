@@ -1,3 +1,4 @@
+// @tier integration @area server ops
 // Standalone workbench kernel primitive tests (zero external plugin dependency).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'

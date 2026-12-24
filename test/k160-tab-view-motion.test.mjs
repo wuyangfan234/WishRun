@@ -1,3 +1,4 @@
+// @tier render @area shell board
 // k160 Unified panel & top-level view switching transitions:
 // - Task card detail drawer sub-tabs (overview / run / diffs / timeline) animate only tab panel content
 //   with unified tokens (--motion-enter, --ease-enter, --motion-shift-sm), never replaying drawer chrome
@@ -97,7 +98,7 @@ test('k160 静态守卫：统一动效类、tokens、reduced-motion 降级与 To
   // 6. TodoDetailDrawer.jsx wires .ic-drawer-tab-body + .ic-drawer-tab-anim + data-drawer-tab and pins the 4 pre-tab alert cards
   assert.match(drawerJsx, /className=\{`ic-modal-body ic-drawer-tab-body\$\{drawerTabAnim \? ' ic-drawer-tab-anim' : ''\}`\}/)
   assert.match(drawerJsx, /data-drawer-tab=\{tab\}/)
-  assert.match(drawerJsx, /<div key=\{round\} className="ic-card ic-question-card" data-drawer-pinned="true"/)
+  assert.match(drawerJsx, /<DecisionNotice\s[^>]*className="ic-card ic-question-card"\s+data-drawer-pinned="true"/)
   assert.match(drawerJsx, /<div className="ic-card ic-plan-card" data-drawer-pinned="true"/)
   assert.match(drawerJsx, /<div className="ic-card" data-drawer-pinned="true" data-testid="todo-stop-unconfirmed"/)
   assert.match(drawerJsx, /<div className="ic-card ic-error-block" data-drawer-pinned="true" data-testid="todo-error-block"/)
@@ -265,7 +266,9 @@ renderTest('k160 真渲染：桌面与窄屏抽屉子页签、顶层视图统一
 
     const navigateTopView = async (label, mobile) => {
       if (mobile) {
-        await evaluate("document.querySelector('.ic-mobile-menu-btn')?.click()")
+        // The button renders with the phone layout, a commit after the viewport itself has changed.
+        await wait("Boolean(document.querySelector('.ic-mobile-menu-btn')?.offsetHeight)")
+        await evaluate("document.querySelector('.ic-mobile-menu-btn').click()")
         await wait("Boolean(document.querySelector('.ic-sidebar.open')) && Math.abs(document.querySelector('.ic-sidebar.open').getBoundingClientRect().left) < 1")
       }
       await evaluate(`document.querySelector('.ic-sb-foot [aria-label=${JSON.stringify(label)}]')?.click()`)

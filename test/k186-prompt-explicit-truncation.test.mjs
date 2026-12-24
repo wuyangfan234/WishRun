@@ -1,3 +1,4 @@
+// @tier integration @area topics
 // #186 提示词「少限制多赋能」显然档（#185 报告 4.3 / 4.4）。
 // 上限数值一个没动；变的是：被上限挡在外面的内容，提示词里要说出来——省了多少、用哪个工具或命令看全量。
 // 改前：项目映射只列前 20、活跃卡前 12、携带包 10 张卡 + 最近 6 条各 300 字、审查变更摘要 8000 字，超出的部分
@@ -213,10 +214,11 @@ test('#186 规则签名：4000 字以内的数据签名与改前逐字节相同�
   // Golden keys: pinned so unrelated prompt edits do not cause spurious rules updates on live sessions.
   // #211 (PR #28) intentionally appended TOPIC_TRIAGE_RULES_TAG to unassigned topics (entries 1 & 3) so existing
   // unassigned sessions receive the three-way triage once; bound topics (entry 2) keep the exact pre-#186/#211 key.
+  // #334: the visual-block rules join the signature only when the switch is on; off keeps the pre-#334 keys.
   const golden = [
-    ['56e11b3b94b5ac5bc3282918', { chief: chiefOf(filler(208, '灵魂')), settings: { charter: '', maxConcurrentBuilds: 4, chiefReplyMaxChars: 1200 }, project: null, projects: mkProjects(11), agents, topic: { id: 't-1', autopilot: true } }],
-    ['b075473802c1f0e47309f799', { chief: chiefOf(filler(4000, '灵魂')), settings: { charter: filler(4000, '章程'), maxConcurrentBuilds: 6 }, project: mkProjects(1)[0], projects: mkProjects(3), agents, topic: { id: 't-2', autopilot: false } }],
-    ['471635b2aa6c6084d8603ac5', { chief: chiefOf('魂'), settings: { charter: filler(3999, '章程') }, project: null, projects: mkProjects(2), agents, topic: null }],
+    ['56e11b3b94b5ac5bc3282918', { chief: chiefOf(filler(208, '灵魂')), settings: { charter: '', maxConcurrentBuilds: 4, chiefReplyMaxChars: 1200, chiefVisualBlocksEnabled: false }, project: null, projects: mkProjects(11), agents, topic: { id: 't-1', autopilot: true } }],
+    ['b075473802c1f0e47309f799', { chief: chiefOf(filler(4000, '灵魂')), settings: { charter: filler(4000, '章程'), maxConcurrentBuilds: 6, chiefVisualBlocksEnabled: false }, project: mkProjects(1)[0], projects: mkProjects(3), agents, topic: { id: 't-2', autopilot: false } }],
+    ['471635b2aa6c6084d8603ac5', { chief: chiefOf('魂'), settings: { charter: filler(3999, '章程'), chiefVisualBlocksEnabled: false }, project: null, projects: mkProjects(2), agents, topic: null }],
   ]
   for (const [key, input] of golden) assert.equal(computeChiefInstructionsKey(input), key)
 

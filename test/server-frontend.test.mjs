@@ -1,3 +1,4 @@
+// @tier integration @area server runtime
 // Integration tests for standalone server (src/server.mjs) and prebuilt React 19 workbench (web/dist/).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'

@@ -11,7 +11,7 @@ import {
   normalizeContextWarnPercent,
   parseContextWindow,
 } from '../shared/context-window.mjs'
-import { countReplyChars, DEFAULT_CHIEF_REPLY_MAX_CHARS, normalizeChiefReplyMaxChars } from '../shared/reply-length.mjs'
+import { buildReplyLengthMeta, countReplyChars, DEFAULT_CHIEF_REPLY_MAX_CHARS, normalizeChiefReplyMaxChars } from '../shared/reply-length.mjs'
 import { parseTopicNumberQuery } from '../shared/topic-code.mjs'
 import { redactText } from '../shared/redact.mjs'
 import { DEFAULT_TEST_GATE_TIMEOUT_SEC, clampTestGateTimeoutSec } from '../shared/limits.mjs'
@@ -32,6 +32,7 @@ import {
   MAX_TOPIC_TITLE_CHARS,
   PROJECT_TEXT_LIMITS,
   assertMaxLength,
+  clampAgentTodos,
   clampBrief,
   clampBuildChat,
   clampDiffs,
@@ -40,6 +41,7 @@ import {
   clampText,
   clampTimeline,
 } from './diff-budget.mjs'
+import { ARTIFACT_SCHEMA_SQL, createArtifactRows } from './artifact-store.mjs'
 import { RUN_LOG_SCHEMA_SQL, RUN_LOG_TABLE, createRunLogStore, isRunRow, mergeBuildChat, migrateRunLogRows } from './run-log-store.mjs'
 import {
   CARD_SCHEMA_VERSION,
@@ -83,6 +85,8 @@ import {
   QUOTA_COOLDOWN_CATEGORY,
 } from './failover.mjs'
 import { TODO_PHASES } from './state-machine.mjs'
+import { assertNoPendingRestore } from './restore-marker.mjs'
+import { openSupportedDatabase } from './database-failure.mjs'
 import { removeAttachment } from '../attachments.mjs'
 import { PROJECT_AVATAR_FILE_RE, buildProjectAvatarUrl, unlinkProjectAvatarFile } from '../project-avatars.mjs'
 import { MAX_ALLOWED_HOSTS, MAX_ALLOWED_HOSTS_CHARS, normalizeAllowedHostsInput } from '../http.mjs'
@@ -746,6 +750,8 @@ function initSchema(db) {
   // #79: AUTO (autopilot) default for newly created topics. Only new topics read it; existing
   // topics.autopilot values are never rewritten by this migration.
   ensureColumn(db, 'settings', 'new_topic_autopilot_default', 'INTEGER NOT NULL DEFAULT 1')
+  // #334: the Chief may draw wishrun-visual blocks (bar / line / steps) in its replies.
+  ensureColumn(db, 'settings', 'chief_visual_blocks_enabled', 'INTEGER NOT NULL DEFAULT 1')
   // #71: extra Host-header allowlist (comma-separated hostnames) for /api/*; '' = loopback/LAN behaviour unchanged.
   // Read once at kernel start (main.mjs) and merged with --allowed-hosts / INFINITE_CODE_ALLOWED_HOSTS.
   ensureColumn(db, 'settings', 'allowed_hosts', "TEXT NOT NULL DEFAULT ''")
@@ -873,7 +879,8 @@ function initSchema(db) {
       resolved_at INTEGER NOT NULL DEFAULT 0,
       declined_at INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL
+      updated_at INTEGER NOT NULL,
+      archived_at INTEGER NOT NULL DEFAULT 0
     );
     CREATE UNIQUE INDEX IF NOT EXISTS idx_cards_lifecycle ON cards(lifecycle_id);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_cards_offer ON cards(offer_id);
@@ -918,14 +925,21 @@ function initSchema(db) {
   ensureColumn(db, 'projects', 'require_ui_confirm', 'INTEGER NOT NULL DEFAULT 0')
   // #310: reviewer cross-family switch (default on; older rows read as on). Only role=reviewer agents use it.
   ensureColumn(db, 'agents', 'cross_family_review', 'INTEGER NOT NULL DEFAULT 1')
+  // #370: when a closed card was filed away, 0 = it is not. Not a status: an archived card stays resolved or declined.
+  ensureColumn(db, 'cards', 'archived_at', 'INTEGER NOT NULL DEFAULT 0')
+  db.exec('CREATE INDEX IF NOT EXISTS idx_cards_archived ON cards(archived_at, status, updated_at DESC, id DESC)')
+  // #364: the plan of the card's build session (write_todos), [{ content, status }]. NULL = none was written.
+  ensureColumn(db, 'todos', 'agent_todos_json', 'TEXT')
   ensureTopicNumbers(db)
+  db.exec(ARTIFACT_SCHEMA_SQL) // #359
 }
 
-export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'hermes-acp', log = null } = {}) {
+export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'hermes-acp', log = null, connection } = {}) {
   if (!dataDir) throw new Error('openCoreDb: dataDir is required')
   mkdirSync(dataDir, { recursive: true })
+  assertNoPendingRestore(dataDir) // #355
   const dbPath = join(dataDir, DB_FILENAME)
-  const db = new DatabaseSync(dbPath)
+  const db = connection ?? openSupportedDatabase(dbPath)
   initSchema(db)
   ensureColumn(db, 'quota_providers', 'config_version', "TEXT NOT NULL DEFAULT ''")
   // #187 Databases from before the run-log table: move the run rows out of build_chat_json (one transaction, nothing
@@ -1036,6 +1050,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     quotaProbeIntervalMs: clampQuotaProbeMs(row.quota_probe_interval_ms, DEFAULT_QUOTA_PROBE_INTERVAL_MS),
     quotaAutoRefreshMin: normalizeQuotaAutoRefreshMin(row.quota_auto_refresh_min),
     newTopicAutopilotDefault: Boolean(row.new_topic_autopilot_default ?? true),
+    chiefVisualBlocksEnabled: Boolean(row.chief_visual_blocks_enabled ?? true),
     updateCheckEnabled: Boolean(row.update_check_enabled ?? true),
     allowedHosts: typeof row.allowed_hosts === 'string' ? row.allowed_hosts : '',
     // #67 notification switches: popup + sound default on, desktop notification default off.
@@ -1272,6 +1287,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     lastError: row.last_error || '',
     progress: row.progress || '',
     progressUpdatedAt: Number(row.progress_updated_at || 0),
+    agentTodos: clampAgentTodos(safeParseJson(row.agent_todos_json, [])),
     reworkCount: Number(row.rework_count || 0),
     failedCount: Number(row.failed_count || 0),
     quotaFailCount: Number(row.quota_fail_count || 0),
@@ -1462,6 +1478,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       quotaProbeIntervalMs: patch.quotaProbeIntervalMs !== undefined ? clampQuotaProbeMs(patch.quotaProbeIntervalMs, cur.quotaProbeIntervalMs) : cur.quotaProbeIntervalMs,
       quotaAutoRefreshMin: normalizeQuotaAutoRefreshMin(patch.quotaAutoRefreshMin, cur.quotaAutoRefreshMin),
       newTopicAutopilotDefault: patch.newTopicAutopilotDefault !== undefined ? Boolean(patch.newTopicAutopilotDefault) : cur.newTopicAutopilotDefault,
+      chiefVisualBlocksEnabled: patch.chiefVisualBlocksEnabled !== undefined ? Boolean(patch.chiefVisualBlocksEnabled) : cur.chiefVisualBlocksEnabled,
       updateCheckEnabled: patch.updateCheckEnabled !== undefined ? Boolean(patch.updateCheckEnabled) : cur.updateCheckEnabled,
       allowedHosts: patch.allowedHosts !== undefined ? normalizeAllowedHostsSetting(patch.allowedHosts) : cur.allowedHosts,
       notifyPopup: patch.notifyPopup !== undefined ? Boolean(patch.notifyPopup) : cur.notifyPopup,
@@ -1482,7 +1499,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
         default_clone_root = ?, charter = ?, memory_enabled = ?, onboarding_completed = ?, retention_days = ?,
         confirm_unreviewed_merge = ?, build_stall_watchdog = ?, build_stall_warn_ms = ?,
         build_stall_heal_ms = ?, build_stall_cooldown_ms = ?, context_warn_percent = ?, chief_reply_max_chars = ?,
-        quota_fail_limit = ?, quota_auto_resume = ?, quota_probe_interval_ms = ?, quota_auto_refresh_min = ?, new_topic_autopilot_default = ?, update_check_enabled = ?, allowed_hosts = ?,
+        quota_fail_limit = ?, quota_auto_resume = ?, quota_probe_interval_ms = ?, quota_auto_refresh_min = ?, new_topic_autopilot_default = ?, chief_visual_blocks_enabled = ?, update_check_enabled = ?, allowed_hosts = ?,
         notify_popup = ?, notify_sound = ?, notify_browser = ?, topic_auto_archive = ?, topic_auto_archive_days = ?, max_auto_reworks = ?, test_gate_timeout_sec = ?, updated_at = ?
       WHERE id = 1
     `).run(
@@ -1493,7 +1510,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       next.buildStallWarnMs, next.buildStallHealMs, next.buildStallCooldownMs,
       next.contextWarnPercent, next.chiefReplyMaxChars,
       next.quotaFailLimit, next.quotaAutoResume ? 1 : 0, next.quotaProbeIntervalMs, next.quotaAutoRefreshMin,
-      next.newTopicAutopilotDefault ? 1 : 0, next.updateCheckEnabled ? 1 : 0, next.allowedHosts,
+      next.newTopicAutopilotDefault ? 1 : 0, next.chiefVisualBlocksEnabled ? 1 : 0, next.updateCheckEnabled ? 1 : 0, next.allowedHosts,
       next.notifyPopup ? 1 : 0, next.notifySound ? 1 : 0, next.notifyBrowser ? 1 : 0,
       next.topicAutoArchive ? 1 : 0, next.topicAutoArchiveDays, next.maxAutoReworks, next.testGateTimeoutSec, next.updatedAt,
     )
@@ -1629,6 +1646,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return getProject(cur.id)
   }
 
+  const artifacts = createArtifactRows(db)
+
   // Single-table delete of the project row only. Kept for internal/test use; the delete-project RPC goes
   // through deleteProjectCascade so no card, topic or document is left pointing at a missing project.
   function deleteProject(id) {
@@ -1706,6 +1725,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       for (const t of PROJECT_CASCADE_TABLES) {
         cascade[t] = Number(db.prepare(`DELETE FROM ${t} WHERE project_id = ?`).run(pid).changes || 0)
       }
+      artifacts.detachProject(pid)
       deleted = Number(db.prepare('DELETE FROM projects WHERE id = ?').run(pid).changes || 0) > 0
       db.exec('COMMIT')
     } catch (err) {
@@ -3247,6 +3267,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
 
   // #73: length stats over the most recent Chief replies (assistant rows of topic_messages).
   // Rows written before #73 carry no charCount meta; they are counted from content and flagged `measured:false`.
+  // #334: maxChars / avgChars use proseChars, the number the limit applies to. Rows from before #333 fall back to charCount.
   function chiefReplyStats({ limit = 50, replyLimit = DEFAULT_CHIEF_REPLY_MAX_CHARS } = {}) {
     const lim = Math.max(1, Math.min(500, Math.floor(Number(limit)) || 50))
     const threshold = normalizeChiefReplyMaxChars(replyLimit)
@@ -3258,20 +3279,24 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     const recent = rows.map(row => {
       const meta = safeParseJson(row.meta_json, {}) || {}
       const measured = typeof meta.charCount === 'number' && Number.isFinite(meta.charCount)
-      const charCount = measured ? Number(meta.charCount) : Array.from(String(row.content || '')).length
+      const length = measured ? meta : buildReplyLengthMeta(row.content || '', threshold)
+      const charCount = Number(length.charCount)
+      const proseChars = Number.isFinite(length.proseChars) ? length.proseChars : charCount
       const limitUsed = measured && Number(meta.replyLimit) > 0 ? Number(meta.replyLimit) : threshold
       return {
         id: row.id,
         topicId: row.topic_id,
         createdAt: Number(row.created_at || 0),
         charCount,
+        proseChars,
+        visualBlocks: Number(length.visualBlocks) || 0,
         replyLimit: limitUsed,
-        overLength: measured ? Boolean(meta.overLength) : charCount > limitUsed,
+        overLength: Boolean(length.overLength),
         docRefs: Array.isArray(meta.docRefs) ? meta.docRefs.length : 0,
         measured,
       }
     })
-    const counts = recent.map(r => r.charCount)
+    const counts = recent.map(r => r.proseChars)
     return {
       threshold,
       sampled: recent.length,
@@ -3353,6 +3378,17 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return withRunLogs(db.prepare(`SELECT * FROM todos ${where} ORDER BY updated_at DESC, created_at DESC`).all(...params).map(mapTodo))
   }
 
+  // #347 Cards the quota limit stopped, in listTodos order, from the narrow columns only: diagnostics must not load every
+  // card's diffs, conversation and run log to find a handful of rows.
+  function listQuotaBlockedTodos() {
+    return db.prepare(`SELECT id, number, title, quota_fail_count, quota_blocked_at FROM todos
+      WHERE archived = 0 AND quota_blocked_at > 0 ORDER BY updated_at DESC, created_at DESC`).all()
+      .map(row => ({
+        id: row.id, number: Number(row.number || 0), title: row.title,
+        quotaFailCount: Number(row.quota_fail_count || 0), quotaBlockedAt: Number(row.quota_blocked_at || 0),
+      }))
+  }
+
   // The Chief reads this on every turn, including hot sessions. Seek the phase index and
   // never load archived cards, completed histories, diffs, specs, or conversation JSON.
   const openPhases = TODO_PHASES.filter(p => p !== 'done' && p !== 'closed')
@@ -3425,7 +3461,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
   const CARD_COLUMNS = `id, project_id, number, title, kind, phase, topic_id, agent_id, reviewer_agent_id, active_config_id, review_active_config_id,
     session_id, review_session_id, worktree_path, branch_name, base_branch, base_sha, review_sha, merge_commit_sha,
     question_json, test_gate_json, review_json, model_state_json, review_model_state_json, deliverable_json, deploy_approved_at,
-    ui_confirmed_at, ui_confirmed_sha, unreviewed_merge_ask_sha, tags_json, depends_on_json, last_error, progress, progress_updated_at, rework_count, failed_count, quota_fail_count, quota_blocked_at,
+    ui_confirmed_at, ui_confirmed_sha, unreviewed_merge_ask_sha, tags_json, depends_on_json, last_error, progress, progress_updated_at, agent_todos_json, rework_count, failed_count, quota_fail_count, quota_blocked_at,
     archived, lane_entered_at, created_at, updated_at, diff_stat_json,
     CASE WHEN phase = 'failed' THEN timeline_json ELSE '[]' END AS timeline_json,
     (plan_json IS NOT NULL AND plan_json NOT IN ('', 'null')) AS has_plan,
@@ -3700,18 +3736,25 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return writeTodo(cur, patch)
   }
 
+  const serializeAgentTodos = todos => {
+    const plan = clampAgentTodos(todos)
+    return plan.length ? JSON.stringify(plan) : null
+  }
+
   // #235 Lightweight targeted write for worker-reported progress: touches only progress/progress_updated_at/updated_at
   // without reading or rewriting large JSON columns (diffs / build_chat / spec / timeline).
-  function setTodoProgress(id, { progress = '', progressUpdatedAt = nowMs() } = {}) {
+  // #364 With `agentTodos` the plan and the progress line drawn from it land in the same statement.
+  function setTodoProgress(id, { progress = '', progressUpdatedAt = nowMs(), agentTodos } = {}) {
     const todoId = String(id || '').trim()
     if (!todoId) return null
     const text = clampText(String(progress || '').trim(), MAX_TODO_PROGRESS_CHARS)
     const at = text ? Math.max(0, Number(progressUpdatedAt || nowMs())) : 0
     const updatedAt = Math.max(nowMs(), at)
-    const res = db.prepare('UPDATE todos SET progress = ?, progress_updated_at = ?, updated_at = ? WHERE id = ?')
-      .run(text, at, updatedAt, todoId)
+    const plan = agentTodos === undefined ? [] : [serializeAgentTodos(agentTodos)]
+    const res = db.prepare(`UPDATE todos SET progress = ?, progress_updated_at = ?, updated_at = ?${plan.length ? ', agent_todos_json = ?' : ''} WHERE id = ?`)
+      .run(text, at, updatedAt, ...plan, todoId)
     if (!res?.changes) return null
-    const row = db.prepare('SELECT id, number, phase, progress, progress_updated_at, updated_at FROM todos WHERE id = ?').get(todoId)
+    const row = db.prepare('SELECT id, number, phase, progress, progress_updated_at, agent_todos_json, updated_at FROM todos WHERE id = ?').get(todoId)
     if (!row) return null
     return {
       id: row.id,
@@ -3719,6 +3762,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       phase: row.phase || 'todo',
       progress: row.progress || '',
       progressUpdatedAt: Number(row.progress_updated_at || 0),
+      agentTodos: clampAgentTodos(safeParseJson(row.agent_todos_json, [])),
       updatedAt: Number(row.updated_at || 0),
     }
   }
@@ -3798,6 +3842,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       lastError: patch.lastError !== undefined ? clampText(String(patch.lastError || ''), MAX_LAST_ERROR_CHARS) : cur.lastError,
       progress: nextProgress,
       progressUpdatedAt: nextProgressUpdatedAt,
+      agentTodos: patch.agentTodos !== undefined ? patch.agentTodos : cur.agentTodos, // #364 no phase clears it
       reworkCount: patch.reworkCount !== undefined ? Number(patch.reworkCount || 0) : cur.reworkCount,
       failedCount: patch.failedCount !== undefined ? Number(patch.failedCount || 0) : cur.failedCount,
       quotaFailCount: patch.quotaFailCount !== undefined ? Math.max(0, Number(patch.quotaFailCount || 0)) : cur.quotaFailCount,
@@ -3822,7 +3867,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
         base_branch = ?, base_sha = ?, review_sha = ?, merge_commit_sha = ?, plan_json = ?, acceptance_json = ?,
         question_json = ?, diffs_json = ?, diff_stat_json = ?, test_gate_json = ?, review_json = ?,
         model_state_json = ?, review_model_state_json = ?, deliverable_json = ?, deploy_approved_at = ?, ui_confirmed_at = ?, ui_confirmed_sha = ?, unreviewed_merge_ask_sha = ?,
-        timeline_json = ?, build_chat_json = COALESCE(?, build_chat_json), tags_json = ?, depends_on_json = ?, last_error = ?, progress = ?, progress_updated_at = ?, rework_count = ?, failed_count = ?,
+        timeline_json = ?, build_chat_json = COALESCE(?, build_chat_json), tags_json = ?, depends_on_json = ?, last_error = ?, progress = ?, progress_updated_at = ?, agent_todos_json = ?, rework_count = ?, failed_count = ?,
         quota_fail_count = ?, quota_blocked_at = ?, archived = ?, lane_entered_at = ?, updated_at = ?
       WHERE id = ?
     `).run(
@@ -3847,7 +3892,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       conv ? JSON.stringify(conv) : null,
       JSON.stringify(next.tags),
       JSON.stringify(next.dependsOn),
-      next.lastError, next.progress, next.progressUpdatedAt, next.reworkCount, next.failedCount, next.quotaFailCount, next.quotaBlockedAt,
+      next.lastError, next.progress, next.progressUpdatedAt, serializeAgentTodos(next.agentTodos), next.reworkCount, next.failedCount, next.quotaFailCount, next.quotaBlockedAt,
       next.archived ? 1 : 0, next.laneEnteredAt, next.updatedAt, cur.id,
     )
     if (!chatRows) {
@@ -3920,6 +3965,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     memory_tokens: { col: 'todo_id', deleteWhere: '1 = 1' },
     work_journal: { col: 'todo_id', detachWhere: '1 = 1' },
     work_journal_pending: { col: 'todo_id', detachWhere: '1 = 1' },
+    artifacts: { col: 'todo_id', detachWhere: '1 = 1' },
+    artifact_versions: { col: 'todo_id', detachWhere: '1 = 1' },
   })
   const TODO_CASCADE_TABLES = Object.freeze(Object.keys(TODO_CASCADE_SQL))
 
@@ -5257,6 +5304,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     const archivedTodos = Number(db.prepare(`
       UPDATE todos SET archived = 1 WHERE archived = 0 AND phase IN ('done', 'closed') AND updated_at < ?
     `).run(cutoff).changes || 0)
+    const cardsArchived = archiveClosedCards({ cutoff, at: now })
 
     const {
       documentsDeleted,
@@ -5288,6 +5336,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       wakeDeleted,
       tokensDeleted,
       archivedTodos,
+      cardsArchived,
       documentsDeleted,
       documentsBytesFreed,
       documentsSkipped,
@@ -5302,8 +5351,13 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     'todos', 'topic_messages', 'topics', 'documents', 'memories', 'attachments', 'wake_log', 'usage_records',
     'topic_queue', 'todo_queue', 'schedules', 'schedule_runs', 'memory_tokens', 'quota_pauses', 'topic_archive_log',
   ])
-  function storageStats({ logDir = '' } = {}) {
-    const existing = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(r => r.name))
+  // #347 Sizes mean reading the whole file: dbstat visits every page, the text lengths every row. The cost grows with the
+  // database, so a caller that can live with older sizes says how old (`sizesMaxAgeMs`); 0, the default, measures now.
+  // Row counts, file sizes and the rest are always read now.
+  let sizesCache = null // { at, pageBytes: Map<table, bytes>|null, col, msg }
+  function measureSizes(maxAgeMs = 0) {
+    const age = sizesCache ? nowMs() - sizesCache.at : -1
+    if (age >= 0 && age < maxAgeMs) return sizesCache
     let pageBytes = null
     try {
       pageBytes = new Map()
@@ -5316,12 +5370,6 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       }
     } catch {
       pageBytes = null // dbstat not compiled in: rows still reported, bytes null
-    }
-    const tables = []
-    for (const name of STORAGE_TABLES) {
-      if (!existing.has(name)) continue
-      const rows = Number(db.prepare(`SELECT COUNT(*) AS n FROM "${name}"`).get()?.n || 0)
-      tables.push({ name, rows, bytes: pageBytes ? (pageBytes.get(name) || 0) : null })
     }
     // #187 buildChat bytes = the JSON length of the whole list, as when it was one column: the conversation rows
     // in the card row plus each run row and its separating comma (a list of run rows only has one comma less).
@@ -5339,6 +5387,18 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       FROM todos
     `).get() || {}
     const msg = db.prepare('SELECT COALESCE(SUM(length(content) + length(meta_json)), 0) AS b FROM topic_messages').get() || {}
+    sizesCache = { at: nowMs(), pageBytes, col, msg }
+    return sizesCache
+  }
+  function storageStats({ logDir = '', sizesMaxAgeMs = 0 } = {}) {
+    const existing = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(r => r.name))
+    const { pageBytes, col, msg } = measureSizes(sizesMaxAgeMs)
+    const tables = []
+    for (const name of STORAGE_TABLES) {
+      if (!existing.has(name)) continue
+      const rows = Number(db.prepare(`SELECT COUNT(*) AS n FROM "${name}"`).get()?.n || 0)
+      tables.push({ name, rows, bytes: pageBytes ? (pageBytes.get(name) || 0) : null })
+    }
     const fileSize = p => { try { return statSync(p).size } catch { return 0 } }
     let attachmentFiles = 0
     let attachmentBytes = 0
@@ -5443,6 +5503,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       try { db.exec('ROLLBACK') } catch {}
       throw err
     }
+    sizesCache = null
     return { ...report, backupPath }
   }
 
@@ -5713,6 +5774,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     declinedAt: Number(row.declined_at || 0),
     createdAt: Number(row.created_at || 0),
     updatedAt: Number(row.updated_at || 0),
+    archivedAt: Number(row.archived_at || 0),
   })
 
   const mapCardObservation = row => row && ({
@@ -5803,7 +5865,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
         offerId,
         eventKind: 'offered',
         actor: String(input.authorRole || 'system'),
-        payload: { revision: 1, kind, title: String(input.title || '') },
+        payload: { revision: 1, kind, title: String(input.title || ''), ...(input.original ? { original: input.original } : {}) },
         at: t,
       })
     })
@@ -5879,13 +5941,12 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     declinedAt = undefined,
     eventKind = '',
     eventPayload = {},
-    allowMissingOffer = false,
     now = null,
   }) {
     const cid = String(cardId || '').trim()
     const offered = String(expectedOfferId || '').trim()
     const target = normalizeCardStatus(toStatus)
-    if (!allowMissingOffer && !offered) {
+    if (!offered) {
       throw cardSchemaError('高危卡片状态变更必须提供当前 offerId（防陈旧误点）')
     }
     const t = Number(now || nowMs())
@@ -5898,7 +5959,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       if (CARD_TERMINAL_STATUSES.includes(cur.status)) {
         throw cardAlreadyClosedError(cur)
       }
-      if (!allowMissingOffer && cur.offerId !== offered) {
+      if (cur.offerId !== offered) {
         insertCardObservationStmt({
           cardId: cur.id,
           lifecycleId: cur.lifecycleId,
@@ -5927,7 +5988,6 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
         const nextResolvedAt = resolvedAt !== undefined ? Number(resolvedAt || 0) : cur.resolvedAt
         const nextDeclinedAt = declinedAt !== undefined ? Number(declinedAt || 0) : cur.declinedAt
         const placeholders = fromStatuses.map(() => '?').join(', ')
-        const effectiveOffer = allowMissingOffer ? cur.offerId : offered
         const upd = db.prepare(`
           UPDATE cards SET
             status = ?,
@@ -5947,7 +6007,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
           nextDeclinedAt,
           t,
           cur.id,
-          effectiveOffer,
+          offered,
           ...fromStatuses,
         )
         if (Number(upd.changes || 0) !== 1) {
@@ -5974,23 +6034,31 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return result
   }
 
-  function listCards({
+  // #370 One filter for the rows, their total and the counts, so a page and its numbers describe the same cards.
+  // Archived cards are left out unless asked for. Only closed cards are ever archived, so `archivedOnly` needs no
+  // `includeClosed`.
+  function cardFilter({
     projectId = '',
     topicId = '',
     todoId = '',
     kind = '',
+    kinds = null,
     status = '',
     statuses = null,
     includeClosed = false,
-    limit = 50,
-    cursor = '',
+    includeArchived = false,
+    archivedOnly = false,
   } = {}) {
     const where = []
     const params = []
     if (projectId) { where.push('project_id = ?'); params.push(String(projectId)) }
     if (topicId) { where.push('topic_id = ?'); params.push(String(topicId)) }
     if (todoId) { where.push('todo_id = ?'); params.push(String(todoId)) }
-    if (kind) { where.push('kind = ?'); params.push(normalizeCardKind(kind)) }
+    if (Array.isArray(kinds) && kinds.length > 0) {
+      const clean = [...new Set(kinds.map(k => normalizeCardKind(k)))]
+      where.push(`kind IN (${clean.map(() => '?').join(', ')})`)
+      params.push(...clean)
+    } else if (kind) { where.push('kind = ?'); params.push(normalizeCardKind(kind)) }
     if (Array.isArray(statuses) && statuses.length > 0) {
       const clean = [...new Set(statuses.map(s => normalizeCardStatus(s)))]
       where.push(`status IN (${clean.map(() => '?').join(', ')})`)
@@ -5998,8 +6066,71 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     } else if (status) {
       where.push('status = ?')
       params.push(normalizeCardStatus(status))
-    } else if (!includeClosed) {
+    } else if (!includeClosed && !archivedOnly) {
       where.push("status IN ('open', 'put_aside')")
+    }
+    // The unary plus keeps this off the index: a list of one task or topic must go through that task's own index.
+    const archivedAt = projectId || topicId || todoId ? '+archived_at' : 'archived_at'
+    if (archivedOnly) where.push(`${archivedAt} > 0`)
+    else if (!includeArchived) where.push(`${archivedAt} = 0`)
+    return { where, params }
+  }
+
+  // The order the Wish Desk shows, so that a page holds what the list has at that place: open cards by urgency and then
+  // the longest wait, notes last; closed cards newest first, notes that were read after them. The same rules as
+  // cardUrgencyRank and filterCardsByTab in frontend/src/lib/card-deck.js; test/k370-card-archive.test.mjs compares both.
+  const CARD_FACTS = 'CASE WHEN json_valid(facts_json) THEN facts_json END' // an unreadable record sorts by its kind
+  const CARD_DESK_ORDER = `
+    CASE
+      WHEN status = 'open' AND kind = 'note' THEN 4
+      WHEN status = 'open' AND (
+        json_extract(${CARD_FACTS}, '$.deliveryState.deployPending')
+        OR json_extract(${CARD_FACTS}, '$.deliveryState.unreviewedMergePending')
+        OR (kind = 'delivery' AND json_extract(${CARD_FACTS}, '$.deliveryState.requiresMerge')
+          AND json_type(${CARD_FACTS}, '$.review') = 'object' AND NOT COALESCE(json_extract(${CARD_FACTS}, '$.review.approved'), 0)
+          AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(actions_json) THEN actions_json END) a
+            WHERE a.type = 'object' AND json_extract(a.value, '$.id') = 'approve_merge'))
+      ) THEN 0
+      WHEN status = 'open' AND kind = 'decision' THEN 1
+      WHEN status = 'open' AND kind = 'delivery' THEN 2
+      WHEN status = 'open' THEN 3
+      WHEN status = 'resolved' AND kind = 'note' THEN 6
+      ELSE 5
+    END,
+    CASE WHEN status = 'open' THEN created_at ELSE -updated_at END,
+    CASE WHEN status = 'open' THEN id END,
+    id DESC`
+
+  /**
+   * Two ways to read on. With `cursor` (or neither) the page starts after a card and says whether there is more. With
+   * `page` it is that page by number, with the exact total; a page past the end is empty. `locateCardId` asks for the
+   * page this card is on, and falls back to `page` when the filter leaves the card out.
+   */
+  function listCards({ limit = 50, cursor = '', page = undefined, pageSize = 50, order = '', locateCardId = '', ...filter } = {}) {
+    const { where, params } = cardFilter(filter)
+    if (page !== undefined && page !== null && page !== '') {
+      const clause = where.length ? `WHERE ${where.join(' AND ')}` : ''
+      const orderBy = order === 'desk' ? CARD_DESK_ORDER : 'updated_at DESC, id DESC'
+      const size = Math.max(1, Math.min(200, Math.floor(Number(pageSize) || 50)))
+      const total = Number(db.prepare(`SELECT COUNT(*) AS n FROM cards ${clause}`).get(...params).n)
+      const place = locateCardId
+        ? db.prepare(`SELECT id FROM cards ${clause} ORDER BY ${orderBy}`).all(...params).findIndex(r => r.id === String(locateCardId))
+        : -1
+      const current = place >= 0 ? Math.floor(place / size) + 1 : Math.max(1, Math.min(1e9, Math.floor(Number(page) || 1)))
+      const totalPages = Math.ceil(total / size)
+      // The ids of the page first: sorting whole rows would drag every card's facts along, up to the last page.
+      const rows = db.prepare(`
+        SELECT * FROM cards WHERE id IN (SELECT id FROM cards ${clause} ORDER BY ${orderBy} LIMIT ? OFFSET ?) ORDER BY ${orderBy}
+      `).all(...params, size, (current - 1) * size)
+      return {
+        cards: rows.map(mapCard),
+        total,
+        page: current,
+        pageSize: size,
+        totalPages,
+        hasMore: current < totalPages,
+        nextCursor: '',
+      }
     }
     if (cursor) {
       const sepIdx = String(cursor).indexOf(':')
@@ -6028,12 +6159,9 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     }
   }
 
-  function cardCounts({ projectId = '', topicId = '', todoId = '' } = {}) {
-    const where = []
-    const params = []
-    if (projectId) { where.push('project_id = ?'); params.push(String(projectId)) }
-    if (topicId) { where.push('topic_id = ?'); params.push(String(topicId)) }
-    if (todoId) { where.push('todo_id = ?'); params.push(String(todoId)) }
+  /** Cards per status. `status` and `statuses` do not narrow it: the point is to see every status of the same filter. */
+  function cardCounts(filter = {}) {
+    const { where, params } = cardFilter({ ...filter, status: '', statuses: null, includeClosed: true })
     const clause = where.length ? `WHERE ${where.join(' AND ')}` : ''
     const rows = db.prepare(`SELECT status, COUNT(*) AS n FROM cards ${clause} GROUP BY status`).all(...params)
     const out = { open: 0, putAside: 0, resolved: 0, declined: 0, total: 0 }
@@ -6048,11 +6176,88 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return out
   }
 
+  /**
+   * #370 Files a closed card away, or brings it back. Only `archived_at` changes: not the answer, not even `updated_at`,
+   * so the card keeps its place. A card that still waits for the user is refused, or it could be lost from sight.
+   */
+  function setCardArchived(cardId, archived, { actor = 'user', at = null } = {}) {
+    const cid = String(cardId || '').trim()
+    const t = Number(at || nowMs())
+    return withSavepoint(db, 'archive_card', () => {
+      const cur = getCard(cid)
+      if (!cur) throw cardNotFoundError(cid)
+      if (archived && !CARD_TERMINAL_STATUSES.includes(cur.status)) {
+        throw cardSchemaError(`「${cur.title}」还没有处理，不能归档；请先拍板、标为已读或拒绝`, { cardId: cid, cardStatus: cur.status })
+      }
+      if (Boolean(cur.archivedAt) === Boolean(archived)) return { card: cur, unchanged: true }
+      db.prepare('UPDATE cards SET archived_at = ? WHERE id = ?').run(archived ? t : 0, cid)
+      insertCardObservationStmt({
+        cardId: cur.id,
+        lifecycleId: cur.lifecycleId,
+        offerId: cur.offerId,
+        eventKind: archived ? 'archived' : 'unarchived',
+        actor,
+        at: t,
+      })
+      return { card: getCard(cid), unchanged: false }
+    })
+  }
+
+  // Closed cards nothing has touched since the cutoff. One the user brought back after it stays for another round.
+  function archiveClosedCards({ cutoff, at }) {
+    return withSavepoint(db, 'archive_cards', () => {
+      const rows = db.prepare(`
+        UPDATE cards SET archived_at = ?
+        WHERE archived_at = 0 AND status IN ('resolved', 'declined') AND updated_at < ?
+          AND NOT EXISTS (SELECT 1 FROM card_observations o WHERE o.card_id = cards.id AND o.event_kind = 'unarchived' AND o.created_at >= ?)
+        RETURNING id, lifecycle_id, offer_id
+      `).all(at, cutoff, cutoff)
+      for (const row of rows) {
+        insertCardObservationStmt({
+          cardId: row.id, lifecycleId: row.lifecycle_id, offerId: row.offer_id, eventKind: 'archived', payload: { via: 'retention' }, at,
+        })
+      }
+      return rows.length
+    })
+  }
+
   function listCardObservations(cardId, { limit = 50 } = {}) {
     const cid = String(cardId || '').trim()
     if (!cid) return []
     const lim = Math.max(1, Math.min(200, Math.floor(Number(limit) || 50)))
     return db.prepare('SELECT * FROM card_observations WHERE card_id = ? ORDER BY seq ASC LIMIT ?').all(cid, lim).map(mapCardObservation)
+  }
+
+  /**
+   * #346 Ties a question stored without a card to the card made from it. Adds keys and changes none: updateTodo and
+   * updateTopic would cut a record that is longer than today's limits. A record that is no object has no keys to keep.
+   */
+  function linkStoredQuestion({ todoId = '', topicId = '' }, link) {
+    const [table, column, id] = todoId ? ['todos', 'question_json', todoId] : ['topics', 'waiting_json', topicId]
+    const stored = safeParseJson(db.prepare(`SELECT ${column} AS json FROM ${table} WHERE id = ?`).get(id)?.json, null)
+    if (!stored) throw new Error(`No stored question: ${id}`)
+    db.prepare(`UPDATE ${table} SET ${column} = ?, updated_at = ? WHERE id = ?`).run(JSON.stringify({ ...(typeof stored === 'object' && !Array.isArray(stored) ? stored : {}), ...link }), nowMs(), id)
+  }
+
+  /** #346 Whether the stored answer of a resolved card reached its topic. The answer itself never changes here. */
+  function setCardReplyDelivered(cardId, delivered, { error = '', at = null } = {}) {
+    const cid = String(cardId || '').trim()
+    const t = Number(at || nowMs())
+    withSavepoint(db, 'card_reply', () => {
+      const cur = getCard(cid)
+      if (!cur) throw cardNotFoundError(cid)
+      db.prepare('UPDATE cards SET resolution_json = ?, updated_at = ? WHERE id = ?')
+        .run(JSON.stringify({ ...cur.resolution, replyDelivered: Boolean(delivered) }), t, cid)
+      insertCardObservationStmt({
+        cardId: cur.id,
+        lifecycleId: cur.lifecycleId,
+        offerId: cur.offerId,
+        eventKind: delivered ? 'reply_delivered' : 'reply_failed',
+        payload: error ? { error } : {},
+        at: t,
+      })
+    })
+    return getCard(cid)
   }
 
   function recordCardObservation({ cardId, eventKind, actor = 'system', payload = {}, at = null } = {}) {
@@ -6314,6 +6519,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     clearTopicQueue,
     listTodos,
     listChiefTodos,
+    listQuotaBlockedTodos,
     listTopicCarryTodos,
     getTodo,
     getTodoNumber,
@@ -6427,10 +6633,14 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     reviseCard,
     transitionCardStatus,
     listCards,
+    setCardArchived,
+    linkStoredQuestion,
+    setCardReplyDelivered,
     cardCounts,
     listCardObservations,
     recordCardObservation,
-    close() { try { db.close() } catch {} },
+    artifacts,
+    close() { try { db.close(); return true } catch { return false } },
   }
 }
 

@@ -1,3 +1,4 @@
+// @tier unit
 // #252 (OPT-1 Slice 2): Unit, security, and state-machine guard tests for the centered
 // "Deck of Cards" stage (pure declarative rendering, multi-question forms, no pre-selection,
 // Something else inline fallback, non-disruptive arrivals, keyboard flow, stale offer guards,
@@ -8,26 +9,29 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  DECK_VIEW_STORAGE_KEY,
   RISK_DIMENSION_ORDER,
   activateCustomAnswer,
   buildCardThreadMessage,
   buildDecisionSubmitPayload,
   buildQuickDecidePayload,
   cardUrgencyRank,
+  cardReasonIds,
   collectCardEvidence,
-  countUnmatchedOpenCards,
+  countPendingCardsByTopic,
   createEmptyCardDraft,
   ensureCardDraft,
   evaluateDecisionDraft,
+  fetchDeckCards,
   filterCardThreadMessages,
   filterCardsByTab,
+  findPendingCardForTodo,
+  groupDeckCards,
   hasOfferDrifted,
+  isDecisionPutAside,
   isStaleOfferError,
-  listUnmatchedOpenCards,
+  listPendingCards,
   matchesDeckToggleKey,
   orderedRiskDimensions,
-  readDeckViewMode,
   reconcileActiveCardId,
   resolveCardActionButtons,
   resolveDeckKeyAction,
@@ -38,7 +42,6 @@ import {
   stepDeckCardId,
   summarizeHostFacts,
   toggleOptionSelection,
-  writeDeckViewMode,
 } from '../frontend/src/lib/card-deck.js'
 import { classifyWorkbenchEvent } from '../frontend/src/lib/state-sync.js'
 import { DECK_SHORTCUTS } from '../frontend/src/lib/shortcuts.js'
@@ -279,26 +282,50 @@ test('#252-4 排序、新卡不顶掉在读卡、切卡与视图持久化', () =
   const afterArrival = [cDeploy, cDecisionOld, cDecisionNew, cNote]
   const rec1 = reconcileActiveCardId({ currentCardId: 'c-dec-2', nextCards: afterArrival, previousCards: before })
   assert.equal(rec1.activeCardId, 'c-dec-2', 'new higher-priority card must NEVER displace currently read card')
-  assert.deepEqual(rec1.arrivedCardIds, ['c-dep'])
 
-  // When c-dec-2 itself is resolved and leaves the open deck -> advance cleanly to neighbor c-note.
+  // #350 When c-dec-2 itself is resolved: the next card that waits for the user, from the top after the last one.
+  // A note is never the answer to "what is next to decide".
   const afterResolve = [cDeploy, cDecisionOld, cNote]
-  const rec2 = reconcileActiveCardId({ currentCardId: 'c-dec-2', nextCards: afterResolve, previousCards: afterArrival })
-  assert.equal(rec2.activeCardId, 'c-note')
+  const next = (currentCardId, nextCards, previousCards) =>
+    reconcileActiveCardId({ currentCardId, nextCards, previousCards, notesApart: true }).activeCardId
+  assert.equal(next('c-dec-2', afterResolve, afterArrival), 'c-dep')
+  assert.equal(next('c-dep', [cDecisionOld, cNote], afterResolve), 'c-dec-1')
+  assert.equal(next('c-dec-1', [cNote], [cDecisionOld, cNote]), '', 'nothing left to decide: the empty state, not a note')
+  assert.equal(next('', [cNote], []), '')
+  assert.equal(next('', [cDeploy, cNote], [cNote]), 'c-dep', 'a card that arrives while nothing is open is shown')
+  // A note that was read leads to the next note, then back to what still waits.
+  const cNote2 = { ...cNote, id: 'c-note-2' }
+  assert.equal(next('c-note', [cDeploy, cNote2], [cDeploy, cNote, cNote2]), 'c-note-2')
+  assert.equal(next('c-note-2', [cDeploy], [cDeploy, cNote2]), 'c-dep')
+  // The other tabs are one list.
+  assert.equal(reconcileActiveCardId({ currentCardId: 'c-dec-2', nextCards: afterResolve, previousCards: afterArrival }).activeCardId, 'c-note')
 
   // Cycling ⇧⌘[ / ⇧⌘]
   assert.equal(stepDeckCardId(afterResolve, 'c-dep', 1), 'c-dec-1')
   assert.equal(stepDeckCardId(afterResolve, 'c-dep', -1), 'c-note')
   assert.equal(stepDeckCardId(afterResolve, 'c-note', 1), 'c-dep')
 
-  // View mode persistence
-  const mem = new Map()
-  const store = { getItem: k => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v) }
-  assert.equal(readDeckViewMode(store), 'stack')
-  assert.equal(writeDeckViewMode('list', store), 'list')
-  assert.equal(mem.get(DECK_VIEW_STORAGE_KEY), 'list')
-  assert.equal(readDeckViewMode(store), 'list')
-  assert.equal(writeDeckViewMode('invalid', store), 'stack')
+  // #350 The left column: redlines, decisions, deliveries, plans, then the notes; the longest wait first in each.
+  const merge = (id, facts, extra = {}) => ({
+    id, status: 'open', kind: 'delivery', createdAt: 50, actions: [{ id: 'approve_merge' }], facts, ...extra,
+  })
+  const unreviewed = merge('u', { deliveryState: { requiresMerge: true }, review: { approved: false } })
+  const failedMerge = merge('f', { deliveryState: { requiresMerge: true, mergeFailure: { stage: 'stopped' } }, review: { approved: true } })
+  const groups = groupDeckCards([
+    { id: 'n', status: 'open', kind: 'note', createdAt: 1 },
+    { id: 'p', status: 'open', kind: 'plan', createdAt: 2 },
+    failedMerge,
+    { id: 'd2', status: 'open', kind: 'decision', createdAt: 9 },
+    { id: 'd1', status: 'open', kind: 'decision', createdAt: 3 },
+    { id: 'gone', status: 'resolved', kind: 'decision', createdAt: 3 },
+    unreviewed,
+  ])
+  assert.deepEqual(groups.map(g => [g.id, g.cards.map(c => c.id)]), [
+    ['redline', ['u']], ['decision', ['d1', 'd2']], ['delivery', ['f']], ['plan', ['p']], ['note', ['n']],
+  ])
+  assert.deepEqual(cardReasonIds(unreviewed), ['unreviewed_merge'])
+  assert.deepEqual(cardReasonIds(failedMerge), ['merge_failed'])
+  assert.deepEqual(cardReasonIds({ kind: 'decision' }), [])
 
   // Filter tabs
   const mixed = [
@@ -365,6 +392,19 @@ test('#252-5 宿主权威事实条：Skipped 绝不算通过、审查失效优�
   ])
   const noteActions = resolveCardActionButtons({ kind: 'note', status: 'open' })
   assert.deepEqual(noteActions.map(a => a.id), ['acknowledge'])
+
+  // #350 A merge that failed can be started again although its last checks are out of date; without a passing review
+  // it still asks a second time. A task whose delivery is incomplete cannot be accepted.
+  const act = (id, facts) => resolveCardActionButtons({ kind: 'delivery', status: 'open', actions: [{ id }], facts })[0]
+  const failed = approved => ({
+    deliveryState: { requiresMerge: true, readyToMerge: false, mergeFailure: { stage: 'failed' } },
+    testGate: { configured: true, passed: false }, review: { approved },
+  })
+  assert.deepEqual([act('approve_merge', failed(true)).blocked, act('approve_merge', failed(true)).confirmUnreviewed], [false, false])
+  assert.deepEqual([act('approve_merge', failed(false)).blocked, act('approve_merge', failed(false)).confirmUnreviewed], [false, true])
+  assert.equal(act('approve_merge', { ...failed(true), deliveryState: { requiresMerge: true, readyToMerge: false } }).blocked, true)
+  assert.equal(act('complete', { deliveryState: { readyToComplete: false } }).blocked, true)
+  assert.equal(act('complete', { deliveryState: { readyToComplete: true } }).blocked, false)
 })
 
 test('#252-6 陈旧 offer_id 漂移检测、409 冲突识别、键盘路由、顶栏去重与 #188 增量分类', () => {
@@ -389,41 +429,38 @@ test('#252-6 陈旧 offer_id 漂移检测、409 冲突识别、键盘路由、�
   assert.equal(matchesDeckToggleKey({ metaKey: true, shiftKey: true, altKey: true, key: 'd' }), false)
   assert.equal(matchesDeckToggleKey({ metaKey: true, shiftKey: true, key: 'd', isComposing: true }), false)
 
-  assert.deepEqual(resolveDeckKeyAction({ metaKey: true, shiftKey: true, code: 'BracketLeft', key: '[' }, { open: true, viewMode: 'stack' }), { type: 'prev' })
-  assert.deepEqual(resolveDeckKeyAction({ metaKey: true, shiftKey: true, code: 'BracketRight', key: ']' }, { open: true, viewMode: 'stack' }), { type: 'next' })
-  assert.equal(resolveDeckKeyAction({ metaKey: true, shiftKey: true, code: 'BracketRight', key: ']' }, { open: true, viewMode: 'list' }), null)
-  assert.deepEqual(resolveDeckKeyAction({ metaKey: true, code: 'Digit2', key: '2' }, { open: true, viewMode: 'stack', actionable: true }), { type: 'quick-slot', index: 1 })
-  assert.equal(resolveDeckKeyAction({ metaKey: true, code: 'Digit2', key: '2' }, { open: true, viewMode: 'stack', actionable: true, nestedOverlayOpen: true }), null)
-  assert.equal(resolveDeckKeyAction({ metaKey: true, code: 'Digit2', key: '2' }, { open: true, viewMode: 'stack', actionable: true, busy: true }), null)
-  assert.equal(resolveDeckKeyAction({ metaKey: true, code: 'Digit2', key: '2', isComposing: true }, { open: true, viewMode: 'stack', actionable: true }), null)
-  assert.deepEqual(resolveDeckKeyAction({ ctrlKey: true, key: 'Enter' }, { open: true, viewMode: 'stack', actionable: true }), { type: 'submit' })
+  assert.deepEqual(resolveDeckKeyAction({ metaKey: true, shiftKey: true, code: 'BracketLeft', key: '[' }, { open: true }), { type: 'prev' })
+  assert.deepEqual(resolveDeckKeyAction({ metaKey: true, shiftKey: true, code: 'BracketRight', key: ']' }, { open: true }), { type: 'next' })
+  assert.deepEqual(resolveDeckKeyAction({ metaKey: true, code: 'Digit2', key: '2' }, { open: true, actionable: true }), { type: 'quick-slot', index: 1 })
+  assert.equal(resolveDeckKeyAction({ metaKey: true, code: 'Digit2', key: '2' }, { open: true, actionable: true, nestedOverlayOpen: true }), null)
+  assert.equal(resolveDeckKeyAction({ metaKey: true, code: 'Digit2', key: '2' }, { open: true, actionable: true, busy: true }), null)
+  assert.equal(resolveDeckKeyAction({ metaKey: true, code: 'Digit2', key: '2', isComposing: true }, { open: true, actionable: true }), null)
+  assert.deepEqual(resolveDeckKeyAction({ ctrlKey: true, key: 'Enter' }, { open: true, actionable: true }), { type: 'submit' })
   assert.equal(DECK_SHORTCUTS.length, 3)
 
-  // ApprovalInbox deduplication (never double-count ask_user todo/topic cards, do count delivery/note/standalone)
-  const approvals = [
-    { kind: 'todo-question', todoId: 'td-1' },
-    { kind: 'topic-waiting', topicId: 'tp-1' },
-    { kind: 'todo-plan', todoId: 'td-2' },
-  ]
+  // #346 The topbar and the desk's pending tab count the same list: every open card except notes, urgent first.
   const cards = [
-    { id: 'c1', kind: 'decision', status: 'open', todoId: 'td-1' }, // covered by todo-question
-    { id: 'c2', kind: 'decision', status: 'open', todoId: '', topicId: 'tp-1' }, // covered by topic-waiting
-    { id: 'c3', kind: 'plan', status: 'open', todoId: 'td-2' }, // covered by todo-plan
-    { id: 'c4', kind: 'delivery', status: 'open', todoId: 'td-3' }, // extra
-    { id: 'c5', kind: 'note', status: 'open', projectId: 'p1' }, // extra
-    { id: 'c6', kind: 'decision', status: 'put_aside', todoId: 'td-4' }, // put_aside not counted as open
+    { id: 'c1', kind: 'decision', status: 'open', todoId: 'td-1' },
+    { id: 'c4', kind: 'delivery', status: 'open', todoId: 'td-3' },
+    { id: 'c5', kind: 'note', status: 'open', projectId: 'p1' },
+    { id: 'c6', kind: 'decision', status: 'put_aside', todoId: 'td-4' },
+    { id: 'c7', kind: 'plan', status: 'resolved', todoId: 'td-5' },
   ]
-  assert.equal(countUnmatchedOpenCards(cards, approvals), 2)
-  assert.deepEqual(listUnmatchedOpenCards(cards, approvals).map(c => c.id), ['c4', 'c5'])
-  // A linked ask_user decision card whose todo was resumed via message_todo (phase=building, updatedAt >= card.updatedAt) is superseded
-  assert.equal(
-    countUnmatchedOpenCards(
-      [{ id: 'c-resumed', kind: 'decision', status: 'open', todoId: 'td-res', updatedAt: 100 }],
-      [],
-      { todos: [{ id: 'td-res', phase: 'building', hasQuestion: false, updatedAt: 200 }] },
-    ),
-    0,
-  )
+  assert.deepEqual(listPendingCards(cards).map(c => c.id).sort(), ['c1', 'c4'])
+  assert.deepEqual(listPendingCards(cards).map(c => c.id), filterCardsByTab(cards, 'open').filter(c => c.kind !== 'note').map(c => c.id))
+  // #350 The sidebar, the chat summary and notifications count and find cards in that list too.
+  const placed = [
+    ...cards.map(c => ({ ...c, topicId: c.id === 'c4' ? 'tp-2' : 'tp-1' })),
+    { id: 'c8', kind: 'decision', status: 'open', topicId: 'tp-1' },
+    { id: 'c9', kind: 'decision', status: 'open' },
+  ]
+  assert.deepEqual([...countPendingCardsByTopic(placed)].sort(), [['tp-1', 2], ['tp-2', 1]])
+  assert.equal(findPendingCardForTodo(placed, 'td-3')?.id, 'c4')
+  assert.equal(findPendingCardForTodo(placed, 'td-4'), null, 'set aside: it no longer asks')
+  assert.equal(findPendingCardForTodo(placed, ''), null)
+  assert.equal(isDecisionPutAside({ cardId: 'c6' }, cards), true)
+  assert.equal(isDecisionPutAside({ cardId: 'c1' }, cards), false)
+  assert.equal(isDecisionPutAside(null, cards), false)
 
   // Card thread formatting & filtering
   const cardObj = { id: 'card-abc', revision: 2, title: '接口确认' }
@@ -456,4 +493,40 @@ test('#252-6 陈旧 offer_id 漂移检测、409 冲突识别、键盘路由、�
   assert.deepEqual(carried.answers.q1.optionIds, ['a'])
   assert.equal(carried.answers.q1.customText, '保留手写')
   assert.equal(carried.note, '保留附言')
+})
+
+test('#346 选择跟内容走：修订后同编号换了文字就清掉选择，手写与附言保留；文字没变则保留', () => {
+  const card = labels => ({ id: 'card-r', questions: [{ id: 'q1', options: labels.map((label, i) => ({ id: `opt-${i + 1}`, label })) }] })
+  const old = card(['保留', '清空'])
+  const draft = { ...createEmptyCardDraft(old), note: '附言' }
+  draft.answers.q1 = { ...toggleOptionSelection(old.questions[0], draft.answers.q1, 'opt-1'), customText: '手写' }
+  assert.deepEqual(ensureCardDraft(old, draft).answers.q1.optionIds, ['opt-1'])
+
+  const changed = ensureCardDraft(card(['清空', '保留']), draft)
+  assert.deepEqual([changed.answers.q1.optionIds, changed.answers.q1.customText, changed.note], [[], '手写', '附言'])
+  const extended = ensureCardDraft(card(['保留', '清空', '归档']), ensureCardDraft(old, draft))
+  assert.deepEqual(extended.answers.q1.optionIds, ['opt-1'], 'a choice whose text did not change survives, also after a round trip')
+
+  const multi = { id: 'q1', multiSelect: true, options: old.questions[0].options }
+  const both = toggleOptionSelection(multi, toggleOptionSelection(multi, null, 'opt-1'), 'opt-2')
+  const next = { id: 'card-r', questions: [{ ...multi, options: [{ id: 'opt-1', label: '保留' }, { id: 'opt-2', label: '归档' }] }] }
+  assert.deepEqual(ensureCardDraft(next, { answers: { q1: both } }).answers.q1.optionIds, ['opt-1'])
+})
+
+test('#346 #370 许愿台取卡：非说明卡翻页取全，说明卡与已处理只取数；任一请求失败整体失败，不留半份列表', async () => {
+  const calls = []
+  const counts = { open: 2, putAside: 0, resolved: 3, declined: 1 }
+  const pages = { '': { cards: [{ id: 'd1' }], nextCursor: 'n1', counts }, n1: { cards: [{ id: 'd2' }], nextCursor: '', counts } }
+  const rpc = async (name, input) => {
+    calls.push([name, input])
+    return input.kinds ? pages[input.cursor || ''] : { cards: [{ id: 'note' }], nextCursor: 'more', counts: { open: 240, putAside: 1, resolved: 70, declined: 0 } }
+  }
+  const got = await fetchDeckCards(rpc)
+  assert.deepEqual([got.cards.map(c => c.id), got.counts], [['d1', 'd2'], { notes: 240, notesPutAside: 1, closed: 74 }])
+  assert.equal(calls.length, 3)
+  assert.ok(calls.every(([name, input]) => name === 'list-cards' && !(input.kinds || [input.kind]).includes('note') === Boolean(input.kinds)))
+  await assert.rejects(fetchDeckCards(async (name, input) => {
+    if (input.cursor) throw new Error('断开')
+    return rpc(name, input)
+  }), /断开/)
 })

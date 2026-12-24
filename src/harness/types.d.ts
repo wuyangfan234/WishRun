@@ -6,6 +6,10 @@ export type HarnessEvent = (
   | { type: 'text.delta'; text: string }
   | { type: 'reasoning.delta'; text: string }
   | { type: 'status'; phase: 'planning' | 'working' | 'compressing'; message?: string }
+  /** #339 The engine refused the prompt before starting anything; the adapter will send it again. */
+  | { type: 'prompt.refused' }
+  /** #339 The engine sent something that cannot be shown before the reply: the prompt is neither silent nor stalled. */
+  | { type: 'prompt.held' }
   | { type: 'tool.started'; callId: string; name: string; input: unknown }
   | { type: 'tool.completed'; callId: string; result: { text: string } | null }
   | { type: 'tool.failed'; callId: string; error: string }
@@ -109,8 +113,11 @@ export interface HarnessAdapter {
  * Its manifest: `_meta["infinite-code"].protocol = 'stream-json'`, `launch` (with `{{prompt}}` when prompt='arg'),
  * `streamJson: { dialect: 'claude'|'codex'|'cursor'|'antigravity'|'zcode', prompt: 'arg'|'stdin', mcpArgs?, versionArgs? }`,
  * timeouts `initializeMs | idleMs | exitGraceMs | mcpListedMs`, capabilities with interject=false and checkpoint='restart'.
+ *
+ * #358 pi-rpc (src/harness/pi-rpc/adapter.mjs) runs one `pi --mode rpc` process per kernel session. Its manifest declares
+ * `launch`, `envAllowlist` and the PI_RPC_TIMEOUT_KEYS timeouts; the adapter adds Pi's own flags.
  */
-export type HarnessProtocol = 'acp' | 'stream-json'
+export type HarnessProtocol = 'acp' | 'stream-json' | 'pi-rpc'
 
 /** The manifest fields src/harness/acp/adapter.mjs reads (harnesses/<id>/harness.json, docs/archive/04-oss-alignment.md §4.2). */
 export interface AcpHarnessManifest {
@@ -139,6 +146,16 @@ export interface AcpHarnessManifest {
         reattachRetries?: number
         reattachRetryMs?: number
       }
+      /** #339: the engine starts turns by itself after end_turn; {} = AGENT_TURN_DEFAULTS (acp/agent-turns.mjs). */
+      agentTurns?: {
+        handoffMs?: number
+        unfinishedMs?: number
+        backgroundMs?: number
+        quietMs?: number
+        maxMs?: number
+        busyRetryMs?: number
+        busyMaxMs?: number
+      } | null
       capabilities?: { loadSession?: boolean; resumeSession?: boolean; usage?: boolean; http_mcp?: boolean }
       [k: string]: unknown
     }

@@ -52,10 +52,11 @@
         "exitGraceMs": 10000,
         "mcpListedMs": 10000
       },
+      "agentTurns": {},
       "capabilities": {
         "loadSession": true,
         "resumeSession": true,
-        "usage": false,
+        "usage": true,
         "http_mcp": true,
         "interject": false,
         "checkpoint": false,

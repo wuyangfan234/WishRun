@@ -1,0 +1,88 @@
+{
+  "id": "grok-acp",
+  "name": "Grok Build",
+  "version": "1.0.62",
+  "description": "Grok Build CLI over native ACP (grok agent stdio)",
+  "license": "Apache-2.0",
+  "license_url": "https://github.com/xai-org/grok-build/blob/main/LICENSE",
+  "launch": {
+    "command": "grok",
+    "args": [
+      "--permission-mode",
+      "default",
+      "agent",
+      "--no-leader",
+      "stdio"
+    ],
+    "env": {
+      "GROK_SUBAGENTS": "0",
+      "GROK_DISABLE_AUTOUPDATER": "1"
+    }
+  },
+  "_meta": {
+    "infinite-code": {
+      "engine": "grok",
+      "vendor": "xai",
+      "protocol": "acp",
+      "modes": [
+        "global"
+      ],
+      "mcp": {
+        "transport": "http",
+        "ignoreAdvertisedCapability": false,
+        "verifyListed": true
+      },
+      "envAllowlist": [
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "LANG",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "NODE_EXTRA_CA_CERTS",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "GROK_HOME",
+        "GROK_AUTH_PATH",
+        "XAI_API_KEY"
+      ],
+      "permission": "allow",
+      "timeouts": {
+        "initializeMs": 60000,
+        "sessionNewMs": 60000,
+        "loadMs": 300000,
+        "compactMs": 300000,
+        "exitGraceMs": 10000,
+        "mcpListedMs": 10000
+      },
+      "capabilities": {
+        "loadSession": true,
+        "resumeSession": true,
+        "usage": false,
+        "http_mcp": true,
+        "interject": false,
+        "checkpoint": false,
+        "compaction": "version"
+      },
+      "setup": {
+        "install": "npm install -g @xai-official/grok",
+        "login": "grok login",
+        "note": "HTTP MCP 要求 Grok Build 1.0.46 或更高版本，实测 1.0.62。若握手未声明 HTTP MCP，请运行 grok update。使用默认询问模式，Grok 内置放行和 .claude、.grok 的 allow 规则仍可跳过询问。",
+        "docs": "https://docs.x.ai/build/overview"
+      },
+      "acpProtocolVersion": 1,
+      "mode": null,
+      "redact": [
+        "\\bxai-[A-Za-z0-9_-]{20,}"
+      ]
+    }
+  },
+  "repository": "https://github.com/xai-org/grok-build"
+}

@@ -127,6 +127,20 @@ export function draftAfterSend(current, sent) {
   }
 }
 
+/**
+ * #349 A refused send goes back in front of whatever was typed since. The newer text, cards and files all stay;
+ * in front, because the caret and the unfinished sentence are at the end.
+ */
+export function draftAfterReject(current, sent) {
+  const kept = file => current.attachments.some(it => it.localId === file.localId
+    || Boolean(file.attachment?.id && it.attachment?.id === file.attachment.id))
+  return {
+    text: [sent.text, current.text].filter(Boolean).join('\n'),
+    cards: sent.cards.reduce(mergeReferencedCard, current.cards),
+    attachments: [...sent.attachments.filter(file => !kept(file)), ...current.attachments],
+  }
+}
+
 export function clearComposerDraft(topicId, storage) {
   const tid = String(topicId || '').trim()
   if (!tid) return

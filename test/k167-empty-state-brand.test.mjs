@@ -1,3 +1,4 @@
+// @tier render @area shell knowledge
 // k167 Unified Orbital Empty-State & Placeholder Brand Alignment verification:
 // - SSR & semantic-token guard across all 17 empty/loading/error illustrations in BrandIllustrations.jsx
 // - Static CSS contract (solid orbital surfaces, sans-serif empty titles, reduced-motion, zero hardcoded colors) + negative controls
@@ -266,8 +267,8 @@ test('k167 all views mount semantic Orbital empty illustrations while keeping da
   assert.match(agents, /data-testid="agents-empty"/)
   assert.match(agents, /<NoAgentsIllustration/)
 
-  const inbox = read('frontend/src/components/ApprovalInbox.jsx')
-  assert.match(inbox, /<AllClearIllustration/)
+  const desk = read('frontend/src/components/CardDeckStage.jsx')
+  assert.match(desk, /<AllClearIllustration/)
 
   const cmd = read('frontend/src/components/CommandPalette.jsx')
   assert.match(cmd, /<NoSearchIllustration/)
@@ -535,16 +536,17 @@ renderTest('k167 真渲染：全站空态图形清晰、无虚线违和边框、
     )
     await snap('09-workbench-notopic-and-lanes-1440-light-zh')
 
-    // Approval inbox all-clear popover
+    // The wish desk with nothing pending
     await evaluate("document.querySelector('[data-testid=approval-inbox-btn]')?.click(); true")
-    await wait("Boolean(document.querySelector('.ic-inbox-empty'))")
+    await wait("Boolean(document.querySelector('.ic-deck-empty'))")
     await settle()
     record(
-      'approval-inbox-empty-1440-light-zh',
-      await evaluate("k167CheckEmpty('.ic-inbox-empty')"),
+      'wish-desk-empty-1440-light-zh',
+      await evaluate("k167CheckEmpty('.ic-deck-empty')"),
       { expectSvg: true, expectSolid: false },
     )
-    await evaluate("document.querySelector('[data-testid=approval-inbox-btn]')?.click(); true")
+    await evaluate("document.querySelector('[data-testid=deck-close-btn]')?.click(); true")
+    await wait("!document.querySelector('[data-testid=card-deck-stage]')")
 
     // Archived cards empty
     await evaluate(`[...document.querySelectorAll('.ic-board-pane .ic-tab-btn')].find(b => b.textContent.includes('归档'))?.click(); true`)

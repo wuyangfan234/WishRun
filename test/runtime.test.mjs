@@ -1,3 +1,4 @@
+// @tier integration @area runtime
 // Session runtime + MCP bridge tests. Fake adapter, real SQLite, no harness process.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'

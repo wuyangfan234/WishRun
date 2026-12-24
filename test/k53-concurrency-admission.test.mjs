@@ -1,3 +1,4 @@
+// @tier integration @area todos
 // #53 并发准入：确认方案 / 答复 / 返工 / 续聊 / 审查后自动返工五条续跑路径都受 maxConcurrentBuilds 约束。
 // 满额时入 todo_queue（带入队理由 + 时间线说明），本次指令随队列行保留；名额释放后由 drainTodoQueue 带原指令拉起。
 // 修复前的实现里这五条路径直接 activeBuilds.set，max=1 时 activeBuilds 会涨到 6，第一条断言即红。
@@ -5,9 +6,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
-import { createCoreEngine } from '../src/core/index.mjs'
+import { buildAgentTodosPromptBlock, createCoreEngine } from '../src/core/index.mjs'
 import { todoCardStub } from '../src/core/diff-budget.mjs'
-import { collectPendingApprovals } from '../frontend/src/lib/approvals.js'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
@@ -77,15 +77,14 @@ test('#120 askUser 后续跑、答复、取消、关闭和删除同步刷新待�
       })
       const snapshot = async expected => {
         const state = await engine.dispatchRpc('get-state', {})
-        assert.equal(collectPendingApprovals(state).length, Number(expected))
         const card = state.todos.find(row => row.id === todoId)
         assert.equal(card?.hasQuestion ?? false, expected)
         return card?.phase
       }
       await snapshot(false)
-      await o.askUser({ todoId, title: '继续？', options: ['继续'] })
+      const { card } = await o.askUser({ todoId, title: '继续？', options: ['继续'] })
       assert.equal(await snapshot(true), 'confirm')
-      await o[action]({ todoId, note: '继续', optionId: 'opt-1' })
+      await o[action]({ todoId, note: '继续', optionId: 'opt-1', offerId: card.offerId, closeCardIds: [card.id] }) // #346 a person names the card they give up
       const phase = await snapshot(false)
       const todo = db.getTodo(todoId)
       if (action === 'deleteTodoSafely') return assert.ok(!todo && !phase)
@@ -110,10 +109,8 @@ test('#120 历史 building / done 问题不进审批箱，重新确认方案不�
     const { id } = db.createTodo({ projectId: project.id, title: phase, kind: 'research', phase })
     sql.prepare('UPDATE todos SET question_json = ? WHERE id = ?').run(JSON.stringify(question), id)
     assert.equal(todoCardStub({ phase, question }).hasQuestion, false)
-    assert.deepEqual(collectPendingApprovals({ todos: [{ phase, hasQuestion: true }] }), [])
     const state = await engine.dispatchRpc('get-state', {})
     assert.equal(state.todos.find(card => card.id === id).hasQuestion, false)
-    assert.deepEqual(collectPendingApprovals(state), [])
     if (phase === 'building') assert.equal(db.updateTodo(id, { phase: 'confirm' }).question, null)
     if (phase === 'review') {
       await o.completeTodo({ todoId: id })
@@ -128,7 +125,6 @@ async function assertQuestionClosed({ engine, db }, id, phase) {
   assert.deepEqual([row.phase, row.question_json], [phase, null])
   const state = await engine.dispatchRpc('get-state', {})
   assert.equal(state.todos.find(card => card.id === id).hasQuestion, false)
-  assert.equal(collectPendingApprovals(state).some(item => item.todoId === id && item.kind === 'todo-question'), false)
 }
 
 async function chiefResume(engine, id) {
@@ -148,7 +144,7 @@ test('#120 R1 无会话确认方案、答复后重新确认及关闭重开不带
   await o.confirmPlan({ todoId: id })
   await assertQuestionClosed(ctx, id, 'building')
   await ask('第二轮')
-  await o.answerQuestion({ todoId: id, optionId: 'opt-1' })
+  await o.answerQuestion({ todoId: id, optionId: 'opt-1', offerId: db.getTodo(id).question.offerId })
   const answered = db.getTodo(id).question
   assert.ok(answered.answeredAt)
   db.updateTodo(id, { phase: 'confirm', plan: { text: '新方案' } })
@@ -157,7 +153,7 @@ test('#120 R1 无会话确认方案、答复后重新确认及关闭重开不带
   await assertQuestionClosed(ctx, id, 'confirm')
   await ask('第三轮')
   assert.equal(db.getTodo(id).question.title, '第三轮')
-  await o.answerQuestion({ todoId: id, note: '决定' })
+  await o.answerQuestion({ todoId: id, note: '决定', offerId: db.getTodo(id).question.offerId })
   await o.closeTodo({ todoId: id })
   await o.reopenTodo({ todoId: id })
   await assertQuestionClosed(ctx, id, 'todo')
@@ -227,7 +223,7 @@ test('#120 R1 收尾仍忙时答复新问题，立刻排队，上一轮退出后
   await Promise.all([asked, reply, pending])
   await assertQuestionClosed(ctx, id, 'building')
   assert.equal(runtime.runs.length, 2)
-  assert.equal(runtime.runs[1].prompt, '继续观测')
+  assert.equal(runtime.runs[1].prompt, `继续观测\n\n${buildAgentTodosPromptBlock([])}`)
 })
 
 test('#120 R1 旧会话仍运行时拒绝覆盖，确认停止后 MCP 续跑清空原始问题', async t => {
@@ -280,14 +276,15 @@ test('#53 five resume paths respect maxConcurrentBuilds=1: queue with reason + t
     assert.equal(db.getTodo(s.id).phase, 'queued')
 
     const b = await parkedCard(ctx, { title: 'B confirm', phase: 'confirm', sessionId: 'sess-b', extra: { plan: { text: 'plan', proposedAt: Date.now() } } })
-    const c = await parkedCard(ctx, { title: 'C question', phase: 'confirm', sessionId: 'sess-c', extra: { question: { title: 'pick', options: [{ id: 'opt1', label: 'one' }], askedAt: Date.now() } } })
+    const c = await parkedCard(ctx, { title: 'C question', phase: 'review', sessionId: 'sess-c' })
+    const { card: asking } = await o.askUser({ todoId: c.id, title: 'pick', options: [{ id: 'opt1', label: 'one' }] })
     const d = await parkedCard(ctx, { title: 'D review', phase: 'review', sessionId: 'sess-d' })
     const e = await parkedCard(ctx, { title: 'E chat', phase: 'review', sessionId: 'sess-e' })
     const f = await parkedCard(ctx, { title: 'F auto rework', phase: 'review', sessionId: 'sess-f' })
 
     const runsBefore = runtime.runs.length
     await o.confirmPlan({ todoId: b.id, note: 'NOTE-B 按方案二做' })
-    await o.answerQuestion({ todoId: c.id, optionId: 'opt1', note: 'ANS-C 选一' })
+    await o.answerQuestion({ todoId: c.id, optionId: 'opt1', note: 'ANS-C 选一', offerId: asking.offerId })
     await o.requestChanges({ todoId: d.id, note: 'REWORK-D 改掉边界' })
     await o.messageTodo({ todoId: e.id, note: 'CHAT-E 第一句' })
     await o.messageTodo({ todoId: e.id, note: 'CHAT-E2 后来补充' })

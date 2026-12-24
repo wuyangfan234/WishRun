@@ -1,3 +1,4 @@
+// @tier render @area ops
 // Real settings/RPC round-trip while the manual GitHub response is held back.
 import assert from 'node:assert/strict'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'

@@ -1,7 +1,8 @@
+// @tier render @area cards shell
 // IC_K260_EVIDENCE=1 node --test test/k260-wish-desk-rename.test.mjs
 // #260: Unify Card Deck Stage visible labels to 「许愿台」 (zh) / "Wish Desk" (en)
-// across ApprovalInbox, CommandPalette, ShortcutsDialog, and CardDeckStage while
-// preserving internal identifiers, keys, testids, shortcuts, and 「待我拍板」.
+// across the topbar entry, CommandPalette, ShortcutsDialog, and CardDeckStage while
+// preserving internal identifiers, keys, testids and shortcuts.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -32,11 +33,9 @@ function localStore(initial = 'zh') {
 
 test('#260-1 i18n 文案统一为「许愿台」/「Wish Desk」，无旧舞台文案残留且保留内部兼容标识', () => {
   const expected = {
-    'approvalInbox.openDeck': ['许愿台', 'Wish Desk'],
     'approvalInbox.openDeckTitle': ['打开居中许愿台（⌘⇧D）', 'Open centered Wish Desk (⌘⇧D)'],
-    'approvalInbox.openInDeck': ['在许愿台中打开', 'Open in Wish Desk'],
     'commands.openCardDeck': ['打开决策与交付许愿台', 'Open Decision & Delivery Wish Desk'],
-    'commands.openCardDeckSub': ['居中聚焦许愿台（Stack/List · ⌘⇧D）', 'Focused centered Wish Desk (Stack/List · ⌘⇧D)'],
+    'commands.openCardDeckSub': ['居中聚焦许愿台（⌘⇧D）', 'Focused centered Wish Desk (⌘⇧D)'],
     'shortcuts.deckToggle': ['打开或关闭居中许愿台', 'Open or close Wish Desk'],
     'shortcuts.deckQuickDecide': ['许愿台内一键拍板 / 选择第 1–4 项', 'Quick decide / pick option 1–4 in Wish Desk'],
     'shortcuts.deckSwitchCard': ['许愿台内切换上一张 / 下一张卡', 'Previous / next card in Wish Desk'],
@@ -50,17 +49,10 @@ test('#260-1 i18n 文案统一为「许愿台」/「Wish Desk」，无旧舞台�
     assert.equal(en[key], enVal, `en[${key}]`)
   }
 
-  // 「待我拍板」与卡片实体/保留词条不误改
-  assert.equal(zh['approvalInbox.myApprovals'], '待我拍板')
-  assert.equal(en['approvalInbox.myApprovals'], 'My approvals')
-  assert.equal(zh['approvalInbox.cardDecision'], '决策卡')
-  assert.equal(en['approvalInbox.cardDecision'], 'Decision card')
-  assert.equal(zh['approvalInbox.cardDelivery'], '交付卡')
-  assert.equal(en['approvalInbox.cardDelivery'], 'Delivery card')
-  assert.equal(zh['deck.close'], '关闭卡片叠')
-  assert.equal(en['deck.close'], 'Close card deck')
+  assert.equal(zh['deck.close'], '关闭许愿台')
+  assert.equal(en['deck.close'], 'Close Wish Desk')
 
-  // 全量用户可见词条不得残留旧舞台命名（仅放行不可见搜索关键词与显式保留的 deck.close）
+  // 全量用户可见词条不得残留旧舞台命名（仅放行不可见的搜索关键词）
   const legacyZh = /卡片叠舞台|一叠卡片/
   const legacyEn = /card deck stage|deck of cards/i
   for (const [key, val] of Object.entries(zh)) {
@@ -68,7 +60,7 @@ test('#260-1 i18n 文案统一为「许愿台」/「Wish Desk」，无旧舞台�
   }
   for (const [key, val] of Object.entries(en)) {
     assert.doesNotMatch(val, legacyEn, `en[${key}] still contains legacy stage name: ${val}`)
-    if (key !== 'commands.openCardDeckKeywords' && key !== 'deck.close') {
+    if (key !== 'commands.openCardDeckKeywords') {
       assert.doesNotMatch(val, /\bcard deck\b/i, `en[${key}] still contains "card deck": ${val}`)
     }
   }
@@ -80,7 +72,7 @@ test('#260-1 i18n 文案统一为「许愿台」/「Wish Desk」，无旧舞台�
     const zhCmds = buildPaletteCommands()
     const zhDeck = zhCmds.find(c => c.id === 'act:open-deck')
     assert.equal(zhDeck?.label, '打开决策与交付许愿台')
-    assert.equal(zhDeck?.subtitle, '居中聚焦许愿台（Stack/List · ⌘⇧D）')
+    assert.equal(zhDeck?.subtitle, '居中聚焦许愿台（⌘⇧D）')
     assert.ok(filterPaletteCommands(zhCmds, '许愿台').some(c => c.id === 'act:open-deck'))
     assert.ok(filterPaletteCommands(zhCmds, 'wish desk').some(c => c.id === 'act:open-deck'))
     assert.deepEqual(DECK_SHORTCUTS.map(s => s.label), [
@@ -93,7 +85,7 @@ test('#260-1 i18n 文案统一为「许愿台」/「Wish Desk」，无旧舞台�
     const enCmds = buildPaletteCommands()
     const enDeck = enCmds.find(c => c.id === 'act:open-deck')
     assert.equal(enDeck?.label, 'Open Decision & Delivery Wish Desk')
-    assert.equal(enDeck?.subtitle, 'Focused centered Wish Desk (Stack/List · ⌘⇧D)')
+    assert.equal(enDeck?.subtitle, 'Focused centered Wish Desk (⌘⇧D)')
     assert.ok(filterPaletteCommands(enCmds, 'wish desk').some(c => c.id === 'act:open-deck'))
     assert.deepEqual(DECK_SHORTCUTS.map(s => s.label), [
       'Open or close Wish Desk',
@@ -107,9 +99,13 @@ test('#260-1 i18n 文案统一为「许愿台」/「Wish Desk」，无旧舞台�
   // 内部组件文件与 testid 保持兼容
   assert.equal(existsSync(join(ROOT, 'frontend/src/components/CardDeckStage.jsx')), true)
   const stageSrc = readFileSync(join(ROOT, 'frontend/src/components/CardDeckStage.jsx'), 'utf8')
-  const inboxSrc = readFileSync(join(ROOT, 'frontend/src/components/ApprovalInbox.jsx'), 'utf8')
+  const appSrc = readFileSync(join(ROOT, 'frontend/src/App.jsx'), 'utf8')
   assert.match(stageSrc, /data-testid="card-deck-stage"/)
-  assert.match(inboxSrc, /data-testid="approval-open-deck-btn"/)
+  assert.match(appSrc, /onClick=\{\(\) => openDeck\(''\)\}[\s\S]{0,400}data-testid="approval-inbox-btn"/)
+  // #351 旧弹层连同它的计数助手已删除
+  for (const gone of ['components/ApprovalInbox.jsx', 'lib/approvals.js']) {
+    assert.equal(existsSync(join(ROOT, 'frontend/src', gone)), false, gone)
+  }
 })
 
 renderTest('#260-2 真渲染：中/英全入口与舞台展示「许愿台」/「Wish Desk」（待我拍板、许愿台、命令面板、快捷键）', {
@@ -235,29 +231,18 @@ renderTest('#260-2 真渲染：中/英全入口与舞台展示「许愿台」/�
     }
 
     const verifyLocaleSurfaces = async (lang, expect) => {
-      // 1) ApprovalInbox popover
-      await evaluate(`document.querySelector('[data-testid="approval-inbox-btn"]').click()`)
-      await wait(`!!document.querySelector('[data-testid="approval-inbox-popover"]')`)
-      await waitCssSettled(evaluate, '[data-testid="approval-inbox-popover"]', { label: `${lang} inbox` })
-      const inbox = await evaluate(`(() => {
-        const pop = document.querySelector('[data-testid="approval-inbox-popover"]')
-        const btn = document.querySelector('[data-testid="approval-open-deck-btn"]')
-        const foot = document.querySelector('[data-testid="approval-open-deck-put-aside"]')
-        return {
-          heading: pop?.querySelector('.ic-inbox-head strong')?.innerText?.trim() || '',
-          openDeckText: btn?.innerText?.trim() || '',
-          openDeckTitle: btn?.getAttribute('title') || '',
-          openInDeckText: foot?.innerText?.trim() || '',
-        }
+      // 1) The topbar button leads straight to the desk (#350)
+      const entry = await evaluate(`(() => {
+        const btn = document.querySelector('[data-testid="approval-inbox-btn"]')
+        return { label: btn.getAttribute('aria-label'), title: btn.getAttribute('title'), popup: btn.getAttribute('aria-haspopup') }
       })()`)
-      assert.equal(inbox.heading, expect.inboxHeading)
-      assert.equal(inbox.openDeckText, expect.openDeck)
-      assert.equal(inbox.openDeckTitle, expect.openDeckTitle)
-      assert.equal(inbox.openInDeckText, expect.openInDeck)
-      await capture(`${expect.shotPrefix}-01-approval-inbox`, inbox)
+      assert.match(entry.label, expect.entryLabel)
+      assert.equal(entry.title, expect.openDeckTitle)
+      assert.equal(entry.popup, null)
+      await capture(`${expect.shotPrefix}-01-topbar-entry`, entry)
 
-      // 2) Open Wish Desk stage from ApprovalInbox button
-      await evaluate(`document.querySelector('[data-testid="approval-open-deck-btn"]').click()`)
+      // 2) Wish Desk stage
+      await evaluate(`document.querySelector('[data-testid="approval-inbox-btn"]').click()`)
       await wait(`!!document.querySelector('[data-testid="card-deck-stage"]') && !!document.querySelector('[data-testid="deck-active-card"]')`)
       await waitCssSettled(evaluate, '[data-testid="card-deck-stage"]', { label: `${lang} stage` })
       const stage = await evaluate(`(() => {
@@ -328,14 +313,12 @@ renderTest('#260-2 真渲染：中/英全入口与舞台展示「许愿台」/�
 
     await verifyLocaleSurfaces('zh', {
       shotPrefix: 'zh',
-      inboxHeading: '待我拍板',
-      openDeck: '许愿台',
+      entryLabel: /^待我拍板：\d+ 项$/,
       openDeckTitle: '打开居中许愿台（⌘⇧D）',
-      openInDeck: '在许愿台中打开',
       stageAria: '决策与交付许愿台',
       stageTitle: '许愿台',
       cmdLabel: '打开决策与交付许愿台',
-      cmdSub: '居中聚焦许愿台（Stack/List · ⌘⇧D）',
+      cmdSub: '居中聚焦许愿台（⌘⇧D）',
       shortcutsSection: '许愿台',
       shortcutToggle: '打开或关闭居中许愿台',
       shortcutDecide: '许愿台内一键拍板 / 选择第 1–4 项',
@@ -348,14 +331,12 @@ renderTest('#260-2 真渲染：中/英全入口与舞台展示「许愿台」/�
 
     await verifyLocaleSurfaces('en', {
       shotPrefix: 'en',
-      inboxHeading: 'My approvals',
-      openDeck: 'Wish Desk',
+      entryLabel: /^Decisions needed · \d+$/,
       openDeckTitle: 'Open centered Wish Desk (⌘⇧D)',
-      openInDeck: 'Open in Wish Desk',
       stageAria: 'Decision and Delivery Wish Desk',
       stageTitle: 'Wish Desk',
       cmdLabel: 'Open Decision & Delivery Wish Desk',
-      cmdSub: 'Focused centered Wish Desk (Stack/List · ⌘⇧D)',
+      cmdSub: 'Focused centered Wish Desk (⌘⇧D)',
       shortcutsSection: 'Wish Desk',
       shortcutToggle: 'Open or close Wish Desk',
       shortcutDecide: 'Quick decide / pick option 1–4 in Wish Desk',

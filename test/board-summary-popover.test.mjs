@@ -1,3 +1,4 @@
+// @tier render @area board cards
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
@@ -13,7 +14,7 @@ import {
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
-test('#43 概要沿用泳道、审批箱和运行 ID，区分入道时间、更新与关闭', () => {
+test('#43 概要沿用泳道、许愿台待拍板卡和运行 ID，区分入道时间、更新与关闭', () => {
   const now = Date.now()
   const todos = [
     { id: 'a', phase: 'todo', kind: 'deploy', gateOwner: 'human', hasQuestion: true },
@@ -30,12 +31,22 @@ test('#43 概要沿用泳道、审批箱和运行 ID，区分入道时间、更�
   ]
   const state = { activeBuilds: ['d', 'outside'], activeReviews: ['e'], topics: [{ waiting: { question: '?' } }] }
   const progress = { total: 13, done: 5, percent: 38 }
-  const s = boardSummary({ todos, state, progress }, now)
+  // #350 「等你处理」与顶栏角标数同一批卡：不看任务阶段，说明卡和已暂搁的不算。
+  const cards = [
+    { id: 'c1', kind: 'decision', status: 'open', projectId: 'p', topicId: 't' },
+    { id: 'c2', kind: 'plan', status: 'open', projectId: 'p', todoId: 'c' },
+    { id: 'c3', kind: 'delivery', status: 'open', projectId: 'other', todoId: 'd' },
+    { id: 'c4', kind: 'delivery', status: 'put_aside', projectId: 'p', todoId: 'g' },
+    { id: 'c5', kind: 'note', status: 'open', projectId: 'p' },
+  ]
+  const s = boardSummary({ todos, state, progress, cards, projectId: 'p' }, now)
   assert.deepEqual(s.lanes.map(l => [l.col.id, l.count, l.percent]), [
     ['todo', 3, 23], ['active', 3, 23], ['review', 2, 15], ['done', 5, 38],
   ])
   assert.deepEqual([s.recent, s.waiting, s.running, s.errors], [1, 2, 2, 1])
   const filtered = boardSummary({ todos: todos.slice(3, 6), state, progress, filtered: true }, now)
+  assert.equal(boardSummary({ todos, state, progress, cards }, now).waiting, 3, '全部项目：与顶栏角标相同')
+  assert.equal(boardSummary({ todos: todos.slice(3, 6), state, progress, cards, filtered: true, projectId: 'p' }, now).waiting, 1, '筛选后只数看得见的任务')
   assert.deepEqual([filtered.total, filtered.running, filtered.percent, filtered.lanes[1].percent], [3, 2, 0, 100])
 })
 
@@ -306,7 +317,7 @@ renderTest('#43 真渲染：悬浮与焦点、触屏开关、实时计数、跨�
       await closed()
       await tap('board-tab')
       await opened()
-      await send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: w - 6, y: h - 10 }] })
+      await send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: w - 6, y: h - 70 }] })
       await send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
       await closed()
     }

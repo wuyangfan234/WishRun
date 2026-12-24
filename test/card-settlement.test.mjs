@@ -1,3 +1,4 @@
+// @tier unit @area cards
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createCardViews } from '../src/core/card-views.mjs'

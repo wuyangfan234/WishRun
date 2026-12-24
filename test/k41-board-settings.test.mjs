@@ -1,3 +1,4 @@
+// @tier unit
 // #41 Board lanes fold into 44px rails, done lane 7-day window, chat/board split, board search & filters,
 // card de-noise, and the four-tab settings page. Pure helpers are imported directly; the JSX wiring is
 // checked by source assertions (geometry is verified by evidence/k41-board-settings/render-probe.py).

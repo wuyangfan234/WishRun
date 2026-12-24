@@ -1,3 +1,4 @@
+// @tier unit
 // The settings page clamps the Chief reply-length limit with the same constants the kernel uses
 // (src/shared/reply-length.mjs), instead of repeating literals that can drift.
 import test from 'node:test'

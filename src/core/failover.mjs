@@ -586,7 +586,7 @@ export function describeStartPick(pick, cooldownMs) {
 // a probe error or a timeout keep the original failure untouched. Per agent at most `limit` probes in a sliding
 // `windowMs`; over budget the original failure stands and the skip is reported (trace.outcome 'skipped-limit').
 // The JSON-RPC internal-error code comes from the registry (src/shared/errors.mjs INTERNAL_ERROR), not a literal.
-export const WRAPPER_FAILURE_CODES = Object.freeze([String(ERRORS.find(e => e.name === 'INTERNAL_ERROR').code), 'RPC_INTERNAL_ERROR', 'ACP_EXIT', 'HARNESS_STREAM_ERROR'])
+export const WRAPPER_FAILURE_CODES = Object.freeze([String(ERRORS.find(e => e.name === 'INTERNAL_ERROR').code), 'RPC_INTERNAL_ERROR', 'ACP_EXIT', 'HARNESS_STREAM_ERROR', 'HARNESS_RPC_EXIT', 'HARNESS_RPC_ERROR'])
 export const QUOTA_CLASS_FAILURE_CODES = Object.freeze(['provider_quota_exceeded', 'provider_rate_limited', 'QUOTA_BLOCKED'])
 export const WRAPPED_FAILURE_PROBE_LIMIT = 3
 export const WRAPPED_FAILURE_PROBE_WINDOW_MS = 10 * 60 * 1000
@@ -699,6 +699,7 @@ const HARNESS_DEFAULT_QUOTA_PROVIDER = Object.freeze({
   'codex-acp': 'codex',
   'claude-acp': 'claude',
   'kimi-acp': 'kimi',
+  'grok-acp': 'grok',
   'dsh-acp': 'deepseek',
   'antigravity-cli': 'antigravity',
 })
@@ -726,6 +727,7 @@ const HARNESS_MODEL_FAMILY = Object.freeze({
   'codex-acp': 'openai',
   'claude-acp': 'anthropic',
   'kimi-acp': 'moonshot',
+  'grok-acp': 'xai',
   'dsh-acp': 'deepseek',
   'qwen-acp': 'qwen',
   'antigravity-cli': 'google',

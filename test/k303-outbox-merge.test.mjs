@@ -1,3 +1,4 @@
+// @tier integration @area todos cards merge
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
@@ -128,7 +129,8 @@ test('#303 归属冲突保持待处理，合入失败保留工作树和原错误
   assert.equal(failed.phase, 'failed')
   assert.equal(failed.lastError, error)
   assert.equal(failed.worktreePath, todo.worktreePath)
-  assert.deepEqual(failed.timeline.at(-1), { at: appliedAt, event: `合入失败：${error}` })
+  // #350: the entry also names its kind and the error, so the desk can open a card for the failed merge.
+  assert.deepEqual(failed.timeline.at(-1), { at: appliedAt, kind: 'merge.failed', error, event: `合入失败：${error}` })
   assert.deepEqual(events, [
     ['core.todo.merge.failed', { todo: failed, error, errorCode: 'conflict', timestamp }],
     ['core.wake', { topicId, todoId: todo.id, trigger: 'merge_failed', phase: 'failed', timestamp }],

@@ -1,3 +1,4 @@
+// @tier render @area board
 // #147 Done cards show how long ago they were completed at the bottom-right of the card.
 // IC_K147_EVIDENCE=1 node --test test/k147-done-age.test.mjs also writes screenshots + report.json to evidence/k147-done-age/.
 import test from 'node:test'

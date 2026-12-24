@@ -1,3 +1,4 @@
+// @tier render @area topics
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { closeSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'

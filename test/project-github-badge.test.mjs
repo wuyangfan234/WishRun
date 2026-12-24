@@ -1,3 +1,4 @@
+// @tier integration @area projects
 // GitHub badge next to project names: slug validation, link safety, and
 // "never an interactive <a> inside a <button>" in every place the badge is mounted.
 import test from 'node:test'

@@ -1,3 +1,4 @@
+// @tier render @area topics files
 // #232: Short user message bubbles in chief chat must fit their content without extra blank space on the right,
 // while keeping the meta row and bubble right-aligned and preserving wrapping / non-overflow for long text, URLs,
 // Markdown, attachments, system/error bubbles, and assistant replies across desktop (split & wide chat-only) and

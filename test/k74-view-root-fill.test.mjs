@@ -1,3 +1,4 @@
+// @tier unit
 // #74 View roots must fill .ic-content (a row flex container). Before #74 the Agent page root had no flex-grow,
 // shrank to its content width (1176px) and left 492px / 1132px blank on the right at 1920 / 2560.
 // These are source-level guards; the rendered geometry is locked by evidence/k74/render-probe.py.

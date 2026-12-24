@@ -1,3 +1,4 @@
+// @tier integration @area schedules
 // Contract face 7/7 — native core engine wall-clock schedule polling & 120 s handle budget.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'

@@ -565,6 +565,13 @@ async function discoverAcpOptions(manifest, meta, { cwd, env, timeoutMs, binaryP
   if (!spawnCmd) return []
   // A native Claude install alone must not trigger a package download for preview.
   if (spec?.discovery === 'claude-init' && l.via === 'npx' && !local) spawnArgs.unshift('--offline')
+  // Native launches with explicit environment settings (Grok) must keep them during discovery as well.
+  // Resolve the binary first so host-only overrides need not be passed on to the CLI.
+  if (manifest.launch?.env) {
+    const allow = manifest._meta?.['infinite-code']?.envAllowlist
+    const inherited = allow ? Object.fromEntries(allow.filter(k => env[k] !== undefined).map(k => [k, env[k]])) : env
+    env = { ...inherited, ...manifest.launch.env }
+  }
   if (followed.companion) env = { ...env, [followed.companion.env]: followed.companion.path }
   const child = spawnCli(spawnCmd, spawnArgs, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
   let buf = ''
@@ -1176,6 +1183,12 @@ export function createHarnessDiscoveryService({
     return normalized
   }
 
+  // #347 The record as it is kept, without comparing the selected Hermes profile on disk. For status rows only: they show
+  // the state and the number of models, never the per-profile efforts getEntry() settles.
+  function peekEntry(harnessId) {
+    return entries.get(String(harnessId || '')) || null
+  }
+
   function summarySignature(rec) {
     if (!rec) return ''
     return `${rec.binaryId || ''}|${rec.localBinaryId || ''}|${rec.state}|${rec.reason}|${JSON.stringify((rec.models || []).map(m => [m.id, m.reasoningEfforts]))}`
@@ -1627,6 +1640,7 @@ export function createHarnessDiscoveryService({
     start,
     dispose,
     getEntry,
+    peekEntry,
     refreshOne,
     refreshAll,
     pollAuthChanges,

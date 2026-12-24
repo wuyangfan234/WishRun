@@ -21,7 +21,8 @@ import { collectMetaWakeIds, createTopicQueue } from './topic-queue.mjs'
 import { buildReplyLengthMeta } from '../shared/reply-length.mjs'; import { createRunLogTap } from './run-log-tap.mjs' // #55
 import { effortValue, formatEffortLabel } from '../shared/reasoning-effort.mjs'
 import { isReadOnlySession, normalizeModelTarget } from '../harness/acp/adapter.mjs'
-import { harnessStatus, clearHarnessVersionCache } from '../harness/status.mjs'
+import { detectHarnessInstall, harnessStatus, clearHarnessVersionCache } from '../harness/status.mjs'
+import { createInstallDetections } from '../harness/install-detections.mjs'
 import { createHarnessUpdateService } from '../harness/update-service.mjs'
 import { cliCompanionVersionTarget, cliVersionTarget, refreshCliVersions, requestCliVersion } from '../harness/cli-version.mjs'
 import { createHarnessDiscoveryService, dedupeModels, discoveryStrategy, normalizeDiscoveredModel, probeDirectory } from '../harness/model-discovery.mjs'
@@ -31,11 +32,14 @@ import { openCoreDb } from './db.mjs'
 import {
   CARD_KINDS,
   CARD_STATUSES,
+  MAX_ACKNOWLEDGE_CARDS,
   buildAutoDeliveryCardSpec,
   buildCompatQuestionFromCard,
   buildPlanCritiquePrompt,
   cardAlreadyClosedError,
+  cardDecisionPendingError,
   cardForbiddenError,
+  cardGatePendingError,
   cardNotFoundError,
   cardSchemaError,
   cardStaleOfferError,
@@ -43,6 +47,8 @@ import {
   mergeAutoVisualEvidence,
   normalizeCardEvidence,
   normalizeCardInput,
+  resolveDeliveryGate,
+  resolveUserGate,
   validateDecisionResolution,
 } from './cards.mjs'
 import { createWebhookNotifier } from './webhook-notify.mjs'
@@ -79,7 +85,12 @@ import {
 } from './failover.mjs'
 import { runDeterministicTestGate } from './gate-runner.mjs'
 import {
+  affectedRunMissing, failedMergeGate, gateScope, judgeHumanGates, lastMergeMark, mergeEligibility, mergeTicket,
+  pendingMergeFailure, selectAffectedTests, selectionScale, stampGateScope, testCommandDigest,
+} from './two-stage-gate.mjs'
+import {
   bootstrapWorktreeDependencies,
+  buildMergeCandidate,
   captureWorktreeSnapshot,
   cloneGithubRepo,
   commitWorktreeChanges,
@@ -91,15 +102,15 @@ import {
   listProjectBranches,
   listProjectCommits,
   listProjectTree,
-  mergeWorktreeBranch,
+  mergeWorktreeBranches,
   parseGithubRepoInput,
   readBranchTip,
   readProjectCommitDiff,
   readProjectFile,
   readReviewBinding,
   removeWorktree,
-  reviewBindingProblem,
   searchProjectFiles,
+  sweepMergeCandidates,
 } from './git-engine.mjs'
 import { registerNativeMcpTools } from './mcp-tools.mjs'
 import { injectionDiagnostics } from './injection-diagnostics.mjs'
@@ -113,6 +124,7 @@ import {
   buildDocumentDeltaNotice,
   buildMemoryDeltaNotice,
   buildReplyDisciplineReminder,
+  buildAgentTodosPromptBlock,
   buildFollowUpPrompt,
   buildReviewPrompt,
   buildWorkerPrompt,
@@ -127,6 +139,8 @@ import {
   buildTidyUpPrompt,
   computeMemoryDelta,
   formatActiveWorkSnapshot,
+  agentTodosProgressLine,
+  normalizeAgentTodos,
   normalizeTodoProgress,
   snapshotMemoriesForTidy,
   validateTidyUpOps,
@@ -172,6 +186,8 @@ import { createCardWriters } from './card-writers.mjs'
 import { createStateViews } from './state-views.mjs'
 import { createSystemViews } from './system-views.mjs'
 import { createOutboxHelpers, isSqliteLockError } from './outbox-helpers.mjs'
+import { MERGE_PLACE_RE, createMergeQueue, leftQueueError } from './merge-queue.mjs'
+import { createMergeTrain, mergeTrainMax } from './merge-train.mjs'
 import { createMergeSettlement, mergedDetail, mergeReplayWake } from './merge-settlement.mjs'
 import { createBuildSettlement } from './build-settlement.mjs'
 import { createReviewSettlement } from './review-settlement.mjs'
@@ -239,6 +255,7 @@ function makeRpcError(message, codeValue, status = 400) {
 
 export function createOrchestrator({
   dataDir,
+  coreDb,
   workspaceDir = process.cwd(),
   runtime = null,
   bridge = null,
@@ -248,6 +265,8 @@ export function createOrchestrator({
   emitEvent = () => {},
   doctorFn = null,
   faults = null,
+  pulse = null,
+  lastExit = null,
   log = console,
   schedulePollMs = 0,
   watchdogPollMs = 0,
@@ -257,6 +276,8 @@ export function createOrchestrator({
   clock = () => Date.now(),
   notificationSleep,
   testGateTimeoutMs = undefined,
+  // #367: cards that may share one full test run before the merge. 1 = merge one by one; unset = the default.
+  mergeTrainLimit = undefined,
   // #52: reconcile building/reviewing/merging cards left by a previous process (once, at init), then drain the
   // build queue. drainOnStartup=false keeps queued cards waiting (no engine attached / one-shot --rpc process).
   startupRecovery = true,
@@ -295,7 +316,7 @@ export function createOrchestrator({
   autoCompactCooldownMs = AUTO_COMPACT_COOLDOWN_MS,
 } = {}) {
   if (!dataDir) throw new Error('createOrchestrator: dataDir is required')
-  const db = openCoreDb({ dataDir, workspaceDir, defaultHarness, log })
+  const db = coreDb ?? openCoreDb({ dataDir, workspaceDir, defaultHarness, log })
   if (db.runLogMigration.error) log?.warn?.('[core] run-log rows not moved to todo_run_log, retried at the next start', db.runLogMigration)
   else if (db.runLogMigration.cards) log?.info?.('[core] run-log rows moved to todo_run_log', db.runLogMigration)
   const notifications = createWebhookNotifier({ db, clock, sleep: notificationSleep, log })
@@ -401,7 +422,11 @@ export function createOrchestrator({
     enabled: Boolean(harnessAutoProbe && adapters && registry),
     ...(typeof discoverHarnessFn === 'function' ? { discoverFn: discoverHarnessFn } : {}),
     ...(Number.isFinite(harnessWatchIntervalMs) ? { watchIntervalMs: harnessWatchIntervalMs } : {}),
-    onPoll: () => { if (!shuttingDown) checkLocalInstalls() },
+    onPoll: () => {
+      if (shuttingDown) return
+      checkLocalInstalls()
+      installDetections.revalidate({ force: true })
+    },
     onChange: ({ harnessId, entry, source } = {}) => {
       checkLocalInstalls(harnessId)
       if (source === 'probe' && entry && ((entry.stage === 'discovery' && entry.models?.length > 0)
@@ -421,13 +446,13 @@ export function createOrchestrator({
           && typeof adp.start === 'function') {
           void Promise.resolve(adp.start()).catch(() => {
             if (!shuttingDown) {
-              try { emit('core.harnesses.updated', { harnessId: String(harnessId || ''), harnesses: listAvailableHarnesses() }) } catch {}
+              try { emitHarnesses(String(harnessId || '')) } catch {}
             }
           })
         }
       }
       try {
-        emit('core.harnesses.updated', { harnessId: String(harnessId || ''), harnesses: listAvailableHarnesses() })
+        emitHarnesses(String(harnessId || ''))
       } catch {}
     },
   })
@@ -501,7 +526,7 @@ export function createOrchestrator({
     checkBusy: checkEngineBusyForUpdate,
     onChange: harnessId => {
       if (shuttingDown) return
-      try { emit('core.harnesses.updated', { harnessId: String(harnessId || ''), harnesses: listAvailableHarnesses() }) } catch {}
+      try { emitHarnesses(String(harnessId || '')) } catch {}
     },
     onPostUpdateSuccess: harnessId => {
       if (shuttingDown) return
@@ -577,7 +602,7 @@ export function createOrchestrator({
   const pendingReviewNudges = new Map() // originalRunId -> { todoId, sessionId, nudgeRunId, createdAt }
   const stallWatch = new Map() // todoId -> { sessionId, phase, startedAt, lastActivityAt, openTools, suspicious, warnedAt, unknownSince, stopFailNoted }
   const sessionActivity = new Map() // todoId -> { sessionId, stage, startedAt, updatedAt, toolCalls, activeTool, currentCommand, thinking, lastEmittedAt }
-  const repoMergeQueues = new Map() // repoKey -> Promise chain serializing autoMergeAfterReview per repo
+  const mergeQueue = createMergeQueue({ publish: showMergePlace }) // #365 every merge into a main repository, one at a time
   let watchdogTickInFlight = false
   let watchdogTickAgain = false
   let quotaTickInFlight = false
@@ -648,17 +673,6 @@ export function createOrchestrator({
 
   function isTrackedBuild(todoId) {
     return cancellingTodos.has(todoId) || activeBuilds.has(todoId) || reservingBuilds.has(todoId) || settlingRuns.has(todoId) || activeGates.has(todoId)
-  }
-
-  function enqueueRepoAutoMerge(repoKey, fn) {
-    const k = String(repoKey || '__default__')
-    const prev = repoMergeQueues.get(k) || Promise.resolve()
-    const next = prev.catch(() => {}).then(fn)
-    const tracked = next.then(() => {}, () => {}).finally(() => {
-      if (repoMergeQueues.get(k) === tracked) repoMergeQueues.delete(k)
-    })
-    repoMergeQueues.set(k, tracked)
-    return next
   }
 
   function initLiveActivity(todoId, sessionId, stage) {
@@ -753,13 +767,16 @@ export function createOrchestrator({
     return globalSec * 1000
   }
 
-  async function runTrackedTestGate({ todoId, todoNumber = null, command, cwd, project = null, sessionId = '', runId = '', bindGitHead = false, baseDrift = null }) {
+  // `affected`: the pre-review stage (#331). The affected subset runs when the project can select one, else the full
+  // command. Without it the full command runs, which is what the merge asks for.
+  async function runTrackedTestGate({ todoId, todoNumber = null, command, cwd, project = null, sessionId = '', runId = '', bindGitHead = false, baseDrift = null, affected = false, depsFrom = '', riders = [] }) {
     const timeoutMs = resolveTestGateTimeoutMs(project)
     const ac = new AbortController()
     const onGlobalAbort = () => ac.abort()
     if (abortController.signal.aborted) ac.abort()
     else abortController.signal.addEventListener('abort', onGlobalAbort, { once: true })
-    activeGates.set(todoId, { ac, startedAt: clock(), timeoutMs, sessionId, runId })
+    // #367 The other cards of a merge train are tested by this very run: stopping one of them stops it.
+    for (const id of [todoId, ...riders]) activeGates.set(id, { ac, startedAt: clock(), timeoutMs, sessionId, runId })
     const gateAct = sessionActivity.get(String(todoId))
     if (gateAct) {
       gateAct.stage = 'gate'
@@ -784,7 +801,9 @@ export function createOrchestrator({
       emitLiveActivityThrottled(todoId, { force: true })
     }
     try {
-      const cmdText = String(command || '').trim()
+      const fullCommand = String(command || '').trim()
+      const number = todoNumber ?? db.getTodo(todoId)?.number ?? null
+      let cmdText = fullCommand
       let gateDrift = baseDrift?.available ? baseDrift : null
       if (bindGitHead && cmdText && !gateDrift) {
         const curTodo = db.getTodo(todoId)
@@ -792,41 +811,69 @@ export function createOrchestrator({
       }
       if (ac.signal.aborted) return { cancelled: true }
       const compactDrift = compactBaseBranchDrift(gateDrift)
-      if (cmdText) {
-        const timeoutSec = Math.max(1, Math.round(timeoutMs / 1000))
-        const driftSuffix = gateDrift?.notice ? ` | ${gateDrift.notice}` : ''
-        db.appendTodoTimeline(todoId, `开始运行测试门禁（上限 ${timeoutSec}s）：${clampText(cmdText, 160)}${driftSuffix}`)
-        emit('core.todo.gate.started', {
-          todoId,
-          command: cmdText,
-          timeoutMs,
-          ...(compactDrift ? { baseDrift: compactDrift } : {}),
-        })
-      }
       let headSha = ''
       if (bindGitHead && cmdText) {
-        const before = await readReviewBinding(cwd, { repoPath: project.repoPath })
+        const before = await readReviewBinding(cwd, { repoPath: project.repoPath, depsFrom })
         if (!before.headSha || !before.clean) throw new Error('测试门禁无法绑定工作树 HEAD，请检查工作树及未提交改动')
         headSha = before.headSha
       }
+      let selection = null
+      if (affected && headSha && !ac.signal.aborted) {
+        selection = await selectAffectedTests({
+          cwd, base: gateDrift?.mergeBaseSha || gateDrift?.diffBaseSha, timeoutMs, signal: ac.signal, todoId, todoNumber: number,
+        })
+      }
       if (ac.signal.aborted) return { cancelled: true }
-      const gate = await runDeterministicTestGate({
-        command, cwd, timeoutMs,
-        signal: ac.signal,
-        todoId,
-        todoNumber: todoNumber ?? db.getTodo(todoId)?.number ?? null,
+      // The board shows the command that is running now; a subset that never ran is followed by the full command.
+      const announce = (runCommand, scope) => {
+        const act = sessionActivity.get(String(todoId))
+        if (act && act.currentCommand !== clampText(runCommand, 120)) {
+          act.currentCommand = clampText(runCommand, 120)
+          emitLiveActivityThrottled(todoId, { force: true })
+        }
+        emit('core.todo.gate.started', {
+          todoId,
+          command: runCommand,
+          timeoutMs,
+          ...(headSha ? { scope } : {}),
+          ...(compactDrift ? { baseDrift: compactDrift } : {}),
+        })
+      }
+      if (cmdText) {
+        if (selection?.command) cmdText = selection.command
+        const timeoutSec = Math.max(1, Math.round(timeoutMs / 1000))
+        const partial = headSha && gateScope(fullCommand) === 'partial'
+        const scopeSuffix = selection?.command
+          ? ` | 受影响的测试 ${selectionScale(selection)}，合入前补跑全量`
+          : (selection ? ` | 受影响的测试无法单独运行（${selection.reason}），改跑${partial ? '项目测试命令' : '全量'}` : '')
+            + (partial ? ' | testCommand 为选测/预览命令，不能作为全量门禁' : '')
+        const driftSuffix = gateDrift?.notice ? ` | ${gateDrift.notice}` : ''
+        db.appendTodoTimeline(todoId, `开始运行测试门禁（上限 ${timeoutSec}s）：${clampText(cmdText, 160)}${scopeSuffix}${driftSuffix}`)
+        announce(cmdText, gateScope(fullCommand, selection))
+      }
+      const run = runCommand => runDeterministicTestGate({
+        command: runCommand, cwd, timeoutMs, signal: ac.signal, todoId, todoNumber: number,
       })
+      let gate = await run(cmdText)
+      if (selection?.command && !ac.signal.aborted && affectedRunMissing(gate)) {
+        selection = { reason: `受影响的测试未能执行（rc=${gate.exitCode}）` }
+        db.appendTodoTimeline(todoId, `${selection.reason}，改跑全量测试门禁：${clampText(fullCommand, 160)}`)
+        announce(fullCommand, gateScope(fullCommand, selection))
+        gate = await run(fullCommand)
+      }
       if (headSha && gate.exitCode === 0 && !ac.signal.aborted) {
-        const after = await readReviewBinding(cwd, { repoPath: project.repoPath })
+        const after = await readReviewBinding(cwd, { repoPath: project.repoPath, depsFrom })
         if (!after.clean || after.headSha !== headSha) {
           throw new Error('测试门禁期间工作树 HEAD 或文件发生变化，结果失效，请重新测试')
         }
       }
-      if (headSha) gate.headSha = headSha
+      if (headSha) {
+        gate = { ...stampGateScope(gate, { command: fullCommand, selection }), headSha, testCommandDigest: testCommandDigest(fullCommand) }
+      }
       if (compactDrift) gate.baseDrift = compactDrift
       return { gate, cancelled: ac.signal.aborted, baseDrift: gateDrift }
     } finally {
-      if (activeGates.get(todoId)?.ac === ac) activeGates.delete(todoId)
+      for (const id of [todoId, ...riders]) if (activeGates.get(id)?.ac === ac) activeGates.delete(id)
       abortController.signal.removeEventListener('abort', onGlobalAbort)
     }
   }
@@ -1148,18 +1195,22 @@ export function createOrchestrator({
     clearLiveActivity(todoId)
   }
 
+  function* lastTurnMessages(sessionId) {
+    if (!runtime || !sessionId) return
+    const recent = runtime.settlementMessages
+      ? runtime.settlementMessages(sessionId, 30)
+      : (runtime.messages(sessionId, { limit: 30, tail: true })?.messages || []).toReversed()
+    for (const msg of recent) {
+      if (msg?.role === 'user') break
+      yield msg
+    }
+  }
+
   function readLastTurnToolCalls(sessionId) {
-    if (!runtime || !sessionId) return 0
     try {
-      const page = runtime.messages(sessionId, { limit: 30, tail: true })
-      const msgs = Array.isArray(page?.messages) ? page.messages : []
-      let lastUser = -1
-      for (let i = 0; i < msgs.length; i += 1) {
-        if (msgs[i]?.role === 'user') lastUser = i
-      }
       let total = 0
-      for (let i = lastUser + 1; i < msgs.length; i += 1) {
-        if (Array.isArray(msgs[i]?.tool_calls)) total += msgs[i].tool_calls.length
+      for (const msg of lastTurnMessages(sessionId)) {
+        total += msg?.toolCallsCount ?? (Array.isArray(msg?.tool_calls) ? msg.tool_calls.length : 0)
       }
       return total
     } catch {
@@ -1238,55 +1289,86 @@ export function createOrchestrator({
     return canonicalHermesProfile(rt.getSessionModelConfig(sessionId)) === canonicalHermesProfile(nextConfig)
   }
 
+  // #347 The installed binaries behind the rows, kept between looks (src/harness/install-detections.mjs). A change found
+  // in the background re-sends the rows, like every other change of theirs.
+  const installDetections = createInstallDetections({
+    manifests: () => registry?.list?.() || [],
+    detect: manifest => {
+      const install = detectHarnessInstall(manifest, { env: discoveryEnv || process.env, ...(discoveryHome === undefined ? {} : { home: discoveryHome }) })
+      return { install, update: harnessUpdater.inspectInstall(manifest, install.followed || undefined) }
+    },
+    onDetected: manifest => requestHarnessVersion(manifest, harnessRow(manifest).status),
+    onChange: harnessId => { if (!shuttingDown) emitHarnesses(harnessId, harnessRows()) },
+    log,
+  })
+  for (const manifest of registry?.list?.() || []) installDetections.detectNow(manifest)
+  installDetections.markAnnounced() // nobody has been shown anything else yet
+
+  function emitHarnesses(harnessId, harnesses = listAvailableHarnesses()) {
+    installDetections.markAnnounced()
+    emit('core.harnesses.updated', { harnessId, harnesses })
+  }
+
+  /** The rows with every installation looked at now (synchronous filesystem reads). */
+  function listAvailableHarnesses() {
+    for (const manifest of registry?.list?.() || []) {
+      installDetections.detectNow(manifest)
+      requestHarnessVersion(manifest, harnessRow(manifest).status)
+    }
+    return harnessRows()
+  }
+
+  /** The rows of a state snapshot: installations as last seen, adapter and catalog state as of now. Reads no files. */
+  function snapshotHarnesses() {
+    installDetections.revalidate()
+    return harnessRows()
+  }
+
   // #58: one row per registered manifest (engine is a free id, no enum). Capabilities come from the manifest;
   // `status` is measured (src/harness/status.mjs): never "available" until this process opened a real session.
-  function listAvailableHarnesses() {
-    const items = []
-    if (registry?.list) {
-      for (const m of registry.list()) {
-        const meta = m._meta?.['infinite-code'] || {}
-        const engine = meta.engine || stripAcpSuffix(m.id)
-        const caps = meta.capabilities || {}
-        const matrix = {}
-        for (const k of ['interject', 'checkpoint', 'compaction']) matrix[k] = caps[k] === undefined ? null : caps[k]
-        items.push({
-          id: m.id,
-          name: m.name || m.id,
-          engine,
-          // #65: adapter family; a stream-json row carries interject=false / checkpoint="restart" from its manifest.
-          protocol: meta.protocol || 'acp',
-          vendor: meta.vendor || '',
-          modes: Array.isArray(meta.modes) ? [...meta.modes] : [],
-          version: m.version || '',
-          description: m.description || '',
-          repository: m.repository || '',
-          permission: meta.permission || '',
-          capabilities: {
-            loadSession: caps.loadSession === true,
-            resumeSession: caps.resumeSession === true,
-            usage: caps.usage === true,
-            http_mcp: caps.http_mcp === true,
-            ...matrix,
-          },
-          status: (() => {
-            const adp = adapterForEngine(engine)
-            const baseStatus = harnessStatus({
-              manifest: m,
-              adapter: adp,
-              noEngine: !adapters,
-              env: discoveryEnv || process.env,
-              ...(discoveryHome === undefined ? {} : { home: discoveryHome }),
-              discovery: discovery.getEntry(m.id),
-              probing: discovery.isProbing(m.id),
-              adapterCatalogSuperseded: isAdapterCatalogSuperseded(m.id, adp),
-            })
-            const update = harnessUpdater.statusFor(m, { currentVersion: baseStatus.installedVersion || '', adapter: adp })
-            return update ? { ...baseStatus, update } : baseStatus
-          })(),
-        })
-        requestHarnessVersion(m, items[items.length - 1].status)
-      }
+  function harnessRow(m) {
+    const meta = m._meta?.['infinite-code'] || {}
+    const engine = meta.engine || stripAcpSuffix(m.id)
+    const caps = meta.capabilities || {}
+    const matrix = {}
+    for (const k of ['interject', 'checkpoint', 'compaction']) matrix[k] = caps[k] === undefined ? null : caps[k]
+    const adapter = adapterForEngine(engine)
+    const detected = installDetections.get(m.id)
+    const status = harnessStatus({
+      manifest: m,
+      adapter,
+      noEngine: !adapters,
+      discovery: discovery.peekEntry(m.id),
+      probing: discovery.isProbing(m.id),
+      adapterCatalogSuperseded: isAdapterCatalogSuperseded(m.id, adapter),
+      detection: detected?.install ?? null,
+    })
+    const update = detected ? harnessUpdater.statusFor(m, { install: detected.update, currentVersion: status.installedVersion || '', adapter }) : null
+    return {
+      id: m.id,
+      name: m.name || m.id,
+      engine,
+      // #65: adapter family; a stream-json row carries interject=false / checkpoint="restart" from its manifest.
+      protocol: meta.protocol || 'acp',
+      vendor: meta.vendor || '',
+      modes: Array.isArray(meta.modes) ? [...meta.modes] : [],
+      version: m.version || '',
+      description: m.description || '',
+      repository: m.repository || '',
+      permission: meta.permission || '',
+      capabilities: {
+        loadSession: caps.loadSession === true,
+        resumeSession: caps.resumeSession === true,
+        usage: caps.usage === true,
+        http_mcp: caps.http_mcp === true,
+        ...matrix,
+      },
+      status: update ? { ...status, update } : status,
     }
+  }
+
+  function harnessRows() {
+    const items = (registry?.list?.() || []).map(harnessRow)
     if (!items.length && adapters) {
       const keys = adapters instanceof Map ? [...adapters.keys()] : Object.keys(adapters)
       for (const key of keys) {
@@ -1304,19 +1386,14 @@ export function createOrchestrator({
     // #229 Also the CLI an ACP wrapper is told to run (claude-agent-acp → claude, codex-acp → codex).
     for (const target of [cliVersionTarget(manifest, status), cliCompanionVersionTarget(manifest, status)]) {
       const read = target && requestCliVersion(target.id, target.path, { args: target.args, env: discoveryEnv || process.env })
-      read?.then(changed => { if (changed && !shuttingDown) emit('core.harnesses.updated', { harnessId: manifest.id, harnesses: listAvailableHarnesses() }) }, () => {})
+      read?.then(changed => { if (changed && !shuttingDown) emitHarnesses(manifest.id) }, () => {})
     }
   }
 
   function readLastAssistantReply(sessionId) {
-    if (!runtime || !sessionId) return ''
     try {
-      const page = runtime.messages(sessionId, { limit: 30, tail: true })
-      const msgs = Array.isArray(page?.messages) ? page.messages : []
-      for (let i = msgs.length - 1; i >= 0; i -= 1) {
-        // An empty/tool-only turn must never inherit a previous answer or deliverable.
-        if (msgs[i]?.role === 'user') break
-        if (msgs[i]?.role === 'assistant') return String(msgs[i].content || '').trim()
+      for (const msg of lastTurnMessages(sessionId)) {
+        if (msg?.role === 'assistant') return String(msg.content || '').trim()
       }
     } catch {}
     return ''
@@ -1830,6 +1907,22 @@ export function createOrchestrator({
     return { sessionId, runId, configId: config.id, executor }
   }
 
+  // The config a Chief turn of this topic starts with. Shared by launchTopicTurn and the compaction pre-check.
+  function pickTopicConfig(topic, chief, overrideConfigId = '') {
+    const directCfg = !overrideConfigId ? resolveTopicDirectConfig(topic) : null
+    const pick = directCfg
+      ? { config: directCfg, index: -1 }
+      : pickStartConfig({
+          agent: chief || { harness: defaultHarness, authMode: 'native' },
+          preferredConfigId: overrideConfigId || topic.activeConfigId || '',
+          explicit: Boolean(overrideConfigId),
+          cooldowns: chief ? db.listCooldownsForAgent(chief.id) : [],
+          quotaSnapshots: db.listQuotaProviders(),
+          nowMs: clock(),
+        })
+    return { pick, directCfg }
+  }
+
   // ---- Topic serial conversation & queue ----
   // Synchronous through rt.run and activeTopicRuns registration. Queue removal follows acceptance.
   // triedConfigIds: configs already tried in the current failover round (see mergeTriedConfigIds).
@@ -1839,18 +1932,7 @@ export function createOrchestrator({
     // #130: neither a fresh session (fallback, an unsettled one) nor a reused one may start around an unconfirmed stop.
     assertTopicStopConfirmed(topic)
     const chief = pickAgentByRole(topic.chiefAgentId || db.getSettings().chiefAgentId, 'chief')
-    const cooldowns = chief ? db.listCooldownsForAgent(chief.id) : []
-    const directCfg = !overrideConfigId ? resolveTopicDirectConfig(topic) : null
-    const pick = directCfg
-      ? { config: directCfg, index: -1 }
-      : pickStartConfig({
-          agent: chief || { harness: defaultHarness, authMode: 'native' },
-          preferredConfigId: overrideConfigId || topic.activeConfigId || '',
-          explicit: Boolean(overrideConfigId),
-          cooldowns,
-          quotaSnapshots: db.listQuotaProviders(),
-          nowMs: clock(),
-        })
+    const { pick, directCfg } = pickTopicConfig(topic, chief, overrideConfigId)
     const engine = resolveRuntimeEngine(pick.config.harness)
     if (harnessUpdater.isUpdating(engine)) {
       throw Object.assign(new Error(`引擎 ${engine} 正在更新中，请等待更新完成后再试`), { status: 409, code: 'HARNESS_UPDATE_IN_PROGRESS' })
@@ -2510,7 +2592,9 @@ export function createOrchestrator({
   // created next to the merge settlement below, once every helper they capture is initialised.
 
   // Consume all pending task-card outbox entries (build / review / merge; idempotent, serialized per todo).
-  async function flushPendingTodoOutbox({ todoId = '', sessionId = '', drainAfter = true } = {}) {
+  // `waitForMerges`: whether to return only after the auto-merges this pass approved. Each may run a full gate (#331),
+  // so the watchdog tick and a user action that merely needs the card settled first do not wait.
+  async function flushPendingTodoOutbox({ todoId = '', sessionId = '', drainAfter = true, waitForMerges = drainAfter } = {}) {
     if (disposed || !runtime || typeof runtime.listPendingOutbox !== 'function') {
       return { applied: [], conflicts: [], deferred: [] }
     }
@@ -2522,6 +2606,7 @@ export function createOrchestrator({
     const applied = []
     const conflicts = []
     const deferred = []
+    const autoMergePlans = []
     try {
       try { runtime.flushPendingCommits?.() } catch {}
       const pending = runtime.listPendingOutbox({
@@ -2534,7 +2619,6 @@ export function createOrchestrator({
         // Skip cards actively being finalized, cancelled, gated, or live-settled by handleRuntimeEvent.
         if (inFlightMerges.has(tid) || cancellingTodos.has(tid) || activeGates.has(tid) || settlingRuns.has(tid) || todoOutboxInFlight.has(tid)) continue
 
-        let autoMergePlan = null
         let postMergeWake = null
         const res = await serializeTodoSettlement(tid, async () => {
           if (disposed || inFlightMerges.has(tid) || cancellingTodos.has(tid) || activeGates.has(tid) || settlingRuns.has(tid)) {
@@ -2601,7 +2685,7 @@ export function createOrchestrator({
                 outbox: entry,
                 fromBoot: false,
               })
-              if (revOut?.autoMergePlan) autoMergePlan = revOut.autoMergePlan
+              if (revOut?.autoMergePlan) autoMergePlans.push(revOut.autoMergePlan)
               return { ownerId: ownership.owner.id, stage: 'review', result: revOut }
             }
             const liveBuild = activeBuilds.get(tid)
@@ -2634,27 +2718,29 @@ export function createOrchestrator({
           if (postMergeWake && !shuttingDown) {
             await wakeManagingTopic(postMergeWake.todo, postMergeWake.trigger, postMergeWake.detail, postMergeWake.extra).catch(() => {})
           }
-          if (autoMergePlan && !shuttingDown) {
-            await executeApprovedAutoMerge(autoMergePlan)
-          }
           if (drainAfter && !res.result.skipDrain && !shuttingDown && db.listTodoQueue().length > 0) {
             await drainTodoQueue().catch(() => {})
           }
         }
       }
-      return { applied, conflicts, deferred }
     } finally {
       if (isGlobal) todoOutboxFlushInFlight = false
     }
+    // After the pass, so that a merge never holds back the settlements of other cards.
+    const merges = Promise.all(autoMergePlans.map(plan => executeApprovedAutoMerge(plan).catch(err => {
+      log?.warn?.('[core] auto-merge after outbox replay failed', { todoId: plan.todoId, error: String(err?.message || err) })
+    })))
+    if (waitForMerges) await merges
+    return { applied, conflicts, deferred }
   }
 
-  async function flushPendingOutbox({ topicId = '', todoId = '', sessionId = '', drainAfter = true } = {}) {
+  async function flushPendingOutbox({ topicId = '', todoId = '', sessionId = '', drainAfter = true, waitForMerges = drainAfter } = {}) {
     const topicRes = todoId
       ? { applied: [], conflicts: [], deferred: [] }
       : await flushPendingTopicOutbox({ topicId, sessionId, drainAfter })
     const todoRes = topicId
       ? { applied: [], conflicts: [], deferred: [] }
-      : await flushPendingTodoOutbox({ todoId, sessionId, drainAfter })
+      : await flushPendingTodoOutbox({ todoId, sessionId, drainAfter, waitForMerges })
     return {
       applied: [...(topicRes.applied || []), ...(todoRes.applied || [])],
       conflicts: [...(topicRes.conflicts || []), ...(todoRes.conflicts || [])],
@@ -3075,6 +3161,12 @@ export function createOrchestrator({
     if (queuedRow && !queuedRow.resume) withPlan ||= queuedRow.withPlan
     if (retryOf) extraPrompt = retryInstructions(retryOf, queuedRow)
     const supersededLine = queuedRow?.resume && !retryOf && !fromQueue ? [{ at: Date.now(), event: supersededResumeEvent(queuedRow, '被本次启动取代') }] : []
+    // #346 The start supersedes a decision that was still open. Its card closes once the task has left `confirm`: a start
+    // that is refused before that keeps the question and the card to answer it with.
+    const wasWaiting = todo.phase === 'confirm'
+    const closeWaitingDecision = () => {
+      if (wasWaiting) settleSupersededCardsForTodo(todo.id, { kinds: ['decision'], via: 'start_build', actor: caller })
+    }
 
     // Block admission when upstream dependsOn cards are not yet `done`; park cleanly in todo_queue for auto-unlock.
     const unmetDeps = db.getUnmetDependencies(todo)
@@ -3097,6 +3189,7 @@ export function createOrchestrator({
       })
       const queueItem = db.enqueueTodoBuild({ todoId: todo.id, projectId: project.id, configId, withPlan, fresh })
       if (extraPrompt) db.appendTodoQueueStartNote(todo.id, extraPrompt)
+      closeWaitingDecision()
       emit('core.todo.queued', { todo: queuedTodo, queueItem, waitingOnDeps: true, blockedBy: unmetDeps })
       return { queued: true, waitingOnDeps: true, blockedBy: unmetDeps, todo: queuedTodo, queueItem: db.getTodoQueueItem(todo.id) || queueItem }
     }
@@ -3124,6 +3217,7 @@ export function createOrchestrator({
       if (extraPrompt) db.appendTodoQueueStartNote(todo.id, extraPrompt)
       notePausedOnCard(todo.id, quotaPause, builderAgentForTodo(todo, resolvedAgentId))
       const pausedTodo = db.getTodo(todo.id)
+      closeWaitingDecision()
       emit('core.todo.queued', { todo: pausedTodo, queueItem, quotaPaused: true })
       return { queued: true, quotaPaused: true, pause: quotaPauseView(quotaPause), todo: pausedTodo, queueItem: db.getTodoQueueItem(todo.id) }
     }
@@ -3153,6 +3247,7 @@ export function createOrchestrator({
       })
       if (extraPrompt) db.appendTodoQueueStartNote(todo.id, extraPrompt)
       const finalQueueItem = db.getTodoQueueItem(todo.id) || queueItem
+      closeWaitingDecision()
       emit('core.todo.queued', { todo: queuedTodo, queueItem: finalQueueItem })
       return { queued: true, todo: queuedTodo, queueItem: finalQueueItem }
     }
@@ -3301,7 +3396,7 @@ export function createOrchestrator({
     })
 
     const timeline = [...(todo.timeline || [])]
-    timeline.push({ at: Date.now(), event: `启动构建：${builder.name} / ${formatConfigLabel(pick.config, pick.index)}` })
+    timeline.push({ at: Date.now(), kind: 'build.start', event: `启动构建：${builder.name} / ${formatConfigLabel(pick.config, pick.index)}` })
     if (buildBaseDrift?.notice) timeline.push({ at: Date.now(), event: buildBaseDrift.notice })
 
     const latestBeforeBuild = db.getTodo(todo.id)
@@ -3331,6 +3426,8 @@ export function createOrchestrator({
       timeline,
     })
     movedToBuilding = true
+    closeWaitingDecision()
+    settleLeftGate(todo.id, { via: 'start_build', actor: caller })
     for (const staleSid of staleBuildSids) {
       if (activeBuilds.get(todo.id)?.sessionId === staleSid) {
         activeBuilds.delete(todo.id)
@@ -3935,7 +4032,9 @@ export function createOrchestrator({
       const resumeDispatchId = nextDispatchId()
       const resumeConfigId = buildConfig?.id || todo.activeConfigId
       const resumeTriedConfigs = mergeTriedConfigIds([], resumeConfigId)
-      const runRes = rt.run(todo.sessionId, prompt, {
+      // #364 The plan as it stands goes with every turn. `instructions` stays without it: a restart sends them through
+      // buildWorkerPrompt, which adds the plan of that moment.
+      const runRes = rt.run(todo.sessionId, `${prompt}\n\n${buildAgentTodosPromptBlock(todo.agentTodos)}`, {
         ...(buildConfig ? { modelConfig: buildConfig } : {}),
         settlement: {
           stage: 'build',
@@ -4337,6 +4436,7 @@ export function createOrchestrator({
       ],
     })
     movedToReviewing = true
+    settleLeftGate(todo.id, { via: 'start_review', actor: caller })
     for (const staleSid of staleReviewSids) retireCardSession(staleSid, rt)
 
     const prompt = buildReviewPrompt({
@@ -4443,7 +4543,7 @@ export function createOrchestrator({
   }
 
   // Both entry points acquire the card before the first await, including forced completion.
-  async function withTodoFinalization(input, finish) {
+  async function lockTodoFinalization(input) {
     let todo = db.getTodo(input.todoId)
     if (!todo) throw new Error(`Todo not found: ${input.todoId}`)
     assertStopConfirmed(todo)
@@ -4459,59 +4559,288 @@ export function createOrchestrator({
       throw Object.assign(new Error(`#${todo.number} 已结束，请勿重复完成或合入`), { status: 409 })
     }
     if (inFlightMerges.has(todo.id)) {
-      throw Object.assign(new Error('该任务卡正在合入主分支，请勿重复提交'), { status: 409 })
+      throw Object.assign(new Error('该任务卡正在合入主分支，请勿重复提交'), { status: 409, mergeInFlight: true })
     }
     assertNotCancelling(todo.id)
     inFlightMerges.add(todo.id)
+    return todo
+  }
+
+  async function withTodoFinalization(input, finish) {
+    const todo = await lockTodoFinalization(input)
     try {
       return await finish(todo, input)
     } finally {
       inFlightMerges.delete(todo.id)
-      if (db.listTodoQueue().length > 0) await drainTodoQueue().catch(() => {})
+      if (!shuttingDown && db.listTodoQueue().length > 0) await drainTodoQueue().catch(() => {})
     }
   }
 
-  async function ensureMergeGate(todo, project) {
-    const required = Boolean(project.testCommand?.trim())
-    let gate = todo.testGate
-    if (required && !gate?.headSha) {
-      if (!canTransition(todo.phase, 'START_MERGE') && todo.phase !== 'merging') {
-        throw Object.assign(new Error(`#${todo.number} 测试门禁缺少提交 SHA，当前阶段 ${todo.phase} 不能合入或重跑门禁`), { status: 409 })
-      }
-      ensureWorktreeDeps(todo, project)
-      db.appendTodoTimeline(todo.id, '测试门禁缺少提交 SHA，合入前重新运行')
+  // #365 A card's place in the merge queue, in its progress line: the board, the drawer and the Chief's brief show it.
+  function showMergePlace(todoId, text) {
+    if (shuttingDown) return // the places are drawn again at the next start
+    try {
+      const cur = db.getTodo(todoId)
+      if (!cur || isTerminalPhase(cur.phase) || (text ? cur.progress === text : !MERGE_PLACE_RE.test(cur.progress || ''))) return
+      const { id, number, progress, progressUpdatedAt, updatedAt } = db.setTodoProgress(todoId, { progress: text, progressUpdatedAt: clock() })
+      emit('core.todo.progress', { todoId: id, number, progress, progressUpdatedAt, updatedAt })
+    } catch (err) {
+      log?.warn?.('[core] merge place not shown', { todoId, error: String(err?.message || err) })
+    }
+  }
+
+  // The deploy redline and UI confirmation as the current records have them. The card counts as being in review although
+  // a full gate keeps it in `merging`.
+  function readHumanGates(todo, { liveBinding = null, baseDrift = null } = {}) {
+    const { deployPending, uiConfirmPending } = buildHostDeliverySnapshotSync({ ...todo, phase: 'review' }, { liveBinding, baseDrift }).deliveryState
+    return { deployPending, uiConfirmPending, autoMergeAfterReview: Boolean(db.getProject(todo.projectId)?.autoMergeAfterReview) }
+  }
+
+  const refusalError = ({ message, humanGate }) => Object.assign(new Error(message), humanGate ? { humanGate } : {})
+
+  // What a refused merge leaves behind. Without a valid review the Chief gets a timeline entry, and the user is asked
+  // to confirm exactly this commit; that question belongs to the first pass, not to a review lost during a full gate.
+  async function refuseMerge(todo, verdict, { headSha, gating, byUser }) {
+    const [reason] = verdict.reasons
+    if (reason.unreviewed && gating) return new Error('独立审查结论在合入期间失效，拒绝合入，请重新审查')
+    if (reason.unreviewed && !byUser) {
+      db.appendTodoTimeline(todo.id, '合入未执行：该代码卡尚未通过独立审查（APPROVED），按安全阀（confirmUnreviewedMerge）总管不得直接合入，请先 run_review 或调用 ask_user 请用户确认')
+    } else if (reason.unreviewed) {
+      db.updateTodo(todo.id, {
+        unreviewedMergeAskSha: headSha,
+        timeline: [...db.getTodo(todo.id).timeline, { at: clock(), event: `尚未通过独立审查（HEAD ${headSha.slice(0, 12)}），等待用户再次确认未审合入` }],
+      })
       try {
-        const result = await runTrackedTestGate({
-          todoId: todo.id, todoNumber: todo.number, command: project.testCommand, cwd: todo.worktreePath, project, bindGitHead: true,
-        })
-        if (result.cancelled) throw new Error('测试门禁已中止，拒绝合入')
-        gate = result.gate
-        db.updateTodo(todo.id, { testGate: gate })
-        db.appendTodoTimeline(todo.id, `合入前重跑测试门禁（${gate.headSha.slice(0, 8)}）：${gate.summary}`)
-      } finally {
-        clearLiveActivity(todo.id)
+        await syncTodoDeliveryCard(todo.id, { trigger: 'unreviewed_merge_confirm' })
+      } catch (syncErr) {
+        log?.warn?.('[core] unreviewed merge delivery card sync skipped', { todoId: todo.id, error: String(syncErr?.message || syncErr) })
       }
     }
-    if (required && (gate?.executed !== true || !gate.headSha)) throw new Error('尚未通过确定性测试门禁，拒绝合入')
-    if (gate?.executed && gate.exitCode !== 0) {
-      throw new Error(`测试门禁未通过（exitCode=${gate.exitCode}），拒绝合入`)
+    return refusalError(reason)
+  }
+
+  // #60 type guard: a workspace project has no branch to merge; it always takes the completion path.
+  const landsBranch = (todo, project) => Boolean(isMergeRequiredTodo(todo, project) && todo.worktreePath && todo.branchName && project.repoPath)
+
+  function assertNotInMergeQueue(todoId) {
+    const found = mergeQueue.find(todoId)
+    if (!found) return
+    // A place drawn for a commit that is no longer the reviewed one gives way to the new request.
+    if (!found.running && found.ticket.headSha !== String(db.getTodo(todoId)?.reviewSha || '')) {
+      mergeQueue.leave(todoId, '审查绑定的提交已变化，已按新的合入请求重新排队')
+      return
     }
-    return gate?.executed ? gate.headSha : ''
+    throw Object.assign(
+      new Error(found.running ? '该任务卡正在合入主分支，请勿重复提交' : `该任务卡已在合入队列第 ${found.position} 位，轮到后自动合入，请勿重复提交`),
+      { status: 409, mergeInFlight: true },
+    )
   }
 
-  function mergeBuild(input) {
-    return withTodoFinalization(input, mergeBuildLocked)
+  // #365 The one way to a merge, for auto-merges, the Chief and the user alike: take a place in the repository's queue
+  // and merge when it comes up. The card is not locked while it waits; it can still be stopped or sent back.
+  async function mergeBuild(input) {
+    const todo = db.getTodo(input.todoId)
+    const project = todo && db.getProject(todo.projectId)
+    if (!project || !landsBranch(todo, project)) return withTodoFinalization(input, mergeBuildLocked)
+    const repoKey = canonicalRepoKey(project.repoPath)
+    const claim = { queuedAt: Number(input.queuedAt) || clock(), judged: false, confirmSha: '', confirmNote: '' }
+    assertNotInMergeQueue(todo.id)
+    const queueing = mergeQueue.isBusy(repoKey) && !input.autoMerged
+    // #367 A merge train that is about to leave waits for the cards on their way into the line.
+    const arrived = queueing ? mergeQueue.announce(repoKey) : () => {}
+    let merge
+    try {
+      if (queueing) {
+        // What would refuse the merge now is said now, not when the card's turn comes.
+        await withTodoFinalization(input, async cur => {
+          const { headSha } = await judgeMerge(cur, input, claim)
+          db.appendTodoTimeline(cur.id, '已进入合入队列，轮到后自动核对并合入', {
+            kind: 'merge.queued', ...mergeTicket({ ...input, ...claim, headSha, unreviewed: Boolean(claim.confirmSha) }),
+          })
+        }).catch(async err => {
+          if (err.humanGate && !shuttingDown) await syncTodoDeliveryCard(todo.id, { trigger: 'human_gate_pending' }).catch(() => {})
+          throw err
+        })
+        assertNotInMergeQueue(todo.id)
+        input.onHold?.()
+      }
+      const { phase, reviewSha } = db.getTodo(todo.id) || todo
+      merge = mergeQueue.join({
+        repoKey, todoId: todo.id, number: todo.number, queuedAt: claim.queuedAt, headSha: String(reviewSha || ''),
+        wanted: () => {
+          if (shuttingDown) return true // its mark stays, so the next start puts it back in line
+          const cur = db.getTodo(todo.id)
+          return cur?.phase === phase && String(cur.reviewSha || '') === String(reviewSha || '')
+        },
+        turn: async () => {
+          if (shuttingDown) throw leftQueueError('内核正在停止，重启后继续排队合入')
+          return withTodoFinalization(input, (cur, opts) => mergeBuildLocked(cur, opts, claim))
+        },
+        merge: { input, claim },
+      })
+    } finally {
+      arrived()
+    }
+    return merge.catch(err => {
+      if (!input.autoMerged || err.leftQueue) closeQueueMark(todo.id, err)
+      throw err
+    })
   }
 
-  async function mergeBuildLocked(todo, {
-    commitMessage = '',
-    acceptanceResults = [],
-    force = false,
-    caller = 'chief',
-    callerSessionId = '',
-    confirmUnreviewed = false,
-    autoMerged = false,
-  }) {
+  // The queue mark of a merge that ended without a result must not bring that merge back after a restart. (A refused
+  // auto-merge writes its own, see executeApprovedAutoMerge.)
+  function closeQueueMark(todoId, err) {
+    const cur = shuttingDown ? null : db.getTodo(todoId)
+    if (!cur || isTerminalPhase(cur.phase) || !['merge.queued', 'merge.interrupted'].includes(lastMergeMark(cur.timeline)?.kind)) return
+    db.appendTodoTimeline(todoId, `未合入，已退出合入队列：${String(err?.message || err)}`, {
+      kind: 'merge.stopped', ...(err?.mergeCancelled ? { cancelled: true } : {}),
+    })
+  }
+
+  // A merge asked for by a Chief turn or a user click. A full gate usually outlasts both: a tool call may hold its
+  // turn for RUN_TIMEOUT_MS, a browser gives up on the request. So the caller waits `waitMs` at most, a user
+  // (`waitForGate: false`) only until the full gate starts or the card has to queue. The merge then carries on alone;
+  // its outcome shows on the board and comes back to the topic as a wake.
+  async function dispatchMerge(input, { waitMs = RUN_TIMEOUT_MS * 3 / 4, waitForGate = true } = {}) {
+    let waiting = true
+    let timer = null
+    let stopWaiting = null
+    const elapsed = new Promise(resolvePromise => { stopWaiting = () => resolvePromise(true) })
+    timer = setTimeout(stopWaiting, waitMs)
+    const merge = mergeBuild({ ...input, callerWaiting: () => waiting, onHold: waitForGate ? null : stopWaiting })
+    try {
+      if (await Promise.race([merge.then(() => false), elapsed]) === false) return await merge
+    } finally {
+      clearTimeout(timer)
+    }
+    waiting = false
+    merge.catch(err => reportDetachedMerge(input, err))
+    const queued = mergeQueue.find(input.todoId)
+    const state = queued && !queued.running ? `已进入合入队列第 ${queued.position} 位（共 ${queued.size} 张），轮到后内核跑全量测试并自动合入` : '合入前的全量测试门禁仍在运行，全量通过后内核自动合入'
+    return { ok: true, mergePending: true, note: `${state}。请结束本轮，结果会自动唤醒你，勿重复调用 merge_build`, todo: db.getTodo(input.todoId) }
+  }
+
+  // The failure of a merge whose caller is gone.
+  async function reportDetachedMerge(input, err) {
+    if (shuttingDown) return
+    try {
+      const cur = db.getTodo(input.todoId)
+      // failed cards were woken where they failed; a cancelled merge is somebody's decision
+      if (cur?.phase === 'review' && !err.mergeCancelled) {
+        // the click that asked for this merge has already settled its delivery card
+        await syncTodoDeliveryCard(cur.id, { trigger: 'merge_stopped' }).catch(() => {})
+        await wakeManagingTopic(cur, 'review_approved', `合入未完成：${String(err?.message || err)}`)
+      } else if (input.caller === 'user' && pendingMergeFailure(cur)) {
+        await syncTodoDeliveryCard(cur.id, { trigger: 'merge_failed' }).catch(() => {})
+      }
+    } catch (wakeErr) {
+      log?.warn?.('[core] detached merge wake failed', { todoId: input.todoId, error: String(wakeErr?.message || wakeErr) })
+    }
+  }
+
+  // A merge that goes on without a caller: one the Chief or the user had asked for before a restart.
+  const mergeDetached = input => mergeBuild({ ...input, callerWaiting: () => false }).catch(err => reportDetachedMerge(input, err))
+
+  // #331 The one guard of every merge path. The user, the Chief and Git go on while a card waits or its tests run, so
+  // nothing read before counts afterwards: each pass reads commit, base tip, review, project settings and human gates
+  // again and acts on mergeEligibility alone. All reading that has to wait happens here; judgeMergeFacts then judges in
+  // one go, so what is judged is what is true when the caller goes on.
+  // With `plan` the merge commit that would land is built as well, on top of `onto`, the candidate of the card that lands
+  // right before this one (#367). `previous` is the candidate of the last pass, still the one to land while nothing
+  // below it has moved.
+  async function readMergeFacts(todo, { commitMessage = '' }, { plan = false, previous = null, onto = null } = {}) {
+    const project = db.getProject(todo.projectId)
+    const baseBranch = todo.baseBranch || project.defaultBranch || 'main'
+    const binding = await attachUiChangeSinceConfirm(todo, project, await readReviewBinding(todo.worktreePath, { repoPath: project.repoPath }))
+    const headSha = binding?.headSha || ''
+    const drift = await readTodoBaseDrift(todo, project)
+    let baseTip = await readBranchTip(project.repoPath, baseBranch)
+    let candidate = null
+    let planError = null
+    if (plan && headSha) {
+      const below = onto || { sha: baseTip, baseSha: baseTip }
+      const stands = previous?.headSha === headSha && previous.parentSha === below.sha && previous.baseSha === below.baseSha
+      try {
+        candidate = stands ? previous : await buildMergeCandidate({
+          repoPath: project.repoPath, baseBranch, branchName: todo.branchName, headSha, onto,
+          commitMessage: commitMessage || `feat(#${todo.number}): ${todo.title}`,
+        })
+        baseTip = candidate.baseSha
+      } catch (err) {
+        planError = err
+      }
+    }
+    return { baseBranch, binding, headSha, drift, baseTip, candidate, planError }
+  }
+
+  // `claim.confirmSha` is the user's go-ahead for a commit without a valid review, taken by the first pass, when they
+  // asked, and for that commit only. `landingTree` is what the base branch would contain afterwards: the card's own
+  // merge result, or that of the whole train it lands with.
+  function judgeMergeFacts(todo, { caller = 'chief', autoMerged = false, force = false, confirmUnreviewed = false }, claim, facts, landingTree = facts.candidate?.tree) {
+    const { binding, headSha, drift, baseBranch, baseTip, candidate } = facts
+    const byUser = caller === 'user' && !autoMerged
+    todo = db.getTodo(todo.id) || todo
+    const project = db.getProject(todo.projectId)
+    const confirmSetting = db.getSettings().confirmUnreviewedMerge !== false
+    if (!claim.judged && byUser && (!confirmSetting || force === true || confirmUnreviewed || todo.unreviewedMergeAskSha === headSha)) {
+      claim.confirmSha = headSha
+    }
+    claim.judged = true
+    const verdict = mergeEligibility({
+      gate: todo.testGate, testCommand: project.testCommand, headSha, clean: Boolean(binding?.clean), dirtyCount: binding?.dirtyCount,
+      baseBranch, baseTip, candidate: candidate && { ...candidate, tree: landingTree },
+      review: todo.review, reviewSha: todo.reviewSha, unreviewedConfirmSha: claim.confirmSha,
+      // a user who merges a deploy card by hand has released it
+      ...(byUser ? {} : readHumanGates(todo, { liveBinding: binding, baseDrift: drift })),
+      caller, autoMerged,
+    })
+    const owed = verdict.reasons.find(reason => reason.fullRun)
+    const stuck = owed && verdict.reasonCode !== 'gate_failed' && todo.phase !== 'merging' && !canTransition(todo.phase, 'START_MERGE')
+      ? Object.assign(new Error(`#${todo.number} ${owed.message}，当前阶段 ${todo.phase} 不能合入或重跑门禁`), { status: 409 })
+      : null
+    if (!stuck && (verdict.ok || verdict.needsFullRun)) {
+      // A confirmation the review made unnecessary does not outlive that review.
+      if (!verdict.unreviewed) claim.confirmSha = ''
+      else if (!claim.confirmNote) {
+        claim.confirmNote = confirmSetting
+          ? `用户已确认合入未审查分支（HEAD ${headSha.slice(0, 12)}）`
+          : `无独立审查快照（HEAD ${headSha.slice(0, 12)}），按工作台设置（confirmUnreviewedMerge=false）放行合入`
+      }
+    }
+    return { todo, project, headSha, drift, verdict, stuck }
+  }
+
+  // Throws what stands against a judged merge, with everything a refusal leaves behind.
+  async function assertMergeable(pass, { caller = 'chief', autoMerged = false }, { gating = false } = {}) {
+    if (pass.stuck) throw pass.stuck
+    const { todo, verdict, headSha } = pass
+    if (!verdict.ok && !verdict.needsFullRun) throw await refuseMerge(todo, verdict, { headSha, gating, byUser: caller === 'user' && !autoMerged })
+    return pass
+  }
+
+  const judgeMerge = async (todo, input, claim) => assertMergeable(judgeMergeFacts(todo, input, claim, await readMergeFacts(todo, input)), input)
+
+  // One card has landed: settle it, tell its topic, and return what its caller gets.
+  async function settleMerged({ todo, input, pass, facts }, mergeRes) {
+    const { acceptanceResults = [], caller = 'chief', callerSessionId = '', autoMerged = false, callerWaiting = () => true } = input
+    const { drift } = facts
+    const mergedSkills = await skillsChangedBetween(pass.project.repoPath, facts.candidate.parentSha, mergeRes.mergeCommitSha)
+    const { settled, skillsLine } = settleMergedBranch({ todo, mergeRes, mergedSkills, acceptanceResults, caller, callerSessionId, autoMerged })
+    const result = { ok: true, merge: mergeRes, mergedSkills, ...(drift ? { baseDrift: drift } : {}) }
+    if (settled?.deferred) return { ...result, deferred: true, settlementPending: true, todo: db.getTodo(todo.id) || todo }
+    const finished = settled?.todo || db.getTodo(todo.id)
+    if (settled?.applied && finished) {
+      const watchTopicId = db.getTodoWatch(finished.id)?.topicId || finished.topicId
+      const activeTopic = watchTopicId ? activeTopicRuns.get(watchTopicId) : null
+      // A caller that stopped waiting (dispatchMerge) has not seen this result, so its turn must not absorb the wake.
+      const originRunId = (callerWaiting() && callerSessionId && activeTopic && activeTopic.sessionId === callerSessionId) ? activeTopic.runId : ''
+      await wakeManagingTopic(finished, 'merged', mergedDetail(mergeRes, skillsLine), { originRunId })
+    }
+    return { ...result, todo: finished }
+  }
+
+  async function mergeBuildLocked(todo, input, claim = null) {
+    const { acceptanceResults = [], force = false, caller = 'chief', autoMerged = false } = input
     const project = db.getProject(todo.projectId)
     if (!project) throw new Error(`Project not found: ${todo.projectId}`)
 
@@ -4520,102 +4849,12 @@ export function createOrchestrator({
     }
 
     const isMergeRequired = isMergeRequiredTodo(todo, project)
-    // #60 type guard: a workspace project has no branch to merge; it always takes the completion path below.
-    if (isMergeRequired && todo.worktreePath && todo.branchName && project.repoPath) {
-      const repoKey = canonicalRepoKey(project.repoPath)
-      if (inFlightRepoMerges.has(repoKey)) {
-        throw Object.assign(new Error('同一主仓库正在合入其他任务卡，请稍后再试'), { status: 409 })
-      }
-      inFlightRepoMerges.add(repoKey)
-      const mergeOpId = randomBytes(6).toString('hex')
-      let enteredMerging = false
-      let preMergeDrift = null
-      let baseBranch = todo.baseBranch || project.defaultBranch || 'main'
+    if (claim && landsBranch(todo, project)) {
       try {
-        const expectedGateSha = await ensureMergeGate(todo, project)
-        const hasApprovedReview = Boolean(todo.review?.verdict === 'APPROVED' && todo.reviewSha && !todo.review.stale)
-        let unreviewedNote = ''
-        let confirmedHeadSha = ''
-        const binding = await readReviewBinding(todo.worktreePath, { repoPath: project.repoPath })
-        if (hasApprovedReview) {
-          const problem = reviewBindingProblem(todo, binding)
-          if (problem) throw new Error(problem)
-        } else {
-          const confirmRequired = db.getSettings().confirmUnreviewedMerge !== false
-          const headSha = binding?.headSha || ''
-          confirmedHeadSha = headSha
-          const shortHead = headSha ? headSha.slice(0, 12) : '未知'
-          if (confirmRequired) {
-            if (caller !== 'user') {
-              db.appendTodoTimeline(todo.id, '合入未执行：该代码卡尚未通过独立审查（APPROVED），按安全阀（confirmUnreviewedMerge）总管不得直接合入，请先 run_review 或调用 ask_user 请用户确认')
-              throw new Error('尚未通过独立审查（APPROVED），按 confirmUnreviewedMerge 安全阀总管不得直接合入；请先 run_review 或调用 ask_user 请用户确认')
-            }
-            if (force === true || confirmUnreviewed || (headSha && todo.unreviewedMergeAskSha === headSha)) {
-              unreviewedNote = `用户已确认合入未审查分支（HEAD ${shortHead}）`
-            } else {
-              db.updateTodo(todo.id, {
-                unreviewedMergeAskSha: headSha,
-                timeline: [...db.getTodo(todo.id).timeline, { at: clock(), event: `尚未通过独立审查（HEAD ${shortHead}），等待用户再次确认未审合入` }],
-              })
-              try {
-                await syncTodoDeliveryCard(todo.id, { trigger: 'unreviewed_merge_confirm' })
-              } catch (syncErr) {
-                log?.warn?.('[core] unreviewed merge delivery card sync skipped', { todoId: todo.id, error: String(syncErr?.message || syncErr) })
-              }
-              throw new Error('该代码卡尚未通过独立审查（APPROVED），请再次确认后执行未审合入（confirmUnreviewed）')
-            }
-          } else {
-            unreviewedNote = `无独立审查快照（HEAD ${shortHead}），按工作台设置（confirmUnreviewedMerge=false）放行合入`
-          }
-        }
-
-        baseBranch = todo.baseBranch || project.defaultBranch || 'main'
-        preMergeDrift = await readTodoBaseDrift(todo, project)
-        const beforeTip = await readBranchTip(project.repoPath, baseBranch)
-        recordMergeStart({ todo, baseBranch, unreviewedNote, preMergeDrift })
-        enteredMerging = true
-
-        const mergeRes = await mergeBranch({ todo, project, baseBranch, commitMessage, expectedGateSha, confirmedHeadSha })
-        enteredMerging = false // Git already succeeded. Subsequent bookkeeping is never a merge failure.
-        const mergedSkills = await skillsChangedBetween(project.repoPath, beforeTip, mergeRes.mergeCommitSha)
-        const { settled, skillsLine } = settleMergedBranch({
-          todo, mergeRes, mergedSkills, acceptanceResults, caller, callerSessionId, autoMerged, expectedGateSha,
-        })
-        if (settled?.deferred) {
-          return {
-            ok: true,
-            deferred: true,
-            settlementPending: true,
-            todo: db.getTodo(todo.id) || todo,
-            merge: mergeRes,
-            mergedSkills,
-            ...(preMergeDrift ? { baseDrift: preMergeDrift } : {}),
-          }
-        }
-        const finished = settled?.todo || db.getTodo(todo.id)
-        if (settled?.applied && finished) {
-          const watchTopicId = db.getTodoWatch(finished.id)?.topicId || finished.topicId
-          const activeTopic = watchTopicId ? activeTopicRuns.get(watchTopicId) : null
-          const originRunId = (callerSessionId && activeTopic && activeTopic.sessionId === callerSessionId) ? activeTopic.runId : ''
-          await wakeManagingTopic(finished, 'merged', mergedDetail(mergeRes, skillsLine), { originRunId })
-        }
-        return {
-          ok: true,
-          todo: finished,
-          merge: mergeRes,
-          mergedSkills,
-          ...(preMergeDrift ? { baseDrift: preMergeDrift } : {}),
-        }
+        return await mergeTrain.run({ todo, input, claim, repoKey: canonicalRepoKey(project.repoPath) })
       } catch (err) {
-        if (enteredMerging) {
-          const { settledFail, errMsg } = settleMergeFailure({ err, todo, mergeOpId, baseBranch, preMergeDrift, caller })
-          if (settledFail?.applied && settledFail.todo) {
-            await wakeManagingTopic(settledFail.todo, 'merge_failed', errMsg, { baseDrift: preMergeDrift })
-          }
-        }
+        if (err.humanGate && !shuttingDown) await syncTodoDeliveryCard(todo.id, { trigger: 'human_gate_pending' }).catch(() => {})
         throw err
-      } finally {
-        inFlightRepoMerges.delete(repoKey)
       }
     }
 
@@ -4629,6 +4868,10 @@ export function createOrchestrator({
     // Non-code or non-worktree card completion
     if (!force && todo.deliverable && todo.deliverable.delivered === false) {
       throw new Error(`任务卡文本交付尚未通过充分性判定（${todo.deliverable.reason || 'undelivered'}），拒绝关闭`)
+    }
+    if (caller !== 'user' || autoMerged) {
+      const [humanGate] = judgeHumanGates({ ...readHumanGates(todo), autoMerged })
+      if (humanGate) throw refusalError(humanGate)
     }
     return settleNonGitCompletion({ todo, project, acceptanceResults, caller, autoMerged })
   }
@@ -4653,6 +4896,8 @@ export function createOrchestrator({
     const updated = db.updateTodo(todo.id, {
       phase: nextPhase,
       lastError: '',
+      // #331 a failed stage-2 run gives way to the stage-1 record it replaced, so the next merge runs the full gate again
+      ...(failedMergeGate(todo.testGate) ? { testGate: todo.testGate.preReview } : {}),
       timeline: [...(todo.timeline || []), { at: Date.now(), event: '已退回 review 闸门等待重新合入' }],
     })
     return { ok: true, todo: updated }
@@ -4759,6 +5004,7 @@ export function createOrchestrator({
 
   const {
     createCard,
+    createQuestionCardSync,
     syncTodoDeliveryCardWithSnapshot,
     syncTodoDeliveryCard,
     createAutoMergedSummaryCardSync,
@@ -4785,12 +5031,15 @@ export function createOrchestrator({
     via = 'superseded',
     actor = 'system',
     onlyDeployPending = false,
+    cardIds = null, // only these cards of the task
     eventsToEmit = null,
   } = {}) {
     const tid = String(todoId || '').trim()
     if (!tid) return []
     const kindSet = new Set(Array.isArray(kinds) ? kinds : [kinds])
-    const active = db.listCards({ todoId: tid, includeClosed: false, limit: 50 }).cards
+    const active = cardIds
+      ? cardIds.map(id => db.getCard(id)).filter(c => c?.todoId === tid && (c.status === 'open' || c.status === 'put_aside'))
+      : db.listCards({ todoId: tid, includeClosed: false, limit: 50 }).cards
     const settled = []
     const now = clock()
     for (const c of active) {
@@ -4829,6 +5078,63 @@ export function createOrchestrator({
       }
     }
     return settled
+  }
+
+  // #350 The task went back to work or to a review, so the gate its card asked about is gone. Only cards the kernel
+  // wrote; the deploy redline and the UI confirmation outlive a new run.
+  function settleLeftGate(todoId, { via, actor = 'system' }) {
+    const left = db.listCards({ todoId, kind: 'delivery', includeClosed: false, limit: 50 }).cards.filter(({ authorRole, facts }) => (
+      authorRole === 'system' && !facts?.deliveryState?.deployPending && !facts?.deliveryState?.uiConfirmPending
+    ))
+    if (left.length) settleSupersededCardsForTodo(todoId, { kinds: ['delivery'], cardIds: left.map(c => c.id), via, actor })
+  }
+
+  // The card that offers this gate: its declared actions, or (none declared) whatever the live facts allow.
+  function cardOffersGate(card, gate) {
+    if (!card.actions?.length) return true
+    const wanted = { deploy: ['approve_deploy'], ui: ['confirm_ui', 'approve_merge', 'complete'], complete: ['complete'] }[gate] || ['approve_merge']
+    return card.actions.some(a => wanted.includes(a.id))
+  }
+
+  /**
+   * #350 The way from a task to the card that decides its current gate. Reuses the active card, writes one when the
+   * gate has none, and never makes a second one. `card: null`: nothing waits for the user right now.
+   */
+  async function openGateCard({ todoId = '' } = {}) {
+    const tid = String(todoId || '').trim()
+    for (let attempt = 0; ; attempt += 1) {
+      const todo = db.getTodo(tid)
+      if (!todo) throw Object.assign(new Error(`Todo not found: ${tid}`), { status: 404 })
+      const project = db.getProject(todo.projectId)
+      const gate = resolveUserGate({ todo, project })
+      if (!gate) return { ok: true, gate, card: null, created: false }
+      if (gate === 'question' || gate === 'plan') {
+        const kind = gate === 'plan' ? 'plan' : 'decision'
+        const active = db.findActiveCard({ todoId: tid, kind })
+        const made = !active && gate === 'plan' ? syncTodoPlanCardSync(tid, { trigger: 'gate_opened' }) : null
+        return { ok: true, gate, card: active ? enrichCardForRead(active) : made?.card || null, created: Boolean(made?.card) }
+      }
+      const existing = db.findActiveCard({ todoId: tid, kind: 'delivery' })
+      if (existing && existing.authorRole !== 'system' && cardOffersGate(existing, gate)) {
+        return { ok: true, gate, card: enrichCardForRead(existing), created: false }
+      }
+      const snapshot = await buildHostDeliverySnapshotForTodo(todo)
+      // Reading Git takes a moment. The card must not describe a gate the task has left meanwhile.
+      if (db.getTodo(tid)?.updatedAt !== todo.updatedAt) {
+        if (attempt < 3) continue
+        throw Object.assign(new Error('任务状态已变化，请刷新后重试'), { status: 409 })
+      }
+      const liveGate = resolveDeliveryGate({ todo, snapshot, onDemand: true })
+      const synced = await syncTodoDeliveryCard(tid, { trigger: 'gate_opened', snapshot, onDemand: true })
+      return { ok: true, gate: liveGate, card: synced?.card || null, created: Boolean(synced?.card && !synced.revised && !synced.unchanged) }
+    }
+  }
+
+  // #350 A page must not approve a gate past its card: the user would decide without its content, and the audit would
+  // call the card superseded. Only user RPCs ask; resolve-card, the Chief's tools and the kernel call the functions.
+  function assertGateHasNoCard(todoId, kind) {
+    const card = db.findActiveCard({ todoId: String(todoId || ''), kind })
+    if (card) throw cardGatePendingError(card)
   }
 
   /**
@@ -5073,6 +5379,70 @@ export function createOrchestrator({
     })
   }
 
+  // `topic.waiting` and the waiting fields of the brief show one card. Closing another card of the topic leaves them
+  // alone while the card they show is still unanswered.
+  function clearTopicWaitingFor(card) {
+    const topic = db.getTopic(card.topicId)
+    if (!topic) return null
+    const shownId = String(topic.waiting?.cardId || '')
+    const shown = shownId && shownId !== card.id ? db.getCard(shownId) : null
+    if (shown && (shown.status === 'open' || shown.status === 'put_aside')) return topic
+    const patch = { waiting: null }
+    const { brief } = topic
+    if (brief && (brief.waitingOnYou || brief.waitingTitle || brief.waitingRecommendation || brief.waitingOptions?.length)) {
+      patch.brief = { ...brief, waitingTitle: '', waitingOnYou: '', waitingRecommendation: '', waitingOptions: [] }
+    }
+    const updated = db.updateTopic(topic.id, patch)
+    emit('core.topic.updated', { topicId: topic.id })
+    return updated
+  }
+
+  // Sends the answer stored on a resolved topic card to its topic. A failed send is recorded on the card, so the Wish
+  // Desk can offer it again (also after a reload) without deciding twice.
+  async function deliverCardReply(card) {
+    try {
+      await sendTopicMessage({
+        topicId: card.topicId,
+        content: `用户决策卡「${card.title}」已拍板：\n${card.resolution.formattedText}`,
+        replyToWaiting: true,
+      })
+    } catch (err) {
+      const error = String(err?.message || err)
+      log?.warn?.('[core] card reply not delivered to its topic', { cardId: card.id, topicId: card.topicId, error })
+      return { delivered: false, error, card: db.setCardReplyDelivered(card.id, false, { error }) }
+    }
+    return {
+      delivered: true,
+      card: card.resolution.replyDelivered === false ? db.setCardReplyDelivered(card.id, true) : card,
+    }
+  }
+
+  async function resendCardReply({ cardId = '', id = '', caller = '' } = {}) {
+    assertCardUserActor(caller, '重发答复')
+    const cid = String(cardId || id || '').trim()
+    return withCardTransitionLock(cid, async () => {
+      const card = db.getCard(cid)
+      if (!card) throw cardNotFoundError(cid)
+      const { replyDelivered } = card.resolution || {}
+      if (replyDelivered === undefined) throw cardSchemaError('这张卡没有待重发的答复')
+      const reply = replyDelivered ? { delivered: true, card } : await deliverCardReply(card)
+      const enriched = enrichCardForRead(reply.card)
+      if (!replyDelivered) emit('core.card.updated', { card: enriched, action: 'reply_resent' })
+      return { ok: true, card: enriched, replyDelivered: reply.delivered, ...(reply.error ? { replyError: reply.error } : {}) }
+    })
+  }
+
+  // #370 Files a handled card away, or brings it back. A card that still waits for the user is refused.
+  async function setCardArchived({ cardId = '', id = '', archived, caller = '' } = {}) {
+    assertCardUserActor(caller, archived ? '归档卡片' : '恢复已归档的卡片')
+    const cid = String(cardId || id || '').trim()
+    if (!cid) throw cardSchemaError('缺少 cardId')
+    const { card, unchanged } = db.setCardArchived(cid, archived, { at: clock() })
+    const enriched = enrichCardForRead(card)
+    if (!unchanged) emit('core.card.updated', { card: enriched, action: archived ? 'archived' : 'unarchived' })
+    return { ok: true, card: enriched, unchanged }
+  }
+
   async function declineCard({ cardId = '', id = '', offerId = '', offer_id = '', reason = '', note = '', caller = '' } = {}) {
     assertCardUserActor(caller, '拒绝（Decline）')
     const cid = String(cardId || id || '').trim()
@@ -5132,21 +5502,7 @@ export function createOrchestrator({
           }
         }
       } else if (card.topicId && card.kind === 'decision') {
-        const curTopic = db.getTopic(card.topicId)
-        if (curTopic) {
-          const patch = { waiting: null }
-          if (curTopic.brief && (curTopic.brief.waitingOnYou || curTopic.brief.waitingTitle || curTopic.brief.waitingRecommendation || curTopic.brief.waitingOptions?.length)) {
-            patch.brief = {
-              ...curTopic.brief,
-              waitingTitle: '',
-              waitingOnYou: '',
-              waitingRecommendation: '',
-              waitingOptions: [],
-            }
-          }
-          updatedTopic = db.updateTopic(curTopic.id, patch)
-          emit('core.topic.updated', { topicId: curTopic.id })
-        }
+        updatedTopic = clearTopicWaitingFor(card)
       }
 
       const enriched = enrichCardForRead(card)
@@ -5174,6 +5530,59 @@ export function createOrchestrator({
       `用户已确认 UI 改动与截图${note ? `（${note}）` : ''}，请调用 run_review 发起独立审查`,
     )
     return { result: { ok: true, todo: db.getTodo(todo.id) || todo }, launched: false }
+  }
+
+  // A note is only read. Reading one and reading all of them write the same thing.
+  function acknowledgeNote({ id, offerId }, note = '') {
+    const now = clock()
+    const resolution = { action: 'acknowledge', note, offerId, actor: 'user', resolvedAt: now }
+    const { card } = db.transitionCardStatus({
+      cardId: id,
+      expectedOfferId: offerId,
+      fromStatuses: ['open', 'put_aside'],
+      toStatus: 'resolved',
+      actor: 'user',
+      resolution,
+      resolvedAt: now,
+      putAsideAt: 0,
+      eventKind: 'resolved',
+      eventPayload: { action: 'acknowledge' },
+    })
+    const enriched = enrichCardForRead(card)
+    emit('core.card.resolved', { card: enriched })
+    return { ok: true, card: enriched, resolution }
+  }
+
+  /**
+   * #351 「全部已读」: marks the notes the user had on screen. The whole list is checked before the first write, so one
+   * card that is no note refuses all of them. A note rewritten since then stays unread (`changed`); a closed one is
+   * `already` done. Notes that arrived later are not in `items` and stay unread.
+   */
+  async function acknowledgeCards({ items, caller = '' } = {}) {
+    assertCardUserActor(caller, '全部已读')
+    if (!Array.isArray(items) || items.length === 0) throw cardSchemaError('items 必须是非空数组，每项包含 cardId 与 offerId')
+    if (items.length > MAX_ACKNOWLEDGE_CARDS) {
+      throw cardSchemaError(`一次最多标记 ${MAX_ACKNOWLEDGE_CARDS} 条说明（收到 ${items.length} 条），本次一条都没有标记`)
+    }
+    const notes = items.map(item => ({ id: String(item?.cardId || '').trim(), offerId: String(item?.offerId || '').trim() }))
+    for (const { id, offerId } of notes) {
+      if (!id || !offerId) throw cardSchemaError('每条说明必须携带 cardId 与当前 offerId（防陈旧误点）')
+      const card = db.getCard(id)
+      if (!card) throw cardNotFoundError(id)
+      if (card.kind !== 'note') throw cardSchemaError(`「${card.title}」不是说明卡，需要单独处理；本次一条都没有标记`)
+    }
+    const result = { read: [], already: [], changed: [] }
+    for (const note of notes) {
+      try {
+        await withCardTransitionLock(note.id, async () => acknowledgeNote(note))
+        result.read.push(note.id)
+      } catch (err) {
+        if (err.code === 'CARD_ALREADY_CLOSED') result.already.push(note.id)
+        else if (err.code === 'CARD_STALE_OFFER') result.changed.push(note.id)
+        else throw err
+      }
+    }
+    return result
   }
 
   async function resolveCard({
@@ -5232,6 +5641,7 @@ export function createOrchestrator({
 
         let updatedTodo = null
         let updatedTopic = null
+        let reply = null
         if (card.todoId) {
           const todo = db.getTodo(card.todoId)
           if (todo && todo.phase === 'confirm') {
@@ -5265,41 +5675,20 @@ export function createOrchestrator({
         })
 
         if (!card.todoId && card.topicId) {
-          const curTopic = db.getTopic(card.topicId)
-          if (curTopic) {
-            const patch = { waiting: null }
-            if (curTopic.brief && (curTopic.brief.waitingOnYou || curTopic.brief.waitingTitle || curTopic.brief.waitingRecommendation || curTopic.brief.waitingOptions?.length)) {
-              patch.brief = {
-                ...curTopic.brief,
-                waitingTitle: '',
-                waitingOnYou: '',
-                waitingRecommendation: '',
-                waitingOptions: [],
-              }
-            }
-            updatedTopic = db.updateTopic(curTopic.id, patch)
-            emit('core.topic.updated', { topicId: curTopic.id })
-            if (dispatchReply && runtime && validated.formattedText) {
-              try {
-                await sendTopicMessage({
-                  topicId: curTopic.id,
-                  content: `用户决策卡「${card.title}」已拍板：\n${validated.formattedText}`,
-                  replyToWaiting: true,
-                })
-                updatedTopic = db.getTopic(curTopic.id)
-              } catch (err) {
-                log?.warn?.('[core] resolveCard topic reply dispatch skipped', { topicId: curTopic.id, error: String(err?.message || err) })
-              }
-            }
+          updatedTopic = clearTopicWaitingFor(card)
+          if (updatedTopic && dispatchReply && runtime && validated.formattedText) {
+            reply = await deliverCardReply(resolved)
+            updatedTopic = db.getTopic(card.topicId)
           }
         }
 
-        const enriched = enrichCardForRead(resolved)
+        const enriched = enrichCardForRead(reply?.card || resolved)
         emit('core.card.resolved', { card: enriched })
         return {
           ok: true,
           card: enriched,
-          resolution,
+          resolution: enriched.resolution,
+          ...(reply ? { replyDelivered: reply.delivered } : {}),
           ...(updatedTodo ? { todo: updatedTodo } : {}),
           ...(updatedTopic ? { topic: updatedTopic } : {}),
         }
@@ -5319,7 +5708,7 @@ export function createOrchestrator({
         if (deliveryAction !== 'acknowledge') {
           liveSnapshot = await buildHostDeliverySnapshotForTodo(todo)
           if (card.facts?.snapshotOfferId && liveSnapshot.snapshotOfferId !== card.facts.snapshotOfferId) {
-            const nextSpec = buildAutoDeliveryCardSpec({ todo, project, snapshot: liveSnapshot })
+            const nextSpec = buildAutoDeliveryCardSpec({ todo, project, snapshot: liveSnapshot, onDemand: card.authorRole === 'system' })
             const nextNormalized = nextSpec
               ? normalizeCardInput(nextSpec, {
                   defaultProjectId: todo.projectId || '',
@@ -5333,7 +5722,9 @@ export function createOrchestrator({
                 ...(nextNormalized
                   ? {
                       actions: nextNormalized.actions,
-                      ...(card.authorRole === 'system' ? { evidence: nextNormalized.evidence, body: nextNormalized.body } : {}),
+                      ...(card.authorRole === 'system'
+                        ? { title: nextNormalized.title, summary: nextNormalized.summary, evidence: nextNormalized.evidence, body: nextNormalized.body }
+                        : {}),
                     }
                   : {}),
                 facts: liveSnapshot,
@@ -5355,6 +5746,15 @@ export function createOrchestrator({
           ) {
             throw cardForbiddenError('部署红线未放行：请先点击「批准部署（approve_deploy）」人工放行部署红线，不可直接合入或收口')
           }
+        }
+
+        if (deliveryAction === 'approve_merge' && liveSnapshot.deliveryState.requiresMerge && !liveSnapshot.review.approved && !confirmUnreviewed) {
+          throw cardForbiddenError('该代码卡尚未通过独立审查（APPROVED），请再次确认后执行未审合入（confirmUnreviewed）')
+        }
+
+        // #350 A failed merge is decided from `failed`: both ways on lead through the review gate.
+        if (todo.phase === 'failed' && ['approve_merge', 'request_changes'].includes(deliveryAction) && pendingMergeFailure(todo)) {
+          await retryMerge({ todoId: todo.id })
         }
 
         let actionResult = null
@@ -5397,12 +5797,16 @@ export function createOrchestrator({
             actionResult = { ok: true, todo: confirmedTodo }
           }
         } else if (deliveryAction === 'approve_merge') {
-          actionResult = await mergeBuild({
+          actionResult = await dispatchMerge({
             todoId: todo.id,
             commitMessage: cleanNote,
             force: Boolean(force),
             caller: 'user',
             confirmUnreviewed: Boolean(confirmUnreviewed),
+          }, { waitForGate: false }).catch(async err => {
+            // Not merged: the card stays, and says what is in the way now.
+            await syncTodoDeliveryCard(todo.id, { trigger: 'merge_failed' }).catch(() => {})
+            throw err
           })
           if (liveSnapshot?.deliveryState?.uiConfirmPending) {
             const curAfterMerge = db.getTodo(todo.id)
@@ -5509,23 +5913,7 @@ export function createOrchestrator({
         return { ok: true, card: enriched, resolution, todo: actionResult?.todo || db.getTodo(todo.id) }
       }
 
-      // note card: acknowledge/resolve
-      const resolution = { action: 'acknowledge', note: cleanNote, offerId: card.offerId, actor: 'user', resolvedAt: now }
-      const { card: resolved } = db.transitionCardStatus({
-        cardId: cid,
-        expectedOfferId: offered,
-        fromStatuses: ['open', 'put_aside'],
-        toStatus: 'resolved',
-        actor: 'user',
-        resolution,
-        resolvedAt: now,
-        putAsideAt: 0,
-        eventKind: 'resolved',
-        eventPayload: { action: 'acknowledge' },
-      })
-      const enriched = enrichCardForRead(resolved)
-      emit('core.card.resolved', { card: enriched })
-      return { ok: true, card: enriched, resolution }
+      return acknowledgeNote(card, cleanNote)
     })
   }
 
@@ -5799,48 +6187,24 @@ export function createOrchestrator({
     const activeCard = found.question?.cardId
       ? db.getCard(found.question.cardId)
       : db.findActiveCard({ todoId: found.id, kind: 'decision' })
-    const extendedCard = Boolean(activeCard && isExtendedDecisionCard(activeCard))
     const providedOffer = String(offerId || '').trim()
     const cleanCustomText = String(customText || somethingElse || '').trim()
 
-    // #248: Extended / multi-question decision cards MUST validate current offerId and all answers
-    // BEFORE any todo mutation or execution resume. Only legacy single-question cards keep no-offer compatibility.
-    if (extendedCard) {
-      if (activeCard.status === 'resolved' || activeCard.status === 'declined') {
-        throw cardAlreadyClosedError(activeCard)
-      }
-      if (!providedOffer) {
-        throw cardSchemaError('扩展/多题决策卡答复必须携带当前 offerId（防陈旧误点）')
-      }
-      if (activeCard.offerId !== providedOffer) {
-        db.transitionCardStatus({
-          cardId: activeCard.id,
-          expectedOfferId: providedOffer,
-          fromStatuses: ['open', 'put_aside'],
-          toStatus: 'resolved',
-          actor: caller,
-        })
-      }
-    } else if (providedOffer) {
-      const expectedOffer = activeCard?.offerId || found.question?.offerId || ''
-      if (expectedOffer && expectedOffer !== providedOffer) {
-        if (activeCard) {
-          db.transitionCardStatus({
-            cardId: activeCard.id,
-            expectedOfferId: providedOffer,
-            fromStatuses: ['open', 'put_aside'],
-            toStatus: 'resolved',
-            actor: caller,
-          })
-        }
-        throw cardStaleOfferError({
-          cardId: activeCard?.id || '',
-          expectedOfferId: expectedOffer,
-          providedOfferId: providedOffer,
-          revision: activeCard?.revision || found.question?.revision || 0,
-        })
-      }
+    // Every answer names the card version it answers, before any todo mutation or execution resume (#248, #351).
+    if (!providedOffer) throw cardSchemaError('答复决策必须携带当前 offerId（防陈旧误点）')
+    if (!activeCard) throw cardNotFoundError(found.question?.cardId)
+    if (activeCard.status === 'resolved' || activeCard.status === 'declined') throw cardAlreadyClosedError(activeCard)
+    if (activeCard.offerId !== providedOffer) {
+      // Records the stale attempt on the card, then throws 409 CARD_STALE_OFFER.
+      db.transitionCardStatus({
+        cardId: activeCard.id,
+        expectedOfferId: providedOffer,
+        fromStatuses: ['open', 'put_aside'],
+        toStatus: 'resolved',
+        actor: caller,
+      })
     }
+    const extendedCard = isExtendedDecisionCard(activeCard)
 
     let resolvedOptionId = String(optionId || '')
     let resolvedAnswers = Array.isArray(answers) ? answers : undefined
@@ -5856,7 +6220,7 @@ export function createOrchestrator({
       resolvedOptionId = validated.primaryOptionId
       resolvedAnswers = validated.answers
       answerText = validated.formattedText
-    } else if (!formattedText && (answers !== undefined || cleanCustomText || (Array.isArray(optionIds) && optionIds.length > 0)) && activeCard) {
+    } else if (!formattedText && (answers !== undefined || cleanCustomText || (Array.isArray(optionIds) && optionIds.length > 0))) {
       const validated = validateDecisionResolution(activeCard, {
         answers,
         optionId,
@@ -5867,7 +6231,7 @@ export function createOrchestrator({
       resolvedOptionId = validated.primaryOptionId
       resolvedAnswers = validated.answers
       answerText = validated.formattedText
-    } else if (!formattedText && activeCard && resolvedOptionId) {
+    } else if (!formattedText && resolvedOptionId) {
       const firstOpts = Array.isArray(activeCard.questions?.[0]?.options) ? activeCard.questions[0].options : []
       const isGateAction = found.review?.verdict === 'CHANGES_REQUESTED' && (resolvedOptionId === 'review' || resolvedOptionId === 'continue')
       if (firstOpts.length > 0 && !isGateAction && !firstOpts.some(o => o.id === resolvedOptionId)) {
@@ -5890,9 +6254,9 @@ export function createOrchestrator({
     }
     const offer = answered.uiConfirmOffer
     delete answered.uiConfirmOffer
-    const uiOption = activeCard?.questions?.[0]?.options?.find(o => o.confirmUi)
+    const uiOption = activeCard.questions?.[0]?.options?.find(o => o.confirmUi)
     if (offer && caller === 'user' && project?.requireUiConfirm && isCodeKind(todo.kind)
-      && activeCard?.todoId === todo.id && activeCard.offerId === answered.offerId && providedOffer === answered.offerId
+      && activeCard.todoId === todo.id && activeCard.offerId === answered.offerId && providedOffer === answered.offerId
       && uiBinding?.clean && uiBinding.headSha === offer.headSha
       && uiOption?.id === offer.optionId && resolvedOptionId === offer.optionId && !resolvedAnswers?.[0]?.customText
       && uiEvidenceDigest(activeCard) === offer.evidenceDigest) {
@@ -5913,11 +6277,10 @@ export function createOrchestrator({
     const willRun = Boolean(!takeover && runtime && (todo.sessionId || (rework && db.getTodoQueueItem(todo.id)?.status === 'held')))
     const admitted = !willRun || hasBuildSlot(todo.id)
 
-    if (!skipCardSync && activeCard && extendedCard) {
+    if (!skipCardSync) {
       db.transitionCardStatus({
         cardId: activeCard.id,
         expectedOfferId: providedOffer,
-        allowMissingOffer: false,
         fromStatuses: ['open', 'put_aside'],
         toStatus: 'resolved',
         actor: caller,
@@ -5935,7 +6298,7 @@ export function createOrchestrator({
         resolvedAt: answeredAt,
         putAsideAt: 0,
         eventKind: 'resolved',
-        eventPayload: { via: 'answer_question', optionId: resolvedOptionId, answerCount: resolvedAnswers?.length || 0 },
+        eventPayload: { via: 'answer_question', optionId: resolvedOptionId, ...(resolvedAnswers ? { answerCount: resolvedAnswers.length } : {}) },
       })
     }
 
@@ -5950,35 +6313,6 @@ export function createOrchestrator({
         { at: answeredAt, event: `用户已答复：${answerText || '继续执行'}` },
       ],
     })
-    if (!skipCardSync && activeCard && !extendedCard && (activeCard.status === 'open' || activeCard.status === 'put_aside')) {
-      try {
-        db.transitionCardStatus({
-          cardId: activeCard.id,
-          expectedOfferId: providedOffer || activeCard.offerId,
-          allowMissingOffer: !providedOffer,
-          fromStatuses: ['open', 'put_aside'],
-          toStatus: 'resolved',
-          actor: caller,
-          resolution: {
-            action: 'resolve',
-            optionId: resolvedOptionId,
-            ...(resolvedAnswers ? { answers: resolvedAnswers } : {}),
-            ...(cleanCustomText ? { customText: cleanCustomText } : {}),
-            note,
-            formattedText: answerText,
-            offerId: activeCard.offerId,
-            actor: caller,
-            resolvedAt: answeredAt,
-          },
-          resolvedAt: answeredAt,
-          putAsideAt: 0,
-          eventKind: 'resolved',
-          eventPayload: { via: 'answer_question', optionId: resolvedOptionId },
-        })
-      } catch (err) {
-        log?.warn?.('[core] answerQuestion card sync skipped', { cardId: activeCard.id, error: String(err?.message || err) })
-      }
-    }
     if (willRun) {
       const prompt = `用户决策回复：${answerText || '请继续执行。'}`
       if (!admitted) return { ok: true, ...(await queueResume(updated, { reason: '答复决策', prompt, rework })) }
@@ -5987,10 +6321,40 @@ export function createOrchestrator({
     return { ok: true, todo: db.getTodo(todo.id) || updated }
   }
 
-  async function requestChanges({ todoId, note = '', caller = 'user', humanApproved = false }) {
+  // #346 An instruction sends a task on without the answers it is still asked for, whatever its phase. The Chief may do
+  // that. A person has to name every open decision they give up; cards set aside do not ask.
+  function assertDecisionsGivenUp(todoId, caller, closeCardIds) {
+    if (caller !== 'user') return
+    const pending = db.listCards({ todoId, kind: 'decision', status: 'open', limit: 200 }).cards.find(c => !closeCardIds.includes(c.id))
+    if (pending) throw cardDecisionPendingError(pending)
+  }
+
+  // Only the named cards of this task close, and only once the instruction is taken: one that fails to start leaves them
+  // to be answered.
+  async function instruct(via, send, { closeCardIds, ...input }) {
+    const named = (Array.isArray(closeCardIds) ? closeCardIds : []).map(String)
+    const { todoId, caller = 'user' } = input
+    const sent = await send({ ...input, closeCardIds: named })
+    if (caller === 'user' && !sent.cancelled && !sent.supersededByCompletion && !shuttingDown && !disposed) {
+      settleSupersededCardsForTodo(todoId, { kinds: ['decision'], cardIds: named, via, actor: caller })
+    }
+    if (!shuttingDown && !disposed && ['queued', 'building'].includes(db.getTodo(todoId)?.phase)) settleLeftGate(todoId, { via, actor: caller })
+    return sent
+  }
+
+  async function requestChanges(input) {
+    return instruct('request_changes', sendBackForChanges, input)
+  }
+
+  async function messageTodo(input) {
+    return instruct('message_todo', sendInstruction, input)
+  }
+
+  async function sendBackForChanges({ todoId, note = '', caller = 'user', humanApproved = false, closeCardIds }) {
     const found = db.getTodo(todoId)
     if (!found) throw new Error(`Todo not found: ${todoId}`)
     assertStopConfirmed(found)
+    assertDecisionsGivenUp(todoId, caller, closeCardIds)
     const todo = enforceQuotaBlock(found, { automatic: caller !== 'user' }) // #75
     const project = executionProject(todo, { resume: true })
     const redline = assertDeployRedline(todo, project, { caller, humanApproved })
@@ -6076,12 +6440,14 @@ export function createOrchestrator({
         timeline: [
           ...(latestTodo.timeline || []),
           ...(redline.newlyApproved ? [{ at: redline.approvedAt, event: '用户已人工放行部署红线' }] : []),
-          { at: Date.now(), event: `要求返工：${note || '请按意见修改'}` },
+          { at: Date.now(), kind: 'build.rework', event: `要求返工：${note || '请按意见修改'}` },
           ...(reworkBaseDrift?.notice ? [{ at: Date.now(), event: reworkBaseDrift.notice }] : []),
         ],
       }
       const updated = db.updateTodo(todo.id, changePatch)
-      settleSupersededCardsForTodo(todo.id, { kinds: ['delivery', 'plan'], via: 'request_changes', actor: caller })
+      settleSupersededCardsForTodo(todo.id, {
+        kinds: ['delivery', 'plan', ...(latestTodo.phase === 'confirm' && caller !== 'user' ? ['decision'] : [])], via: 'request_changes', actor: caller,
+      })
       if (willRun) {
         const prompt = buildFollowUpPrompt({ todo: updated, project, trigger: '返工', queued: !admitted, note, testGate: updated.testGate, review: updated.review, baseDrift: reworkBaseDrift })
         if (!admitted) return { ok: true, ...(await queueResume(updated, { reason: '要求返工', prompt, keepPhase, rework: true })) }
@@ -6095,10 +6461,11 @@ export function createOrchestrator({
     }
   }
 
-  async function messageTodo({ todoId, note = '', caller = 'user', humanApproved = false, interrupt = false }) {
+  async function sendInstruction({ todoId, note = '', caller = 'user', humanApproved = false, interrupt = false, closeCardIds }) {
     const found = db.getTodo(todoId)
     if (!found) throw new Error(`Todo not found: ${todoId}`)
     if (found.phase === 'confirm' || !isCardBusy(todoId)) assertStopConfirmed(found)
+    assertDecisionsGivenUp(todoId, caller, closeCardIds)
     const todo = enforceQuotaBlock(found, { automatic: caller !== 'user' }) // #75
     if (!note.trim()) throw new Error('指令内容不能为空')
     const project = executionProject(todo, { resume: true })
@@ -6116,7 +6483,9 @@ export function createOrchestrator({
       const admission = replying ? { phase: transitionPhase(todo.phase, 'ENQUEUE'), question: null } : {}
       if (redline.newlyApproved) admission.deployApprovedAt = redline.approvedAt
       const reason = replying ? '续聊指令' : (todo.sessionId ? '重试前补充指令' : '首次派发前补充指令')
-      return { ok: true, ...(await queueResume(todo, { reason, prompt: note, admission })) }
+      const queued = await queueResume(todo, { reason, prompt: note, admission })
+      if (replying && caller !== 'user') settleSupersededCardsForTodo(todo.id, { kinds: ['decision'], via: 'message_todo', actor: caller })
+      return { ok: true, ...queued }
     }
     if ((todo.sessionId || activeReviews.has(todo.id)) && runtime) {
       const isCleanCompletionState = row => Boolean(
@@ -6296,7 +6665,7 @@ export function createOrchestrator({
             : {}),
         }
         const updated = db.updateTodo(curTodo.id, launchPatch)
-        if (refreshedTodo.phase === 'confirm') {
+        if (refreshedTodo.phase === 'confirm' && caller !== 'user') {
           settleSupersededCardsForTodo(curTodo.id, { kinds: ['decision'], via: 'message_todo', actor: caller })
         }
         const promptWithDrift = resumeBaseDrift?.notice ? `${note}\n\n### 基准分支状态提示\n${resumeBaseDrift.notice}` : note
@@ -6418,7 +6787,8 @@ export function createOrchestrator({
               report.failed.push({ todoId: todo.id, path: todo.worktreePath, error: project?.repoPath ? '工作树目录仍存在' : '项目未配置仓库路径' })
             }
             if (todo.branchName && !res.branchDeleted) report.keptBranches.push(todo.branchName)
-            if (res.branchDeleted || !todo.branchName) Object.assign(clear, { branchName: '', diffs: [], diffStat: {} })
+            // #364 The plan's finished steps are gone with the work, as the diffs are.
+            if (res.branchDeleted || !todo.branchName) Object.assign(clear, { branchName: '', diffs: [], diffStat: {}, agentTodos: [] })
           }
         } catch (err) {
           report.failed.push({ todoId: todo.id, path: todo.worktreePath, error: String(err?.message || err) })
@@ -6430,6 +6800,7 @@ export function createOrchestrator({
         : report.failed.length ? `；工作树清理失败：${report.failed[0].error}`
           : report.keptBranches.length ? `；分支 ${report.keptBranches[0]} 含未合并提交，已保留`
             : ''
+    mergeQueue.leave(todo.id, '任务卡已被停止') // #365 for good: closeQueueMark follows the update below
     const updated = db.updateTodo(todo.id, {
       phase: nextPhase,
       progress: '',
@@ -6454,9 +6825,8 @@ export function createOrchestrator({
     try { return realpathSync(abs) } catch { return abs }
   }
 
-  // Card finalization (merge or complete) and Git repository locks, acquired before the first await.
+  // Cards being finalized (merged or completed), entered before the first await. Repositories are kept by mergeQueue.
   const inFlightMerges = new Set()
-  const inFlightRepoMerges = new Set()
   // Replaced or deleted card session IDs remain permanently classified as retired worker sessions in this process.
   const retiredCardSessions = new Set()
   function retireCardSession(sid, rt = runtime) {
@@ -6875,13 +7245,14 @@ export function createOrchestrator({
         .filter(([path]) => !isSensitiveLocalPath(join(baseDir, path), { dataDir }))
         .map(([path, stat]) => ({ path, ...stat }))
       if (files.length) groups.set(topic.id, {
-        topicId: topic.id, title: topic.title, baseDir, files, truncated: manifest.truncated, documents: [],
+        topicId: topic.id, projectId: topic.projectId, title: topic.title, baseDir, files, truncated: manifest.truncated, documents: [],
       })
     }
     for (const doc of db.listArtifactDocuments(readScope)) {
       if (!groups.has(doc.topicId)) {
+        const topic = readScope ? null : db.getTopic(doc.topicId)
         groups.set(doc.topicId, {
-          topicId: doc.topicId, title: readScope ? doc.topicId : db.getTopic(doc.topicId)?.title || doc.topicId,
+          topicId: doc.topicId, projectId: topic?.projectId || '', title: topic?.title || doc.topicId,
           files: [], documents: [],
         })
       }
@@ -7535,7 +7906,7 @@ export function createOrchestrator({
     if (orphaned.length) await drainTodoQueue()
 
     // #254 + #256: retry any previously lock-deferred topic and task-card settlement outbox rows before scanning for stalls.
-    try { await flushPendingOutbox() } catch {}
+    try { await flushPendingOutbox({ waitForMerges: false }) } catch {}
 
     // Chief topic stall watchdog: prevents a wedged Chief session from permanently blocking topic_queue and wakeLedger.
     for (const [topicId, active] of [...activeTopicRuns.entries()]) {
@@ -8164,6 +8535,12 @@ export function createOrchestrator({
     return opts?.identity ? knowledgeReadScopes(orchestrator, opts.identity.sessionId) : {}
   }
 
+  // `topic.waiting` is derived from a decision card (ask_user, the card actions, the boot backfill), never page input.
+  function assertNoWaitingWrite(payload) {
+    if (payload?.waiting === undefined) return
+    throw makeRpcError('话题的等待状态由决策卡派生，不能直接写入', ERROR_CODES.RPC_BAD_INPUT, 400)
+  }
+
   async function dispatchRpc(name, input = {}, opts = {}) {
     // #59: the client's view (active topic, page sizes) rides the HTTP envelope so every `state` an RPC returns is
     // built for it; AsyncLocalStorage keeps concurrent RPCs from seeing each other's view.
@@ -8174,6 +8551,14 @@ export function createOrchestrator({
         return getStateSnapshot(payload)
       case 'get-diagnostics':
         return getDiagnostics()
+      // #360 Only what this process already holds in memory. Not a part of get-state, which every client polls.
+      case 'get-runtime-pulse':
+        return {
+          uptimeMs: Math.round(process.uptime() * 1000),
+          warnMs: pulse?.warnMs ?? null,
+          events: pulse?.events() ?? [],
+          lastExit,
+        }
       case 'get-model-catalog': return getModelCatalog(payload)
       case 'refresh-harnesses': {
         const target = String(payload.id || payload.harness || '').trim()
@@ -8287,46 +8672,15 @@ export function createOrchestrator({
 
       // Topics
       case 'create-topic':
+        assertNoWaitingWrite(payload)
         return { topic: db.createTopic(payload), state: getStateSnapshot() }
       case 'update-topic': {
+        assertNoWaitingWrite(payload)
         const patch = { ...payload }
         if (patch.title !== undefined && patch.isUserNamed === undefined) {
           patch.isUserNamed = true
         }
         return { topic: updateTopicSettings(payload.id || payload.topicId, patch), state: getStateSnapshot() }
-      }
-      case 'clear-topic-waiting': {
-        const curTopic = db.getTopic(payload.topicId)
-        const activeTopicCard = curTopic ? db.findActiveCard({ topicId: curTopic.id, kind: 'decision' }) : null
-        if (activeTopicCard) {
-          try {
-            const now = clock()
-            db.transitionCardStatus({
-              cardId: activeTopicCard.id,
-              expectedOfferId: activeTopicCard.offerId,
-              allowMissingOffer: true,
-              fromStatuses: ['open', 'put_aside'],
-              toStatus: 'declined',
-              actor: 'user',
-              resolution: { action: 'decline', declinedReason: '用户清除话题待答复状态', offerId: activeTopicCard.offerId, actor: 'user', resolvedAt: now },
-              declinedAt: now,
-              putAsideAt: 0,
-              eventKind: 'declined',
-              eventPayload: { via: 'clear-topic-waiting' },
-            })
-          } catch {}
-        }
-        const patch = { waiting: null }
-        if (curTopic?.brief && (curTopic.brief.waitingOnYou || curTopic.brief.waitingTitle || curTopic.brief.waitingRecommendation || curTopic.brief.waitingOptions?.length)) {
-          patch.brief = {
-            ...curTopic.brief,
-            waitingTitle: '',
-            waitingOnYou: '',
-            waitingRecommendation: '',
-            waitingOptions: [],
-          }
-        }
-        return { topic: db.updateTopic(payload.topicId, patch), state: getStateSnapshot() }
       }
       case 'set-topic-executor':
         return { topic: setTopicExecutor(payload.topicId, payload.agentId), state: getStateSnapshot() }
@@ -8412,6 +8766,7 @@ export function createOrchestrator({
         // #59: SQL filter + card projection (was: every row of every card parsed, then filtered in JS).
         return { todos: db.listTodosPage({ projectId: payload.projectId || '', archivedOnly: true, limit: 2000, projection: 'card' }).todos.map(todoCardStub) }
       case 'retry-merge':
+        assertGateHasNoCard(payload.todoId, 'delivery')
         return { ...(await retryMerge(payload)), state: getStateSnapshot() }
       case 'todo-action': {
         const todoId = payload.todoId
@@ -8421,6 +8776,23 @@ export function createOrchestrator({
             assertAdhocAgentUnchanged(todo, payload.agentId)
             assertAdhocAgentUnchanged(todo, payload.agent_id)
           }
+        }
+        // Only browser RPCs pass here. The Chief and resolve-card invoke the kernel actions directly.
+        if (['approve_deploy', 'approve_merge', 'confirm_plan', 'complete'].includes(payload.action)) {
+          const kind = payload.action === 'confirm_plan' ? 'plan' : 'delivery'
+          assertGateHasNoCard(todoId, kind)
+          if (payload.offerId) {
+            const { snapshot } = await getDeliverySnapshot({ todoId })
+            assertGateHasNoCard(todoId, kind)
+            if (snapshot.snapshotOfferId !== String(payload.offerId).trim()) {
+              throw cardStaleOfferError({ cardId: todoId, expectedOfferId: snapshot.snapshotOfferId, providedOfferId: String(payload.offerId).trim() })
+            }
+          }
+        }
+        // Several legacy buttons could release the deploy redline as a side effect.
+        if (payload.humanApproved && ['start_build', 'retry_continue', 'retry_fresh', 'confirm_plan', 'answer_question', 'request_changes', 'message_todo'].includes(payload.action)) {
+          const todo = db.getTodo(todoId)
+          if (todo && !todo.deployApprovedAt && gateOwnerFor(todo) === 'human') assertGateHasNoCard(todoId, 'delivery')
         }
         switch (payload.action) {
           case 'start_build':
@@ -8435,12 +8807,6 @@ export function createOrchestrator({
             })
             break
           case 'approve_deploy': {
-            if (payload.offerId) {
-              const { snapshot } = await getDeliverySnapshot({ todoId })
-              if (snapshot.snapshotOfferId !== String(payload.offerId).trim()) {
-                throw cardStaleOfferError({ cardId: todoId, expectedOfferId: snapshot.snapshotOfferId, providedOfferId: String(payload.offerId).trim() })
-              }
-            }
             await approveDeploy({ todoId, note: payload.note || '' })
             break
           }
@@ -8465,12 +8831,6 @@ export function createOrchestrator({
             })
             break
           case 'confirm_plan': {
-            if (payload.offerId) {
-              const { snapshot } = await getDeliverySnapshot({ todoId })
-              if (snapshot.snapshotOfferId !== String(payload.offerId).trim()) {
-                throw cardStaleOfferError({ cardId: todoId, expectedOfferId: snapshot.snapshotOfferId, providedOfferId: String(payload.offerId).trim() })
-              }
-            }
             await confirmPlan({
               todoId,
               note: payload.note || '',
@@ -8480,6 +8840,7 @@ export function createOrchestrator({
             break
           }
           case 'answer_question':
+            // #346 For API callers only: the Wish Desk answers through resolve-card.
             await answerQuestion({
               todoId,
               optionId: payload.optionId || '',
@@ -8497,24 +8858,19 @@ export function createOrchestrator({
             await runIndependentReview({ todoId, reviewerAgentId: payload.reviewerAgentId || '' })
             break
           case 'approve_merge': {
-            if (payload.offerId) {
-              const { snapshot } = await getDeliverySnapshot({ todoId })
-              if (snapshot.snapshotOfferId !== String(payload.offerId).trim()) {
-                throw cardStaleOfferError({ cardId: todoId, expectedOfferId: snapshot.snapshotOfferId, providedOfferId: String(payload.offerId).trim() })
-              }
-            }
-            await mergeBuild({
+            await dispatchMerge({
               todoId,
               commitMessage: payload.note || '',
               force: Boolean(payload.force),
               caller: 'user',
               confirmUnreviewed: Boolean(payload.confirmUnreviewed),
-            })
+            }, { waitForGate: false })
             break
           }
           case 'request_changes':
             await requestChanges({
               todoId,
+              closeCardIds: payload.closeCardIds,
               note: payload.note || '',
               caller: 'user',
               humanApproved: Boolean(payload.humanApproved),
@@ -8523,6 +8879,7 @@ export function createOrchestrator({
           case 'message_todo':
             await messageTodo({
               todoId,
+              closeCardIds: payload.closeCardIds,
               note: payload.note || '',
               caller: 'user',
               humanApproved: Boolean(payload.humanApproved),
@@ -8536,12 +8893,6 @@ export function createOrchestrator({
             await confirmStopped({ todoId })
             break
           case 'complete': {
-            if (payload.offerId) {
-              const { snapshot } = await getDeliverySnapshot({ todoId })
-              if (snapshot.snapshotOfferId !== String(payload.offerId).trim()) {
-                throw cardStaleOfferError({ cardId: todoId, expectedOfferId: snapshot.snapshotOfferId, providedOfferId: String(payload.offerId).trim() })
-              }
-            }
             await completeTodo({ todoId, caller: 'user', force: Boolean(payload.force) })
             break
           }
@@ -8747,10 +9098,14 @@ export function createOrchestrator({
         const { caller: _ignoredCaller, callerAgentId: _ignoredAgent, callerSessionId: _ignoredSession, ...restPayload } = payload
         return { ...(await createCard({ ...restPayload, caller: 'user' })), state: getStateSnapshot() }
       }
+      case 'open-gate-card':
+        return openGateCard({ todoId: payload.todoId })
       case 'resolve-card': {
         const { caller: _ignoredCaller, ...restPayload } = payload
         return { ...(await resolveCard({ ...restPayload, caller: 'user' })), state: getStateSnapshot() }
       }
+      case 'acknowledge-cards':
+        return { ...(await acknowledgeCards({ items: payload.items, caller: 'user' })), state: getStateSnapshot() }
       case 'put-aside-card': {
         const { caller: _ignoredCaller, ...restPayload } = payload
         return { ...(await putAsideCard({ ...restPayload, caller: 'user' })), state: getStateSnapshot() }
@@ -8763,6 +9118,11 @@ export function createOrchestrator({
         const { caller: _ignoredCaller, ...restPayload } = payload
         return { ...(await declineCard({ ...restPayload, caller: 'user' })), state: getStateSnapshot() }
       }
+      case 'archive-card':
+      case 'unarchive-card':
+        return setCardArchived({ cardId: payload.cardId || payload.id, archived: name === 'archive-card', caller: 'user' })
+      case 'resend-card-reply':
+        return { ...(await resendCardReply({ cardId: payload.cardId || payload.id, caller: 'user' })), state: getStateSnapshot() }
       case 'critique-card': {
         const { caller: _ignoredCaller, ...restPayload } = payload
         return { ...(await critiqueCard({ ...restPayload, caller: 'user' })), state: getStateSnapshot() }
@@ -9174,10 +9534,11 @@ export function createOrchestrator({
     unsettledSessions.clear()
     rawCumulativeUsageStates.clear()
     try { for (const unsub of unsubscribeCatalogs) unsub?.(); discovery.dispose() } catch {}
+    installDetections.dispose()
     try { harnessUpdater.dispose() } catch {}
     try { abortController.abort() } catch {}
     hygieneService.close()
-    db.close()
+    return db.close()
   }
 
   // ── #56: manual context compaction of a Chief topic's engine session ─────────────────────────────────────────
@@ -9210,18 +9571,43 @@ export function createOrchestrator({
     }
   }
 
+  // True when the user picked a config after the last turn (selectedModelState; no turn has run with it) and the next
+  // turn cannot go on in the current session with it. Same rule as launchTopicTurn and setTopicModel (freshSessionNext).
+  function topicSessionLeftBehind(topic, sessionEngine) {
+    const ms = topic.modelState
+    if (ms?.actualModelSource !== 'user-selection' || ms.pendingSelection) return false
+    const { config } = pickTopicConfig(topic, pickAgentByRole(topic.chiefAgentId || db.getSettings().chiefAgentId, 'chief')).pick
+    return resolveRuntimeEngine(config.harness) !== sessionEngine || !sameSessionProfile(runtime, topic.sessionId, sessionEngine, config)
+  }
+
+  // The harness, engine and adapter that compacting this topic is about, all taken from one manifest. The Chief agent's
+  // own harness does not decide: the composer can switch a topic to any engine of the catalog (#362). Two cases:
+  //   • basis 'session': /compact goes to the topic's engine session, so the engine that session runs on decides. A
+  //     model picked while a turn runs (`pendingSelection`) applies from the next turn on and is not looked at.
+  //   • basis 'next-turn': there is no session to compact, so the pre-check answers for the config the next message
+  //     would start with. That is a topic without a session, and one whose session the next turn leaves behind because
+  //     the user has picked another engine (or Hermes profile) since the last turn: compacting it would be for nothing.
   function topicCompactionTarget(topic) {
-    const agent = topic?.chiefAgentId ? db.getAgent(topic.chiefAgentId) : null
-    const harness = String(agent?.harness || db.getSettings().defaultHarness || defaultHarness || 'hermes-acp')
-    const sessionAgent = topic?.sessionId && typeof runtime?.getSession === 'function'
-      ? String(runtime.getSession(topic.sessionId)?.agent || '')
-      : ''
-    const engine = sessionAgent || resolveRuntimeEngine(harness)
-    let manifest = registry?.get?.(harness) || null
-    if (!manifest && registry?.list) {
-      manifest = registry.list().find(m => (m._meta?.['infinite-code']?.engine || stripAcpSuffix(m.id)) === engine) || null
+    const manifestEngine = m => String(m._meta?.['infinite-code']?.engine || stripAcpSuffix(m.id))
+    let engine = topic?.sessionId ? String(runtime?.getSession?.(topic.sessionId)?.agent || '') : ''
+    if (engine && topicSessionLeftBehind(topic, engine)) engine = ''
+    const basis = engine ? 'session' : 'next-turn'
+    let harness = ''
+    if (engine) {
+      harness = [
+        runtime.getSessionModelConfig?.(topic.sessionId)?.harness,
+        topic.modelState?.harness,
+        topic.chiefAgentId ? db.getAgent(topic.chiefAgentId)?.harness : '',
+      ].find(h => h && resolveRuntimeEngine(h) === engine) || engine
+    } else {
+      const chief = pickAgentByRole(topic?.chiefAgentId || db.getSettings().chiefAgentId, 'chief')
+      harness = String(pickTopicConfig(topic, chief).pick.config.harness || db.getSettings().defaultHarness || defaultHarness || 'hermes-acp')
+      engine = resolveRuntimeEngine(harness)
     }
+    const manifest = registry?.get?.(harness) || registry?.list?.().find(m => manifestEngine(m) === engine) || null
     const meta = manifest?._meta?.['infinite-code'] || {}
+    // true, or "version" (the installed CLI version decides): worth trying, and the engine has the last word. Only an
+    // explicit false rules compaction out up front.
     const compaction = meta.capabilities?.compaction === undefined ? null : meta.capabilities.compaction
     const compactMs = Number(meta.timeouts?.compactMs) > 0 ? Number(meta.timeouts.compactMs) : null
     const protocol = meta.protocol || 'acp'
@@ -9232,7 +9618,7 @@ export function createOrchestrator({
     else if (!adapter || typeof adapter.compact !== 'function') reason = `引擎 ${engine} 未安装或不提供压缩接口`
     else if (protocol === 'stream-json') reason = `${harnessId} 属 stream-json 引擎：每条提示一个进程，没有常驻会话可压缩`
     else if (compaction === false) reason = `${harnessId} 的清单声明 capabilities.compaction=false（引擎不支持主动压缩）`
-    return { agent, harness: harnessId, engine, adapter, protocol, compaction, compactMs, supported: !reason, reason }
+    return { basis, harness: harnessId, engine, adapter, protocol, compaction, compactMs, supported: !reason, reason }
   }
 
   // With autoCompact on, a topic's messages and wakes queue while its session compacts (drainTopicQueue, mustQueue,
@@ -9258,11 +9644,12 @@ export function createOrchestrator({
     const topic = db.getTopic(topicId)
     if (!topic) throw makeRpcError(`Topic not found: ${topicId}`, ERROR_CODES.RPC_BAD_INPUT, 404)
     const target = topicCompactionTarget(topic)
-    const sessionId = String(topic.sessionId || '')
+    const sessionId = target.basis === 'session' ? String(topic.sessionId) : ''
     const before = topicContextFigures(topic.modelState)
     const capability = {
       topicId,
       sessionId,
+      basis: target.basis,
       harness: target.harness,
       engine: target.engine,
       supported: target.supported,
@@ -9279,7 +9666,13 @@ export function createOrchestrator({
       throw compactError(`无法压缩：${target.reason}`, { code: 'COMPACT_UNSUPPORTED', status: 409, reason: target.reason })
     }
     if (!sessionId) {
-      throw compactError('无法压缩：该话题还没有引擎会话（尚未和总管对话过），没有可压缩的上下文', { code: 'COMPACT_NO_SESSION', status: 409 })
+      let message = '无法压缩：该话题还没有引擎会话（尚未和总管对话过），没有可压缩的上下文'
+      if (topic.sessionId) {
+        message = runtime?.getSession?.(topic.sessionId)
+          ? '无法压缩：已换用其他引擎，下一条消息会新开会话，旧会话不再使用'
+          : '无法压缩：引擎会话不在本进程中（内核重启后尚未恢复），先给总管发一条消息唤醒会话再压缩'
+      }
+      throw compactError(message, { code: 'COMPACT_NO_SESSION', status: 409 })
     }
     if (compactingSessions.has(sessionId)) {
       throw compactError('该会话已有一次压缩在进行，请等它结束', { code: 'COMPACT_IN_PROGRESS', status: 409 })
@@ -9654,27 +10047,49 @@ export function createOrchestrator({
     return updated
   }
 
-  // #235 Controlled progress write for the active builder card: lightweight targeted update + SSE broadcast.
-  function updateTodoProgress({ todoId, progress } = {}) {
+  // What an active builder reports on its own card (#235 progress line, #364 plan): only while the card is building.
+  function reportingTodo(todoId, what) {
     const id = String(todoId ?? '').trim()
     if (!id) throw Object.assign(new Error('todoId 不能为空'), { status: 400 })
     const cur = db.getTodo(id)
     if (!cur) throw Object.assign(new Error(`Todo not found: ${id}`), { status: 404 })
     if (cur.phase !== 'building') {
-      throw Object.assign(new Error(`当前任务卡处于 ${cur.phase} 阶段，仅在 building 执行中允许更新进展`), { status: 409 })
+      throw Object.assign(new Error(`当前任务卡处于 ${cur.phase} 阶段，仅在 building 执行中允许更新${what}`), { status: 409 })
     }
-    const norm = normalizeTodoProgress(progress, MAX_TODO_PROGRESS_CHARS)
-    if (!norm.ok) throw Object.assign(new Error(norm.error), { status: 400 })
-    const at = clock()
-    const updated = db.setTodoProgress(id, { progress: norm.progress, progressUpdatedAt: at })
+    return cur
+  }
+
+  // Lightweight targeted update + SSE broadcast.
+  function writeTodoReport(id, patch) {
+    const updated = db.setTodoProgress(id, { ...patch, progressUpdatedAt: clock() })
     if (!updated) throw Object.assign(new Error(`Todo not found: ${id}`), { status: 404 })
     emit('core.todo.progress', {
       todoId: updated.id,
       number: updated.number,
       progress: updated.progress,
       progressUpdatedAt: updated.progressUpdatedAt,
+      ...(patch.agentTodos ? { agentTodos: updated.agentTodos } : {}),
       updatedAt: updated.updatedAt,
     })
+    return updated
+  }
+
+  // #364 The whole plan is replaced. The progress line follows it, so the board, the Chief and the drawer show the
+  // current step without a second call; clearing the plan leaves the line alone.
+  function updateAgentTodos({ todoId, todos } = {}) {
+    const cur = reportingTodo(todoId, '待办清单')
+    const norm = normalizeAgentTodos(todos)
+    if (!norm.ok) throw Object.assign(new Error(norm.error), { status: 400 })
+    const line = agentTodosProgressLine(norm.todos)
+    const updated = writeTodoReport(cur.id, { agentTodos: norm.todos, progress: line || cur.progress })
+    return { todoId: updated.id, agentTodos: updated.agentTodos, progress: updated.progress, progressUpdatedAt: updated.progressUpdatedAt }
+  }
+
+  function updateTodoProgress({ todoId, progress } = {}) {
+    const { id } = reportingTodo(todoId, '进展')
+    const norm = normalizeTodoProgress(progress, MAX_TODO_PROGRESS_CHARS)
+    if (!norm.ok) throw Object.assign(new Error(norm.error), { status: 400 })
+    const updated = writeTodoReport(id, { progress: norm.progress })
     return {
       todoId: updated.id,
       number: updated.number,
@@ -9709,12 +10124,19 @@ export function createOrchestrator({
   }
 
   const {
-    recordMergeStart, mergeBranch, settleMergedBranch, settleMergeFailure, settleNonGitCompletion,
+    recordMergeStart, landBranches, settleMergedBranch, settleMergeFailure, settleNonGitCompletion,
     consumeMergeSettlementSync, unlockDependentTodos, syncWorkJournal,
   } = createMergeSettlement({
-    db, runtime, clock, emit, log, mergeWorktreeBranch, worktreesRoot, hygieneService,
+    db, runtime, clock, emit, log, mergeWorktreeBranches, worktreesRoot, hygieneService,
     scheduleOutboxRetry, readDurableOutbox, withSettlementTransaction, stampSettlement, emitCollectedEvents,
     settleSupersededCardsForTodo, createAutoMergedSummaryCardSync,
+  })
+  const mergeTrain = createMergeTrain({
+    db, clock, emit, log, mergeQueue, maxCars: mergeTrainMax(mergeTrainLimit), worktreesRoot,
+    isStopping: () => shuttingDown, isDisposed: () => disposed,
+    lockCard: lockTodoFinalization, unlockCard: id => inFlightMerges.delete(id),
+    readMergeFacts, judgeMergeFacts, assertMergeable, runTrackedTestGate, ensureWorktreeDeps, clearLiveActivity,
+    recordMergeStart, landBranches, settleMerged, settleMergeFailure, wakeManagingTopic,
   })
 
   // Pass tables by reference. Read late-bound and replaceable values at their original points in diagnostics.
@@ -9742,7 +10164,7 @@ export function createOrchestrator({
   } = createStateViews({
     db, clock, rpcView, runtime, adapters,
     activeTopicRuns, activeBuilds, activeReviews, sessionActivity, stallWatch,
-    gateOwnerFor, readTodoBaseDrift, topicSessionIds, maintenanceStopView, quotaGateSnapshot, listAvailableHarnesses,
+    gateOwnerFor, readTodoBaseDrift, topicSessionIds, maintenanceStopView, quotaGateSnapshot, snapshotHarnesses,
   })
 
   // #304 Build, review and runtime-event settlement share the run tables and settlement chains above by reference.
@@ -9761,13 +10183,14 @@ export function createOrchestrator({
     assertAdhocAgentUnchanged, requireAdhocAgent, recordTodoJournal, forgetStall, clearLiveActivity,
   })
   const { consumeReviewSettlement, executeApprovedAutoMerge, settleLiveReviewRun } = createReviewSettlement({
-    db, runtime, clock, emit, log, drainOnStartup, isDisposed, isStopping,
+    db, runtime, clock, emit, log, isDisposed, isStopping,
     git: { readReviewBinding },
     activeBuilds, activeReviews, settledRuns, settlingRuns, pendingReviewNudges,
     readRunSettlement, stampSettlement, scheduleOutboxRetry, emitCollectedEvents, serializeTodoSettlement,
-    wakeManagingTopic, drainTodoQueue, runIndependentReview, mergeBuild, enqueueRepoAutoMerge, canonicalRepoKey,
+    wakeManagingTopic, drainTodoQueue, runIndependentReview, mergeBuild,
     readTodoBaseDrift, materializeRunText, readLastAssistantReply,
-    buildHostDeliverySnapshotSync, syncTodoDeliveryCardWithSnapshot, attachUiChangeSinceConfirm,
+    buildHostDeliverySnapshotSync, syncTodoDeliveryCard, syncTodoDeliveryCardWithSnapshot, attachUiChangeSinceConfirm,
+    createQuestionCardSync,
     releaseCooldownOnSuccess, countQuotaFailure, quotaFailureKind, syncQuotaPause,
     resolveEffectiveModelFailure, diagnoseRunFailure, resolveTodoBuildModelInfo,
     holdBuildForRetry, recordTodoJournal, watchStall, forgetStall, clearLiveActivity,
@@ -9798,10 +10221,12 @@ export function createOrchestrator({
     hasPendingTodoOutbox, acknowledgeAppliedOutbox, resolveTodoOutboxOwner, resolveTopicOutboxOwner, recordOutboxConflict,
     recordSupersededOutbox, pendingOutboxStop, retryAfterStop, serializeTodoSettlement,
     flushPendingTodoOutbox, flushPendingTopicOutbox, consumeTopicSettlementSync, consumeMergeSettlementSync,
-    consumeBuildSettlement, consumeReviewSettlement, executeApprovedAutoMerge, syncWorkJournal,
+    consumeBuildSettlement, consumeReviewSettlement, executeApprovedAutoMerge, mergeDetached,
+    sweepMergeWorktrees: () => sweepMergeCandidates(worktreesRoot), wakeManagingTopic, syncWorkJournal,
     nextDispatchId, reviewDispatchId, holdBuildForRetry, holdInvalidAssignment, requireAdhocAgent, forgetStall,
     drainTodoQueue, topicStopPending, settleTopicModelSelection,
     getAutonomy, scheduleRestartResume, reconcileAutonomyAtBoot,
+    createQuestionCardSync, syncTodoPlanCardSync, syncTodoDeliveryCardWithSnapshot, buildHostDeliverySnapshotSync,
   })
 
   const orchestrator = {
@@ -9828,12 +10253,14 @@ export function createOrchestrator({
     getTodoRunStatus,
     createTodo,
     updateTodoProgress,
+    updateAgentTodos,
     deleteTodoSafely,
     approveDeploy,
     startBuild,
     drainTodoQueue,
     runIndependentReview,
     mergeBuild,
+    dispatchMerge,
     retryMerge,
     askUser,
     confirmPlan,
@@ -9842,9 +10269,12 @@ export function createOrchestrator({
     getCard,
     createCard,
     resolveCard,
+    acknowledgeCards,
     putAsideCard,
     reopenCard,
     declineCard,
+    setCardArchived,
+    resendCardReply,
     critiqueCard,
     syncTodoDeliveryCard,
     syncTodoPlanCard,
@@ -9923,7 +10353,7 @@ export function createOrchestrator({
           const moved = (status?.switches || 0) !== switches
           switches = status?.switches || 0
           if (moved && harnessAutoProbe && adapters) void Promise.resolve(discovery.refreshOne(m.id, { revalidate: true })).catch(() => {})
-          try { emit('core.harnesses.updated', { harnessId: m.id, harnesses: listAvailableHarnesses() }) } catch {}
+          try { emitHarnesses(m.id) } catch {}
         }))
       }
       if (adp.onHermesCatalog) {

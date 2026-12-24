@@ -1,3 +1,4 @@
+// @tier integration @area cards merge
 // #255 (OPT-1 Slice 3 + D3A) Integration & Guard Verification:
 // - Auto-synthesized pending-approval delivery cards: UI confirmation, manual merge, confirmUnreviewedMerge, deploy redline
 // - Auto-merge pure backend cards remain uninterrupted & produce non-blocking read-only result summary cards
@@ -24,7 +25,7 @@ import { waitUntil } from './helpers/deterministic.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
 import {
   isReadOnlySummaryCard,
-  listUnmatchedOpenCards,
+  listPendingCards,
   resolveCardActionButtons,
   summarizeHostFacts,
 } from '../frontend/src/lib/card-deck.js'
@@ -547,7 +548,7 @@ test('#255-3 部署红线（deploy 卡）自动入栈、禁止绕过红线与放
   assert.equal(approveRes.body.result.card.status, 'resolved')
   assert.ok(engine.db.getTodo(depTodo.id).deployApprovedAt > 0)
 
-  // Legacy todo-action approve_deploy automatically settles active deploy delivery card (no stale card left behind)!
+  // #350 The direct approve_deploy is refused while the card is open and names it; approving without the page settles it.
   const { todo: depTodo2 } = await engine.orchestrator.createTodo({
     projectId: project.id,
     topicId: topic.id,
@@ -557,8 +558,13 @@ test('#255-3 部署红线（deploy 卡）自动入栈、禁止绕过红线与放
   const depCard2 = engine.db.findActiveCard({ todoId: depTodo2.id, kind: 'delivery' })
   assert.ok(depCard2)
   const legacyRes = await rpcPost(baseUrl, 'todo-action', { todoId: depTodo2.id, action: 'approve_deploy', note: '旧入口放行' })
-  assert.equal(legacyRes.status, 200)
-  assert.equal(engine.db.getCard(depCard2.id).status, 'resolved', 'legacy approve_deploy converges open delivery card')
+  assert.equal(legacyRes.status, 409)
+  assert.equal(legacyRes.body.code, ERROR_CODES.CARD_GATE_PENDING)
+  assert.equal(legacyRes.body.cardId, depCard2.id)
+  assert.equal(engine.db.getTodo(depTodo2.id).deployApprovedAt, 0)
+  assert.equal(engine.db.getCard(depCard2.id).status, 'open')
+  await engine.orchestrator.approveDeploy({ todoId: depTodo2.id, note: '内核放行' })
+  assert.equal(engine.db.getCard(depCard2.id).status, 'resolved', 'approveDeploy converges the open delivery card')
 })
 
 test('#255-4 自动合入纯后端卡无打扰自动合入 + 只读结果摘要卡（不阻断）+ 重启恢复', async t => {
@@ -862,16 +868,11 @@ test('#255-6 纯逻辑与前端卡片叠守卫：UI 路径检测、Before/After 
   assert.equal(sumFacts.todo.mergeCommitSha, 'abcdef1234567890')
   assert.equal(sumFacts.deliveryState.uiConfirmed, true)
 
-  // ApprovalInbox deduplication covers todo-deploy & todo-unreviewed-merge delivery cards
-  const approvals = [
-    { kind: 'todo-deploy', todoId: 'td-dep' },
-    { kind: 'todo-unreviewed-merge', todoId: 'td-unrev' },
-  ]
+  // #346 Every open delivery card counts as pending; the auto-merge summary note does not.
   const cards = [
     { id: 'cd-1', kind: 'delivery', status: 'open', todoId: 'td-dep' },
-    { id: 'cd-2', kind: 'delivery', status: 'open', todoId: 'td-unrev' },
-    { id: 'cd-3', kind: 'delivery', status: 'open', todoId: 'td-ui' },
-    { id: 'cd-4', kind: 'note', status: 'open', todoId: 'td-done' },
+    { id: 'cd-2', kind: 'delivery', status: 'open', todoId: 'td-ui' },
+    { id: 'cd-3', kind: 'note', status: 'open', todoId: 'td-done' },
   ]
-  assert.deepEqual(listUnmatchedOpenCards(cards, approvals).map(c => c.id), ['cd-3', 'cd-4'])
+  assert.deepEqual(listPendingCards(cards).map(c => c.id).sort(), ['cd-1', 'cd-2'])
 })

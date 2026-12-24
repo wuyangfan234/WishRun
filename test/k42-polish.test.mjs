@@ -1,3 +1,4 @@
+// @tier unit
 // #42 polish: KB summarize keeps underscores + filters/sort, Markdown export, schedule presets,
 // shortcut sheet key, IME guard, and the ConfirmDialog wiring on every irreversible delete.
 // Pure helpers are imported directly; JSX wiring is checked by source assertions
@@ -192,7 +193,8 @@ test('IME guard swallows the candidate-commit Enter but not a real Enter', () =>
 
 test('IME guard is wired into the inputs listed by the card (existing two composer guards untouched)', () => {
   const files = {
-    'frontend/src/components/TodoDetailDrawer.jsx': 3,
+    // #346 移除答题输入框，#350 移除方案批注输入框（都改到许愿台），抽屉只剩发指令这 1 个，仍带 IME 守卫
+    'frontend/src/components/TodoDetailDrawer.jsx': 1,
     'frontend/src/components/SchedulesView.jsx': 2,
     'frontend/src/components/AgentsView.jsx': 5,
     'frontend/src/components/DocsMemoriesView.jsx': 4,
@@ -204,6 +206,28 @@ test('IME guard is wired into the inputs listed by the card (existing two compos
   const wb = read('frontend/src/components/WorkbenchView.jsx')
   assert.equal((wb.match(/onCompositionStart/g) || []).length >= 2, true)
   assert.match(read('frontend/src/App.jsx'), /installGlobalImeGuard\(document\)/)
+})
+
+// Opening tags of the named elements. A tag ends at the first `>` outside braces, so arrow functions in props do not
+// cut it short.
+function openingTags(src, names) {
+  return [...src.matchAll(new RegExp(`<(?:${names.join('|')})\\b`, 'g'))].map(({ index }) => {
+    let depth = 0
+    let end = index
+    for (; end < src.length; end += 1) {
+      if (src[end] === '{') depth += 1
+      else if (src[end] === '}') depth -= 1
+      else if (src[end] === '>' && depth === 0) break
+    }
+    return src.slice(index, end + 1)
+  })
+}
+
+test('#346 every text input in the card drawer carries the IME guard', () => {
+  const tags = openingTags(read('frontend/src/components/TodoDetailDrawer.jsx'), ['textarea', 'input'])
+    .filter(tag => !/\btype="(?:checkbox|radio|file|hidden|range)"/.test(tag))
+  assert.ok(tags.some(tag => tag.startsWith('<textarea')), 'the instruction box is still a textarea')
+  for (const tag of tags) assert.match(tag, /\{\.\.\.imeGuardProps\(/, `unguarded text input: ${tag}`)
 })
 
 test('irreversible deletes go through ConfirmDialog (card / schedule / topic); AgentsView keeps its own two-step', () => {

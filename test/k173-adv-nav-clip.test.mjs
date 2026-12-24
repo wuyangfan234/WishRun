@@ -1,3 +1,4 @@
+// @tier render @area settings
 // k173 Settings -> Advanced sticky section nav mobile clipping & auto-reveal tests:
 // - Pure math tests for edge fade flags and active-item horizontal scroll positioning
 // - Static guard for token-driven edge fades (zero color literals, zero transition-all,

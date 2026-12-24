@@ -147,7 +147,7 @@ const QuotaStrip = memo(function QuotaStrip({
             >
               <span className={`ic-quota-dot is-${item.tone}`} aria-hidden="true" />
               <span className="ic-quota-name">{item.shortName}</span>
-              <strong className="ic-quota-val">{item.metric}</strong>
+              <strong className="ic-quota-val">{item.windowLabel ? `${item.windowLabel} ${item.metric}` : item.metric}</strong>
               {item.pct !== null && (
                 <span className="ic-quota-mini-bar" aria-hidden="true">
                   <span

@@ -1,3 +1,4 @@
+// @tier render @area cards
 // IC_K252_EVIDENCE=1 node --test test/k252-card-deck-render.test.mjs
 // #252 (OPT-1 Slice 2) Real-render verification: real kernel (SQLite + HTTP/RPC + SSE) + headless Chromium.
 // Covers: topbar capsule & ⌘⇧D trigger, Stack/List toggle, non-disruptive new card arrival + #188 delta sync,
@@ -134,7 +135,7 @@ async function initTempRepo(baseDir, newPng) {
   return { repoDir, headSha }
 }
 
-renderTest('#252 真渲染：居中卡片叠舞台全链路（Stack/List、多题手写、⌘1–4/⇧⌘[/]、Put aside/Decline、陈旧 offer 冲突、附言与线程、Before/After 对比、桌面/窄屏、亮/暗、中/英）', {
+renderTest('#252 真渲染：居中许愿台全链路（左列表右详情、多题手写、⌘1–4/⇧⌘[/]、Put aside/Decline、陈旧 offer 冲突、附言与线程、Before/After 对比、桌面/窄屏、亮/暗、中/英）', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 120000,
 }, async signal => {
   const [debugPort] = await freePorts(1)
@@ -469,8 +470,6 @@ renderTest('#252 真渲染：居中卡片叠舞台全链路（Stack/List、多�
     assert.equal(await evaluate(`document.querySelector('.ic-inbox-pill-count')?.innerText`), '4')
 
     await evaluate(`document.querySelector('[data-testid="approval-inbox-btn"]').click()`)
-    await wait(`!!document.querySelector('[data-testid="approval-open-deck-btn"]')`)
-    await evaluate(`document.querySelector('[data-testid="approval-open-deck-btn"]').click()`)
     await wait(`document.querySelector('[data-testid="deck-active-card"]')?.dataset.cardId === ${q(multiCard.id)}`)
     await waitCssSettled(evaluate, '[data-testid="card-deck-stage"]', { label: 'deck stage open' })
 
@@ -479,7 +478,7 @@ renderTest('#252 真渲染：居中卡片叠舞台全链路（Stack/List、多�
     assert.equal(selectedCount, 0, 'recommended/default/asBuilt options must NEVER be pre-selected')
     assert.equal(await evaluate(`!!document.querySelector('[data-testid="deck-opt-pro-q1-decl"]') && !!document.querySelector('[data-testid="deck-opt-con-q1-decl"]')`), true)
 
-    await capture('01-desktop-stack-decision-zh-light')
+    await capture('01-desktop-decision-zh-light')
 
     // 2. Test ⌘⇧D close & reopen toggle
     await dispatchShortcut('D', 'KeyD', { metaKey: true, shiftKey: true })
@@ -487,13 +486,11 @@ renderTest('#252 真渲染：居中卡片叠舞台全链路（Stack/List、多�
     await dispatchShortcut('D', 'KeyD', { metaKey: true, shiftKey: true })
     await wait(`document.querySelector('[data-testid="deck-active-card"]')?.dataset.cardId === ${q(multiCard.id)}`)
 
-    // 3. Test List view + capture
-    await evaluate(`document.querySelector('[data-testid="deck-mode-list"]').click()`)
-    await wait(`!!document.querySelector('[data-testid="deck-list-view"]') && document.querySelectorAll('[data-testid^="deck-list-card-"]').length === 4`)
-    await capture('04-desktop-list-view-zh-light')
+    // 3. The list stays beside the card
+    assert.equal(await evaluate(`document.querySelectorAll('.ic-deck-row').length`), 4)
 
-    // Jump straight into Delivery card from List view
-    await evaluate(`document.querySelector('[data-testid="deck-list-open-' + ${q(deliveryCard.id)} + '"]').click()`)
+    // Jump straight into the delivery card from the list
+    await evaluate(`document.querySelector('[data-testid="deck-row-' + ${q(deliveryCard.id)} + '"]').click()`)
     await wait(`document.querySelector('[data-testid="deck-active-card"]')?.dataset.cardId === ${q(deliveryCard.id)}`)
     await wait(`!!document.querySelector('[data-testid="deck-facts-bar"]') && !!document.querySelector('[data-testid="deck-risk-radar"]')`)
 
@@ -506,7 +503,7 @@ renderTest('#252 真渲染：居中卡片叠舞台全链路（Stack/List、多�
     assert.equal(await evaluate(`document.querySelector('[data-testid="deck-fact-review"]')?.dataset.reviewStatus`), 'approved')
     assert.equal(await evaluate(`!!document.querySelector('[data-testid="compare-new-badge"]')`), true)
 
-    await capture('02-desktop-stack-delivery-compare-sbs-zh-light')
+    await capture('02-desktop-delivery-compare-sbs-zh-light')
 
     // Switch compare viewer to Curtain Slider mode and drag slider to 35%
     await evaluate(`document.querySelector('[data-testid="compare-mode-slider"]').click()`)
@@ -519,7 +516,7 @@ renderTest('#252 真渲染：居中卡片叠舞台全链路（Stack/List、多�
       el.dispatchEvent(new Event('change', { bubbles: true }))
     })()`)
     await wait(`document.querySelector('[data-testid="compare-slider-clip"]')?.style.clipPath === 'inset(0px 65% 0px 0px)' || document.querySelector('[data-testid="compare-slider-clip"]')?.style.clipPath === 'inset(0 65% 0 0)'`)
-    await capture('03-desktop-stack-delivery-slider-zh-light')
+    await capture('03-desktop-delivery-slider-zh-light')
 
     // Switch compare viewer to Toggle mode & verify Before/After toggle + Lightbox zoom
     await evaluate(`document.querySelector('[data-testid="compare-mode-toggle"]').click()`)
@@ -547,23 +544,27 @@ renderTest('#252 真渲染：居中卡片叠舞台全链路（Stack/List、多�
       return /\\p{Script=Han}/u.test(topbar + factsHead + compareHead)
     })()`)
     assert.equal(enChromeHan, false, 'English deck chrome must contain zero Chinese characters')
-    await capture('07-desktop-stack-delivery-en-light')
+    await capture('07-desktop-delivery-en-light')
 
     // Switch to dark theme (EN dark)
     await evaluate(`document.querySelector('[data-testid="topbar-theme"]').click()`)
     await wait(`document.documentElement.dataset.theme === 'dark'`)
-    await capture('08-desktop-stack-delivery-en-dark')
+    await capture('08-desktop-delivery-en-dark')
 
-    // Mobile 390×844 (EN light List mode)
+    // Mobile 390×844 (EN light): back from the card to the list
     await evaluate(`document.querySelector('[data-testid="topbar-theme"]').click()`)
     await wait(`document.documentElement.dataset.theme === 'light'`)
-    await evaluate(`document.querySelector('[data-testid="deck-mode-list"]').click()`)
-    await wait(`!!document.querySelector('[data-testid="deck-list-view"]')`)
     await page.send('Emulation.setDeviceMetricsOverride', MOBILE)
     await wait(`window.innerWidth === 390`)
+    await evaluate(`document.querySelector('[data-testid="deck-back-to-list"]').click()`)
+    await wait(`document.querySelector('[data-testid="deck-list"]').getClientRects().length > 0`)
     await capture('11-mobile-390-list-en-light')
 
-    // Switch back to ZH, mobile dark Delivery card + mobile light Decision card
+    // Switch back to ZH, mobile dark Delivery card + mobile light Decision card. #372 The phone chat has no top bar:
+    // step back to the topic list under the desk first.
+    await wait(`!!document.querySelector('[data-testid="chat-back"]')`)
+    await evaluate(`document.querySelector('[data-testid="chat-back"]').click()`)
+    await wait(`!!document.querySelector('[data-testid="topbar-more"]')`)
     await evaluate(`localStorage.setItem('infinite-code:locale', 'zh')`)
     await evaluate(`document.querySelector('[data-testid="topbar-more"]')?.click()`)
     await wait(`!!document.querySelector('.ic-locale-toggle')`)
@@ -572,9 +573,9 @@ renderTest('#252 真渲染：居中卡片叠舞台全链路（Stack/List、多�
     await evaluate(`document.querySelector('[data-testid="topbar-more"]')?.click()`)
     await evaluate(`document.querySelector('[data-testid="topbar-theme"]')?.click()`)
     await wait(`document.documentElement.dataset.theme === 'dark'`)
-    await evaluate(`document.querySelector('[data-testid="deck-list-open-' + ${q(deliveryCard.id)} + '"]').click()`)
+    await evaluate(`document.querySelector('[data-testid="deck-row-' + ${q(deliveryCard.id)} + '"]').click()`)
     await wait(`document.querySelector('[data-testid="deck-active-card"]')?.dataset.cardId === ${q(deliveryCard.id)}`)
-    await capture('10-mobile-390-stack-delivery-zh-dark')
+    await capture('10-mobile-390-delivery-zh-dark')
 
     // Mobile 390 light Decision card
     await evaluate(`document.querySelector('[data-testid="deck-close-btn"]').click()`)
@@ -583,17 +584,17 @@ renderTest('#252 真渲染：居中卡片叠舞台全链路（Stack/List、多�
     await evaluate(`document.querySelector('[data-testid="topbar-theme"]')?.click()`)
     await wait(`document.documentElement.dataset.theme === 'light'`)
     await dispatchShortcut('D', 'KeyD', { metaKey: true, shiftKey: true })
-    await wait(`!!document.querySelector('[data-testid="deck-active-card"]')`)
-    await evaluate(`document.querySelector('[data-testid="deck-dot-0"]')?.click()`)
+    await wait(`document.querySelector('[data-testid="deck-list"]')?.getClientRects().length > 0`)
+    await evaluate(`document.querySelector('[data-testid="deck-row-' + ${q(multiCard.id)} + '"]').click()`)
     await wait(`document.querySelector('[data-testid="deck-active-card"]')?.dataset.cardId === ${q(multiCard.id)}`)
-    await capture('09-mobile-390-stack-decision-zh-light')
+    await capture('09-mobile-390-decision-zh-light')
 
     // Restore Desktop 1440, capture ZH dark Decision card, then switch back to ZH light for full interactive flow
     await page.send('Emulation.setDeviceMetricsOverride', DESKTOP)
     await wait(`window.innerWidth === 1440`)
     await evaluate(`document.querySelector('[data-testid="topbar-theme"]').click()`)
     await wait(`document.documentElement.dataset.theme === 'dark'`)
-    await capture('06-desktop-stack-decision-zh-dark')
+    await capture('06-desktop-decision-zh-dark')
     await evaluate(`document.querySelector('[data-testid="topbar-theme"]').click()`)
     await wait(`document.documentElement.dataset.theme === 'light'`)
 
@@ -692,7 +693,7 @@ renderTest('#252 真渲染：居中卡片叠舞台全链路（Stack/List、多�
     await wait(`!!document.querySelector('[data-testid="deck-conflict-banner"]')`)
     assert.equal(db.getCard(quickCard.id).status, 'open', 'stale offer submission must be rejected with 409')
     assert.equal(await evaluate(`document.querySelector('[data-testid="deck-note-input"]').value`), '确认按 r2 立即清理', 'note draft must be preserved after 409 conflict')
-    await capture('05-desktop-stack-thread-conflict-zh-light')
+    await capture('05-desktop-thread-conflict-zh-light')
 
     // Click "加载最新版本" -> now press ⌘2 -> quickCard resolves cleanly at r2 with option 2 + preserved note!
     await evaluate(`document.querySelector('[data-testid="deck-btn-reload-latest"]').click()`)

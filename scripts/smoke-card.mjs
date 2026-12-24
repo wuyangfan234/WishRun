@@ -16,6 +16,7 @@ import { createCoreEngine, MCP_SERVER_NAME } from '../src/core/index.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createAcpAdapter } from '../src/harness/acp/adapter.mjs'
 import { createStreamJsonAdapter } from '../src/harness/stream-json/adapter.mjs'
+import { createPiRpcAdapter } from '../src/harness/pi-rpc/adapter.mjs'
 import { createHermesAcpAdapter } from '../src/adapters/hermes-acp.mjs'
 import { META_KEY } from '../src/harness/manifest.mjs'
 import { createHarnessAdapters, createHarnessRegistry, createProtocolAdapterBuilder, engineOf } from '../src/harness/registry.mjs'
@@ -335,7 +336,7 @@ export async function runSmokeCard(argv = process.argv.slice(2)) {
         cwd: workspaceRoot,
         permission: process.env.INFINITE_CODE_PERMISSION || undefined,
         mode: process.env.INFINITE_CODE_ACP_MODE || undefined,
-        mcpListed: ({ sessionId, since }) => bridge.toolsListedSince(sessionId, since),
+        mcpListed: ({ sessionId, since, waitMs, signal }) => bridge.whenToolsListed(sessionId, since, waitMs, { signal }),
         log,
         frameLog,
       }
@@ -349,6 +350,7 @@ export async function runSmokeCard(argv = process.argv.slice(2)) {
       return createProtocolAdapterBuilder({
         acp: manifest => createAcpAdapter({ manifest, ...common }),
         'stream-json': manifest => createStreamJsonAdapter({ manifest, cwd: common.cwd, log, mcpListed: common.mcpListed, frameLog }),
+        'pi-rpc': manifest => createPiRpcAdapter({ manifest, ...common }),
       })(m)
     },
   })

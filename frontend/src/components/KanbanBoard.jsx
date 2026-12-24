@@ -413,7 +413,10 @@ export function BoardFilterChips({ filters, onChange, todos, agents }) {
   )
 }
 
-function TodoCard({ card, projectsById, laneId = '', fx = false, now = 0, liveNow = 0, agents, modelWindows, contextWarnPercent, onSelectTodo, topicsById, activeTopicId, onSelectTopic }) {
+// #352 Memoized: while a card runs, the board renders every second. The language is not a prop, so the card has to
+// subscribe to it itself.
+const TodoCard = memo(function TodoCard({ card, projectsById, laneId = '', fx = false, now = 0, liveNow = 0, agents, modelWindows, contextWarnPercent, onSelectTodo, topicsById, activeTopicId, onSelectTopic }) {
+  useI18n()
   const project = projectsById?.get(card.projectId)
   const projectLabel = project?.displayName || project?.name || card.projectName || card.projectId || translate('board.noProject')
   const pm = PHASE_META[card.phase] || { label: card.phase, tone: 'neutral' }
@@ -654,7 +657,7 @@ function TodoCard({ card, projectsById, laneId = '', fx = false, now = 0, liveNo
       )}
     </button>
   )
-}
+})
 
 // "To do" lane: compact two-row entries for active schedules (cards + topics), in a section pinned atop the lane.
 // A card entry keeps the board card contract (detail drawer on click, drag into the composer, data-flip-id /
@@ -1129,7 +1132,7 @@ const KanbanBoard = memo(function KanbanBoard({
                     laneId={col.id}
                     fx={fxIds.has(card.id)}
                     now={now}
-                    liveNow={liveNow}
+                    liveNow={isActiveCol ? liveNow : 0}
                     agents={agents}
                     modelWindows={modelWindows}
                     contextWarnPercent={contextWarnPercent}

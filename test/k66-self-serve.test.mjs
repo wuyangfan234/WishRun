@@ -1,3 +1,4 @@
+// @tier integration @area knowledge todos
 // #66 能力天花板：worker prompt 明确授权写记忆/技能/工具 + 全局技能库（pending→approved）+ workspace（无 git）落点
 // + `.agents/tools` 脚本索引 + 三段独立预算（仓库技能优先）+ 名称/路径穿越拒绝 + 两个评审 RPC。
 import { test } from 'node:test'
@@ -243,7 +244,7 @@ test('#66 workspace project end-to-end: card A writes memory + inbox skill + too
   mkdirSync(plain, { recursive: true })
   const engine = createCoreEngine({ dataDir, workspaceDir: join(root, 'ws'), runtime, adapters: new Map(), defaultHarness: 'hermes-acp', log: quiet })
   try {
-    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 48, 'expected native MCP tool count')
+    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 52, 'expected native MCP tool count')
     engine.db.updateSettings({ maxConcurrentBuilds: 5 })
     const { project } = await engine.dispatchRpc('add-project', { name: 'plain', repoPath: plain, ownerAgentId: 'agent-builder' })
     const { todo: a } = await engine.orchestrator.createTodo({ projectId: project.id, title: 'A', kind: 'code', spec: 'A' })

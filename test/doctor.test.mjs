@@ -1,3 +1,4 @@
+// @tier integration @area ops engine
 // Tests for read-only environment diagnostics (`src/doctor.mjs` & `node main.mjs --doctor [--json]`).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'

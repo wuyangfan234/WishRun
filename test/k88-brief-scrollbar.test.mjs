@@ -1,3 +1,4 @@
+// @tier unit
 // #88 简报滚动条可见 + 底部渐隐提示。只读样式文本（源码 + 已提交的 web/dist/app.css），锁两件事：
 // ① 标准属性 scrollbar-width / scrollbar-color 只能留在 @supports not selector(::-webkit-scrollbar) 里。
 //    在 macOS Chromium 上，元素一旦设了标准属性，::-webkit-scrollbar 就被忽略、退回 overlay（槽位 0）；

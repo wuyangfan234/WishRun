@@ -5,13 +5,16 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import {
-  copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync,
+  existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync,
 } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createFileGate, waitUntil } from './deterministic.mjs'
 import { listSharedLeftovers } from './k249-shared-probe.mjs'
-import { findChromium, renderLockDir, renderQuotaDir, reserveProbeQuota, slotLockDir } from './real-render.mjs'
+import {
+  DESKTOP_MOUSE_ARGS, acquireRenderLock, findChromium, renderLockDir, renderQuotaDir, reserveProbeQuota, slotLockDir,
+} from './real-render.mjs'
+import { copyWithImports } from './fake-worktree.mjs'
 import { makeTempRoot, removeTempRoot } from './temp-dir.mjs'
 import { processGroupAlive, readTempRegistry } from '../../src/shared/temp-registry.mjs'
 
@@ -67,6 +70,7 @@ function writeBarrierRenderFile(path, {
   waitFile = '',
   secondTest = false,
   waitMs = 10_000,
+  extraArgs = [],
 }) {
   const body = `
 import assert from 'node:assert/strict'
@@ -88,7 +92,7 @@ async function runCase(tag, ready, wait) {
   const [debugPort] = await freePorts(1)
   let browser, page
   try {
-    browser = await launchChromium({ binary, debugPort, userDataDir: join(process.env.TMPDIR, 'unused-' + tag) })
+    browser = await launchChromium({ binary, debugPort, userDataDir: join(process.env.TMPDIR, 'unused-' + tag), extraArgs: ${JSON.stringify(extraArgs)} })
     page = await openPage(debugPort)
     await page.send('Page.navigate', { url: ${JSON.stringify(originUrl)} + '/' + encodeURIComponent(tag) })
     const prevStorage = await page.evaluate("localStorage.getItem('ic_k253_slot_val')")
@@ -446,21 +450,7 @@ export async function runMultiWorktreeMultiSlotProbe(t) {
   mkdirSync(tmp)
   t.after(() => removeTempRoot(root))
 
-  const makeFakeWt = name => {
-    const wt = join(root, name)
-    for (const rel of [
-      'test/helpers/real-render.mjs',
-      'scripts/run-tests.mjs',
-      'src/harness/cli-process.mjs',
-      'src/shared/temp-registry.mjs',
-      'src/shared/safe-remove.mjs',
-      'src/lock.mjs',
-    ]) {
-      mkdirSync(dirname(join(wt, rel)), { recursive: true })
-      copyFileSync(join(REPO_ROOT, rel), join(wt, rel))
-    }
-    return wt
-  }
+  const makeFakeWt = name => copyWithImports(join(root, name), 'scripts/run-tests.mjs', 'scripts/test-profile-reporter.mjs')
 
   const wtA = makeFakeWt('wt-a')
   const wtB = makeFakeWt('wt-b')
@@ -519,15 +509,7 @@ export async function runCrossWorktreeQuotaProbe(t) {
   const tmp = join(root, 'tmp')
   mkdirSync(tmp)
   const quotaDir = renderQuotaDir({ root: tmp })
-  const makeFakeWt = name => {
-    const wt = join(root, name)
-    for (const rel of ['test/helpers/real-render.mjs', 'scripts/run-tests.mjs', 'src/harness/cli-process.mjs',
-      'src/shared/temp-registry.mjs', 'src/shared/safe-remove.mjs', 'src/lock.mjs']) {
-      mkdirSync(dirname(join(wt, rel)), { recursive: true })
-      copyFileSync(join(REPO_ROOT, rel), join(wt, rel))
-    }
-    return wt
-  }
+  const makeFakeWt = name => copyWithImports(join(root, name), 'scripts/run-tests.mjs', 'scripts/test-profile-reporter.mjs')
   const labels = ['a1', 'a2', 'b1', 'b2', 'c1', 'c2']
   const gates = Object.fromEntries(labels.map(label => [label, createFileGate(root, label)]))
   const runs = []
@@ -635,3 +617,66 @@ export async function runCrossWorktreeQuotaProbe(t) {
 }
 
 export { renderLockDir, slotLockDir }
+
+/** #365 probe: every token of the "machine" (a private quota root standing in for it) is held by somebody else for the
+ *  whole run. The real multi-slot probe, run as its own test process against that machine, must still pass. */
+export async function runSaturatedMachineProbe(t) {
+  if (!findChromium()) return { skipped: true }
+  t.after(await reserveProbeQuota(2, { label: t.name, signal: t.signal }))
+  const root = realpathSync(makeTempRoot('ic-k365-full-machine-'))
+  t.after(() => removeTempRoot(root))
+  const slots = 2
+  const quota = { dir: renderQuotaDir({ root }), slots }
+  const held = []
+  t.after(() => { for (const release of held) release() })
+  for (let i = 0; i < slots; i++) held.push(await acquireRenderLock({ dir: join(root, `other-${i}.lock`), slots: 1, quota }))
+
+  const run = spawnCollect(process.execPath, [
+    '--test', '--test-reporter=tap', '--test-name-pattern=^#253 multi-slot real Chromium', join(REPO_ROOT, 'test/k253-render-slots.test.mjs'),
+  ], {
+    cwd: REPO_ROOT,
+    env: cleanChildEnv(root, { IC_RENDER_GLOBAL_SLOTS: String(slots), IC_RENDER_PROBE_WAIT_MS: '300', IC_RENDER_TRACE: 'lock' }),
+  })
+  const res = await run.exit
+  const out = `${run.stdout()}\n${run.stderr()}`
+  assert.equal(res.code, 0, out)
+  assert.match(out, /^# pass 1$/m, 'the probe itself ran')
+  assert.match(out, /lock quota probe gave up after 300ms/, 'it did meet the full machine')
+  assert.deepEqual(held.map(release => readdirSync(release.quota.dir)), held.map(release => [release.quota.owner]), 'the holders kept their tokens')
+}
+
+/** #365 probe: one token in total. A worker launches a real Chromium and is SIGKILLed, so nobody answers a retire
+ *  request. The next worker must get the token and render, and the first Chromium must be gone. */
+export async function runKilledWorkerQuotaProbe(t) {
+  if (!findChromium()) return { skipped: true }
+  t.after(await reserveProbeQuota(1, { label: t.name, signal: t.signal }))
+  const originUrl = await startHtmlServer(t)
+  const root = realpathSync(makeTempRoot('ic-k365-orphan-'))
+  t.after(() => removeTempRoot(root))
+  const tmp = join(root, 'tmp')
+  mkdirSync(tmp)
+  const recordPath = join(root, 'records.jsonl')
+  const gate = createFileGate(root, 'killed')
+  const killed = join(root, 'killed.test.mjs')
+  const next = join(root, 'next.test.mjs')
+  // Extra arguments force a dedicated Chromium, the kind found holding tokens for over an hour.
+  writeBarrierRenderFile(killed, {
+    recordPath, label: 'killed', originUrl, readyFile: gate.readyPath, waitFile: gate.releasePath, waitMs: 60_000, extraArgs: DESKTOP_MOUSE_ARGS,
+  })
+  writeBarrierRenderFile(next, { recordPath, label: 'next', originUrl })
+  // Run the files directly: `node --test` would add a parent between the probe and the worker it kills.
+  const env = cleanChildEnv(tmp, { IC_RENDER_SLOTS: '1', IC_RENDER_GLOBAL_SLOTS: '1', IC_RENDER_LOCK_WAIT_MS: '30000', IC_RENDER_TRACE: 'lock' })
+  const first = spawnCollect(process.execPath, [killed], { cwd: REPO_ROOT, env })
+  await gate.waitReady({ timeoutMs: 60_000, signal: t.signal })
+  const { browserPid } = JSON.parse(gate.readReady())
+  t.after(() => { try { process.kill(-browserPid, 'SIGKILL') } catch {} })
+  first.proc.kill('SIGKILL')
+  await first.exit
+  assert.equal(pidGone(browserPid), false, 'the orphan must outlive its worker for this probe to mean anything')
+
+  const second = spawnCollect(process.execPath, [next], { cwd: REPO_ROOT, env })
+  assert.equal((await second.exit).code, 0, `${second.stdout()}\n${second.stderr()}`)
+  assert.match(second.stdout() + second.stderr(), new RegExp(`lock quota reap orphan browser=${browserPid} `))
+  assert.equal(processGroupAlive(browserPid), false)
+  assert.equal(readFileSync(recordPath, 'utf8').trim().split('\n').map(l => JSON.parse(l).label).join(), 'next')
+}

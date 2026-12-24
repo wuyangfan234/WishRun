@@ -1,3 +1,4 @@
+// @tier render @area schedules board
 // Board "To do" lane: a separate "Scheduled" section (card-level + topic-level schedules) pinned atop the lane,
 // with compact two-row entries. The library is loaded with existsSync + dynamic import(), so on a tree without it
 // every case fails on its own instead of the whole file failing to import.
@@ -6,6 +7,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCoreEngine } from '../src/core/index.mjs'
+import { getZonedParts } from '../src/core/schedule-engine.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import * as i18n from '../frontend/src/lib/i18n/index.js'
 import zh from '../frontend/src/lib/i18n/zh.js'
@@ -404,10 +406,17 @@ renderTest('E real render: mixed card + topic schedule section (membership / cou
     const queued = await mk(A.id, '排队中的定时卡')
     const offCard = await mk(A.id, '停用规则的卡')
     core.db.updateTodo(queued.id, { phase: 'queued' })
-    const year = new Date().getFullYear() + 1
+    // The kernel runs on the real clock, so the fixture is derived from the Shanghai calendar (the clock the board shows):
+    //   - weekly rule 3 days ahead: always later than the daily 09:00 rule (<= 24h away), which stays the primary one.
+    //     A fixed Wednesday 10:15 became the earliest trigger every Wednesday 09:00-10:15 and failed the '每天 09:00' check;
+    //   - next year in Shanghai, not on the host: on Jan 1 a host west of it is still in the old year, and the entry
+    //     would drop the year from its text.
+    const today = getZonedParts(Date.now(), 'Asia/Shanghai')
+    const laterWeekday = (today.weekday + 3) % 7
+    const year = today.year + 1
     const save = async input => (await rpc('save-schedule', { enabled: true, ...input })).schedule
     const sDaily = await save({ target: 'card', todoId: daily.id, frequency: 'daily', hour: 9, minute: 0 })
-    await save({ target: 'card', todoId: daily.id, frequency: 'weekly', weekday: 3, hour: 10, minute: 15 })
+    await save({ target: 'card', todoId: daily.id, frequency: 'weekly', weekday: laterWeekday, hour: 10, minute: 15 })
     const sOnceB = await save({ target: 'card', todoId: onceB.id, frequency: 'once', runAtIso: `${year}-03-09T09:00` })
     await save({ target: 'card', todoId: queued.id, frequency: 'daily', hour: 8, minute: 0 })
     await save({ target: 'card', todoId: offCard.id, frequency: 'daily', hour: 8, minute: 0, enabled: false })

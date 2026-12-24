@@ -1,3 +1,4 @@
+// @tier integration @area todos
 // Task drawer diff viewer: old / new line-number columns, a separate +/- sign column (an added "- item" line no
 // longer reads "+-"), the raw git header folded away, and a remembered long-line wrap toggle. Pure parser checks,
 // a server-side render of DiffLines against the real frontend sources, and the drawer / style / copy wiring.

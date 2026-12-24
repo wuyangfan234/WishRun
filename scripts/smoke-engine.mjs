@@ -40,7 +40,7 @@ const adapter = createHermesAcpAdapter({
   cwd: workspace,
   log,
   frameLog: join(KERNEL_HOME, 'logs', 'smoke-acp-frames.jsonl'),
-  mcpListed: ({ sessionId, since }) => bridge.toolsListedSince(sessionId, since),
+  mcpListed: ({ sessionId, since, waitMs, signal }) => bridge.whenToolsListed(sessionId, since, waitMs, { signal }),
 })
 
 let exitCode = 0

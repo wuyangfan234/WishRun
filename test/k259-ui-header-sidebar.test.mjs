@@ -1,3 +1,4 @@
+// @tier render @area shell topics
 // #259 UI polish:
 //   1. Chat header right-panel toggle button becomes icon-only (ic-btn icon sm + ic-sr-only, retaining
 //      title / aria-label / aria-expanded / data-testid; board toolbar btn-board-hide-panel untouched).

@@ -447,6 +447,29 @@ export const DETECT_SPECS = Object.freeze({
       return [join(base, 'config.toml'), join(base, 'credentials')]
     },
   }),
+  'grok-acp': Object.freeze({
+    overrideEnv: 'INFINITE_CODE_GROK_BIN',
+    commands: Object.freeze(['grok']),
+    homeDirs: Object.freeze([['.grok', 'bin']]),
+    desktopCopies: Object.freeze([]),
+    discovery: 'acp-options',
+    authFiles: ({ env, home }) => {
+      const base = env?.GROK_HOME || join(home, '.grok')
+      return [env?.GROK_AUTH_PATH || join(base, 'auth.json'), join(base, 'config.toml')]
+    },
+  }),
+  'pi-rpc': Object.freeze({
+    overrideEnv: 'INFINITE_CODE_PI_BIN',
+    commands: Object.freeze(['pi']),
+    homeDirs: Object.freeze([]),
+    desktopCopies: Object.freeze([]),
+    // Pi lists its models only to a running session; the first one fills the catalog.
+    discovery: 'version-only',
+    authFiles: ({ env, home }) => {
+      const base = env?.PI_CODING_AGENT_DIR || join(home, '.pi', 'agent')
+      return [join(base, 'auth.json'), join(base, 'models.json')]
+    },
+  }),
   'opencode-acp': Object.freeze({
     overrideEnv: 'INFINITE_CODE_OPENCODE_BIN',
     commands: Object.freeze(['opencode']),

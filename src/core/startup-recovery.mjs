@@ -6,9 +6,12 @@
 // setImmediate is injected as well: the deferred replay and drain wait one macrotask through it, never the global.
 import { UNCONFIRMED_STOP_HINT, unconfirmedStopText } from '../session-runtime.mjs'
 import { classifyHarnessFailure } from '../shared/failure-classifier.mjs'
+import { cardInputFromStoredQuestion } from './cards.mjs'
 import { MAX_LAST_ERROR_CHARS, clampText } from './diff-budget.mjs'
+import { MERGE_PLACE_RE } from './merge-queue.mjs'
 import { topicOwnsSession } from './outbox-helpers.mjs'
 import { TODO_PHASES, canTransition, isTerminalPhase, transitionPhase } from './state-machine.mjs'
+import { lastMergeMark, pendingMergeFailure } from './two-stage-gate.mjs'
 
 export function createStartupRecovery({
   db, runtime, clock, setImmediate, emit, log, startupRecovery, drainOnStartup, isStopping, isDisposed,
@@ -18,10 +21,11 @@ export function createStartupRecovery({
   hasPendingTodoOutbox, acknowledgeAppliedOutbox, resolveTodoOutboxOwner, resolveTopicOutboxOwner, recordOutboxConflict,
   recordSupersededOutbox, pendingOutboxStop, retryAfterStop, serializeTodoSettlement,
   flushPendingTodoOutbox, flushPendingTopicOutbox, consumeTopicSettlementSync, consumeMergeSettlementSync,
-  consumeBuildSettlement, consumeReviewSettlement, executeApprovedAutoMerge, syncWorkJournal,
+  consumeBuildSettlement, consumeReviewSettlement, executeApprovedAutoMerge, mergeDetached, sweepMergeWorktrees, wakeManagingTopic, syncWorkJournal,
   nextDispatchId, reviewDispatchId, holdBuildForRetry, holdInvalidAssignment, requireAdhocAgent, forgetStall,
   drainTodoQueue, topicStopPending, settleTopicModelSelection,
   getAutonomy, scheduleRestartResume, reconcileAutonomyAtBoot,
+  createQuestionCardSync, syncTodoPlanCardSync, syncTodoDeliveryCardWithSnapshot, buildHostDeliverySnapshotSync,
 }) {
   function isTrackedRun(todoId) {
     return activeBuilds.has(todoId) || activeReviews.has(todoId) || activeGates.has(todoId)
@@ -37,6 +41,75 @@ export function createStartupRecovery({
     return parkedRuns.has(todo.id) && todo.phase === 'building' && todo.deliverable?.delivered === false
   }
 
+  // #331 A merge interrupted inside its full gate never reached Git: the card returns to the merge gate with its
+  // review intact instead of failing. resumeOwedMerges puts it back in the queue once the boot has settled.
+  function releaseInterruptedMergeGate(cur, mark, reason) {
+    inFlightMerges.delete(cur.id)
+    const toPhase = transitionPhase(cur.phase, 'CANCEL')
+    const updated = db.updateTodo(cur.id, {
+      phase: toPhase,
+      timeline: [...(cur.timeline || []), {
+        ...mark, at: clock(), kind: 'merge.interrupted',
+        event: `${reason}：合入前的全量测试门禁未跑完，主分支未改动，已退回待处理`,
+      }],
+    })
+    emit('core.todo.interrupted', { todo: updated, previousPhase: cur.phase })
+    return { todoId: cur.id, number: cur.number, fromPhase: cur.phase, toPhase, worktreePath: cur.worktreePath || '' }
+  }
+
+  // #365 Merges the previous process still owed: every card that waited in a merge queue or was inside its full gate.
+  // They line up again by the time each drew its place. mergeBuild judges every precondition again, so this only picks
+  // the cards. What goes back to the Chief instead: a merge without a valid review (the user has to confirm it again),
+  // and a gate that keeps dying with the kernel (restartResumeMax tries).
+  async function resumeOwedMerges() {
+    await sweepMergeWorktrees()
+    const owed = []
+    for (const { id } of db.listTodoRunStates({ phases: ['review', 'failed'] })) {
+      const todo = db.getTodo(id)
+      if (!todo) continue
+      if (MERGE_PLACE_RE.test(todo.progress || '')) db.setTodoProgress(id, { progress: '' }) // drawn anew when it queues again
+      const mark = lastMergeMark(todo.timeline)
+      if (todo.phase !== 'review' || (mark?.kind !== 'merge.queued' && mark?.kind !== 'merge.interrupted')) continue
+      owed.push({ todo, mark, queuedAt: Number(mark.queuedAt || mark.at || 0) })
+    }
+    owed.sort((a, b) => a.queuedAt - b.queuedAt)
+    const merges = []
+    for (const { todo, mark, queuedAt } of owed) {
+      const manual = mark.auto === false // a queue mark older than #365 does not say; it was an auto-merge
+      const reviewed = todo.review?.verdict === 'APPROVED' && !todo.review.stale && String(mark.headSha || '') === String(todo.reviewSha || '')
+      const confirmAgain = manual && (mark.unreviewed || !mark.caller)
+      if (!reviewed && !confirmAgain) continue
+      const project = db.getProject(todo.projectId)
+      const interrupted = todo.timeline.filter(e => e.kind === 'merge.interrupted' && e.headSha === mark.headSha).length
+      const giveUp = confirmAgain
+        ? '合入被内核重启打断，主分支未改动，请重新合入'
+        : !manual && !project?.autoMergeAfterReview
+          ? '内核重启前排队的自动合入未执行，项目现已关闭自动合入，请确认后手动合入'
+          : interrupted > getAutonomy().restartResumeMax
+            ? `合入前的全量测试门禁已 ${interrupted} 次被内核重启打断，不再自动重试`
+            : ''
+      if (giveUp) {
+        const stopped = db.appendTodoTimeline(todo.id, giveUp, { kind: 'merge.stopped' })
+        try {
+          const snapshot = buildHostDeliverySnapshotSync(stopped, { liveBinding: null, baseDrift: null })
+          syncTodoDeliveryCardWithSnapshot(stopped, project, snapshot, { trigger: 'auto_merge_failed' })
+        } catch (err) {
+          log?.warn?.('[core] startup recovery: card for an unfinished merge skipped', { todoId: todo.id, error: String(err?.message || err) })
+        }
+        await wakeManagingTopic(stopped, 'review_approved', giveUp)
+        continue
+      }
+      const { caller, commitMessage, acceptanceResults } = mark
+      merges.push((manual
+        ? mergeDetached({ todoId: todo.id, caller, commitMessage, acceptanceResults, queuedAt })
+        : executeApprovedAutoMerge({ todoId: todo.id, project, approved: todo })
+      ).catch(err => {
+        log?.warn?.('[core] startup recovery: owed merge failed', { todoId: todo.id, error: String(err?.message || err) })
+      }))
+    }
+    await Promise.all(merges)
+  }
+
   // Move one interrupted card to `failed` (retryable via 继续重跑 / 全新重跑 / retry_merge) with an explicit error
   // code bound to lastError, and drop any residual run state. Worktree and branch are kept, never deleted.
   function interruptOrphanedRun(todo, { code, reason }) {
@@ -45,6 +118,8 @@ export function createStartupRecovery({
     // #130: a run with an unconfirmed stop is not orphaned: it keeps its card, worktree and slot until confirmation
     // (boot restores its owner first; the watchdog's orphan scan and any later caller land here).
     if ([cur.sessionId, cur.reviewSessionId].some(sid => sid && runtime?.pendingCancellation?.(sid))) return null
+    const mergeMark = cur.phase === 'merging' ? lastMergeMark(cur.timeline) : null
+    if (mergeMark?.kind === 'merge.gate') return releaseInterruptedMergeGate(cur, mergeMark, reason)
     const fromPhase = cur.phase
     const failEvent = fromPhase === 'merging' ? 'MERGE_FAILED' : 'BUILD_FAILED'
     const toPhase = canTransition(fromPhase, failEvent) ? transitionPhase(fromPhase, failEvent) : 'failed'
@@ -224,14 +299,14 @@ export function createStartupRecovery({
     if (!todoOutboxBoot?.asyncQueue?.length || isStopping() || isDisposed()) return
     for (const item of todoOutboxBoot.asyncQueue) {
       if (isStopping() || isDisposed()) break
-      let autoMergePlan = null
       try {
         const res = await serializeTodoSettlement(item.ownerId, async () => {
           if (isStopping() || isDisposed()) return { skipped: true }
           todoOutboxInFlight.add(item.ownerId)
           try {
             if (item.stage === 'review') {
-              const out = await consumeReviewSettlement({
+              // An approval leaves its merge.queued mark; resumeOwedMerges picks it up with the others.
+              return await consumeReviewSettlement({
                 todoId: item.ownerId,
                 runId: item.runId,
                 sessionId: item.sessionId,
@@ -239,8 +314,6 @@ export function createStartupRecovery({
                 liveEvent: item.legacy ? { __terminalKind: 'completed' } : null,
                 fromBoot: true,
               })
-              if (out?.autoMergePlan) autoMergePlan = out.autoMergePlan
-              return out
             }
             return await consumeBuildSettlement({
               todoId: item.ownerId,
@@ -267,9 +340,6 @@ export function createStartupRecovery({
           report.todoOutboxReplayed.push(rec)
         } else if (res?.deferred) {
           report.errors.push({ todoId: item.ownerId, runId: item.runId, error: res.error || 'todo outbox replay deferred' })
-        }
-        if (autoMergePlan && !isStopping()) {
-          await executeApprovedAutoMerge(autoMergePlan)
         }
       } catch (err) {
         report.errors.push({ todoId: item.ownerId, runId: item.runId, error: String(err?.message || err) })
@@ -481,6 +551,65 @@ export function createStartupRecovery({
     return reset
   }
 
+  // #346 Older kernels could leave something waiting for the user without a card: a question (rework limit, `waiting`
+  // written by the page), or a plan or delivery that was parked before those kinds had cards. The page counts and
+  // answers cards only. A question gets one unless it has an active card. A plan or delivery gets one only if it never
+  // had any: declining such a card leaves its task as it was, and a restart must not bring the declined card back. So a
+  // second boot adds nothing. No events: nobody is connected yet, and these were announced when they were asked.
+  // The stored question stays as it is and only learns its card. `truncated` names what the card could not hold.
+  function backfillCardsAtBoot(errors) {
+    const created = []
+    const backfill = (target, kind, make) => {
+      const has = kind === 'decision'
+        ? db.findActiveCard({ ...target, kind })
+        : db.listCards({ ...target, kind, includeClosed: true, includeArchived: true, limit: 1 }).cards.length
+      if (has) return
+      try {
+        db.withTransaction('card_backfill', () => {
+          const made = make()
+          if (made?.card) created.push({ ...target, kind, cardId: made.card.id, ...(made.truncated?.length ? { truncated: made.truncated } : {}) })
+        })
+      } catch (err) {
+        errors.push({ ...target, error: String(err?.message || err) })
+      }
+    }
+    const ask = (target, scope, record) => backfill(target, 'decision', () => {
+      // `waiting` used to take any value the page sent, also a bare text.
+      const bare = typeof record !== 'object' || Array.isArray(record)
+      const stored = bare ? { waitingOnYou: typeof record === 'string' ? record : JSON.stringify(record) } : record
+      const { input, truncated } = cardInputFromStoredQuestion(stored)
+      const { card } = createQuestionCardSync(input, { ...scope, ...target, original: record })
+      const { id: cardId, lifecycleId, offerId, revision } = card
+      // What the page reads, where the record has none.
+      const shown = { title: input.title, why: input.why, recommendation: input.recommendation, askedAt: clock() }
+      const added = Object.fromEntries(Object.entries(shown).filter(([key, value]) => value && !stored[key]))
+      db.linkStoredQuestion(target, { ...(bare ? stored : {}), ...added, cardId, lifecycleId, offerId, revision })
+      return { card, truncated }
+    })
+    const open = question => Boolean(question && !question.answeredAt)
+    for (const row of db.listChiefTodos()) {
+      const todo = db.getTodo(row.id)
+      const target = { todoId: todo.id }
+      if (todo.phase === 'confirm' && open(todo.question)) {
+        ask(target, { projectId: todo.projectId, topicId: todo.topicId || '' }, todo.question)
+      } else if (todo.phase === 'confirm' && todo.plan) {
+        backfill(target, 'plan', () => syncTodoPlanCardSync(todo.id, { trigger: 'boot_backfill', eventsToEmit: [] }))
+      }
+      if (todo.unreviewedMergeAskSha || (todo.kind === 'deploy' && !todo.deployApprovedAt) || pendingMergeFailure(todo)) {
+        backfill(target, 'delivery', () => {
+          const snapshot = buildHostDeliverySnapshotSync(todo, { liveBinding: null, baseDrift: null })
+          return syncTodoDeliveryCardWithSnapshot(todo, db.getProject(todo.projectId), snapshot, { trigger: 'boot_backfill', eventsToEmit: [] })
+        })
+      }
+    }
+    for (const topic of db.listTopics()) {
+      if (open(topic.waiting)) {
+        ask({ topicId: topic.id }, { projectId: topic.projectId || '' }, topic.waiting)
+      }
+    }
+    return created
+  }
+
   let bootRecoveryReport = null
 
   async function confirmInterruptedStops(now, a, report = null) {
@@ -580,6 +709,12 @@ export function createStartupRecovery({
       report.topicsReset = []
       report.errors.push({ error: String(err?.message || err) })
     }
+    try {
+      report.cardsBackfilled = backfillCardsAtBoot(report.errors)
+    } catch (err) {
+      report.cardsBackfilled = []
+      report.errors.push({ error: String(err?.message || err) })
+    }
     // #64: autonomy side of the same boot (own guard): wakes whose carrying turn died go back to pending, cards
     // failed by KERNEL_RESTART_INTERRUPTED get a backed-off automatic retry_continue scheduled. null = switch off.
     try {
@@ -589,6 +724,8 @@ export function createStartupRecovery({
       report.errors.push({ error: String(err?.message || err) })
     }
     bootRecoveryReport = report
+    const cut = report.cardsBackfilled.filter(c => c.truncated)
+    if (cut.length) log?.warn?.('[core] startup recovery: cards made for stored questions could not hold all of them; the full text is in the record', { cards: cut })
     if (report.interrupted.length || report.requeued.length || report.topicsReset.length || report.errors.length) {
       log?.warn?.('[core] startup recovery: reconciled cards/topics left by the previous process', {
         interrupted: report.interrupted.map(x => `#${x.number} ${x.fromPhase}->${x.toPhase}`),
@@ -614,6 +751,7 @@ export function createStartupRecovery({
         await confirmInterruptedStops(clock(), getAutonomy(), report)
         if (isStopping()) return { ...report, drained: 'skipped' }
         const started = await drainTodoQueue()
+        if (!isStopping()) await resumeOwedMerges()
         return { ...report, drained: started.length }
       } catch (err) {
         log?.warn?.('[core] startup recovery: drainTodoQueue failed', { error: String(err?.message || err) })

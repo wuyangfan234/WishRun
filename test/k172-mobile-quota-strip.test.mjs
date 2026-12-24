@@ -1,3 +1,4 @@
+// @tier render @area quota shell
 // #172 Mobile portrait workbench quota strip: single-row horizontal scroll instead of multi-row wrap.
 //
 // Verifies:
@@ -192,10 +193,10 @@ function setProviders(dataDir, providers) {
 
 function multiProviders(now) {
   return [
-    { id: 'kimi', provider: 'kimi', label: 'Kimi 订阅', enabled: true, lastCheckedAt: now, status: { status: 'ok', plan: '订阅', windows: [{ name: '5h', remainingPct: 40 }, { name: '周', remainingPct: 78 }], checkedAt: now } },
+    { id: 'kimi', provider: 'kimi', label: 'Kimi 订阅', enabled: true, lastCheckedAt: now, status: { status: 'ok', plan: '订阅', windows: [{ name: '5h', remainingPct: 96 }, { name: '周', remainingPct: 12 }], checkedAt: now } },
     { id: 'deepseek', provider: 'deepseek', label: 'DeepSeek 余额', enabled: true, lastCheckedAt: now, status: { status: 'ok', plan: '可用', balance: '¥20.83', balanceDetail: '¥20.83', windows: [], checkedAt: now } },
     { id: 'acme-gw', provider: 'acme-gateway', label: LONG_LABEL, enabled: true, lastCheckedAt: now, status: { status: 'ok', plan: 'Enterprise', windows: [{ name: '5h', remainingPct: 12 }], checkedAt: now } },
-    { id: 'grok', provider: 'grok', label: 'Grok 订阅', enabled: true, lastCheckedAt: now, status: { status: 'ok', plan: '订阅', windows: [{ name: '日', remainingPct: 88 }], checkedAt: now } },
+    { id: 'grok', provider: 'grok', label: 'Grok 订阅', enabled: true, lastCheckedAt: now, status: { status: 'ok', plan: '订阅', windows: [{ id: 'grok-7d', name: '7 天窗口', windowMinutes: 10080, remainingPct: 82 }], checkedAt: now } },
     { id: 'gemini', provider: 'gemini', label: 'Gemini CLI', enabled: true, lastCheckedAt: now, status: { status: 'error', error: 'token expired', checkedAt: now } },
   ]
 }
@@ -234,6 +235,8 @@ const MEASURE_EXPR = `(() => {
       name: nameEl ? { ...r(nameEl), sw: nameEl.scrollWidth, cw: nameEl.clientWidth, textOverflow: getComputedStyle(nameEl).textOverflow } : null,
       val: valEl ? { ...r(valEl), sw: valEl.scrollWidth, cw: valEl.clientWidth } : null,
       bar: barEl ? r(barEl) : null,
+      fill: barEl ? barEl.firstElementChild.style.width : '',
+      tone: [...c.classList].find(n => n.startsWith('is-')) || '',
     }
   })
   const stripCs = strip ? getComputedStyle(strip) : null
@@ -384,6 +387,16 @@ renderTest('k172 真渲染：手机竖屏 390/360 多凭据单行横向滑动、
         assert.equal(startM.lead.clickable, true, `${c.name}: lead button must be clickable`)
         assert.equal(startM.refresh.clickable, true, `${c.name}: refresh button must be clickable`)
         assert.equal(startM.detail.clickable, true, `${c.name}: detail button must be clickable`)
+
+        // #369: each chip names the shortest window it shows; its tone and bar follow that window, not a tighter week.
+        const week = c.locale === 'zh' ? '周' : 'wk'
+        const read = id => { const x = startM.chips.find(y => y.testid === `quota-strip-chip-${id}`); return [x.text, x.tone, x.fill] }
+        assert.deepEqual(read('kimi'), ['Kimi5h 96%', 'is-ok', '96%'], `${c.name}: 5h wins over a tighter week`)
+        assert.deepEqual(read('grok'), [`Grok${week} 82%`, 'is-ok', '82%'], `${c.name}: the week shows when there is no 5h`)
+        assert.deepEqual(read('deepseek'), ['DeepSeek¥20.83', 'is-ok', ''], `${c.name}: balance chips carry no window`)
+        const kimiTitle = startM.chips.find(x => x.testid === 'quota-strip-chip-kimi').title
+        assert.match(kimiTitle, c.locale === 'zh' ? /5h 剩余 96%（当前显示） · 周 剩余 12%$/ : /5h · 96% left \(shown\) · 周 · 12% left$/,
+          `${c.name}: the tooltip keeps every window and marks the shown one`)
 
         // Long provider name truncates cleanly without squishing chip or metric
         const longChip = startM.chips.find(x => x.testid === 'quota-strip-chip-acme-gw')

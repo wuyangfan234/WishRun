@@ -1,3 +1,4 @@
+// @tier integration @area todos merge ops
 // #52 P1: kernel restart must not leave building/reviewing/merging cards stuck forever, and the build queue must
 // drain after a restart. Covers: startup reconciliation (once, at engine init), the stall watchdog's DB orphan
 // scan (cross-restart / in-process orphans), no harm to live in-process runs, and coexistence with the G22

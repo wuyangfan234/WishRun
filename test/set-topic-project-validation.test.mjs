@@ -1,3 +1,4 @@
+// @tier integration @area topics projects
 // set_topic_project (MCP) and orchestrator.setTopicProject: both IDs are validated before any write, an unchanged
 // binding is a no-op, a real change is pushed as core.topic.updated, and the tool result carries a summary of the
 // target project so the chief knows what it just switched to.

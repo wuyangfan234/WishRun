@@ -1,3 +1,4 @@
+// @tier integration @area projects todos
 // #43 项目删除级联：停构建 + 清 worktree + 8 张 project_id 表级联删除。
 // Must fail on the old single-table implementation (DELETE FROM projects WHERE id = ?).
 import { test } from 'node:test'

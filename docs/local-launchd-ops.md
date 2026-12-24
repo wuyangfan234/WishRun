@@ -10,19 +10,21 @@
 | --- | --- | --- |
 | Label | `ai.infinite-code.kernel` | 服务目标为 `gui/$(id -u)/ai.infinite-code.kernel` |
 | plist 路径 | `~/Library/LaunchAgents/ai.infinite-code.kernel.plist` | plist XML 内 `launchd` 不展开 `~` 与环境变量，须填写绝对路径 |
-| 工作目录 | `~/projects/infinite-code` | 对应 `WorkingDirectory`，入口为 `main.mjs` |
+| 工作目录 | `~/.infinite-code/releases/current` | 对应 `WorkingDirectory`，入口为其中的 `main.mjs`。`current` 指向已部署的提交，见第 8 节。尚未迁移的机器仍是仓库目录 |
 | 运行目录 | `~/.infinite-code` | `INFINITE_CODE_HOME`；数据目录 `INFINITE_CODE_DATA_DIR=~/.infinite-code/data` |
 | HTTP 监听 | `127.0.0.1:47100` | `--host 127.0.0.1 --port 47100`（`INFINITE_CODE_HOST` / `INFINITE_CODE_PORT`），默认仅本机回环 |
 | MCP 桥监听 | `127.0.0.1:47101` | `--mcp-port 47101`（`INFINITE_CODE_MCP_PORT`），内核约束恒定仅绑本机回环 |
-| 启动与保活 | `RunAtLoad=true`、`KeepAlive.PathState`、`ThrottleInterval=2` | 两次拉起最小间隔 2 秒 |
+| 启动与保活 | `RunAtLoad=true`、`KeepAlive.PathState`、`ThrottleInterval=30` | 两次拉起至少间隔 30 秒，运行超过 30 秒后退出的会立即拉起 |
 | 标准输出日志 | `~/.infinite-code/logs/kernel.out.log` | `StandardOutPath` |
 | 标准错误日志 | `~/.infinite-code/logs/kernel.err.log` | `StandardErrorPath` |
 | FD 上限 | `SoftResourceLimits=16384` / `HardResourceLimits=65536` | 对应 `NumberOfFiles` |
 
+模板是 [`docs/launchd/ai.infinite-code.kernel.plist`](launchd/ai.infinite-code.kernel.plist)，换掉其中的 `YOUR_USER` 和 `node` 路径即可使用。
+
 注意事项：
 - **回环安全边界**：默认仅监听本机回环 `127.0.0.1:47100`（HTTP 工作台/API）与 `127.0.0.1:47101`（Streamable HTTP MCP 桥）。MCP 桥始终只绑回环地址；开放局域网（修改 `--host` 并配置允许的 Host/Origin）或调整端口属于部署边界变更，需先明确确认。
 - **内嵌完整 `PATH`**：`launchd` 不加载交互式 shell 配置文件，`EnvironmentVariables.PATH` 必须显式包含 `node`（`>=22.13.0`）、`git` 及已启用 ACP 引擎 CLI（如 `hermes`）所在目录（例如 `~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin`、系统默认路径及 `~/.hermes/bin`）。
-- **前端产物在进程内构建**：LaunchAgent 直接跑 `main.mjs`，`web/dist/` 的新鲜度检查与按需构建发生在内核进程内、HTTP 监听之前（`scripts/ensure-web-dist.mjs`，用当前 `node` 执行 `frontend/build.mjs`），不需要改 plist。前提是仓库里装过 `npm ci --prefix frontend`；构建失败时进程以退出码 `1` 退出，原因与修复命令写在 `kernel.err.log`，`KeepAlive` 会按 `ThrottleInterval` 反复拉起，修好后自动恢复。
+- **前端产物在部署时构建**：从发布目录启动时，`web/dist/` 已随发布构建好，内核启动时只核对新鲜度，发布目录里没有 `node_modules`，也不会再构建。直接从仓库启动时，`web/dist/` 的新鲜度检查与按需构建发生在内核进程内、HTTP 监听之前（`scripts/ensure-web-dist.mjs`，用当前 `node` 执行 `frontend/build.mjs`），不需要改 plist。前提是仓库里装过 `npm ci --prefix frontend`；构建失败时进程以退出码 `1` 退出，原因与修复命令写在 `kernel.err.log`，`KeepAlive` 会按 `ThrottleInterval` 反复拉起，修好后自动恢复。
 - **单实例锁（G22）**：启动时会通过 `O_EXCL` 独占 `~/.infinite-code/data/kernel.lock`。异常退出残留的陈旧锁会在下次启动时自动回收；若已有存活实例持锁，第二个进程将以退出码 `2`（`KERNEL_DATADIR_LOCKED`）拒绝启动。
 
 ## 2. 常用启停与状态命令
@@ -43,10 +45,12 @@ launchctl print "gui/$(id -u)/ai.infinite-code.kernel"
 
 运维提示：
 - **修改 plist 后必须重载**：仅执行 `kickstart -k` 不会重新读取磁盘上已改动的 plist（例如 `NumberOfFiles`、`PATH` 或端口参数）；请先执行 `bootout`，再执行 `bootstrap`。
-- **勿用裸 `kill` 停机**：未启用停机逃生口时，直接杀死进程会被 `KeepAlive` 在 `ThrottleInterval`（2 秒）后自动重新拉起。
+- **勿用裸 `kill` 停机**：未启用停机逃生口时，直接杀死进程会被 `KeepAlive` 在 `ThrottleInterval`后自动重新拉起。
 - **变更切换前先卸载**：重构 SQLite schema、修改入口接线或执行人工维护前，先运行 `launchctl bootout` 停止常驻实例，确认端口与 `kernel.lock` 释放后再操作。
 
 ### 2.1 重启时避免截断在飞回复
+
+> 本节的脚本只重启 plist 指向的那份代码，不换版本，也不检查重启结果。换版本请用第 8 节的 `scripts/deploy-release.mjs`，它带观察和回滚。
 
 在 WishRun 自身的部署任务卡或运行中的会话内触发常驻内核重启时，直接执行 `launchctl kickstart -k` 或延迟过短会在流式回复尚未结束时关闭内核，导致回复被截断、任务进入失败状态并依赖自动续跑兜底。建议统一按以下口径操作：
 
@@ -148,10 +152,10 @@ launchctl print "gui/$(id -u)/ai.infinite-code.kernel" | grep maxfiles
 
 ### 4.3 运行与数据自检
 
-1. **环境与前端产物自检**（纯只读，在仓库根目录执行，不会争抢 `kernel.lock`）：
+1. **环境与前端产物自检**（纯只读，在运行中的发布目录执行，不会争抢 `kernel.lock`；直接从仓库启动时改为仓库目录）：
 
    ```bash
-   cd "$HOME/projects/infinite-code"
+   cd "$HOME/.infinite-code/releases/current"
    npm run doctor
    # 如需机器可读 JSON 输出：
    node main.mjs --doctor --json
@@ -166,16 +170,16 @@ launchctl print "gui/$(id -u)/ai.infinite-code.kernel" | grep maxfiles
    sqlite3 -readonly "$HOME/.infinite-code/data/kernel.sqlite" "PRAGMA integrity_check;"
    ```
 
-   两库均输出 `ok` 表示 B-tree 与索引完整性正常。两库运行在 WAL 模式下（伴随 `-wal` / `-shm` 文件），日常备份或迁移前应先 `bootout` 停服，避免拷贝到撕裂快照。
+   两库均输出 `ok` 表示 B-tree 与索引完整性正常。两库运行在 WAL 模式下（伴随 `-wal` / `-shm` 文件），不要直接复制库文件，会拷到撕裂的快照。备份用第 6 节的脚本，不需要停服。
 
 3. **端口监听与 HTTP 探活**：
 
    ```bash
    lsof -nP -iTCP:47100 -iTCP:47101 -sTCP:LISTEN
-   curl -sf http://127.0.0.1:47100/api/system/info
+   curl -sf http://127.0.0.1:47100/up
    ```
 
-   期望 47100 与 47101 均仅绑定 `127.0.0.1`，且 `/api/system/info` 返回包含 `"ok":true` 的 JSON。
+   期望 47100 与 47101 均仅绑定 `127.0.0.1`，且 `/up` 返回 `{"ok":true,"pid":…,"sha":"…","startedAt":"…"}`。`/up` 不需要登录，`sha` 是正在运行的提交，不从发布目录启动时为 `null`。
 
 ## 5. 核心库存储布局与持久性档位（#187）：升级、备份与回滚
 
@@ -196,13 +200,10 @@ launchctl print "gui/$(id -u)/ai.infinite-code.kernel" | grep maxfiles
 
 ### 5.3 备份
 
-迁移本身不自动备份，沿用部署前的人工快照（先停服，避免拷到撕裂的 WAL）：
+迁移本身不自动备份。部署前先做一组双库备份（见第 6 节，不需要停服）：
 
 ```bash
-launchctl bootout "gui/$(id -u)/ai.infinite-code.kernel"
-mkdir -p "$HOME/.infinite-code/backups"
-sqlite3 "$HOME/.infinite-code/data/infinite-code.sqlite" \
-  ".backup '$HOME/.infinite-code/backups/infinite-code-pre187-$(date +%Y%m%d-%H%M%S).sqlite'"
+node scripts/backup-now.mjs --kind deploy
 ```
 
 ### 5.4 回滚
@@ -218,8 +219,242 @@ sqlite3 "$HOME/.infinite-code/data/infinite-code.sqlite" \
 
    并回在一个事务里完成，只改存放位置（`buildChat` 读出不变、`updated_at` 不变）；留下的空表和索引旧版本不会用到，可以不管。之后再次升级到带 #187 的版本，启动时会重新迁移，结果相同。
 
-2. **恢复 5.3 的快照**：用快照文件替换 `infinite-code.sqlite`（同时删掉旁边的 `-wal`、`-shm`）。快照之后产生的数据会丢失。
+2. **恢复 5.3 的备份**：按 6.3 原地恢复。备份之后产生的数据会丢失。
 
 如果没有并回就直接启动了旧版本：数据不丢，但旧版本看不到表里的运行日志（卡片详情的运行日志区为空，对话行都在），它新写的运行日志行序号会从 1 重新开始。此时停服后执行一次 `--apply`，或者直接升回带 #187 的版本（启动时会把旧版本新写的行接在原有行之后）。
 
 **只把持久性档位改回 FULL**：把 `CORE_DB_SYNCHRONOUS` 改为 `'FULL'` 后重启即可。该设置按连接生效、不写进库文件，不涉及任何数据变更。
+
+## 6. 双库备份与恢复（#355）
+
+### 6.1 自动备份
+
+常驻内核启动 5 分钟后开始检查，最近一组每日备份满 24 小时才再做一组。是否到期只看备份目录里的文件，所以反复重启不会重复备份，停机多天也只补一组。备份失败会写进日志，1 小时后重试。`--rpc` 和 `--no-engine` 启动的内核不自动备份。
+
+每组备份是一个目录，放在 `~/.infinite-code/backups/db-sets/` 下，例如 `daily-20261223T025242394Z-c6045a`（时间为 UTC）：
+
+- `kernel.sqlite` 和 `infinite-code.sqlite`：两库各一份完整副本，已通过 `quick_check`。
+- `manifest.json`：类别、时间、应用版本，以及两个文件的大小和 sha256。
+
+两库总是先备份 `kernel.sqlite`，后备份 `infinite-code.sqlite`。会话库里标为“已应用”的结果，编排库里一定有对应记录，恢复后不会丢回复。反过来就会丢，原因写在 `src/core/backup.mjs` 开头。**不要把不同组的两个文件混在一起用。**
+
+| 类别 | 何时产生 | 保留 |
+| --- | --- | --- |
+| `daily` | 内核定时器 | 最新 3 组 |
+| `deploy` | 部署前，手动执行脚本 | 最新 3 组 |
+| `manual` | 随时，手动执行脚本 | 最新 3 组 |
+| `restore` | 原地恢复之前自动产生 | 最新 2 组 |
+
+各类只修剪自己的旧组，互不挤占。按一组约 517 MB 算，每日与部署前合计约 3.1 GB，四类全满约 5.7 GB。磁盘可用空间不到两库大小的 1.5 倍时拒绝备份。
+
+备份里有额度提供方的 API Key。目录权限为 0700，文件为 0600，只留在本机，不会自动复制到 NAS 或其他位置。默认的 `db-sets` 目录如果权限更宽，备份时会收紧到 0700。`backups` 或 `db-sets` 是软链接时拒绝备份并写进日志；要备份到别处，请用 `--out-dir` 明确指定，指定的目录保留原有权限，里面每组仍是 0700。附件和文档附带的文件不在备份范围内。
+
+### 6.2 立即备份
+
+内核运行时也可以执行：
+
+```bash
+node scripts/backup-now.mjs                  # 手动备份
+node scripts/backup-now.mjs --kind deploy    # 部署前备份
+```
+
+`--db-dir` 指定数据目录，`--out-dir` 指定备份目录，`--json` 输出机器可读结果。退出码 0 表示成功，1 表示失败且没有留下半成品，2 表示参数错误。参数给了空值（例如部署脚本里的变量没有设置）按参数错误处理，不会退回默认目录；恢复脚本也一样。
+
+### 6.3 恢复
+
+先列出备份组，选定一组后校验：
+
+```bash
+ls -1 "$HOME/.infinite-code/backups/db-sets"
+node scripts/restore-backup.mjs --group "$HOME/.infinite-code/backups/db-sets/<组名>"
+```
+
+只带 `--group` 时只读不写，会核对 sha256、`quick_check` 和双库一致性。要查看旧数据，用 `--to` 解到一个空目录，原库不受影响：
+
+```bash
+node scripts/restore-backup.mjs --group "$HOME/.infinite-code/backups/db-sets/<组名>" --to "$HOME/wishrun-restore"
+```
+
+替换现有数据库要先停服，并同时给出两个确认参数：
+
+```bash
+launchctl bootout "gui/$(id -u)/ai.infinite-code.kernel"
+node scripts/restore-backup.mjs --group "$HOME/.infinite-code/backups/db-sets/<组名>" --in-place --confirm-restore
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/ai.infinite-code.kernel.plist"
+```
+
+- 以下情况一律拒绝：`kernel.lock` 被占用或内容无法识别，内核端口仍在监听（默认 47100，用 `--port` 指定其他端口），或有其他进程打开着数据库。
+- 替换前会先备份现库，路径打印在结果里。要撤销，就用那一组再恢复一次。
+- 现库已损坏、无法通过校验时，改为原样复制到备份目录下的 `raw-<时间>-<随机>`。无论备份目录是默认的还是用 `--out-dir` 指定的，保留规则和卫生清扫都不会删它，确认不需要后手工删除。
+- 备份之后产生的数据会丢失。
+
+### 6.4 原地恢复中途被打断
+
+替换两个数据库之前，脚本先在数据目录写入 `restore-in-progress.json`，两个都换完才删除。进程在中途被杀、断电或目录同步失败时，这个标记会留下，两个数据库可能来自不同时刻。此时内核以退出码 2 拒绝启动，日志里有 `KERNEL_RESTORE_INCOMPLETE`；备份和离线写库命令也会拒绝。
+
+先停服，再选一个方向执行：
+
+```bash
+node scripts/restore-backup.mjs --resume      # 继续完成，双库都来自选定的备份组
+node scripts/restore-backup.mjs --rollback    # 回到恢复前，双库都是原来的
+```
+
+数据目录或端口不是默认值时，加上 `--db-dir`、`--port`。这一步再被打断也可以重新执行，并且可以换方向。**不要手工删除标记后直接启动内核。** 数据目录里的 `*.restore-*` 文件是继续和回滚的依据，完成后会自动删除。
+
+## 7. 启动时的数据库故障与检查（#357）
+
+### 7.1 按退出码处理
+
+`main.mjs` 拿到 `kernel.lock` 并确认没有未完成的恢复后，先检查已有的 `kernel.sqlite` 和 `infinite-code.sqlite`，再执行原有的初始化与迁移。两库通过后才开始监听 MCP 和 HTTP。以下故障会立即结束本次启动，进程不会自行重试或从备份覆盖原库。
+
+| 退出码 | `category` | `code` | 处置 |
+| --- | --- | --- | --- |
+| 20 | `not_a_database` | `DB_NOT_A_DATABASE` | 文件头缺少 SQLite 标识。先核对数据目录，保留文件原件 |
+| 21 | `corrupt` | `DB_CORRUPT` | 有 SQLite 标识但文件截断、SQLite 报损坏或 `quick_check` 未通过。先停服，按第 6 节校验备份 |
+| 22 | `migration_failed` | `DB_MIGRATION_FAILED` | 必需的初始化或迁移 SQL 失败。核对升级版本，保留原库排查 |
+| 23 | `disk` | `DB_DISK` | 检查剩余空间、只读挂载、目录权限和 I/O 错误 |
+| 24 | `schema_newer` | `DB_SCHEMA_NEWER` | 换回能读取此库的版本。禁止手工降低 `user_version` |
+| 25 | `locked` | `DB_LOCKED` | SQLite 返回 `BUSY` 或 `LOCKED`。等待其他写入者退出，不要删除 WAL 或锁文件 |
+
+数据目录已由其他内核持有（`KERNEL_DATADIR_LOCKED`）和上次原地恢复未完成（`KERNEL_RESTORE_INCOMPLETE`）仍为退出码 2。现有建表与补列逻辑没有单独的迁移序号，两库支持的 `PRAGMA user_version` 都为 0。`schema_version` 仅用于判断本次启动有无结构变化。第 5 节的可重试运行日志搬迁仍按原约定处理。
+
+**若 launchd 反复拉起，请先按第 3 节暂停保活。** `KeepAlive.PathState` 只检查停机标记，无法按上表的退出码停止重启，`SuccessfulExit` 也只能区分成功与失败。模板把 `ThrottleInterval` 设为 30，数据库故障时最多每 30 秒重试一次，磁盘空间等问题排除后会自动恢复。部署新版本时遇到这些故障会直接回滚，见第 8 节。
+
+### 7.2 读取故障报告
+
+上述退出码对应的故障报告是标准错误最后一行 `ok` 为 `false` 的 JSON。Node 的实验性功能警告和 `--rpc` 模式下的普通日志可能在前面另占几行。报告只写固定文案和库文件名，不回显原始 SQL、文件内容、异常堆栈或本机绝对路径。
+
+```json
+{"ok":false,"code":"DB_CORRUPT","category":"corrupt","database":"kernel.sqlite","message":"数据库已损坏或未通过完整性检查","remedy":"停止服务并保留原件。用 node scripts/restore-backup.mjs --group <备份组目录> 校验备份","suggestedBackup":"../backups/db-sets/daily-20261223T025242394Z-c6045a"}
+```
+
+未打开具体库时省略 `database`。从发布目录启动时多一个 `sha` 字段，写明是哪个提交报的（第 8 节）。`suggestedBackup` 只从第 6 节的默认备份目录选取，按清单创建时间从新到旧，要求两个已校验快照都是普通文件、版本能读取、长度和 SHA-256 与清单一致。没有符合条件的组就省略此字段。自定义 `--out-dir` 的备份请自行指定。
+
+备份路径相对于**启动时的数据目录**。默认布局以 `../backups/db-sets/` 开头，独立数据目录以 `backups/db-sets/` 开头。若通过其他路径别名指向默认数据目录，报告可能用 `$INFINITE_CODE_HOME` 表示工作台根目录。先解析成实际路径，然后在仓库目录按第 6 节运行 `node scripts/restore-backup.mjs --group "备份组路径"`。单给 `--group` 只校验。建议先用 `--to` 在空目录验证恢复结果。
+
+### 7.3 何时执行 quick_check
+
+正常关闭并成功关库后，内核在释放锁前将退出时间、每库上次检查通过时间与文件信息写入数据目录的 `database-clean.json`，刷盘后原子改名。下次持锁启动先取走标记。运行中没有标记，进程被强杀后无法沿用旧记录。#360 起，没有正常关完时也会写这个文件，但其中 `databases` 为空，两库照样要检查。
+
+- 按库判断。没有可信标记、回收了陈旧锁、上次通过检查已满 7 天、主文件或 WAL、回滚日志的文件标识、大小或时间变化时，启动早期执行 `PRAGMA quick_check(1)`。检测到运行期间其他连接的提交或库被替换，关闭时不为该库记录干净状态。
+- 新建库和发生结构变更的库在初始化后检查。普通重启不会刷新检查时间。每次检查记录 `quick_check start` 和 `quick_check end`，结束行带 `ok` 与耗时 `ms`。检查失败不会进入服务监听。
+- 本机抽测使用 macOS arm64、Node 22.23.2、隔离的合成会话库，向 `messages` 写入 6,156 条各 64 KiB 的消息，库大小 406,773,760 字节（约 388 MiB）。三次移除临时库标记后执行 `--no-engine --rpc get-diagnostics`，会话库检查分别用时 253、141、97 毫秒，紧接每次的干净重启均跳过检查。未清系统缓存，结果只表示该样本的检查耗时。
+
+限制：非 WAL 模式下，占用检查只能发现正在读写的连接，空闲连接可能不被识别；`kernel.lock`、PID 与端口检查仍然有效。
+
+如果提示无法识别恢复标记，说明标记文件本身已损坏：
+
+1. 保持停服，把 `restore-in-progress.json` 移出数据目录。
+2. 立即按 6.3 重新做一次原地恢复。要完成原来的恢复，就选原来那一组；要回到恢复前，就选中断那次产生的 `restore-*` 组。
+
+### 7.4 上次退出与近期卡顿（#360）
+
+「设置 → 高级与诊断 → 系统诊断」的「上次退出与近期卡顿」显示这两项，也可以直接读只读 RPC `get-runtime-pulse`，登录要求与 `get-diagnostics` 相同。数据不进 `get-state`。
+
+`lastExit` 取自 `database-clean.json` 的 `exit` 字段。没有上次运行时为 `null`。
+
+| `reason` | 含义 | 有什么 |
+| --- | --- | --- |
+| `stopped` | 正常停机 | 退出时间、信号 |
+| `incomplete` | 开始停机后没有走完，例如超时被 launchd 强杀 | 开始停机的时间、信号 |
+| `uncaughtException` | 未捕获的异常 | 退出时间、退出码、错误摘要 |
+| `killed` | 没留记录，锁也没释放：被 `SIGKILL`、内存不足或断电 | 最后一次写库的时间 |
+| `unrecorded` | 没留记录，但锁已释放：多为启动阶段失败，见 7.1 | 最后一次写库的时间 |
+
+- 非正常退出时，若那次运行记过未处理的错误，会附上最近一条。摘要只有一行，最长 200 字，引号里的内容和像密钥的长串会被去掉。完整记录在日志目录的 `runtime-faults.jsonl`。
+- `--rpc` 单次命令不算一次内核运行，会把读到的退出记录原样传下去。
+
+`events` 只记本次运行，重启后清空，卡顿和疑似休眠各留最新 50 条。每条卡顿和休眠也会写一行 `[pulse]` 日志。
+
+- **内核卡顿**：事件循环停了超过 2 秒，期间确实在忙。
+- **疑似系统休眠**：停了 30 秒以上，期间进程没有运行。Linux 的单调时钟在休眠时停走，看墙钟多走了多少。macOS 和 Windows 的单调时钟照走，看事件循环是否空闲。把系统时间往前拨 30 秒以上也会记成这一类。
+- 停了 2 到 30 秒但进程没有运行时不记录，通常是电脑太忙，没有轮到内核。
+
+## 8. 从发布目录运行、部署与自动回滚（#361）
+
+直接从仓库运行时，合入的代码会落在内核自己的目录里，进程一旦崩溃被拉起，跑的就是还没放行的版本。改为从发布目录运行后，合入与上线分开，只有执行部署才会换版本。
+
+```text
+~/.infinite-code/releases/
+  <提交号>/              指定提交的完整内容（不含 evidence/）、构建好的 web/dist 和 .release-meta.json
+  current -> <提交号>    LaunchAgent 从这里启动
+  reports/<时间>-<提交号>.json   每次部署一份报告
+```
+
+### 8.1 部署
+
+```bash
+node scripts/deploy-release.mjs main --delay 45    # 在任务卡里部署：立即返回，45 秒后切换
+node scripts/deploy-release.mjs main --wait        # 在终端里部署：等到观察结束
+```
+
+重启会打断正在运行的构建和审查，部署前先看一眼看板。`--wait` 不要在任务卡或内核会话里用，重启会中断它。其余选项见 `--help`。
+
+1. 用 `git archive` 导出指定提交，未提交的改动不会进去。复制一份仓库里已装好的 `frontend/node_modules` 来构建前端，构建完删除。已装的版本与该提交的 `package-lock.json` 不一致时拒绝，先在仓库执行 `npm ci --prefix frontend`。
+2. 做一组 `deploy` 类别的双库备份（第 6 节）。
+3. 把后面的工作交给独立的观察进程。它不受终端关闭或内核重启影响。
+4. 观察进程切换 `current` 并重启服务，再每 0.5 秒查一次 `/up`。新进程须在 120 秒内开始应答，提交号正确，并连续应答 5 秒。内核在两库通过检查和迁移后才开始监听，所以应答也说明迁移已完成。
+5. 通过后清理旧目录，默认共留 3 个，当前版本和上一版本不会被删。
+
+前两步失败时不切换，运行中的内核不受影响。以下情况会把 `current` 切回上一版本并重启：到时仍没有稳定应答或应答的不是该提交、应答后进程退出或被重新拉起、新版在标准错误日志里写了第 7 节的数据库故障报告（`DB_LOCKED` 除外，它会等到超时）、重启命令失败。
+
+| 退出码 | 报告里的 `status` | 含义 |
+| --- | --- | --- |
+| 0 | `deployed` | 部署成功。没有 `--wait` 时，0 只表示已交给观察进程，结果看报告 |
+| 1 | `aborted` | 没有切换。构建、备份等前置步骤失败时没有报告文件 |
+| 2 | — | 参数错误 |
+| 3 | `rolled_back` | 已回滚，上一版本恢复应答 |
+| 4 | `rollback_failed` | 已切回，但上一版本也没有恢复应答，需要人工处理 |
+
+要退回某个旧版本，把它的提交号当作部署目标再执行一次。目录还在时不会重新构建。
+
+观察进程自己被强杀或整机断电时不会回滚，报告停在 `observing` 或 `rolling_back`。这时按 `/up` 核对版本，再决定重新部署还是退回。
+
+### 8.2 回滚时的数据库
+
+**回滚只换代码，不会自动恢复数据库**，否则部署后写入的数据会丢。报告的 `database` 字段写明判断和处理办法：
+
+- `restoreRequired` 为 `false`：没有不可逆迁移，旧版继续使用现有数据库。
+- `restoreRequired` 为 `true`：新版提高了数据库的 `PRAGMA user_version`，旧版会以 `DB_SCHEMA_NEWER` 拒绝启动。终端里标红提示。
+- `restoreRequired` 为 `null`：读不出数据库版本，需要人工检查。
+- `restoreCommand`：用部署前那组备份原地恢复的完整命令，包含停服和重新加载。确认可以丢弃部署后的写入再执行，恢复前会先备份现库（6.3）。
+
+以后的迁移如果让旧版无法使用数据库，必须同时提高 `user_version`，否则部署脚本看不出需要恢复。
+
+### 8.3 从仓库直接启动迁移过来
+
+迁移会重启内核，需要人工放行。**在普通终端里执行**：在任务卡里 `bootout` 会连同自己的会话一起停掉，后面的 `bootstrap` 就不会执行。
+
+```bash
+cd "$HOME/projects/infinite-code"
+PLIST="$HOME/Library/LaunchAgents/ai.infinite-code.kernel.plist"
+CURRENT="$HOME/.infinite-code/releases/current"
+
+# 1. 构建第一个发布目录，备份双库，建立 current。不影响运行中的内核
+node scripts/deploy-release.mjs main --init
+
+# 2. 留一份旧 plist，再改三处。ProgramArguments 的第 1 项须是 main.mjs 的路径，先核对
+cp "$PLIST" "$HOME/.infinite-code/backups/ai.infinite-code.kernel.plist.direct"
+/usr/libexec/PlistBuddy -c "Print :ProgramArguments" "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :ProgramArguments:1 $CURRENT/main.mjs" -c "Set :WorkingDirectory $CURRENT" -c "Set :ThrottleInterval 30" "$PLIST"
+plutil -lint "$PLIST"
+
+# 3. 重新加载，核对提交号
+launchctl bootout "gui/$(id -u)/ai.infinite-code.kernel"
+launchctl bootstrap "gui/$(id -u)" "$PLIST"
+curl -sf --retry 60 --retry-delay 2 --retry-connrefused http://127.0.0.1:47100/up
+readlink "$CURRENT"
+```
+
+这一次没有上一个发布目录，不能自动回滚。`/up` 不应答时按 8.4 退回。之后的部署都走 8.1。服务启动的不是 `current` 时，部署脚本会拒绝执行。
+
+### 8.4 退回直接从仓库启动
+
+```bash
+PLIST="$HOME/Library/LaunchAgents/ai.infinite-code.kernel.plist"
+cp "$HOME/.infinite-code/backups/ai.infinite-code.kernel.plist.direct" "$PLIST"
+launchctl bootout "gui/$(id -u)/ai.infinite-code.kernel"
+launchctl bootstrap "gui/$(id -u)" "$PLIST"
+```
+
+退回后运行的是仓库工作树当时的代码，可能比发布目录新。数据库不用动。以后想再启用发布目录，先删除 `releases/current` 这个软链，再从 8.3 开始。

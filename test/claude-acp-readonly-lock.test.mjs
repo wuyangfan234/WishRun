@@ -1,3 +1,4 @@
+// @tier integration @area engine
 // Guards for the claude-acp read-only lock.
 //  A. manifest: the three readOnly* keys, their validation, and that no other shipped harness declares them;
 //  B. gate matrix: read-only sessions reject every write and the network, keep read-only MCP (claude-code shape) and,

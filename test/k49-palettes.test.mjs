@@ -1,3 +1,4 @@
+// @tier unit
 // Palette registry, paired light/dark override blocks, official-scale provenance, WCAG AA+ matrix (zero exemptions), swatch sync.
 import { zhSource } from './helpers/zh-source.mjs'
 import test from 'node:test'

@@ -21,9 +21,12 @@
 //   • #65: `protocol` is `acp` (default when absent) or `stream-json`. A stream-json manifest drops
 //     `acpProtocolVersion`/`mode`, carries `streamJson` {dialect, prompt, mcpArgs?, versionArgs?}, accepts only the
 //     STREAM_JSON_TIMEOUT_KEYS and must declare the family's real matrix (checkStreamJson).
+//   • #358: `protocol` `pi-rpc` (./pi-rpc/adapter.mjs) needs `launch` and an `envAllowlist`, takes PI_RPC_TIMEOUT_KEYS and
+//     none of the ACP-only or stream-json-only keys (checkPiRpc).
 import { ACP_PROTOCOL_VERSION } from '../acp/client.mjs'
 import { compileRedactPatterns } from '../shared/redact.mjs'
 import { MCP_TRANSPORTS, PERMISSION_POLICIES } from './acp/adapter.mjs'
+import { agentTurnLimits } from './acp/agent-turns.mjs'
 
 export const META_KEY = 'infinite-code'
 /**
@@ -37,11 +40,12 @@ export const ENGINE_RE = /^[a-z][a-z0-9-]*$/
 /** 0.x: the kernel has no model proxy, so `scoped` means nothing (docs/archive/04-oss-alignment.md §4.2, G11). */
 export const HARNESS_MODES = Object.freeze(['global'])
 /**
- * #65: two adapter families. `acp` = JSON-RPC session protocol (src/harness/acp/adapter.mjs); `stream-json` = one CLI
- * process per prompt printing JSON lines (src/harness/stream-json/adapter.mjs). A manifest that does not write
- * `protocol` is `acp` (every pre-#65 manifest).
+ * Adapter families. `acp` = JSON-RPC session protocol (src/harness/acp/adapter.mjs); `stream-json` (#65) = one CLI
+ * process per prompt printing JSON lines (src/harness/stream-json/adapter.mjs); `pi-rpc` (#358) = Pi's own JSONL command
+ * protocol, one process per session (src/harness/pi-rpc/adapter.mjs). A manifest that does not write `protocol` is `acp`
+ * (every pre-#65 manifest).
  */
-export const HARNESS_PROTOCOLS = Object.freeze(['acp', 'stream-json'])
+export const HARNESS_PROTOCOLS = Object.freeze(['acp', 'stream-json', 'pi-rpc'])
 export const DEFAULT_HARNESS_PROTOCOL = 'acp'
 /** Protocol of a (validated or raw) manifest; absent → `acp`. */
 export const protocolOfManifest = manifest => {
@@ -70,6 +74,8 @@ export const TIMEOUT_KEYS = Object.freeze(['initializeMs', 'sessionNewMs', 'load
  *   mcpListedMs   — after the init event, the agent must have fetched tools/list from the injected MCP by then.
  */
 export const STREAM_JSON_TIMEOUT_KEYS = Object.freeze(['initializeMs', 'idleMs', 'exitGraceMs', 'mcpListedMs'])
+/** #358 pi-rpc timeouts; meanings and defaults: PI_RPC_DEFAULT_TIMEOUTS in ./pi-rpc/adapter.mjs. */
+export const PI_RPC_TIMEOUT_KEYS = Object.freeze(['initializeMs', 'commandMs', 'compactMs', 'cancelMs', 'exitGraceMs', 'mcpListedMs', 'idleExitMs'])
 /** #65 event dialects the stream-json adapter can parse (src/harness/stream-json/dialects.mjs). */
 export const STREAM_JSON_DIALECTS = Object.freeze(['claude', 'codex', 'cursor', 'antigravity', 'zcode'])
 export const STREAM_JSON_PROMPT_MODES = Object.freeze(['arg', 'stdin'])
@@ -81,7 +87,9 @@ const STREAM_JSON_KEYS = Object.freeze(['dialect', 'prompt', 'mcpArgs', 'version
 const TOP_KEYS = Object.freeze(['id', 'name', 'version', 'description', 'repository', 'license', 'license_url', 'distribution', 'launch', '_meta'])
 const META_KEYS = Object.freeze(['engine', 'vendor', 'protocol', 'acpProtocolVersion', 'modes', 'mcp', 'envAllowlist', 'permission', 'mode', 'timeouts', 'capabilities', 'redact', 'setup', 'streamJson', 'follow',
   // ACP read-only lock: applied to read-only sessions only (reviewer sessions, read-only builder / executor sessions).
-  'readOnlyMode', 'readOnlyWorkerTools', 'readOnlySessionMeta'])
+  'readOnlyMode', 'readOnlyWorkerTools', 'readOnlySessionMeta',
+  // #339 ACP only: the engine starts turns by itself (limits in ./acp/agent-turns.mjs).
+  'agentTurns'])
 /** Placeholders allowed in readOnlySessionMeta strings (substituted per session). */
 export const READ_ONLY_META_PLACEHOLDERS = Object.freeze(['cwd', 'tmpdir'])
 const READ_ONLY_META_PLACEHOLDER_RE = /\{([^{}]*)\}/g
@@ -207,6 +215,17 @@ function checkStreamJson(id, meta, manifest, p) {
   if (caps.http_mcp !== injects) throw invalid(id, `${p}.capabilities.http_mcp`, `must be ${injects}: ${injects ? 'streamJson.mcpArgs injects' : 'without streamJson.mcpArgs the kernel cannot inject'} the per-session MCP`)
 }
 
+/**
+ * #358 pi-rpc rules. The adapter owns Pi's flags (RPC mode, approval extension, session id), so launch.args may only
+ * come before them. The allowlist is required: Pi hands its environment to every shell command it runs.
+ */
+function checkPiRpc(id, meta, manifest, p) {
+  if (!manifest.launch) throw invalid(id, 'launch', 'a pi-rpc harness needs launch.command (one local Pi process per session)')
+  if (meta.envAllowlist === undefined) throw invalid(id, `${p}.envAllowlist`, 'required for protocol "pi-rpc"')
+  if (meta.mcp.transport !== 'http') throw invalid(id, `${p}.mcp.transport`, 'must be "http": pi-rpc connects the kernel MCP over HTTP only')
+  if (meta.capabilities.interject !== false) throw invalid(id, `${p}.capabilities.interject`, 'must be false: the pi-rpc adapter cannot put a message into a running turn')
+}
+
 // readOnlySessionMeta is plain JSON; any `{name}` in a string must be a known placeholder.
 function checkReadOnlyMeta(id, field, value) {
   if (typeof value === 'string') {
@@ -229,8 +248,9 @@ function checkMeta(id, meta, manifest = {}) {
   if (!isText(meta.vendor)) throw invalid(id, `${p}.vendor`, 'required non-empty string')
   if (meta.protocol !== undefined && !HARNESS_PROTOCOLS.includes(meta.protocol)) throw invalid(id, `${p}.protocol`, `must be one of ${HARNESS_PROTOCOLS.join('|')} (absent = acp), got ${JSON.stringify(meta.protocol)}`)
   const streamJson = meta.protocol === 'stream-json'
-  if (streamJson) {
-    if (meta.acpProtocolVersion !== undefined) throw invalid(id, `${p}.acpProtocolVersion`, 'is ACP-only; a stream-json harness must not declare it')
+  const piRpc = meta.protocol === 'pi-rpc'
+  if (streamJson || piRpc) {
+    if (meta.acpProtocolVersion !== undefined) throw invalid(id, `${p}.acpProtocolVersion`, `is ACP-only; a ${meta.protocol} harness must not declare it`)
   } else if (meta.acpProtocolVersion !== ACP_PROTOCOL_VERSION) throw invalid(id, `${p}.acpProtocolVersion`, `must be ${ACP_PROTOCOL_VERSION}`)
   if (!Array.isArray(meta.modes) || meta.modes.length === 0 || !meta.modes.every(m => HARNESS_MODES.includes(m))) throw invalid(id, `${p}.modes`, `0.x allows only ${JSON.stringify(HARNESS_MODES)}, got ${JSON.stringify(meta.modes)}`)
   if (!isObject(meta.mcp)) throw invalid(id, `${p}.mcp`, 'required object')
@@ -243,6 +263,11 @@ function checkMeta(id, meta, manifest = {}) {
   if (!PERMISSION_POLICIES.includes(meta.permission)) throw invalid(id, `${p}.permission`, `must be one of ${PERMISSION_POLICIES.join('|')}, got ${JSON.stringify(meta.permission)}`)
   if (meta.mode !== undefined && meta.mode !== null && !isText(meta.mode)) throw invalid(id, `${p}.mode`, 'must be a non-empty string or null')
   if (streamJson && meta.mode) throw invalid(id, `${p}.mode`, 'is ACP session/set_mode; a stream-json harness sets its mode in launch.args')
+  if (piRpc) {
+    for (const k of ['mode', 'readOnlyMode', 'readOnlyWorkerTools', 'readOnlySessionMeta', 'agentTurns', 'follow']) {
+      if (meta[k] !== undefined) throw invalid(id, `${p}.${k}`, 'is ACP-only; a pi-rpc harness must not declare it')
+    }
+  }
   if (!streamJson && meta.streamJson !== undefined) throw invalid(id, `${p}.streamJson`, 'only allowed with protocol "stream-json"')
   // Read-only lock keys: ACP only (they ride on session/new, resume, load and set_mode).
   if (meta.readOnlyMode !== undefined && meta.readOnlyMode !== null && !isText(meta.readOnlyMode)) throw invalid(id, `${p}.readOnlyMode`, 'must be a non-empty string or null')
@@ -258,13 +283,15 @@ function checkMeta(id, meta, manifest = {}) {
   }
   if (meta.timeouts !== undefined) {
     if (!isObject(meta.timeouts)) throw invalid(id, `${p}.timeouts`, 'must be an object')
-    checkKeys(id, meta.timeouts, streamJson ? STREAM_JSON_TIMEOUT_KEYS : TIMEOUT_KEYS, `${p}.timeouts`)
+    checkKeys(id, meta.timeouts, streamJson ? STREAM_JSON_TIMEOUT_KEYS : piRpc ? PI_RPC_TIMEOUT_KEYS : TIMEOUT_KEYS, `${p}.timeouts`)
     for (const [k, v] of Object.entries(meta.timeouts)) {
       if (!Number.isSafeInteger(v) || v <= 0) {
         throw invalid(id, `${p}.timeouts.${k}`, k === 'reattachRetries' ? 'must be a positive integer' : 'must be a positive integer (ms)')
       }
     }
   }
+  if (streamJson && meta.agentTurns !== undefined) throw invalid(id, `${p}.agentTurns`, 'is ACP-only; a stream-json turn ends with its process')
+  agentTurnLimits(meta.agentTurns, (field, msg) => { throw invalid(id, `${p}.${field}`, msg) })
   if (!isObject(meta.capabilities)) throw invalid(id, `${p}.capabilities`, 'required object')
   checkKeys(id, meta.capabilities, ALL_CAPABILITY_KEYS, `${p}.capabilities`)
   for (const k of CAPABILITY_KEYS) {
@@ -273,6 +300,7 @@ function checkMeta(id, meta, manifest = {}) {
   if (streamJson) {
     checkStreamJson(id, meta, manifest, p)
   } else {
+    if (piRpc) checkPiRpc(id, meta, manifest, p)
     for (const k of MATRIX_CAPABILITY_KEYS) {
       const v = meta.capabilities[k]
       if (v !== undefined && !MATRIX_CAPABILITY_VALUES.includes(v)) throw invalid(id, `${p}.capabilities.${k}`, `must be true, false or "version", got ${JSON.stringify(v)}`)

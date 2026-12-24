@@ -34,7 +34,7 @@ const { port } = await bridge.listen(0, '127.0.0.1')
 const adapter = createHermesAcpAdapter({
   command: process.env.INFINITE_CODE_HERMES_BIN || 'hermes', cwd: dataDir, log, frameLog,
   mode: process.env.INFINITE_CODE_ACP_MODE || undefined, // e.g. dont_ask: also exercises session/set_mode
-  mcpListed: ({ sessionId, since }) => bridge.toolsListedSince(sessionId, since), // same wiring as main.mjs
+  mcpListed: ({ sessionId, since, waitMs, signal }) => bridge.whenToolsListed(sessionId, since, waitMs, { signal }), // same wiring as main.mjs
 })
 const events = []
 const runtime = createSessionRuntime({

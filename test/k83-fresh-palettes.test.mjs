@@ -1,3 +1,4 @@
+// @tier unit
 // Hue separation and dark-mode accent lift invariants across workbench palettes.
 import test from 'node:test'
 import assert from 'node:assert/strict'

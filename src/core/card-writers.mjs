@@ -3,6 +3,7 @@ import {
   buildAutoDeliveryCardSpec,
   buildAutoMergedSummaryCardSpec,
   buildAutoPlanCardSpec,
+  buildCompatQuestionFromCard,
   cardForbiddenError,
   cardNotFoundError,
   cardSchemaError,
@@ -194,9 +195,32 @@ export function createCardWriters({
     return { ok: true, card: enriched, revised: Boolean(existing) }
   }
 
-  function syncTodoDeliveryCardWithSnapshot(todo, project, snap, { trigger = 'sync', liveBinding = null, baseDrift = null, eventsToEmit = null } = {}) {
+  /**
+   * #346 The Wish Desk is the only place that submits an answer, so a question without a card can never be answered.
+   * Writes the decision card of a kernel question (rework limit) or of one left by an older kernel, and returns it with
+   * its `todo.question` / `topic.waiting` projection. Synchronous: a settlement runs it inside its own transaction.
+   * `original` is the stored record a card was made from; the audit trail keeps it.
+   */
+  function createQuestionCardSync({ title, why, recommendation, body, options, questions, askedAt }, { projectId = '', topicId = '', todoId = '', original = null } = {}) {
+    const card = db.createCard({
+      ...normalizeCardInput({ kind: 'decision', title, why, recommendation, body, options, questions }, { defaultProjectId: projectId, defaultTodoId: todoId }),
+      projectId,
+      topicId,
+      todoId,
+      authorRole: 'system',
+      original,
+    })
+    return {
+      card: enrichCardForRead(card),
+      question: buildCompatQuestionFromCard(card, { askedAt: Number(askedAt) || clock() }),
+    }
+  }
+
+  function syncTodoDeliveryCardWithSnapshot(todo, project, snap, { trigger = 'sync', liveBinding = null, baseDrift = null, eventsToEmit = null, onDemand = false } = {}) {
     if (!todo || isTerminalPhase(todo.phase) || !snap) return null
-    const spec = buildAutoDeliveryCardSpec({ todo, project, snapshot: snap })
+    const existing = db.findActiveCard({ todoId: todo.id, kind: 'delivery' })
+    // A card the kernel already put on the desk follows its gate, also one made on demand.
+    const spec = buildAutoDeliveryCardSpec({ todo, project, snapshot: snap, onDemand: onDemand || existing?.authorRole === 'system' })
     if (!spec) return null
 
     const normalized = normalizeCardInput(spec, {
@@ -204,7 +228,6 @@ export function createCardWriters({
       defaultTodoId: todo.id || '',
       rejectCallerFacts: true,
     })
-    const existing = db.findActiveCard({ todoId: todo.id, kind: 'delivery' })
     const nowTs = clock()
 
     if (existing) {
@@ -259,7 +282,7 @@ export function createCardWriters({
    * #255 (OPT-1 Slice 3 + D3A): Automatically synthesizes or revises a pending-approval `delivery` card
    * for tasks requiring human sign-off (UI confirmation, manual merge / confirmUnreviewedMerge, or deploy redline).
    */
-  async function syncTodoDeliveryCard(todoId, { trigger = 'sync', snapshot = null, liveBinding = undefined, baseDrift = undefined } = {}) {
+  async function syncTodoDeliveryCard(todoId, { trigger = 'sync', snapshot = null, liveBinding = undefined, baseDrift = undefined, onDemand = false } = {}) {
     const tid = String(todoId || '').trim()
     if (!tid) return null
     const todo = db.getTodo(tid)
@@ -268,7 +291,7 @@ export function createCardWriters({
     const snap = snapshot || await buildHostDeliverySnapshotForTodo(todo, { liveBinding, baseDrift })
     const resolvedBinding = liveBinding !== undefined ? liveBinding : (snap.diff?.headSha ? { headSha: snap.diff.headSha, clean: snap.diff.worktreeClean !== false, dirtyFiles: snap.diff.dirtyFiles || [] } : null)
     const resolvedDrift = baseDrift !== undefined ? baseDrift : (snap.diff?.baseDrift || null)
-    return syncTodoDeliveryCardWithSnapshot(todo, project, snap, { trigger, liveBinding: resolvedBinding, baseDrift: resolvedDrift })
+    return syncTodoDeliveryCardWithSnapshot(todo, project, snap, { trigger, liveBinding: resolvedBinding, baseDrift: resolvedDrift, onDemand })
   }
 
   /**
@@ -282,7 +305,7 @@ export function createCardWriters({
     if (!todo || todo.phase !== 'done') return null
     const project = db.getProject(todo.projectId)
     const mergeSha = String(mergeRes?.mergeCommitSha || todo.mergeCommitSha || '')
-    const existingNotes = db.listCards({ todoId: todo.id, kind: 'note', includeClosed: true, limit: 20 }).cards
+    const existingNotes = db.listCards({ todoId: todo.id, kind: 'note', includeClosed: true, includeArchived: true, limit: 20 }).cards
     const dup = existingNotes.find(c => {
       if (mergeSha) return String(c.facts?.todo?.mergeCommitSha || '') === mergeSha
       return c.facts?.deliveryState?.reasons?.includes('completed') && Number(c.createdAt || 0) >= Number(todo.updatedAt || 0) - 5000
@@ -391,6 +414,7 @@ export function createCardWriters({
 
   return {
     createCard,
+    createQuestionCardSync,
     syncTodoDeliveryCardWithSnapshot,
     syncTodoDeliveryCard,
     createAutoMergedSummaryCardSync,

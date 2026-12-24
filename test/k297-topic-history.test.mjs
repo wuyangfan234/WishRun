@@ -1,3 +1,4 @@
+// @tier render @area topics
 // #297 Chief chat history on demand: get-state keeps its 40-message window; the 「查看更早消息（还有 N 条）」 entry
 // at the top of the list pages backwards through `list-topic-messages` { beforeSeq }.
 //  - pure state machine (frontend/src/lib/topic-history.js): page concatenation, de-duplication, exhaustion, topic
@@ -343,9 +344,8 @@ test('#297 真内核：get-state 仍只带最近 40 条，beforeSeq 分页取回
 
 // ---- wiring ----------------------------------------------------------------------------------------------
 
-test('#297 接线：入口在消息列表最上方，未读计数仍按内核总数，样式只用 token 且位于 #81 块之前，中英文词条齐全', () => {
+test('#297 接线：未读计数仍按内核总数，样式只用 token 且位于 #81 块之前，中英文词条齐全', () => {
   const view = read('frontend/src/components/WorkbenchView.jsx')
-  assert.match(view, /<ChatHistory historyRef=\{historyRef\}>\s*<OlderMessagesLoader history=\{history\} \/>\s*\{groupedMessages\.map\(/)
   assert.match(view, /const history = useTopicHistory\(activeTopic, \{ onBeforePrepend: notePrepend \}\)\s*const topicMessages = history\.messages/)
   assert.match(view, /const messageCount = Number\(activeTopic\?\.messagesOmitted \|\| 0\) \+ \(activeTopic\?\.messages\?\.length \|\| 0\)/)
 
@@ -591,6 +591,12 @@ renderTest('#297 真渲染：入口、加载中/失败重试/加载完、滚动�
     assert.deepEqual(await evaluate('loader()'), {
       state: 'idle', label: '查看更早消息（还有 90 条）', busy: '', title: '向前加载 40 条更早的消息，当前阅读位置保持不动', height: 28, error: '', first: true,
     })
+    assert.equal(await evaluate(`(() => {
+      const entry = byId('history-loader')
+      const rows = [...document.querySelectorAll('.ic-chat-history > [data-chat-id]')]
+      return rows.length > 0 && rows.every(el => entry.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING
+        && el.getBoundingClientRect().top >= entry.getBoundingClientRect().bottom)
+    })()`), true, 'the entry comes before every message, in the document and on screen')
     assert.equal(await evaluate('pageCalls()'), 0, 'opening a long topic fetches no history page')
     assert.equal(pages.length, 0)
     Object.assign(facts, { windowSize: (await ids()).length, pageCallsOnOpen: pages.length })

@@ -208,20 +208,18 @@ export function markTopicRead(cursors, topicId, reply) {
   return { ...cursors, v: 1, topics: { ...(cursors.topics || {}), [topicId]: { id: String(reply.id), at: num(reply.at) } } }
 }
 
-/** An open ask_user decision: the same flag the sidebar's pending badge shows. */
-export function isTopicWaiting(topic) {
-  return Boolean(topic?.waiting)
-}
-
-/** Counts for the filter chip and the rail tooltip. `unreadOf(topic)` is the caller's unread test. */
-export function topicAttentionCounts(topics, unreadOf) {
+/**
+ * Counts for the filter chip and the rail tooltip. `unreadOf(topic)` is the caller's unread test, `waitingOf(topic)`
+ * whether a card of the topic waits on the Wish Desk (#350): the same test as the pending badge of its row.
+ */
+export function topicAttentionCounts(topics, unreadOf, waitingOf) {
   let unread = 0
   let waiting = 0
   let attention = 0
   for (const tp of topics || []) {
     if (!tp || tp.archived) continue
     const u = Boolean(unreadOf?.(tp))
-    const w = isTopicWaiting(tp)
+    const w = Boolean(waitingOf?.(tp))
     if (u) unread++
     if (w) waiting++
     if (u || w) attention++

@@ -28,7 +28,9 @@
 //   INFINITE_CODE_PERMISSION     allow|reject permission mode (default: harness manifest)
 //   INFINITE_CODE_ACP_MODE       ACP session mode override    (default: harness manifest)
 //   INFINITE_CODE_SKIP_WEB_BUILD 1 = do not (re)build web/dist/ before listening (same as --no-build-web)
+//   INFINITE_CODE_RELEASE_SHA    commit reported by GET /up when the kernel does not run from a built release
 //   INFINITE_CODE_AUTO_COMPACT   1 = opt-in automatic Chief topic compaction at contextWarnPercent (default off)
+//   INFINITE_CODE_MERGE_TRAIN_MAX   approved cards that share one full test run before the merge (default 4, 1 = one by one)
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 // #93: never process.exit() straight after writing CLI output — on a macOS pipe the tail is still queued in-process.
@@ -130,17 +132,23 @@ const [
   },
   { createMcpBridge },
   { createSessionRuntime },
-  { createCoreEngine, MCP_SERVER_NAME },
+  { createCoreEngine, MCP_SERVER_NAME, openCoreDb },
   { createStandaloneServer },
   { runDoctor },
   { createAcpAdapter },
   { createStreamJsonAdapter },
+  { createPiRpcAdapter },
   { createHermesAcpAdapter },
   { createHarnessAdapters, createHarnessRegistry, createProtocolAdapterBuilder, engineOf, protocolOf },
   { acquireDataDirLock },
-  { createFaultLog, guardAsync, installProcessFaultHandlers },
+  { createFaultLog, guardAsync, installProcessFaultHandlers, processFaultSummary, readRecentFaults },
+  { createPulse },
   { systemTempRoots },
   { hygieneLayout },
+  { createBackupService },
+  { assertNoPendingRestore },
+  { DatabaseFailure, classifyDatabaseError },
+  { databaseFailureReport, openStartupDatabases },
 ] = await Promise.all([
   import('./src/shared/logger.mjs'),
   import('./src/shared/limits.mjs'),
@@ -152,12 +160,18 @@ const [
   import('./src/doctor.mjs'),
   import('./src/harness/acp/adapter.mjs'),
   import('./src/harness/stream-json/adapter.mjs'),
+  import('./src/harness/pi-rpc/adapter.mjs'),
   import('./src/adapters/hermes-acp.mjs'),
   import('./src/harness/registry.mjs'),
   import('./src/lock.mjs'),
   import('./src/shared/runtime-faults.mjs'),
+  import('./src/shared/pulse.mjs'),
   import('./src/shared/temp-registry.mjs'),
   import('./src/core/hygiene.mjs'),
+  import('./src/core/backup.mjs'),
+  import('./src/core/restore-marker.mjs'),
+  import('./src/core/database-failure.mjs'),
+  import('./src/core/database-startup.mjs'),
 ])
 
 const isRpcMode = typeof args.rpc === 'string' && args.rpc.trim().length > 0
@@ -200,28 +214,44 @@ installProcessFaultHandlers({
   faults,
   onFatal: () => {
     setTimeout(() => process.exit(1), 5000).unref()
-    stop(1).catch(() => process.exit(1))
+    stop(1, { reason: 'uncaughtException' }).catch(() => process.exit(1))
   },
 })
 
-mkdirSync(workspace, { recursive: true })
-mkdirSync(dataDir, { recursive: true })
+async function exitDatabaseFailure(err) {
+  if (!(err instanceof DatabaseFailure)) throw err
+  // Node 22 queues its SQLite ExperimentalWarning on nextTick. Leave the JSON as the last stderr line.
+  await new Promise(resolve => process.nextTick(resolve))
+  process.stderr.write(JSON.stringify(databaseFailureReport(err, dataDir)) + '\n')
+  await flushAndExit(err.exitCode)
+}
 
 // G22: single-instance dataDir lock. Only one workbench process may hold a dataDir at a time.
 let dataLock = null
 try {
+  mkdirSync(workspace, { recursive: true })
   dataLock = acquireDataDirLock(dataDir)
 } catch (err) {
   if (err?.code === 'KERNEL_DATADIR_LOCKED') {
     console.error(err.message)
     await flushAndExit(2)
   }
+  if (classifyDatabaseError(err) === 'disk') await exitDatabaseFailure(new DatabaseFailure('disk'))
   throw err
 }
 if (dataLock.recoveredStale) {
-  log.warn('[workbench] recovered stale dataDir lock', { lockPath: dataLock.lockPath, stalePid: dataLock.recoveredStale.pid })
+  log.warn('[workbench] recovered stale dataDir lock', { stalePid: dataLock.recoveredStale.pid })
 }
 process.once('exit', () => { try { dataLock?.release() } catch {} })
+
+// #355: an in-place restore that was cut short can leave databases from two points in time. Checked under the lock (a
+// restore holds it while it runs) and before either database is opened.
+try {
+  assertNoPendingRestore(dataDir)
+} catch (err) {
+  console.error(err.message)
+  await flushAndExit(2)
+}
 
 // #92: web/dist/ is not committed. Before anything listens, make sure the artifacts exist and are not older than
 // frontend sources; rebuild synchronously when they are. A failed build exits non-zero (no listener with a
@@ -235,13 +265,12 @@ if (!isRpcMode) {
 
 // K6-2/K6-3: scan harnesses/*/harness.json and build lazy-start adapters keyed by engine name.
 const harnesses = createHarnessRegistry({ log })
-log.info(`[workbench] harness registry: ${harnesses.list().map(m => `${m.id}(${engineOf(m)}${protocolOf(m) === 'acp' ? '' : `, ${protocolOf(m)}`})`).join(', ') || '(empty)'}; skipped=${harnesses.skipped().length}`)
 const defaultManifest = harnesses.get(harness) || harnesses.byEngine(harness)
-if (!defaultManifest) log.warn(`[workbench] INFINITE_CODE_HARNESS=${harness} is not in the registry (${harnesses.dir})`)
 const defaultAgent = defaultManifest ? engineOf(defaultManifest) : harness
 
 let core = null
 let http = null
+let backups = null
 let stopping = false
 
 const bridge = createMcpBridge({
@@ -265,7 +294,7 @@ const adapters = noEngine
           cwd: workspace,
           permission: process.env.INFINITE_CODE_PERMISSION || undefined,
           mode: process.env.INFINITE_CODE_ACP_MODE || undefined,
-          mcpListed: ({ sessionId, since }) => bridge.toolsListedSince(sessionId, since),
+          mcpListed: ({ sessionId, since, waitMs, signal }) => bridge.whenToolsListed(sessionId, since, waitMs, { signal }),
           log,
           frameLog: join(logsDir, m.id === 'hermes-acp' ? 'acp-frames.jsonl' : `acp-frames-${m.id}.jsonl`),
         }
@@ -286,18 +315,10 @@ const adapters = noEngine
             mcpListed: common.mcpListed,
             frameLog: join(logsDir, `stream-json-${manifest.id}.jsonl`),
           }),
+          'pi-rpc': manifest => createPiRpcAdapter({ ...common, manifest, frameLog: join(logsDir, `pi-rpc-${manifest.id}.jsonl`) }),
         })(m)
       },
     })
-
-if (adapters && !isRpcMode) {
-  const bridgeAddr = await bridge.listen(mcpPort, '127.0.0.1')
-  log.info(`[workbench] MCP bridge on http://${bridgeAddr.address}:${bridgeAddr.port}/mcp/<session-token>`)
-  const failedNote = adapters.failed?.length ? `; failed=${adapters.failed.length}` : ''
-  log.info(`[workbench] harnesses ready (lazy start): ${[...adapters.entries()].map(([eng, a]) => `${eng}→${a.id}`).join(', ') || '(none)'}; default=${defaultAgent}${failedNote}`)
-} else if (noEngine) {
-  log.warn('[workbench] --no-engine: sessions accept input but no ACP harness is attached')
-}
 
 const mcpTokens = new Map()
 const revokeSessionMcp = sid => {
@@ -307,8 +328,9 @@ const revokeSessionMcp = sid => {
   bridge.revokeSession(key)
 }
 
-const runtime = createSessionRuntime({
+const openKernel = connection => createSessionRuntime({
   dataDir,
+  connection,
   adapters: adapters || new Map(),
   defaultAgent,
   log,
@@ -322,7 +344,7 @@ const runtime = createSessionRuntime({
     context: { type: String(type || '') },
     message: '[workbench] runtime event handler failed',
   }),
-  mcpUrlFor: bridge.port
+  mcpUrlFor: adapters && !isRpcMode
     ? sid => {
         const key = String(sid)
         let token = mcpTokens.get(key)
@@ -336,8 +358,42 @@ const runtime = createSessionRuntime({
   onSessionRemoved: revokeSessionMcp,
 })
 
+// #357 No MCP or HTTP listener until both databases pass. The bridge is still ready before queue recovery.
+let databases
+try {
+  databases = openStartupDatabases({
+    dataDir, log, openKernel, staleLock: Boolean(dataLock.recoveredStale), oneShot: isRpcMode,
+    openCore: connection => openCoreDb({ dataDir, workspaceDir: workspace, defaultHarness: harness, log, connection }),
+  })
+} catch (err) {
+  await exitDatabaseFailure(err)
+}
+const { runtime, coreDb, lastExit } = databases
+// #360 A killed kernel wrote no reason. The fault log may still name what it survived shortly before.
+if (lastExit && !lastExit.clean && !lastExit.fault && dataLock.recoveredStale) {
+  lastExit.fault = processFaultSummary(readRecentFaults(faults.file, Date.parse(dataLock.recoveredStale.acquiredAt)))
+}
+if (lastExit && !lastExit.clean) log.warn('[workbench] the previous run did not shut down cleanly', lastExit)
+const pulse = isRpcMode ? null : createPulse({
+  onEvent: ({ suspectedSleep, durationMs, meanMs, p99Ms }) => (suspectedSleep
+    ? log.info('[pulse] the kernel did not run, the computer may have slept', { durationMs })
+    : log.warn('[pulse] event loop blocked', { durationMs, meanMs, p99Ms })),
+})
+
+log.info(`[workbench] harness registry: ${harnesses.list().map(m => `${m.id}(${engineOf(m)}${protocolOf(m) === 'acp' ? '' : `, ${protocolOf(m)}`})`).join(', ') || '(empty)'}; skipped=${harnesses.skipped().length}`)
+if (!defaultManifest) log.warn(`[workbench] INFINITE_CODE_HARNESS=${harness} is not in the registry (${harnesses.dir})`)
+if (adapters && !isRpcMode) {
+  const bridgeAddr = await bridge.listen(mcpPort, '127.0.0.1')
+  log.info(`[workbench] MCP bridge on http://${bridgeAddr.address}:${bridgeAddr.port}/mcp/<session-token>`)
+  const failedNote = adapters.failed?.length ? `; failed=${adapters.failed.length}` : ''
+  log.info(`[workbench] harnesses ready (lazy start): ${[...adapters.entries()].map(([eng, a]) => `${eng}→${a.id}`).join(', ') || '(none)'}; default=${defaultAgent}${failedNote}`)
+} else if (noEngine) {
+  log.warn('[workbench] --no-engine: sessions accept input but no ACP harness is attached')
+}
+
 core = createCoreEngine({
   dataDir,
+  coreDb,
   workspaceDir: workspace,
   runtime,
   bridge,
@@ -347,6 +403,8 @@ core = createCoreEngine({
   emitEvent: (type, data) => http?.broadcast?.({ type, data }),
   doctorFn: () => runDoctor({ dataDir, workspace, harness }),
   faults,
+  pulse,
+  lastExit,
   log,
   schedulePollMs: isRpcMode ? 0 : 15000,
   logDir: logsDir, // #59: capacity view + daily rotation of the JSONL logs above
@@ -357,6 +415,7 @@ core = createCoreEngine({
   harnessAutoProbe: !isRpcMode && !noEngine,
   // Opt-in: compact a Chief topic in the background once a turn leaves it at or above contextWarnPercent.
   autoCompact: process.env.INFINITE_CODE_AUTO_COMPACT === '1',
+  mergeTrainLimit: process.env.INFINITE_CODE_MERGE_TRAIN_MAX,
 })
 
 log.info(`[workbench] core ready: db=${core.db.dbPath} tools=${core.tools.size} dataDir=${dataDir} workspace=${workspace} node=${process.versions.node}`)
@@ -364,26 +423,38 @@ log.info(`[workbench] core ready: db=${core.db.dbPath} tools=${core.tools.size} 
 // is pending here and must not delay signal handlers / the HTTP listener. The promise never rejects.
 core.startupRecovery.then(r => log.info(`[workbench] startup recovery: interrupted=${r.interrupted.length} requeued=${r.requeued.length} topicsReset=${r.topicsReset?.length || 0} drained=${r.drained}${r.errors?.length ? ` errors=${r.errors.length}` : ''}`))
 
-async function stop(code = 0) {
+async function stop(code = 0, exit = {}) {
   if (stopping) return
   stopping = true
   log.info('[workbench] shutting down')
+  // #360 First, so a shutdown that hangs or gets killed still says how it began. A complete one replaces it below.
+  databases.recordExit({ reason: 'incomplete', exitCode: code, fault: processFaultSummary(faults.snapshot().recent), ...exit })
+  pulse?.stop()
   core.beginShutdown()
+  const backupStopped = backups?.stop()
   // An open HTTP request can itself be waiting for a prompt. Stop intake and cancel
   // concurrently, keeping SQLite and the MCP bridge available for the final updates.
-  const draining = runtime.shutdown().catch(err => log.warn('[workbench] session shutdown failed', { error: String(err) }))
+  let clean = code === 0
+  const draining = runtime.shutdown().catch(err => {
+    clean = false
+    log.warn('[workbench] session shutdown failed', { error: String(err) })
+  })
   try { await http?.close() } catch {}
   await draining
-  try { await core?.dispose() } catch {}
-  try { runtime?.close() } catch {}
+  await backupStopped
+  if (clean) databases.beforeClose()
+  try { if (!await core.dispose()) clean = false } catch { clean = false }
+  try { if (!runtime.close()) clean = false } catch { clean = false }
+  // Fingerprint the files immediately after the last close. Do not certify changes made while adapters drain.
+  if (clean) databases.markClean(exit)
   try { await bridge?.close() } catch {}
   for (const a of adapters?.values() || []) { try { await a.dispose() } catch {} }
   try { dataLock?.release() } catch {}
   log.info('[workbench] stopped')
   await flushAndExit(code)
 }
-process.on('SIGINT', () => { stop(0).catch(() => process.exit(0)) })
-process.on('SIGTERM', () => { stop(0).catch(() => process.exit(0)) })
+process.on('SIGINT', () => { stop(0, { signal: 'SIGINT' }).catch(() => process.exit(0)) })
+process.on('SIGTERM', () => { stop(0, { signal: 'SIGTERM' }).catch(() => process.exit(0)) })
 
 if (isRpcMode) {
   try {
@@ -418,6 +489,12 @@ if (isRpcMode) {
   const addr = await http.listen(port, host)
   // Child kernels launched by node --test must stay offline. The checker has its own injected-clock tests.
   if (!process.env.NODE_TEST_CONTEXT) core.updateChecker.start()
+  // #355: daily backup of both databases, only in a kernel that is up and serving. --rpc and --no-engine never get one.
+  if (!noEngine && !stopping) {
+    backups = createBackupService({ dataDir, log })
+    backups.start()
+    log.info(`[workbench] daily database backup: ${backups.outDir}`)
+  }
   log.info(`[workbench] listening on http://${formatHostForUrl(addr.address)}:${addr.port}`)
   if (allowLan) {
     const lanUrls = listLanUrls({ address: addr.address, port: addr.port })

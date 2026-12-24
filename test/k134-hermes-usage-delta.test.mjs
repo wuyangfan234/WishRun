@@ -1,3 +1,4 @@
+// @tier integration @area engine quota
 // #134: Hermes session-cumulative usage vs per-turn usage accounting.
 // Verifies delta calculation within a counting cycle, reconnect/restart baseline recovery,
 // counter zeroing/rollback, missing baseline (never fabricates), duplicate frames/events,

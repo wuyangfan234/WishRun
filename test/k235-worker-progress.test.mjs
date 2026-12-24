@@ -1,5 +1,6 @@
+// @tier integration @area todos
 // #235 受控进展写入口子（update_todo_progress）：
-//   1. 工具注册（48）、schema、description、ACP 审查官只读护栏拒绝
+//   1. 工具注册（52）、schema、description、ACP 审查官只读护栏拒绝
 //   2. 权限 fail-closed（真 MCP 桥）：仅正在执行（building）的本卡构建会话可写；跨卡/额外字段/审查官/总管/话题执行者/退役/未绑卡/未知/非 building 阶段全拒
 //   3. 文本校验、换行与围栏规范化、先脱敏凭据再截断（200 字上限）、覆盖更新与时间戳、轻量写库（不污染 timeline/diffs/brief）
 //   4. 持久化（跨重启恢复）、#188 增量快照同步（仅回传变更卡 + assertQuiet）、完整生命周期（fail/confirm/review 保留，done/closed/cancel/reopen/fresh/rework 清空）
@@ -69,16 +70,16 @@ async function waitFor(fn, label = 'condition', timeoutMs = 8000) {
   throw new Error(`Timed out waiting for ${label}`)
 }
 
-test('#235 update_todo_progress 工具注册（48）、schema/description 与 ACP 审查官只读护栏拒绝', async () => {
+test('#235 update_todo_progress 工具注册（52）、schema/description 与 ACP 审查官只读护栏拒绝', async () => {
   const root = makeTempRoot('ic-k235-reg-')
   let engine = null
   let bridge = null
   try {
     engine = createCoreEngine({ dataDir: join(root, 'data'), workspaceDir: join(root, 'ws'), adapters: new Map(), log: quiet })
     assert.equal(MAX_TODO_PROGRESS_CHARS, 200)
-    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 48)
+    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 52)
     assert.ok(NATIVE_MCP_TOOL_NAMES.includes('update_todo_progress'))
-    assert.equal(engine.tools.size, 48)
+    assert.equal(engine.tools.size, 52)
     assert.deepEqual([...engine.tools.keys()], [...NATIVE_MCP_TOOL_NAMES])
 
     const tool = engine.tools.get('update_todo_progress')
@@ -116,7 +117,7 @@ test('#235 update_todo_progress 工具注册（48）、schema/description 与 AC
     await bridge.listen(0)
     const url = bridge.urlFor(bridge.issueToken({ sessionId: 'probe-k235' }))
     const listed = (await mcpPost(url, 'tools/list', {}, 1)).result.tools
-    assert.equal(listed.length, 48)
+    assert.equal(listed.length, 52)
     const meta = listed.find(t => t.name === 'update_todo_progress')
     assert.ok(meta)
     assert.equal(meta.annotations?.readOnlyHint, undefined)
@@ -645,7 +646,8 @@ test('#235 前端辅助函数（formatCardProgressSummary 10 字摘要）与 UI/
   assert.match(kanbanSrc, /data-testid=\{`todo-card-progress-text-\$\{card\.id\}`\}>\{progressSummary\}/)
   const drawerSrc = readFileSync(new URL('../frontend/src/components/TodoDetailDrawer.jsx', import.meta.url), 'utf8')
   assert.equal(drawerSrc.includes('formatCardProgressSummary'), false, 'detail drawer must show full progress, not truncated summary')
-  assert.match(drawerSrc, /data-testid="todo-progress-text">\{String\(todo\.progress \|\| ''\)\.trim\(\)\}/)
+  assert.match(drawerSrc, /const progressText = \['done', 'closed'\]\.includes\(todo\?\.phase\) \? '' : String\(todo\?\.progress \|\| ''\)\.trim\(\)/)
+  assert.match(drawerSrc, /data-testid="todo-progress-text">\{kernelText\(progressText\)\}/)
 
   // CSS Card 235 block strictly token-driven (zero raw hex/rgb/hsl color literals) and single-line on Kanban card
   const css = readFileSync(new URL('../frontend/src/styles/app.css', import.meta.url), 'utf8')

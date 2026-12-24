@@ -1,3 +1,4 @@
+// @tier integration @area engine runtime
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
@@ -2413,7 +2414,7 @@ for (const action of ['自动派发', '答复', '丢弃']) {
     await o.confirmStopped({ todoId })
     assert.equal(next.runtime.pendingCancellation(sessionId), null)
     assert.equal(db.getTodo(todoId).phase, 'confirm')
-    assert.equal((await o.answerQuestion({ todoId, optionId: 'opt-1' })).ok, true)
+    assert.equal((await o.answerQuestion({ todoId, optionId: 'opt-1', offerId: db.getTodo(todoId).question.offerId })).ok, true)
     await waitFor(() => read().some(f => f.method === 'session/prompt' && f.params.prompt[0].text.includes('opt-1')), 4000, '答复送达')
     assert.equal(read().filter(f => f.method === 'session/prompt').length, 2)
     assert.deepEqual(next.forwarder.failures, [])
@@ -2701,7 +2702,7 @@ for (const hasSession of [true, false]) {
     await o.messageTodo({ todoId, note: '等待人工返工' })
     const original = db.getTodoQueueItem(todoId)
     await replyReview(ctx)
-    await o.answerQuestion({ todoId, optionId: 'review' })
+    await o.answerQuestion({ todoId, optionId: 'review', offerId: db.getTodo(todoId).question.offerId })
     await o.drainTodoQueue()
     await forwarder.drain()
     assert.equal(ctx.calls.length, 1)
@@ -2744,7 +2745,7 @@ test('第六轮 max_tokens 后审查达返工上限，confirm 选择 continue �
   const ctx = await reworkLimitFixture(t)
   ctx.defer(ctx.close)
   const { o, db, todoId, calls, forwarder, held } = ctx
-  await o.answerQuestion({ todoId, optionId: 'continue', note: '确认继续返工' })
+  await o.answerQuestion({ todoId, optionId: 'continue', note: '确认继续返工', offerId: db.getTodo(todoId).question.offerId })
   await forwarder.drain()
   assert.equal(calls.length, 3)
   assert.match(calls[2].text, /确认继续返工/)
@@ -2761,7 +2762,7 @@ for (const optionId of ['review', 'continue']) {
     const { o, db, todoId, calls, requests, forwarder, held } = ctx
     const resume = optionId === 'continue'
     const note = resume ? '确认继续返工' : '人工接手，暂不返工'
-    await o.answerQuestion({ todoId, optionId, note })
+    await o.answerQuestion({ todoId, optionId, note, offerId: db.getTodo(todoId).question.offerId })
     await forwarder.drain()
     const answered = db.getTodo(todoId)
     assert.equal(calls.length, resume ? 3 : 2)

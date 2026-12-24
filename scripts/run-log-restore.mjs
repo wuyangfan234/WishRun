@@ -15,6 +15,7 @@ import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { DEFAULT_DATA_DIR, isInsideStudioPlugins } from '../src/config.mjs'
 import { DB_FILENAME } from '../src/core/db.mjs'
+import { assertNoPendingRestore } from '../src/core/restore-marker.mjs'
 import { RUN_LOG_SCHEMA_SQL, RUN_LOG_TABLE, restoreRunLogRows } from '../src/core/run-log-store.mjs'
 import { acquireDataDirLock } from '../src/lock.mjs'
 
@@ -60,6 +61,12 @@ try {
   lock = acquireDataDirLock(dataDir)
 } catch (err) {
   finish({ ok: false, dataDir, error: err?.code === 'KERNEL_DATADIR_LOCKED' ? `内核仍在运行（pid ${err.holderPid ?? '?'}），先停内核再执行 --apply` : String(err?.message || err) }, 1)
+}
+try {
+  assertNoPendingRestore(dataDir)
+} catch (err) {
+  lock.release()
+  finish({ ok: false, dataDir, error: err.message }, 1)
 }
 let result
 let exitCode = 0

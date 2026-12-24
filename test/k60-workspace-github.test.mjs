@@ -1,3 +1,4 @@
+// @tier integration @area projects merge
 // #60 新建项目丝滑化：projects.mode（repo | workspace）、文件夹 workspace 卡全程不碰 git、
 // list-github-repos 复用本机 gh 登录态（未安装 / 未登录 / 超时降级为结构化错误码，token 不外泄）、
 // repo 项目原有工作树 / 门禁 / 合并路径不变。
@@ -426,7 +427,7 @@ test('#60 RPC + MCP parity: list-github-repos is a dispatchRpc case; import_gith
     const res = await ctx.engine.dispatchRpc('list-github-repos', { query: 'x' })
     assert.equal(res.ok, false)
     assert.equal(res.code, 'GH_NOT_INSTALLED')
-    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 48)
+    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 52)
     const tool = ctx.engine.tools.get('import_github_project')
     assert.deepEqual(tool.inputSchema.properties.mode.enum, ['local', 'clone', 'workspace'])
     assert.deepEqual(tool.inputSchema.required, ['mode'])

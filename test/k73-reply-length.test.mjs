@@ -1,3 +1,4 @@
+// @tier integration @area topics settings
 // #73 总管回复长度纪律：提示词硬性纪律 + save_document 工具（第 39 个）+ 每条回复 charCount/overLength 软打标
 // + /api/documents/:id 原文路由 + 前端文档引用解析。所有断言都打真实入口：真 createCoreEngine、真 createMcpBridge
 // HTTP JSON-RPC、真 createStandaloneServer；运行时用内存假 runtime（只记录 prompt，结束由测试触发）。
@@ -168,7 +169,7 @@ test('#73 chief turns: first turn embeds the section, follow-up turns carry the 
     const replies = messages.filter(m => m.role === 'assistant')
     assert.equal(replies.length, 2)
     assert.equal(replies[0].content, short)
-    assert.deepEqual(replies[0].meta, { charCount: 160, replyLimit: 1200, overLength: false, docRefs: [] })
+    assert.deepEqual(replies[0].meta, { charCount: 160, proseChars: 160, visualBlocks: 0, replyLimit: 1200, overLength: false, docRefs: [] })
     assert.equal(replies[1].content, long, 'soft limit: content is stored as-is, never truncated')
     assert.equal(replies[1].meta.charCount, countReplyChars(long))
     assert.equal(replies[1].meta.overLength, true)
@@ -197,9 +198,9 @@ test('#73 save_document over real MCP bridge: tool #39, lands in documents with 
   })
   const http = createStandaloneServer({ core: engine, runtime, log: quiet })
   try {
-    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 48)
+    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 52)
     assert.ok(NATIVE_MCP_TOOL_NAMES.includes('save_document'))
-    assert.equal(engine.tools.size, 48)
+    assert.equal(engine.tools.size, 52)
     assert.equal(MAX_DOCUMENT_CONTENT_CHARS, 200_000, 'document cap is still 200000')
 
     const { project } = await engine.dispatchRpc('add-project', { name: 'k73-proj' })
@@ -214,7 +215,7 @@ test('#73 save_document over real MCP bridge: tool #39, lands in documents with 
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
     })).json()
-    assert.equal(list.result.tools.length, 48)
+    assert.equal(list.result.tools.length, 52)
     const schema = list.result.tools.find(t => t.name === 'save_document').inputSchema
     assert.deepEqual(schema.required, ['title', 'content'])
     for (const k of ['title', 'content', 'document_id', 'project_id', 'topic_id', 'todo_id', 'tags']) assert.ok(schema.properties[k], k)
@@ -430,7 +431,7 @@ test('#73 reference syntax: readable Markdown link, parsed the same way by kerne
   for (const bad of ['/api/attachments/doc-xyz98765', '/api/documents/', '/api/documents/a/b', 'javascript:alert(1)', '/api/documents/x%2F..']) {
     assert.equal(parseDocumentHref(bad), '', bad)
   }
-  assert.deepEqual(buildReplyLengthMeta('一二三', 400), { charCount: 3, replyLimit: 400, overLength: false, docRefs: [] })
+  assert.deepEqual(buildReplyLengthMeta('一二三', 400), { charCount: 3, proseChars: 3, visualBlocks: 0, replyLimit: 400, overLength: false, docRefs: [] })
   assert.equal(buildReplyLengthMeta('😀'.repeat(401), 400).overLength, true, 'counts code points, not UTF-16 units')
   assert.equal(buildReplyLengthMeta('x'.repeat(400), 400).overLength, false, 'exactly at the limit is not over')
 })

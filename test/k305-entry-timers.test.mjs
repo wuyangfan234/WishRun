@@ -1,3 +1,4 @@
+// @tier integration @area todos ops
 // #305 The entry helper modules reach timers and the wall clock only through what the orchestrator injects. Each
 // factory gets counting timers here: the startup hygiene sweep is scheduled, unref'd and cancelled through the injected
 // setTimeout / clearTimeout, the maintenance duration comes from the injected wallClock, and the boot drain waits one

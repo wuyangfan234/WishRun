@@ -832,13 +832,15 @@ export default function QuotaView({ state, notify, onStateUpdated, autoRefreshEr
       <div className="ic-page-inner">
         <div className="ic-between ic-quota-page-head">
           <div>
-            <div className="ic-eyebrow">QUOTA &amp; USAGE</div>
-            <h1 className="ic-page-title">{translate('nav.quota')}</h1>
-            <div className="ic-hint">{translate('quota.manageCredentialsRefreshQuotaChecksReview')}</div>
-            <label className="ic-row" style={{ gap: '8px', marginTop: '8px', flexWrap: 'wrap' }}>
+            <div className="ic-page-head-text">
+              <div className="ic-eyebrow">QUOTA &amp; USAGE</div>
+              <h1 className="ic-page-title">{translate('nav.quota')}</h1>
+              <div className="ic-hint">{translate('quota.manageCredentialsRefreshQuotaChecksReview')}</div>
+            </div>
+            <label className="ic-row ic-quota-auto">
               <span>{translate('quota.autoRefresh')}</span>
               <select className="ic-select sm" style={{ width: 'auto' }} data-testid="quota-auto-refresh"
-                disabled={savingInterval} value={interval} onChange={async e => {
+                title={translate('quota.autoRefreshVisibleOnly')} disabled={savingInterval} value={interval} onChange={async e => {
                   const quotaAutoRefreshMin = Number(e.target.value)
                   setSavingInterval(true)
                   try {
@@ -857,9 +859,10 @@ export default function QuotaView({ state, notify, onStateUpdated, autoRefreshEr
             </label>
           </div>
           <div className="ic-row ic-quota-page-acts">
-            <button type="button" className="ic-btn" onClick={loadAll} disabled={loading} data-testid="quota-reload">
+            <button type="button" className="ic-btn" onClick={loadAll} disabled={loading} data-testid="quota-reload"
+              aria-label={loading ? translate('quota.reading') : translate('quota.reload')}>
               <RefreshCw size={14} className={loading ? 'ic-spin' : ''} />
-              {loading ? translate('quota.reading') : translate('quota.reload')}
+              <span className="ic-quota-reload-text">{loading ? translate('quota.reading') : translate('quota.reload')}</span>
             </button>
             <button type="button" className="ic-btn primary" onClick={handleRefreshAll}
               disabled={probingAll || !providers.some(p => p.lastCheckedAt || !p.id.startsWith('qp-manual-'))}
@@ -880,7 +883,7 @@ export default function QuotaView({ state, notify, onStateUpdated, autoRefreshEr
           </div>
         )}
 
-        <div className="ic-card" data-testid="quota-providers-card">
+        <div className="ic-card ic-quota-monitors" data-testid="quota-providers-card">
           <div className="ic-card-head">
             <div className="ic-card-title">
               <Gauge size={16} style={{ color: 'var(--text-heading)' }} />

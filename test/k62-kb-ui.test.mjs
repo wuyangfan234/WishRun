@@ -1,3 +1,4 @@
+// @tier unit
 // #62 知识库前端治理：归属徽章解析、归属筛选、分页边界、技能账本扁平分页、doctor 折叠，以及预算估算与 prompt 逐字一致。
 import { zhSource } from './helpers/zh-source.mjs'
 import { test } from 'node:test'

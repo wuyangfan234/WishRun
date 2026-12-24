@@ -22,7 +22,8 @@ export const UNKNOWN_FAILURE_REMEDY = FALLBACK_MANUAL_REMEDY
 // than kernel-originated codes. For wrappers/jsonrpc, ordered text rules run first and the registry entry is
 // only used as fallback if no text rule matches.
 // #65: HARNESS_STREAM_ERROR is the stream-json family's ACP_EXIT (exit code + stderr tail + the CLI's result error).
-const WRAPPER_INTERNAL_CODES = new Set(['ACP_EXIT', 'RPC_INTERNAL_ERROR', 'HARNESS_STREAM_ERROR'])
+// #358: HARNESS_RPC_EXIT and HARNESS_RPC_ERROR are the pi-rpc family's (stderr tail; Pi's own error text).
+const WRAPPER_INTERNAL_CODES = new Set(['ACP_EXIT', 'RPC_INTERNAL_ERROR', 'HARNESS_STREAM_ERROR', 'HARNESS_RPC_EXIT', 'HARNESS_RPC_ERROR'])
 
 // Non-wrapper internal kernel codes that may appear verbatim in plain error strings (e.g. "HARNESS_NOT_INSTALLED: ...").
 const INTERNAL_REGISTRY_ENTRIES = Object.freeze(
@@ -191,6 +192,14 @@ export const HARNESS_FAILURE_RULES = Object.freeze([
     pattern: /auto mode could not evaluate this action|\bclassifier unavailable\b|auto mode got no usable answer from\b|\bauto_mode_stop_no_(?:verdict|result_for_calls)\b|temporarily unavailable\s*\([^)]{1,40}\),?\s*so auto mode cannot determine the safety of/i,
     remedy: '上游自动模式分类器瞬时无法评估且已拦截，请稍后原样重试或检查分类器模型线路',
   }),
+  // #339: Kimi ACP refuses a prompt while a turn of its own runs (-32600, data.code turn.agent_busy). Last on purpose:
+  // no earlier rule matches this text, and a failure that names a provider cause keeps that cause.
+  Object.freeze({
+    id: 'R27_agent_busy',
+    code: 'agent_busy',
+    pattern: /\bturn\.agent_busy\b|another turn is already in progress/i,
+    remedy: '会话仍有未结束回合，将等待空闲后自动重试；持续出现可稍后再试',
+  }),
 ])
 
 const SHORT_WINDOW_RATE_LIMIT_RE = /\b(per[- ]?minute|requests? per|tokens? per|rpm|tpm|retry[- ]?after)\b/i
@@ -224,6 +233,9 @@ function extractFailureInput(input) {
     if (typeof input.data === 'string' && input.data.trim()) {
       parts.push(input.data.trim())
     } else if (input.data && typeof input.data === 'object') {
+      // #339: only this value. Reading every string data.code would reclassify errors that other rules or the registry
+      // fallback already settle.
+      if (input.data.code === 'turn.agent_busy') parts.push(input.data.code)
       // #91: `details` is what the ACP Python SDK (RequestError.internal_error({"details": str(exc)})) and the
       // claude/codex/auggie ACP agents put the real reason under; before #91 only the singular `detail` was read.
       for (const key of ['message', 'error', 'detail', 'details', 'stderr', 'reason', 'cause']) {
@@ -289,7 +301,8 @@ function matchKernelCodeInText(text, { includeWrappers = true } = {}) {
  *      internal codes (ACP_EXIT, RPC_INTERNAL_ERROR) skip this step because agent-returned
  *      JSON-RPC numeric codes reflect peer semantics rather than kernel-originated codes.
  *   2. Ordered HARNESS_FAILURE_RULES (top-to-bottom; specific harness/provider rules override generic 401/403/5xx).
- *   3. Exact wrapper or `jsonrpc` registered kernel error code on `input.code` when Step 2 matched nothing.
+ *   3. Exact wrapper or `jsonrpc` registered kernel error code on `input.code` when Step 2 matched nothing. Not
+ *      INVALID_REQUEST (-32600): it only says that some request was refused, so Steps 4 and 5 decide (#339).
  *   4. Registered `internal` kernel error code token/signature mentioned in text
  *      (non-wrapper internal codes first, then wrapper internal codes such as ACP_EXIT).
  *   5. Deterministic unknown fallback (`code: 'unknown'`, `matchedRuleId: 'R99_unknown'`).
@@ -314,7 +327,7 @@ export function classifyHarnessFailure(input) {
     if (tailHit) return tailHit
   }
 
-  if (exactEntry) {
+  if (exactEntry && exactEntry.name !== 'INVALID_REQUEST') {
     return {
       code: String(exactEntry.code),
       remedy: exactEntry.remedy,

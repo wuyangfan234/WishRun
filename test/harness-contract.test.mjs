@@ -1,3 +1,4 @@
+// @tier integration @area engine runtime
 // K6-4: Harness contract test suite (docs/archive/04-oss-alignment.md §4.4).
 //
 // Two layers, parameterized over every registered harnesses/*/harness.json:
@@ -357,6 +358,7 @@ for (const manifest of shippedManifests) {
         ],
         'dsh-acp': [{ env: 'DEEPSEEK_API_KEY', key: ['sk', '0123456789abcdef'.repeat(2)].join('-') }],
         'kimi-acp': [{ env: 'KIMI_API_KEY', key: ['sk', '0123456789abcdef'.repeat(2)].join('-') }],
+        'grok-acp': [{ env: 'XAI_API_KEY', key: ['xai', '0123456789abcdef'.repeat(2)].join('-') }],
       }[id]
       assert.ok(syntheticSamples && syntheticSamples.length > 0, `${id}: add a synthetic redact sample in C6`)
       const compiled = compileRedactPatterns(meta.redact, { stringsOnly: true })
@@ -471,7 +473,7 @@ async function createLiveRig(manifest) {
   await bridge.listen(0, '127.0.0.1')
   const adapter = buildLiveAdapter(manifest, {
     cwd: dir,
-    mcpListed: ({ sessionId, since }) => bridge.toolsListedSince(sessionId, since),
+    mcpListed: ({ sessionId, since, waitMs, signal }) => bridge.whenToolsListed(sessionId, since, waitMs, { signal }),
     frameLog,
     log,
   })

@@ -1,5 +1,5 @@
 import { formatEffortLabel } from '../lib/agent-avatar.js'
-import { cardErrorText, gateSummary, kernelText, reviewQuestion } from '../lib/i18n/kernel.js'
+import { cardErrorText, decisionTitle, gateSummary, kernelText } from '../lib/i18n/kernel.js'
 import { localeTag, t as translate, tZh } from '../lib/i18n/index.js'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { drawerDependencies } from '../lib/drawer-dependencies.js'
@@ -18,6 +18,7 @@ import {
   FileDiff,
   GitBranch,
   GitMerge,
+  Layers,
   MessageSquare,
   Play,
   RefreshCw,
@@ -45,7 +46,9 @@ import { buildTodoMarkdown, canExportTodo, downloadMarkdown, exportFilename } fr
 import { imeGuardProps } from '../lib/ime.js'
 import { LoadingSproutIllustration, NoCardsIllustration, NoDiffIllustration, NoTimelineIllustration } from './BrandIllustrations.jsx'
 import { AgentAvatar } from './AgentAvatar.jsx'
-import ConfirmDialog from './ConfirmDialog.jsx'
+import AgentTodoList from './AgentTodoList.jsx'
+import ConfirmDialog, { useConfirm } from './ConfirmDialog.jsx'
+import DecisionNotice from './DecisionNotice.jsx'
 import { summarizeTodoDelete, todoDeleteConfirmLines, todoDeleteTone } from '../lib/todo-delete.js'
 import { formatModelDisplayName } from '../lib/workbench-ui.js'
 import RichContent from './RichContent.jsx'
@@ -62,6 +65,18 @@ import {
   reviewTimelineNotices,
   verdictReviewRouting,
 } from '../lib/review-routing.js'
+
+// #350 What the task waits for the user with. The drawer only names it; the Wish Desk card decides it. A question has its
+// own notice with the same way there.
+const GATE_LABEL_KEY = Object.freeze({
+  plan: 'card.gatePlan',
+  deploy: 'card.gateDeploy',
+  unreviewed_merge: 'card.gateUnreviewedMerge',
+  ui: 'card.gateUi',
+  merge: 'card.gateMerge',
+  merge_failed: 'card.gateMergeFailed',
+  complete: 'card.gateComplete',
+})
 
 // #310 One short line saying which model reviews and why (cross-family / configured first choice / pinned / failover).
 // The model box and verdict name the model the engine reported; timeline lines are labelled plan or actual result.
@@ -146,6 +161,8 @@ export default function TodoDetailDrawer({
   contextWarnPercent = 80,
   onReferenceCard,
   onClose,
+  deckCards = [],
+  onOpenDeck,
   onStateUpdated,
   notify,
 }) {
@@ -154,8 +171,8 @@ export default function TodoDetailDrawer({
   const [loading, setLoading] = useState(false)
   const [busyAction, setBusyAction] = useState('')
   const [note, setNote] = useState('')
-  const [reply, setReply] = useState(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const { confirm, dialog: confirmDialog } = useConfirm()
   const [diffExpandSignal, setDiffExpandSignal] = useState(null)
   const [diffWrap, setDiffWrap] = useState(() => readDiffWrap())
   // Dragged drawer width (desktop only). Kept outside the presence state: the exit animation and the next open
@@ -172,6 +189,9 @@ export default function TodoDetailDrawer({
     tabTrackRef.current = { todoId, tab, switched: true }
   }
   const drawerTabAnim = tabTrackRef.current.switched
+  // When the task last changed, as known on opening, if it was asking something then.
+  const openedRef = useRef({ todoId: '', askedAt: 0 })
+  if (openedRef.current.todoId !== todoId) openedRef.current = { todoId, askedAt: questionUpdatedAt || 0 }
   const lastTodoRef = useRef(null)
   if (todo && todo.id === todoId) lastTodoRef.current = todo
 
@@ -215,10 +235,10 @@ export default function TodoDetailDrawer({
 
   // A chief can ask or resume outside this drawer, including queue and plan transitions.
   const detailHasQuestion = Boolean(todo?.phase === 'confirm' && todo.question && !todo.question.answeredAt)
-  // Option IDs repeat across questions. Reset before rendering the new round, independently of command notes.
-  const openQuestion = todo?.id === todoId && hasQuestion !== false && detailHasQuestion ? reviewQuestion(todo.question) : null
-  const round = openQuestion ? `${todoId}:${todo.question.askedAt}` : null
-  if ((reply?.round ?? null) !== round) setReply(round ? { round, optionId: '', text: '' } : null)
+  // Opened again, the drawer shows what it held last time until the answer comes. If the task has changed since, the
+  // question held may be an earlier one whose card is settled: it is not offered.
+  const heldFromBefore = openedRef.current.askedAt > (todo?.updatedAt || 0)
+  const openQuestion = todo?.id === todoId && hasQuestion !== false && detailHasQuestion && !heldFromBefore ? todo.question : null
   useEffect(() => {
     if (todoId && todo?.id === todoId && hasQuestion !== undefined &&
       (hasQuestion !== detailHasQuestion || questionUpdatedAt > todo.updatedAt)) loadDetail()
@@ -242,12 +262,13 @@ export default function TodoDetailDrawer({
             ...prev,
             progress: String(evt.data.progress || ''),
             progressUpdatedAt: Number(evt.data.progressUpdatedAt || 0),
+            ...(Array.isArray(evt.data.agentTodos) ? { agentTodos: evt.data.agentTodos } : {}),
           } : prev))
         }
         return
       }
-      if (!/^core\.todo\.(build|review|merge|model|stall|gate)\./.test(t) && t !== 'core.todo.merged' && t !== 'core.todo.completed' && t !== 'core.todo.question') return
-      const id = evt?.data?.todo?.id || evt?.data?.todoId
+      if (!/^core\.(card|todo\.(build|review|merge|model|stall|gate|deploy|plan|ui))\./.test(t) && t !== 'core.todo.merged' && t !== 'core.todo.completed' && t !== 'core.todo.question') return
+      const id = evt?.data?.todo?.id || evt?.data?.todoId || evt?.data?.card?.todoId
       if (id !== todoId) return
       clearTimeout(timer)
       timer = setTimeout(() => { loadDetail() }, 180)
@@ -280,10 +301,7 @@ export default function TodoDetailDrawer({
     setBusyAction(action)
     try {
       let state
-      if (action === 'retry_merge') {
-        const res = await rpc('retry-merge', { todoId, commitMessage: extra.note || '' })
-        state = res.state
-      } else if (action === 'refresh_diff_direct') {
+      if (action === 'refresh_diff_direct') {
         await rpc('get-todo-diffs', { todoId })
         await loadDetail()
         notify?.(translate('card.worktreeDiffRefreshed'), 'success')
@@ -300,13 +318,47 @@ export default function TodoDetailDrawer({
         return
       }
       if (state) onStateUpdated?.(state)
-      if (action !== 'answer_question') setNote('')
+      setNote('')
       await loadDetail()
       notify?.(translate('card.actionComplete', { action }), 'success')
     } catch (err) {
+      // #346 An instruction to a card that still waits for an answer gives that decision up: only on an explicit yes.
+      if (err?.code === 'CARD_DECISION_PENDING' && err.cardId) {
+        const title = deckCards.find(c => c.id === err.cardId)?.title || todo?.question?.title || ''
+        const agreed = await confirm({
+          title: translate('card.instructionClosesDecisionTitle'),
+          message: translate('card.instructionClosesDecision', { title: decisionTitle(title) }),
+          confirmLabel: translate('card.sendAndCloseDecision'),
+          testId: 'confirm-close-decision',
+        })
+        if (agreed) await runAction(action, { ...extra, closeCardIds: [...(extra.closeCardIds || []), err.cardId] })
+        return
+      }
+      // #350 A card was written for this gate after the drawer was drawn: it decides, not this button.
+      if (err?.code === 'CARD_GATE_PENDING' && err.cardId) {
+        onOpenDeck?.(err.cardId)
+        return
+      }
       notify?.(String(err?.message || err), 'error')
       // A refused stop leaves the card held; show why and the confirm_stopped entry without reopening.
       if (action === 'cancel_build' || action === 'confirm_stopped') await loadDetail()
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  // The card is written on the first click, or reused, so a gate that nobody was asked about still has a way through.
+  const openGate = async () => {
+    setBusyAction('open_gate')
+    try {
+      const { card } = await rpc('open-gate-card', { todoId })
+      if (card) onOpenDeck?.(card.id)
+      else {
+        notify?.(translate('card.gateGone'), 'info')
+        await loadDetail()
+      }
+    } catch (err) {
+      notify?.(String(err?.message || err), 'error')
     } finally {
       setBusyAction('')
     }
@@ -320,6 +372,9 @@ export default function TodoDetailDrawer({
   const codeCard = isCodeKind(todo?.kind) && !workspaceCard
   const builder = agents.find(a => a.id === todo?.agentId)
   const isReviewing = todo?.phase === 'reviewing'
+  // The progress line belongs to the run and goes when the task ends. The plan stays (#364).
+  const progressText = ['done', 'closed'].includes(todo?.phase) ? '' : String(todo?.progress || '').trim()
+  const agentTodos = Array.isArray(todo?.agentTodos) ? todo.agentTodos : []
   const reviewerId = isReviewing
     ? (todo?.reviewerAgentId || todo?.review?.reviewerAgentId)
     : (todo?.review?.reviewerAgentId || todo?.reviewerAgentId)
@@ -347,7 +402,8 @@ export default function TodoDetailDrawer({
   })
   const isRunning = ['building', 'reviewing', 'merging'].includes(todo?.phase)
 
-  const needsDeployApproval = todo?.kind === 'deploy' && todo?.gateOwner === 'human' && !todo?.deployApprovedAt
+  const gateLabelKey = GATE_LABEL_KEY[todo?.userGate]
+  const needsDeployApproval = todo?.userGate === 'deploy'
   const isUnreviewedCode = codeCard && todo?.phase === 'review' && (todo?.review?.verdict !== 'APPROVED' || Boolean(todo?.review?.stale))
   const exportable = canExportTodo(todo)
   const handleExport = () => {
@@ -499,47 +555,37 @@ export default function TodoDetailDrawer({
               </div>
 
               <div className="ic-row">
-                {(todo.phase === 'todo' || todo.phase === 'queued') && (
-                  needsDeployApproval ? (
-                    <button
-                      type="button"
-                      className="ic-btn primary sm"
-                      disabled={Boolean(busyAction)}
-                      onClick={() => runAction('start_build', { humanApproved: true })}
-                    >
-                      <Play size={13} />
-                      {translate('card.approveAndDeploy')}
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="ic-btn primary sm"
-                      disabled={Boolean(busyAction)}
-                      onClick={() => runAction('start_build')}
-                    >
-                      <Play size={13} />
-                      {translate('card.startBuild')}
-                    </button>
-                  )
-                )}
-                {needsDeployApproval && todo.phase !== 'done' && todo.phase !== 'closed' && (
+                {gateLabelKey && (
                   <button
                     type="button"
-                    className="ic-btn sm"
+                    className="ic-btn primary sm"
                     disabled={Boolean(busyAction)}
-                    onClick={() => runAction('approve_deploy', { note })}
+                    onClick={openGate}
+                    data-testid="drawer-open-gate"
+                    data-gate={todo.userGate}
                   >
-                    <ShieldCheck size={13} />
-                    {translate('card.approveDeployment')}
+                    <Layers size={13} />
+                    {translate('card.gateAtDesk', { gate: translate(gateLabelKey) })}
                   </button>
                 )}
-                {todo.phase === 'failed' && (
+                {(todo.phase === 'todo' || todo.phase === 'queued') && !needsDeployApproval && (
+                  <button
+                    type="button"
+                    className="ic-btn primary sm"
+                    disabled={Boolean(busyAction)}
+                    onClick={() => runAction('start_build')}
+                  >
+                    <Play size={13} />
+                    {translate('card.startBuild')}
+                  </button>
+                )}
+                {todo.phase === 'failed' && !needsDeployApproval && (
                   <>
-                    <button type="button" className="ic-btn primary sm" disabled={Boolean(busyAction)} onClick={() => runAction('retry_continue', { humanApproved: needsDeployApproval })}>
+                    <button type="button" className={`ic-btn sm${gateLabelKey ? '' : ' primary'}`} disabled={Boolean(busyAction)} onClick={() => runAction('retry_continue')}>
                       <RotateCcw size={13} />
                       {translate('card.resumeRun')}
                     </button>
-                    <button type="button" className="ic-btn sm" disabled={Boolean(busyAction)} onClick={() => runAction('retry_fresh', { humanApproved: needsDeployApproval })}>
+                    <button type="button" className="ic-btn sm" disabled={Boolean(busyAction)} onClick={() => runAction('retry_fresh')}>
                       {translate('card.startFresh')}
                     </button>
                   </>
@@ -556,35 +602,6 @@ export default function TodoDetailDrawer({
                       <button type="button" className="ic-btn sm" disabled={Boolean(busyAction)} onClick={() => runAction('request_review')}>
                         <ShieldCheck size={13} />
                         {translate('card.independentReview')}
-                      </button>
-                    )}
-                    {codeCard ? (
-                      <>
-                        {isUnreviewedCode ? (
-                          <button
-                            type="button"
-                            className="ic-btn sm"
-                            style={{ borderColor: 'var(--ic-warn-border)', color: 'var(--ic-warn)' }}
-                            disabled={Boolean(busyAction)}
-                            onClick={() => runAction('approve_merge', { note, confirmUnreviewed: true })}
-                          >
-                            <GitMerge size={13} />
-                            {translate('card.confirmUnreviewedMerge')}
-                          </button>
-                        ) : (
-                          <button type="button" className="ic-btn primary sm" disabled={Boolean(busyAction)} onClick={() => runAction('approve_merge', { note })}>
-                            <GitMerge size={13} />
-                            {translate('card.mergeToMain')}
-                          </button>
-                        )}
-                        <button type="button" className="ic-btn sm" disabled={Boolean(busyAction)} onClick={() => runAction('retry_merge', { note })}>
-                          {translate('card.retryMerge')}
-                        </button>
-                      </>
-                    ) : (
-                      <button type="button" className="ic-btn primary sm" disabled={Boolean(busyAction)} onClick={() => runAction('complete')}>
-                        <CheckCircle2 size={13} />
-                        {todo.kind === 'deploy' ? translate('card.acceptAndComplete') : translate('card.markDone')}
                       </button>
                     )}
                     {workspaceCard && (
@@ -623,49 +640,16 @@ export default function TodoDetailDrawer({
               style={{ flex: 1 }}
             >
               {/* Pending Question Card */}
-              {openQuestion && reply?.round === round && (
-                <div key={round} className="ic-card ic-question-card" data-drawer-pinned="true" style={{ borderColor: 'var(--ic-warn-border)', background: 'var(--ic-warn-soft)' }}>
-                  <div className="ic-card-title">{translate('card.decisionNeeded')}{openQuestion.title || translate('card.confirmNextSteps')}</div>
-                  {openQuestion.why && <div style={{ fontSize: '12.5px' }}>{openQuestion.why}</div>}
-                  {openQuestion.recommendation && (
-                    <div className="ic-hint">{translate('card.suggestedPlan')}{openQuestion.recommendation}</div>
-                  )}
-                  {Array.isArray(openQuestion.options) && openQuestion.options.length > 0 && (
-                    <div className="ic-row ic-question-options">
-                      {openQuestion.options.map((opt, idx) => {
-                        const oid = typeof opt === 'string' ? `opt-${idx + 1}` : (opt.id || `opt-${idx + 1}`)
-                        const label = typeof opt === 'string' ? opt : (opt.label || oid)
-                        return (
-                          <button
-                            key={oid}
-                            type="button"
-                            className={`ic-btn sm ic-question-option${reply.optionId === oid ? ' primary' : ''}`}
-                            onClick={() => setReply({ ...reply, optionId: oid })}
-                          >
-                            {label}
-                          </button>
-                        )
-                      })}
-                    </div>
-                  )}
-                  <div className="ic-input-row">
-                    <input
-                      className="ic-input"
-                      value={reply.text}
-                      onChange={e => setReply({ ...reply, text: e.target.value })}
-                      placeholder={translate('card.addAReply')}
-                      {...imeGuardProps()}
-                    />
-                    <button
-                      type="button"
-                      className="ic-btn primary"
-                      disabled={Boolean(busyAction)}
-                      onClick={() => runAction('answer_question', { optionId: reply.optionId, note: reply.text })}
-                    >
-                      {translate('card.submitReply')}
-                    </button>
-                  </div>
-                </div>
+              {openQuestion && (
+                <DecisionNotice
+                  question={openQuestion}
+                  cards={deckCards}
+                  heading={translate('card.decisionNeeded')}
+                  fallbackTitle={translate('card.confirmNextSteps')}
+                  className="ic-card ic-question-card"
+                  data-drawer-pinned="true"
+                  onOpenDeck={onOpenDeck}
+                />
               )}
 
               {/* Plan confirmation Card */}
@@ -696,21 +680,6 @@ export default function TodoDetailDrawer({
                       {JSON.stringify(todo.plan, null, 2)}
                     </pre>
                   )}
-                  <div className="ic-input-row">
-                    <input
-                      className="ic-input"
-                      value={note}
-                      onChange={e => setNote(e.target.value)}
-                      placeholder={translate('card.approvalNotesOrChangesNeeded')}
-                      {...imeGuardProps()}
-                    />
-                    <button type="button" className="ic-btn primary" disabled={Boolean(busyAction)} onClick={() => runAction('confirm_plan', { note })}>
-                      {translate('card.approveAndBuild')}
-                    </button>
-                    <button type="button" className="ic-btn" disabled={Boolean(busyAction)} onClick={() => runAction('request_changes', { note: note || translate('card.reviseAndResubmitThePlan') })}>
-                      {translate('card.requestChanges')}
-                    </button>
-                  </div>
                 </div>
               )}
 
@@ -784,17 +753,7 @@ export default function TodoDetailDrawer({
                   <DrawerDependencies todo={todo} todos={todos} onSelect={onSelectTodo} />
                   {needsDeployApproval && (
                     <div className="ic-card" style={{ borderColor: 'var(--ic-warn-border)', background: 'var(--ic-warn-soft)' }}>
-                      <div className="ic-between">
-                        <div className="ic-card-title" style={{ color: 'var(--ic-warn)' }}>{translate('card.deploymentRequiresManualApprovalGateownerHuman')}</div>
-                        <button
-                          type="button"
-                          className="ic-btn primary sm"
-                          disabled={Boolean(busyAction)}
-                          onClick={() => runAction('approve_deploy', { note })}
-                        >
-                          {translate('card.approveDeployment2')}
-                        </button>
-                      </div>
+                      <div className="ic-card-title" style={{ color: 'var(--ic-warn)' }}>{translate('card.deploymentRequiresManualApprovalGateownerHuman')}</div>
                       <div className="ic-hint">{translate('card.theLeadCannotDispatchOrClose')}</div>
                     </div>
                   )}
@@ -803,14 +762,9 @@ export default function TodoDetailDrawer({
                     <div className="ic-card" style={{ borderColor: 'var(--ic-warn-border)', background: 'var(--ic-warn-soft)' }}>
                       <div className="ic-between">
                         <div className="ic-card-title" style={{ color: 'var(--ic-warn)' }}>{translate('card.missingIndependentApprovalApproved')}</div>
-                        <div className="ic-row" style={{ gap: '6px' }}>
-                          <button type="button" className="ic-btn sm" disabled={Boolean(busyAction)} onClick={() => runAction('request_review')}>
-                            {translate('card.startIndependentReview')}
-                          </button>
-                          <button type="button" className="ic-btn primary sm" disabled={Boolean(busyAction)} onClick={() => runAction('approve_merge', { note, confirmUnreviewed: true })}>
-                            {translate('card.confirmUnreviewedMerge')}
-                          </button>
-                        </div>
+                        <button type="button" className="ic-btn sm" disabled={Boolean(busyAction)} onClick={() => runAction('request_review')}>
+                          {translate('card.startIndependentReview')}
+                        </button>
                       </div>
                       <div className="ic-hint">{translate('card.withConfirmunreviewedmergeEnabledTheLeadNeeds')}</div>
                     </div>
@@ -944,17 +898,25 @@ export default function TodoDetailDrawer({
                     </div>
                   )}
 
-                  {String(todo.progress || '').trim() && !['done', 'closed'].includes(todo.phase) && (
+                  {(progressText || agentTodos.length > 0) && (
                     <div className="ic-card ic-todo-progress-card" data-testid="todo-progress-card">
                       <div className="ic-card-head">
-                        <div className="ic-card-title">{translate('card.workerProgress')}</div>
-                        {Number(todo.progressUpdatedAt || 0) > 0 && (
+                        <div className="ic-card-title">
+                          {translate('card.workerProgress')}
+                          {agentTodos.length > 0 && (
+                            <span className="ic-agent-todo-count" data-testid="agent-todo-count">
+                              {translate('card.agentTodosDone', { done: agentTodos.filter(item => item.status === 'completed').length, total: agentTodos.length })}
+                            </span>
+                          )}
+                        </div>
+                        {progressText && Number(todo.progressUpdatedAt || 0) > 0 && (
                           <span className="ic-todo-progress-time ic-mono" data-testid="todo-progress-time">
                             {translate('card.progressUpdatedAt', { time: formatShanghaiTime(todo.progressUpdatedAt) })}
                           </span>
                         )}
                       </div>
-                      <div className="ic-todo-progress-text" data-testid="todo-progress-text">{String(todo.progress || '').trim()}</div>
+                      {progressText && <div className="ic-todo-progress-text" data-testid="todo-progress-text">{kernelText(progressText)}</div>}
+                      {agentTodos.length > 0 && <AgentTodoList todos={agentTodos} />}
                     </div>
                   )}
 
@@ -1375,6 +1337,7 @@ export default function TodoDetailDrawer({
         onConfirm={() => runAction('delete')}
         testId="confirm-delete-todo"
       />
+      {confirmDialog}
     </div>
   )
 }

@@ -1,3 +1,4 @@
+// @tier integration @area merge todos engine
 // Comprehensive regression suite for the 9 user-reported workflow issues & P0-P2 kernel fixes.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -465,12 +466,13 @@ test('#9 + P0-P2: per-project gate timeout, cancellable gate + isCurrentBuild, e
     assert.ok(Date.now() - t0 < 4000, 'cancelBuild aborts running test gate promptly')
     assert.equal(engine.db.getTodo(cancelCard.id).phase, 'todo', 'settleBuildRun must not overwrite cancelled card with failed')
 
-    // 2. askUser normalizes recommended option & clear-topic-waiting clears brief.waitingOnYou.
+    // 2. askUser normalizes recommended option & closing its card clears brief.waitingOnYou (#346: the only way to clear it).
     const { topic } = await engine.dispatchRpc('create-topic', { title: '拍板话题' })
     engine.db.updateTopic(topic.id, { brief: { goal: 'g', waitingOnYou: '请选择', waitingTitle: '拍板' } })
-    await engine.orchestrator.askUser({ topicId: topic.id, title: '选方案', options: [{ id: 'a', label: 'A', recommended: true }, { id: 'b', label: 'B' }] })
+    const { card: topicCard } = await engine.orchestrator.askUser({ topicId: topic.id, title: '选方案', options: [{ id: 'a', label: 'A', recommended: true }, { id: 'b', label: 'B' }] })
     assert.equal(engine.db.getTopic(topic.id).waiting.options[0].recommended, true)
-    await engine.dispatchRpc('clear-topic-waiting', { topicId: topic.id })
+    await assert.rejects(engine.dispatchRpc('clear-topic-waiting', { topicId: topic.id }), { code: 'RPC_NOT_FOUND' })
+    await engine.dispatchRpc('decline-card', { cardId: topicCard.id, offerId: topicCard.offerId })
     assert.equal(engine.db.getTopic(topic.id).waiting, null)
     assert.equal(engine.db.getTopic(topic.id).brief.waitingOnYou, '')
 

@@ -1,3 +1,4 @@
+// @tier integration @area topics
 // #80 话题 / 项目 / 卡片归属：话题列表不随项目过滤 + 显式「全部 / 本项目」切换 + 未归属可见可归属 + 卡片标所属话题。
 // 纯函数直测 frontend/src/lib/topic-scope.js；归属写入打真实 createCoreEngine.dispatchRpc('update-topic')（与前端同一 RPC）。
 // 渲染几何（两行话题行、卡片话题行不挤 #54 底栏）由 evidence/k80/render-probe.py 守护。

@@ -1,3 +1,4 @@
+// @tier integration @area ops
 // #93 unit: flushAndExit waits for queued writes, never exits early, never hangs on a dead stream, and keeps the code.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'

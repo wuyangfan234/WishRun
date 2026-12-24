@@ -1,3 +1,4 @@
+// @tier integration @area server
 // K5 locks for the two fixes outside the seven contract faces: G15 (MCP tool-call budget) and G17 (credential
 // redaction of the ACP frame log and harness stderr). G1/G3/G5 are locked in test/contracts/{stop,connect,events}.
 import { test } from 'node:test'

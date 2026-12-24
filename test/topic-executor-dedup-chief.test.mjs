@@ -1,3 +1,4 @@
+// @tier render @area topics
 // Topic executor picker: the chief is offered exactly once, as the leading value="" option (orchestration mode).
 // Frontend: [data-testid=topic-executor] no longer lists the agent with role === 'chief' / the topic or global chiefAgentId again;
 // other roles (builder / reviewer / custom / user-created) are listed as before. A stale executorAgentId that points at the

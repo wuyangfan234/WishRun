@@ -17,6 +17,7 @@ description: 改首启向导、默认角色或「无引擎」路径时，用真�
 
 - `PATH` 只放一个目录，里面只有指向 `process.execPath` 的 `node` 软链；
 - `HOME` 指向临时目录（`detect-specs.mjs` 会额外搜 `~/.local/bin`、`~/.kimi-code/bin` 等 home 目录和全局 npm bin）；
+- `/opt/homebrew/bin`、`/usr/local/bin` 与桌面应用副本是写死的绝对路径，`PATH`/`HOME` 都挡不住：用 `--import` 预载包一层 `fs.statSync`，让其中的引擎命令（从 `DETECT_SPECS` 推导，不手写名单）查不到。漏掉时，本机真装了的引擎一加清单，夹具断言就每次必红；
 - 带 `INFINITE_CODE_SKIP_WEB_BUILD=1`，dist 由 `pretest` 预先构建。
 
 先断言夹具本身：`[...new Set(diag.harnesses.map(h => h.status.state))]` 必须等于 `['not-installed']`，否则后面的断言测的不是空引擎。参考 `test/onboarding-render.test.mjs` 的 `startEnginelessKernel`。

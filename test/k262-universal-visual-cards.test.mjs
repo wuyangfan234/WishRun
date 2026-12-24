@@ -1,3 +1,4 @@
+// @tier integration @area cards files
 // #262 Unit & Kernel Integration Verification:
 // - Default non-blocking workflow (`requireUiConfirm=false` default):
 //     * Non-UI card with worktree evidence screenshots/flowcharts: uiConfirmPending=false, no blocking card, auto-merges, visual evidence mounted on read-only summary card

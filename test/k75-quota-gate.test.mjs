@@ -1,3 +1,4 @@
+// @tier integration @area quota todos
 // #75 额度耗尽暂停闸门：某 Agent 的全部 modelConfigs 都处于额度冷却（quota_spent）时，startBuild / 出队 / 续跑
 // 不再强行起跑，卡保持 queued 并写时间线；get-state / get-diagnostics 透出暂停；单卡额度类失败到上限标 quota_blocked；
 // 手动「继续」清冷却并立即出队；可选的额度探测自动解除；冷却到期自动解除。三种解除都写进 quota_pauses 审计。

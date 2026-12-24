@@ -1,3 +1,4 @@
+// @tier integration @area engine
 // #58: engine decoupled from a fixed enum, capability matrix (interject / checkpoint / compaction), measured harness
 // status (available | not-installed | needs-auth | error | unknown), probe-harness RPC, and backward compatibility
 // of pre-#58 manifests.

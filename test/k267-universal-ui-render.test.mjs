@@ -1,3 +1,4 @@
+// @tier render @area cards projects
 // IC_K267_EVIDENCE=1 node --test test/k267-universal-ui-render.test.mjs
 import assert from 'node:assert/strict'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'

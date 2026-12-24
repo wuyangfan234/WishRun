@@ -1,3 +1,4 @@
+// @tier integration @area topics
 // #76 话题自动命名：执行 Agent 直连话题同样按首条人类消息蒸馏标题；自动唤醒、系统消息、纯附件与用户已命名的话题不参与。
 // 断言打真实入口：createCoreEngine.dispatchRpc（与前端同一 RPC 名）+ 真附件存储，运行时用内存假引擎。
 import { test } from 'node:test'

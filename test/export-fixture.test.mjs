@@ -1,3 +1,4 @@
+// @tier unit
 // scripts/export-fixture.mjs: evidence -> test/fixtures/** copy with private values replaced, line count kept.
 import test from 'node:test'
 import assert from 'node:assert/strict'

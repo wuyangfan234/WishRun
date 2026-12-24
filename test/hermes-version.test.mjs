@@ -1,3 +1,4 @@
+// @tier integration @area engine
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -10,7 +11,7 @@ import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const manifest = createHarnessRegistry().get('hermes-acp')
 
-test('#129 get-state caches the installed version, refresh and launcher replacement reread it without ACP', async t => {
+test('#129 #347 get-state shows the installed version as last seen, refresh and launcher replacement reread it without ACP', async t => {
   const dir = makeTempRoot('ic-version-')
   const old = process.env.INFINITE_CODE_HERMES_BIN
   const marker = join(dir, 'executed')
@@ -38,6 +39,7 @@ test('#129 get-state caches the installed version, refresh and launcher replacem
       adapters: { hermes: { agentInfo: { version: '0.9.0' } } },
       discoverHarnessFn: async () => ({ ok: true, stage: 'local', models: [] }) })
     const row = async () => (await core.dispatchRpc('get-state')).harnesses[0]
+    const reread = async () => (await core.dispatchRpc('get-diagnostics')).harnesses[0] // looks at the installation now
     assert.equal((await row()).version, '1.0.0')
     assert.equal((await row()).status.installedVersion, '1.0.4')
     assert.equal(harnessVersionLabel(await row()), 'v1.0.4')
@@ -46,12 +48,13 @@ test('#129 get-state caches the installed version, refresh and launcher replacem
     assert.equal(refreshed.harnesses[0].status.installedVersion, '1.0.4')
     assert.equal(reads, 2)
     fs.appendFileSync(target, '# upgrade\n')
-    assert.equal((await row()).status.installedVersion, '1.0.4')
+    assert.equal((await reread()).status.installedVersion, '1.0.4')
     assert.equal(reads, 3)
     fs.writeFileSync(stamp, JSON.stringify({ baseVersion: '1.0.5' }))
+    assert.equal(harnessVersionLabel(await reread()), 'v1.0.5')
     assert.equal(harnessVersionLabel(await row()), 'v1.0.5')
     fs.writeFileSync(stamp, '{')
-    assert.equal((await row()).status.installedVersion, '')
+    assert.equal((await reread()).status.installedVersion, '')
     assert.equal(harnessVersionLabel(await row()), '清单版本 v1.0.0')
     assert.equal(fs.existsSync(marker), false)
   } finally {

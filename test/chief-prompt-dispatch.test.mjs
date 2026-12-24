@@ -1,3 +1,4 @@
+// @tier integration @area todos topics merge
 // Regression tests for Chief prompt architecture, project-dedicated Agent ownership enforcement,
 // same-Agent multi-card concurrency, hot-sync routing keys, and review/merge wake semantics.
 import test from 'node:test'

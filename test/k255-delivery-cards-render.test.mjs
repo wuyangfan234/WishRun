@@ -1,3 +1,4 @@
+// @tier render @area cards merge
 // IC_K255_EVIDENCE=1 node --test test/k255-delivery-cards-render.test.mjs
 // #255 (OPT-1 Slice 3 + D3A) Real-render verification: real kernel (SQLite + Git + HTTP/RPC + SSE) + headless Chromium.
 // Covers: auto-synthesized delivery cards (UI confirmation w/ Before-After compare, deploy redline, manual merge),
@@ -6,7 +7,7 @@
 // desktop 1440×900 & mobile 390×844, light/dark (verified settled!), zh/en, zero overflow & zero page errors.
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { deflateSync } from 'node:zlib'
 import { createCoreEngine, gitExec } from '../src/core/index.mjs'
@@ -337,6 +338,11 @@ renderTest('#255 真渲染：待拍板交付卡（UI确认/手动合入/部署�
       await waitCssSettled(evaluate, '[data-testid="card-deck-stage"]')
       await settleFrames(evaluate, 3)
     }
+    // #350 A card that came up by itself takes no click for a moment.
+    const clickWhenReady = async id => {
+      await wait(`!!document.querySelector('[data-testid="${id}"]:not([disabled])')`)
+      await evaluate(`document.querySelector('[data-testid="${id}"]').click(); true`)
+    }
     const openSpecificCard = async cardId => {
       const cur = await evaluate(`document.querySelector('[data-testid="deck-active-card"]')?.dataset.cardId || ''`)
       if (cur === cardId) {
@@ -344,9 +350,8 @@ renderTest('#255 真渲染：待拍板交付卡（UI确认/手动合入/部署�
         await settleFrames(evaluate, 2)
         return
       }
-      await evaluate(`document.querySelector('[data-testid="deck-mode-list"]')?.click(); true`)
-      await wait(`!!document.querySelector('[data-testid="deck-list-open-${cardId}"]')`)
-      await evaluate(`document.querySelector('[data-testid="deck-list-open-${cardId}"]').click(); true`)
+      await wait(`!!document.querySelector('[data-testid="deck-row-${cardId}"]')`)
+      await evaluate(`document.querySelector('[data-testid="deck-row-${cardId}"]').click(); true`)
       await wait(`document.querySelector('[data-testid="deck-active-card"]')?.dataset.cardId === ${JSON.stringify(cardId)}`)
       await waitCssSettled(evaluate, '[data-testid="deck-active-card"]')
       await settleFrames(evaluate, 3)
@@ -404,7 +409,6 @@ renderTest('#255 真渲染：待拍板交付卡（UI确认/手动合入/部署�
           bg,
           width: window.innerWidth,
           height: window.innerHeight,
-          viewMode: stage?.dataset.viewMode || '',
           cardId: card?.dataset.cardId || '',
           cardKind: card?.dataset.cardKind || '',
           onboardingGuidePresent: Boolean(guide),
@@ -473,8 +477,8 @@ renderTest('#255 真渲染：待拍板交付卡（UI确认/手动合入/部署�
 
     // Capture 6: Dark theme zh — stale offer 409 conflict on manual merge card (dirty worktree after card mounted)
     await loadDeckAt({ theme: 'dark', lang: 'zh', cardId: manualCard.id })
-    const manualWt = engine.db.getTodo(manualTodo.id).worktreePath
-    writeFileSync(join(manualWt, 'src', 'engine.mjs'), 'export const ok = false // dirty conflict\n')
+    const manualFile = join(engine.db.getTodo(manualTodo.id).worktreePath, 'src', 'engine.mjs')
+    const reviewedContents = readFileSync(manualFile)
     await evaluate(`(() => {
       const ta = document.querySelector('[data-testid="deck-note-input"]');
       const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
@@ -482,16 +486,29 @@ renderTest('#255 真渲染：待拍板交付卡（UI确认/手动合入/部署�
       ta.dispatchEvent(new Event('input', { bubbles: true }));
       return true;
     })()`)
+    // A late get-card can see a dirty worktree and disable the button before the click. Change the
+    // file only once the browser has submitted this offer, just before the kernel rechecks it.
+    const dispatch = engine.dispatchRpc
+    engine.dispatchRpc = (name, input, opts) => {
+      if (name === 'resolve-card' && input?.cardId === manualCard.id && input.action === 'approve_merge') {
+        engine.dispatchRpc = dispatch
+        writeFileSync(manualFile, 'export const ok = false // dirty conflict\n')
+      }
+      return dispatch(name, input, opts)
+    }
     await evaluate(`document.querySelector('[data-testid="deck-action-approve_merge"]').click(); true`)
     await wait(`!!document.querySelector('[data-testid="deck-conflict-banner"]')`)
+    assert.equal(await evaluate(`window.__icRpcLog.findLast(r => r.name === 'resolve-card')?.status`), 409)
     const keptNote = await evaluate(`document.querySelector('[data-testid="deck-note-input"]')?.value || ''`)
     assert.equal(keptNote, '保留的合入附言草稿', '409 stale conflict must preserve user draft note')
     assert.equal(engine.db.getTodo(manualTodo.id).phase, 'review', '409 stale conflict must not merge')
     await capture('06-desktop-stale-offer-409-zh-dark.png', 'Desktop 1440 zh/dark: 409 stale offer conflict on manual merge', { theme: 'dark', cardId: manualCard.id, cardKind: 'delivery' })
 
-    // Clean worktree back so manual merge can succeed later
-    await gitExec(['checkout', '--', 'src/engine.mjs'], { cwd: manualWt })
-    await engine.orchestrator.syncTodoDeliveryCard(manualTodo.id, { trigger: 'cleaned' })
+    // The 409 refresh can still be running git status. Restore only our file without competing for index.lock.
+    writeFileSync(manualFile, reviewedContents)
+    const cleaned = await engine.orchestrator.syncTodoDeliveryCard(manualTodo.id, { trigger: 'cleaned' })
+    assert.equal(cleaned.card.facts.diff.worktreeClean, true)
+    assert.equal(cleaned.card.facts.deliveryState.readyToMerge, true)
 
     // Capture 7: English light — UI confirmation delivery card
     await loadDeckAt({ theme: 'light', lang: 'en', cardId: uiCard.id })
@@ -518,30 +535,30 @@ renderTest('#255 真渲染：待拍板交付卡（UI确认/手动合入/部署�
     await loadDeckAt({ theme: 'light', lang: 'zh', cardId: deployCard.id })
 
     // Click 1: Approve deploy redline -> sets deployApprovedAt
-    await evaluate(`document.querySelector('[data-testid="deck-action-approve_deploy"]').click(); true`)
+    await clickWhenReady('deck-action-approve_deploy')
     await waitUntil(() => Number(engine.db.getTodo(deployTodo.id)?.deployApprovedAt || 0) > 0, { label: 'UI click approves deploy redline' })
 
     // Click 2: Confirm UI -> sets uiConfirmedAt & drives independent review -> auto-merges uiTodo!
     await openSpecificCard(uiCard.id)
-    await evaluate(`document.querySelector('[data-testid="deck-action-confirm_ui"]').click(); true`)
+    await clickWhenReady('deck-action-confirm_ui')
     await waitUntil(() => engine.db.getTodo(uiTodo.id)?.phase === 'done', { label: 'UI click confirms UI -> review -> auto-merge' })
     assert.ok(engine.db.getTodo(uiTodo.id).uiConfirmedAt > 0)
     assert.ok(engine.db.getTodo(uiTodo.id).mergeCommitSha)
 
     // Click 3: Approve manual merge -> merges manualTodo into main!
     await openSpecificCard(manualCard.id)
-    await evaluate(`document.querySelector('[data-testid="deck-action-approve_merge"]').click(); true`)
+    await clickWhenReady('deck-action-approve_merge')
     await waitUntil(() => engine.db.getTodo(manualTodo.id)?.phase === 'done', { label: 'UI click merges manualTodo into main' })
     assert.ok(engine.db.getTodo(manualTodo.id).mergeCommitSha)
 
     // Click 4: Confirm plan -> resumes planner session to build!
     await openSpecificCard(planCard.id)
-    await evaluate(`document.querySelector('[data-testid="deck-action-confirm_plan"]').click(); true`)
+    await clickWhenReady('deck-action-confirm_plan')
     await waitUntil(() => engine.db.getTodo(planTodo.id)?.phase === 'review', { label: 'UI click confirms plan & finishes execution' })
 
     // Click 5: Acknowledge read-only auto-merged summary card!
     await openSpecificCard(summaryCard.id)
-    await evaluate(`document.querySelector('[data-testid="deck-action-acknowledge"]').click(); true`)
+    await clickWhenReady('deck-action-acknowledge')
     await waitUntil(() => engine.db.getCard(summaryCard.id)?.status === 'resolved', { label: 'UI click acknowledges summary note' })
 
     const finalErrors = await evaluate(`[...(window.pageErrors || [])]`)

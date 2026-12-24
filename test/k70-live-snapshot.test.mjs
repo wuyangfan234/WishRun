@@ -1,3 +1,4 @@
+// @tier integration @area board runtime
 // #70 Live run snapshot + increment dedupe + manual reconnect + chat auto-scroll helpers.
 // Real session-runtime (real SQLite, fake adapter that drives real tool/text events), the real HTTP SSE route,
 // and the pure web reducers the Workbench page uses.

@@ -1,3 +1,4 @@
+// @tier integration @area engine ops
 // #71 开箱即用：真实 `main.mjs --no-engine` + 临时 dataDir。
 // 首屏 RPC 正常、能浏览、能建卡（含示例项目种子），派工不是 500 / 挂起，而是以可读错误码 HARNESS_NOT_INSTALLED 收尾。
 import { test } from 'node:test'

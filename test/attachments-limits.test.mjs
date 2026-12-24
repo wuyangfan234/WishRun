@@ -1,3 +1,4 @@
+// @tier integration @area files
 // #75: the per-file upload limit is one constant (50 MiB) shared by kernel and frontend; 413 boundaries hold for
 // the validator, the Content-Length fast path and the streamed (chunked) path. 60 MB bodies only ever live in
 // memory / on the wire: the kernel rejects them before anything is written to disk.

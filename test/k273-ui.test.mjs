@@ -1,3 +1,4 @@
+// @tier unit
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { formatShanghaiTime, shanghaiYear } from '../frontend/src/lib/api.js'

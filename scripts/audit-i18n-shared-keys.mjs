@@ -72,32 +72,43 @@ export function unapprovedSharing(rows, allowed) {
     modules.some(file => !allowed[key]?.includes(file.replace(/^frontend\/src\//, ''))))
 }
 
-// The CLI emits a fresh inventory. --verify compares it with the recorded
-// source locations, ignoring the explicitly retired pre-split keys.
+/**
+ * Check the recorded review of #36 (test/fixtures/recorded/k36-i18n-shared-keys.json) against the current dictionary.
+ * The record is closed: it keeps past verdicts, not an inventory. New keys are not added to it, so cards no longer meet
+ * at its last line, and its order, line numbers and texts may lag behind the source (#365). What must hold today is that
+ * every replacement of a split key still exists and that each key used by several modules is approved in
+ * test/helpers/i18n-shared-allowlist.mjs, which is also where a new shared key is reviewed.
+ */
+export function reviewProblems(report, live, allowed) {
+  const keys = new Set(live.map(row => row.key))
+  const problems = []
+  const seen = new Set()
+  for (const { key, verdict, reason, retired, replacements } of report) {
+    const id = `${key}${retired ? ' (retired)' : ''}`
+    if (seen.has(id)) problems.push(`${id}: recorded twice`)
+    seen.add(id)
+    if (verdict !== undefined && (!['keep', 'split'].includes(verdict) || !reason?.trim())) problems.push(`${id}: verdict without a valid reason`)
+    if (verdict !== 'split') continue
+    if (!replacements?.length) problems.push(`${id}: split without replacements`)
+    for (const next of replacements || []) if (!keys.has(next)) problems.push(`${id}: replacement ${next} is not in the dictionary`)
+  }
+  for (const { key, modules } of unapprovedSharing(live, allowed)) problems.push(`${key}: shared by ${modules.join(', ')} without approval`)
+  return problems
+}
+
+// The CLI prints a fresh inventory; --verify prints a summary and fails on reviewProblems().
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const live = await auditKeys()
   if (process.argv.includes('--verify')) {
-    const { default: assert } = await import('node:assert/strict')
     const { allowedSharedKeys } = await import('../test/helpers/i18n-shared-allowlist.mjs')
     const report = JSON.parse(readFileSync(new URL('../test/fixtures/recorded/k36-i18n-shared-keys.json', import.meta.url), 'utf8'))
-    const current = new Map()
-    for (const row of report) {
-      assert.ok(['keep', 'split'].includes(row.verdict) && row.reason?.trim(), row.key)
-      if (!row.retired) current.set(row.key, row)
-      if (row.verdict === 'split') assert.ok(row.replacements?.length && row.replacements.every(key => Object.hasOwn(en, key)), row.key)
-    }
-    assert.equal(current.size, live.length)
-    for (const row of live) {
-      const { key, zh, en, sites } = current.get(row.key) || {}
-      assert.deepEqual({ key, zh, en, sites }, row, row.key)
-    }
-    assert.deepEqual(unapprovedSharing(live, allowedSharedKeys), [])
+    const problems = reviewProblems(report, live, allowedSharedKeys)
+    for (const problem of problems) console.error(problem)
     console.log(JSON.stringify({
-      active: live.length, sites: live.reduce((n, row) => n + row.sites.length, 0),
-      shared: sharedKeys(live).length, split: report.filter(row => row.verdict === 'split').length,
-      keep: report.filter(row => row.verdict === 'keep').length,
-      retired: report.filter(row => row.retired).length, introduced: report.filter(row => row.introduced).length,
+      keys: live.length, sites: live.reduce((n, row) => n + row.sites.length, 0), shared: sharedKeys(live).length,
+      recorded: report.length, problems: problems.length,
     }))
+    if (problems.length) process.exitCode = 1
   } else {
     console.log(JSON.stringify(live, null, 2))
   }

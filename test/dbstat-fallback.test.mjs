@@ -1,3 +1,4 @@
+// @tier integration @area ops
 // Permanent no-dbstat fallback coverage (simulating Node 22.13's SQLite 3.47.2 without ENABLE_DBSTAT_VTAB),
 // unit checks for test/helpers/dbstat.mjs, and a lightweight static guard forbidding raw `FROM dbstat` queries
 // anywhere under test/ outside test/helpers/dbstat.mjs.

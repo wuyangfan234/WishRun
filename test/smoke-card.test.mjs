@@ -1,3 +1,4 @@
+// @tier integration @area ops
 // Unit & CLI contract tests for scripts/smoke-card.mjs (K6-6).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'

@@ -1,3 +1,4 @@
+// @tier integration
 // scripts/privacy-scan.mjs: shape rules, local denylist, not-public directories, and self-scan.
 // Every positive fixture is a made-up value assembled from fragments, so this file scans clean itself.
 import test from 'node:test'

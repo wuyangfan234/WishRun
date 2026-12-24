@@ -1,13 +1,18 @@
-// Registers all 48 native infinite-code workbench MCP tools into a Map compatible with src/mcp-bridge.mjs.
+// Registers all 52 native infinite-code workbench MCP tools into a Map compatible with src/mcp-bridge.mjs.
 // Each tool entry follows `{ name, description, inputSchema, readOnly, execute(args, run) }`.
 import { isDeployKind, normalizeTodoKind } from './text-deliverable.mjs'
 import { CARD_KINDS, CARD_STATUSES } from './cards.mjs'
+import { ARTIFACT_ID_RE, ARTIFACT_LIMITS, createArtifactService, resolveSourceDir } from './artifacts.mjs'
+import { topicWorkspace } from './project-setup.mjs'
 import { documentIndexHash, documentInInjectionScope, documentInReadScope } from './document-index.mjs'
-import { memoryContentHash } from './memory-ops.mjs'
+import { memoryContentHash, summarizeAgentTodos } from './memory-ops.mjs'
 import { knowledgeReadScopes, memoryInScope } from './knowledge-scope.mjs'
 import { DEFAULT_QUERY_RANKING, QUERY_RANKINGS, queryKnowledge } from './knowledge-search.mjs'
 import {
+  AGENT_TODO_STATUSES,
   BRIEF_SOFT_LIMITS,
+  MAX_AGENT_TODOS,
+  MAX_AGENT_TODO_CHARS,
   MAX_DOCUMENT_CONTENT_CHARS,
   MAX_TAG_CHARS,
   MAX_TAGS,
@@ -18,6 +23,8 @@ import {
   clampText,
   findOversizedBriefFields,
 } from './diff-budget.mjs'
+import { deliverableBaseDir } from '../shared/local-file-kinds.mjs'
+import { createPreviewSigner, previewUrls } from '../shared/preview-token.mjs'
 import { countReplyChars, documentReference, documentUrl } from '../shared/reply-length.mjs'
 
 const COMPLETION_REPORT_SUFFIX = '（交付报告）'
@@ -25,7 +32,6 @@ const knowledgeQuery = {
   query: { type: 'string', description: '混合检索中文、代码标识符、路径、精确 ID 或 #卡号。空白沿用原顺序，无匹配返回空。' },
   ranking: { type: 'string', enum: QUERY_RANKINGS, default: DEFAULT_QUERY_RANKING, description: 'bm25 或 lexical 按相关性排序并返回 snippet、matchedFields、source，literal 恢复字面子串过滤。' },
 }
-const PROGRESS_TOOL_ARG_KEYS = Object.freeze(new Set(['progress', 'todo_id']))
 const ASK_USER_ARG_KEYS = Object.freeze(new Set([
   'todo_id', 'topic_id', 'card_id', 'lifecycle_id',
   'title', 'why', 'summary', 'body', 'recommendation',
@@ -37,14 +43,18 @@ const CREATE_CARD_ARG_KEYS = Object.freeze(new Set([
   'options', 'questions', 'evidence', 'risk', 'actions', 'after_steps', 'reason',
 ]))
 const DELIVERY_SNAPSHOT_ARG_KEYS = Object.freeze(new Set(['todo_id', 'project_id', 'topic_id', 'include_completed', 'limit']))
+// The only writes a topic executor session may make. Both stay inside its own topic.
+const EXECUTOR_WRITE_TOOLS = new Set(['save_document', 'publish_artifact'])
+const WRITE_TODOS_REMINDER = '已完成步骤请及时再次调用 write_todos 更新状态，收尾前确保所有完成项为 completed。'
 const DEFAULT_TODO_LIST_LIMIT = 50
 const MAX_TODO_LIST_LIMIT = 100
+const MAX_ARTIFACT_FILES_LISTED = 200
 const DEFAULT_TOPIC_MESSAGES_LIMIT = 50
 const MAX_TOPIC_MESSAGES_LIMIT = 200
 const SAFE_TOPIC_META_KEYS = Object.freeze([
   'kind', 'role', 'agentId', 'agentName', 'automatedWake', 'trigger', 'todoId',
   'expectedPhase', 'scheduleId', 'coalesced', 'coalescedCount', 'coalescedTodoIds',
-  'stopReason', 'charCount', 'replyLimit', 'overLength', 'docRefs',
+  'stopReason', 'charCount', 'proseChars', 'visualBlocks', 'replyLimit', 'overLength', 'docRefs',
   'durationMs', 'from', 'to', 'running', 'freshSessionNext', 'pendingQueue',
   'stopUnconfirmed', 'queued',
 ])
@@ -98,6 +108,10 @@ export const NATIVE_MCP_TOOL_NAMES = Object.freeze([
   'get_card',
   'create_card',
   'get_delivery_snapshot',
+  'publish_artifact',
+  'list_artifacts',
+  'read_artifact',
+  'write_todos',
 ])
 
 function ok(data, content = '') {
@@ -172,7 +186,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
             return fail(`权限不足：该任务卡会话已被替换或删除，禁止调用写工具 ${name}`)
           }
           const role = !readOnly && orchestrator.sessionContext?.(callerSessionId(run))?.role
-          if (role === 'executor' && name !== 'save_document') return fail('执行会话仅可写入本话题产物')
+          if (role === 'executor' && !EXECUTOR_WRITE_TOOLS.has(name)) return fail('执行会话仅可写入本话题产物')
           if (!readOnly && !workerAllowed && (callerTodoOf(run) || (role && role !== 'chief'))) {
             return fail(`权限不足：任务卡执行/审查会话无权调用总管写工具 ${name}`)
           }
@@ -441,7 +455,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   // 8. get_todo_conversation
   register({
     name: 'get_todo_conversation',
-    description: '获取任务卡执行或审查会话的消息记录。',
+    description: '获取任务卡执行和审查会话的最近消息。超出返回字节预算时，truncated 为 true，truncationNote 说明省略量。',
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -451,7 +465,18 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         limit: { type: 'number' },
       },
     },
-    execute: async args => ok(await orchestrator.getTodoConversation({ todoId: args.todo_id, limit: args.limit })),
+    execute: async args => {
+      // 工具直接返回 data 和 content，桥会把 content 再转义到 JSON-RPC 的 text。
+      // 同时计入两份，既约束工具返回值，也覆盖线上转义开销。
+      const data = await orchestrator.getTodoConversation(
+        { todoId: args.todo_id, limit: args.limit },
+        value => {
+          const json = JSON.stringify(value)
+          return Buffer.byteLength(json) + Buffer.byteLength(JSON.stringify(json))
+        },
+      )
+      return ok(data, JSON.stringify(data))
+    },
   })
 
   // 9. get_todo_detail
@@ -705,7 +730,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   // 15. merge_build
   register({
     name: 'merge_build',
-    description: '将通过门禁与独立审查的代码卡分支合入项目主分支并记录验收结果（若项目开启 autoMergeAfterReview，审查通过后内核会自动合入；deploy 卡受部署人工红线保护须人工先放行）。',
+    description: '将通过门禁与独立审查的代码卡分支合入项目主分支并记录验收结果（若项目开启 autoMergeAfterReview，审查通过后内核会自动合入；deploy 卡受部署人工红线保护须人工先放行）。待合入提交还没有全量测试门禁通过记录时，内核先补跑全量，rc=0 才合入，失败则卡片转 failed 并唤醒总管。补跑较久时返回 mergePending=true，此时请结束本轮等待唤醒，勿重复调用。',
     inputSchema: {
       type: 'object',
       required: ['todo_id'],
@@ -726,7 +751,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         },
       },
     },
-    execute: async (args, run) => ok(await orchestrator.mergeBuild({
+    execute: async (args, run) => ok(await orchestrator.dispatchMerge({
       todoId: args.todo_id,
       commitMessage: args.commit_message || '',
       acceptanceResults: Array.isArray(args.acceptance_results) ? args.acceptance_results : [],
@@ -738,7 +763,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   // 16. retry_merge
   register({
     name: 'retry_merge',
-    description: '将合入失败的任务卡退回 review 等待重新合入。对已完成的卡只补写待同步的完工流水，保留完成状态，不再执行 Git 操作。',
+    description: '将合入失败的任务卡退回 review 等待重新合入。合入前全量测试门禁失败的卡退回后，下次合入会重跑全量。对已完成的卡只补写待同步的完工流水，保留完成状态，不再执行 Git 操作。',
     inputSchema: {
       type: 'object',
       required: ['todo_id'],
@@ -2140,6 +2165,36 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
     },
   })
 
+  // Who may report on a card (update_todo_progress, write_todos): the session building it, about that card only.
+  // `field` is the one argument the tool takes besides todo_id.
+  function reportingCard(args, run, { tool, field, what }) {
+    const refuse = message => ({ refusal: fail(message) })
+    const sid = callerSessionId(run)
+    if (!sid || sid !== sid.trim()) return refuse(`权限不足：仅限已绑定的任务卡执行会话可调用 ${tool}`)
+    if (isRetiredWorker(run)) return refuse(`权限不足：该任务卡会话已被替换或删除，禁止调用写工具 ${tool}`)
+    const role = String(orchestrator.sessionContext?.(sid)?.role || '')
+    if (role === 'reviewer') return refuse(`权限不足：审查会话处于只读模式，禁止更新任务卡${what}`)
+    if (role === 'executor') return refuse('执行会话仅可写入本话题产物')
+    const todo = callerTodoOf(run)
+    if (role === 'chief' || (!todo && orchestrator.db?.getTopicBySessionId?.(sid))) {
+      return refuse(`权限不足：${tool} 仅限任务卡执行会话调用；总管请使用 update_topic_brief 维护话题简报`)
+    }
+    if (!todo) return refuse(`权限不足：仅限已绑定的任务卡执行会话可调用 ${tool}`)
+    if (todo.reviewSessionId === sid) return refuse(`权限不足：审查会话处于只读模式，禁止更新任务卡${what}`)
+    if (todo.sessionId !== sid) return refuse('权限不足：当前会话不是该任务卡的执行会话')
+    const extraKeys = Object.keys(args || {}).filter(key => key !== field && key !== 'todo_id')
+    if (extraKeys.length) {
+      return refuse(`权限不足：${tool} 仅允许更新当前任务卡的 ${field} 字段，禁止传入额外字段：${extraKeys.join(', ')}`)
+    }
+    const { todo_id: todoId } = args
+    if (todoId !== undefined && todoId !== null && todoId !== '') {
+      if (typeof todoId !== 'string') return refuse('todo_id 必须是字符串')
+      if (todoId.trim() !== todo.id) return refuse(`权限不足：任务卡执行会话只能更新本卡${what}，禁止跨卡写入`)
+    }
+    if (todo.phase !== 'building') return refuse(`当前任务卡处于 ${todo.phase} 阶段，仅在 building 执行中允许更新${what}`)
+    return { todo }
+  }
+
   // 44. update_todo_progress (#235): builder-only controlled progress write for the caller's own active card.
   register({
     name: 'update_todo_progress',
@@ -2161,52 +2216,8 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
       },
     },
     execute: async (args, run) => {
-      const sid = callerSessionId(run)
-      if (!sid || sid !== sid.trim()) {
-        return fail('权限不足：仅限已绑定的任务卡执行会话可调用 update_todo_progress')
-      }
-      if (isRetiredWorker(run)) {
-        return fail('权限不足：该任务卡会话已被替换或删除，禁止调用写工具 update_todo_progress')
-      }
-      const ctx = orchestrator.sessionContext?.(sid)
-      const role = String(ctx?.role || '')
-      if (role === 'reviewer') {
-        return fail('权限不足：审查会话处于只读模式，禁止更新任务卡进展')
-      }
-      if (role === 'executor') {
-        return fail('执行会话仅可写入本话题产物')
-      }
-      if (role === 'chief') {
-        return fail('权限不足：update_todo_progress 仅限任务卡执行会话调用；总管请使用 update_topic_brief 维护话题简报')
-      }
-      const callerTodo = callerTodoOf(run)
-      if (!callerTodo) {
-        if (orchestrator.db?.getTopicBySessionId?.(sid)) {
-          return fail('权限不足：update_todo_progress 仅限任务卡执行会话调用；总管请使用 update_topic_brief 维护话题简报')
-        }
-        return fail('权限不足：仅限已绑定的任务卡执行会话可调用 update_todo_progress')
-      }
-      if (callerTodo.reviewSessionId === sid) {
-        return fail('权限不足：审查会话处于只读模式，禁止更新任务卡进展')
-      }
-      if (callerTodo.sessionId !== sid) {
-        return fail('权限不足：当前会话不是该任务卡的执行会话')
-      }
-      const extraKeys = Object.keys(args || {}).filter(k => !PROGRESS_TOOL_ARG_KEYS.has(k))
-      if (extraKeys.length) {
-        return fail(`权限不足：update_todo_progress 仅允许更新当前任务卡的 progress 字段，禁止传入额外字段：${extraKeys.join(', ')}`)
-      }
-      if (args.todo_id !== undefined && args.todo_id !== null && args.todo_id !== '') {
-        if (typeof args.todo_id !== 'string') {
-          return fail('todo_id 必须是字符串')
-        }
-        if (args.todo_id.trim() !== callerTodo.id) {
-          return fail('权限不足：任务卡执行会话只能更新本卡进展，禁止跨卡写入')
-        }
-      }
-      if (callerTodo.phase !== 'building') {
-        return fail(`当前任务卡处于 ${callerTodo.phase} 阶段，仅在 building 执行中允许更新进展`)
-      }
+      const { todo: callerTodo, refusal } = reportingCard(args, run, { tool: 'update_todo_progress', field: 'progress', what: '进展' })
+      if (refusal) return refusal
       const res = orchestrator.updateTodoProgress({
         todoId: callerTodo.id,
         progress: args.progress,
@@ -2253,7 +2264,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   // 45. list_cards (#248): scoped read-only listing of declarative decision/delivery/plan/note cards.
   register({
     name: 'list_cards',
-    description: '只读列出声明式卡片（decision / delivery / plan / note），默认返回 open 与 put_aside，可按 project_id / topic_id / todo_id / kind / status / include_closed 过滤。总管可读全部；任务卡会话仅可读本卡卡片；执行会话仅可读本话题卡片；未识别或已退役会话返回空。',
+    description: '只读列出声明式卡片（decision / delivery / plan / note），默认返回 open 与 put_aside，可按 project_id / topic_id / todo_id / kind / status / include_closed 过滤。已归档的卡默认不返回也不计入 counts；include_archived=true 时一并返回，只有已处理的卡会归档，须同时传 include_closed 或 status。总管可读全部；任务卡会话仅可读本卡卡片；执行会话仅可读本话题卡片；未识别或已退役会话返回空。',
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -2264,6 +2275,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         kind: { type: 'string', enum: [...CARD_KINDS] },
         status: { type: 'string', enum: [...CARD_STATUSES] },
         include_closed: { type: 'boolean' },
+        include_archived: { type: 'boolean', default: false },
         limit: { type: 'integer', minimum: 1, maximum: 100, default: 50 },
         cursor: { type: 'string' },
       },
@@ -2297,6 +2309,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         kind: String(args.kind || '').trim(),
         status: String(args.status || '').trim(),
         includeClosed: Boolean(args.include_closed),
+        includeArchived: Boolean(args.include_archived),
         limit: args.limit ?? 50,
         cursor: String(args.cursor || '').trim(),
       })
@@ -2408,7 +2421,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   // 48. get_delivery_snapshot (#248): read-only host-authoritative delivery facts aggregation.
   register({
     name: 'get_delivery_snapshot',
-    description: '只读聚合接口：为任务卡返回宿主权威事实快照（门禁 rc/耗时、独立审查 verdict 与 reviewSha、总与剥离生成文件后的增删行、基准漂移、经宿主核验的图片/文档证据引用——含自动发现的本卡 worktree evidence/k<N>-* 图片——与确定性 snapshotOfferId）。全部数据直接取自内核真实记录，拒绝调用方伪造参数。',
+    description: '只读聚合接口：为任务卡返回宿主权威事实快照（门禁 rc/耗时/范围、独立审查 verdict 与 reviewSha、总与剥离生成文件后的增删行、基准漂移、经宿主核验的图片/文档证据引用——含自动发现的本卡 worktree evidence/k<N>-* 图片——与确定性 snapshotOfferId）。全部数据直接取自内核真实记录，拒绝调用方伪造参数。testGate.scope=affected 表示审查前只跑了受影响的测试，合入前仍须全量通过，selectionStrategy=wide 或 non-render 时渲染测试只跑了一部分；testGate.testFiles 写明实跑（executed）和沿用同一输入通过记录（cacheHits）的测试文件数；partial 表示执行的是选测或预览命令，不算全量。deliveryState.readyToMerge、blockingReasons 与合入守卫出自同一判定，按用户点击合入计算，原因见 mergeCheck；uiConfirmPending 为 true 时只有用户能合入。',
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -2444,6 +2457,211 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         includeCompleted: Boolean(args.include_completed),
         limit: args.limit,
       }))
+    },
+  })
+
+  let artifactService = null
+  const artifacts = () => (artifactService ??= createArtifactService({ db: orchestrator.db, dataDir: orchestrator.dataDir }))
+
+  // Where the calling session works, what its artifacts are linked to, and which existing artifacts it may continue.
+  // Null when the session may not publish.
+  function artifactPublisher(run) {
+    const { db } = orchestrator
+    const sid = callerSessionId(run)
+    const scopes = readScopes(run)
+    if (!sid || scopes.retired || scopes.review) return null
+    if (scopes.card) {
+      const { card } = scopes
+      const project = db.getProject(card.projectId)
+      return {
+        root: deliverableBaseDir(card, project) || card.worktreePath || project?.repoPath || '',
+        origin: { projectId: card.projectId, topicId: card.topicId, todoId: card.id, agentId: card.agentId, sessionId: sid },
+        owns: artifact => artifact.todoId === card.id,
+      }
+    }
+    if (scopes.role === 'executor') {
+      const topic = db.getExecutorTopic(sid)
+      const agentId = orchestrator.sessionContext(sid).agentId || ''
+      return topic && {
+        root: topicWorkspace(orchestrator.workspaceDir, topic.id),
+        origin: { projectId: '', topicId: topic.id, todoId: '', agentId, sessionId: sid },
+        owns: artifact => !artifact.projectId && !artifact.todoId && artifact.topicId === topic.id && artifact.agentId === agentId,
+      }
+    }
+    if (!isChiefCaller(run) || !scopes.topic) return null
+    const { topic } = scopes
+    const project = topic.projectId ? db.getProject(topic.projectId) : null
+    return {
+      root: project?.repoPath || orchestrator.workspaceDir,
+      origin: { projectId: topic.projectId, topicId: topic.id, todoId: '', agentId: topic.chiefAgentId, sessionId: sid },
+      owns: artifact => (topic.projectId ? artifact.projectId === topic.projectId : !artifact.projectId && artifact.topicId === topic.id),
+    }
+  }
+
+  const artifactVersionInfo = v => ({
+    version: v.version, title: v.title, fileCount: v.fileCount, totalBytes: v.totalBytes, archiveBytes: v.archiveBytes,
+    topicId: v.topicId, todoId: v.todoId, agentId: v.agentId, createdAt: v.createdAt,
+  })
+
+  function readableArtifact(args, run) {
+    const id = String(args.artifact_id || '').trim()
+    const artifact = ARTIFACT_ID_RE.test(id) ? artifacts().get(id) : null
+    const scope = readScopes(run).documentReadScope
+    // Same rules as documents. Out of scope answers like a missing id.
+    return artifact && documentInReadScope({ ...artifact, kind: 'artifact' }, scope, { adhocProjectId: orchestrator.db.getAdhocProject()?.id })
+      ? artifact : null
+  }
+
+  // 49. publish_artifact (#359): copy a self-contained static site into the kernel as a new immutable version.
+  register({
+    name: 'publish_artifact',
+    description: `把工作目录里的一个静态网页目录发布为可交互产物，用户在知识库「产物中心」预览、切换版本和下载 ZIP。目录根下必须有 index.html，脚本、样式、图片和数据都要放在目录内并用相对路径引用，不支持 CDN 外链。React 等项目请先自行构建，再发布构建结果。只能发布当前会话工作目录内的目录，最多 ${ARTIFACT_LIMITS.maxFiles} 个文件、共 ${ARTIFACT_LIMITS.maxBytes / 1024 / 1024} MiB，拒绝符号链接和凭据文件，自动跳过 .git 与 node_modules。传 artifact_id 时为已有产物追加新版本，旧版本保留不变。任务卡只能更新本卡的产物。`,
+    workerAllowed: true,
+    inputSchema: {
+      type: 'object',
+      required: ['dir', 'title'],
+      additionalProperties: false,
+      properties: {
+        dir: { type: 'string', description: '要发布的目录，相对会话工作目录或绝对路径，例如 dist' },
+        title: { type: 'string', description: `产物标题，最多 ${MAX_TITLE_CHARS} 字` },
+        artifact_id: { type: 'string', description: '可选，为这个已有产物发布新版本' },
+      },
+    },
+    execute: async (args, run) => {
+      const publisher = artifactPublisher(run)
+      if (!publisher) return fail('权限不足：仅任务卡执行会话、话题执行会话和总管可发布产物')
+      const title = String(args.title ?? '').trim()
+      if (!title) return fail('publish_artifact 需要非空 title')
+      const artifactId = String(args.artifact_id || '').trim()
+      if (artifactId) {
+        const existing = readableArtifact({ artifact_id: artifactId }, run)
+        if (!existing) return fail(`Artifact not found: ${artifactId}`)
+        if (!publisher.owns(existing)) return fail('权限不足：只能为本卡或本话题的产物发布新版本')
+      }
+      const published = await artifacts().publish({
+        ...publisher.origin, artifactId, title: clampText(title, MAX_TITLE_CHARS),
+        sourceDir: resolveSourceDir(publisher.root, args.dir), signal: run.signal,
+      })
+      const { version } = published
+      orchestrator.emit('core.artifact.published', {
+        artifactId: published.id, version: version.version, projectId: published.projectId, topicId: published.topicId, todoId: published.todoId,
+      })
+      const { token, expiresAt } = createPreviewSigner({ dataDir: orchestrator.dataDir }).sign(published.id, version.version)
+      return ok({
+        artifactId: published.id, version: version.version, title: version.title,
+        fileCount: version.fileCount, totalBytes: version.totalBytes, archiveBytes: version.archiveBytes,
+        previewUrl: previewUrls(published.id, token).viewUrl, previewExpiresAt: expiresAt,
+        hint: '预览地址 1 小时内有效。过期后可在知识库「产物中心」重新打开。',
+      })
+    },
+  })
+
+  // 50. list_artifacts (#359)
+  register({
+    name: 'list_artifacts',
+    description: '列出已发布的可交互产物及其版本，按更新时间倒序，可按 project_id、topic_id、todo_id 过滤。可见范围与知识库文档相同：总管可读全部，任务卡会话读本项目和本卡，话题执行会话只读本话题。',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+        topic_id: { type: 'string' },
+        todo_id: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: MAX_TODO_LIST_LIMIT, default: DEFAULT_TODO_LIST_LIMIT },
+      },
+    },
+    execute: async (args, run) => {
+      const limit = args.limit ?? DEFAULT_TODO_LIST_LIMIT
+      if (!Number.isInteger(limit) || limit < 1 || limit > MAX_TODO_LIST_LIMIT) {
+        return fail(`limit 必须是 1 至 ${MAX_TODO_LIST_LIMIT} 的整数`)
+      }
+      const scope = readScopes(run).documentReadScope
+      if (scope?.role === 'none') return ok({ artifacts: [], total: 0 })
+      const { artifacts: found, total } = artifacts().list({
+        projectId: String(args.project_id || '').trim(), topicId: String(args.topic_id || '').trim(),
+        todoId: String(args.todo_id || '').trim(), limit,
+      }, scope)
+      return ok({
+        artifacts: found.map(({ sessionId, versions, ...artifact }) => ({ ...artifact, versions: versions.map(artifactVersionInfo) })),
+        total,
+      })
+    },
+  })
+
+  // 51. read_artifact (#359)
+  register({
+    name: 'read_artifact',
+    description: '读取一个已发布产物的版本信息和文件清单，默认最新版本。传 path 时另返回该文本文件的前 64 KiB，便于核对发布内容。可见范围与 list_artifacts 相同，范围外按不存在处理。',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      required: ['artifact_id'],
+      properties: {
+        artifact_id: { type: 'string' },
+        version: { type: 'integer', minimum: 1, description: '可选，默认最新版本' },
+        path: { type: 'string', description: '可选，清单中的文件路径，例如 index.html' },
+      },
+    },
+    execute: async (args, run) => {
+      const artifact = readableArtifact(args, run)
+      if (!artifact) return fail(`Artifact not found: ${String(args.artifact_id || '')}`)
+      const versions = artifacts().versions(artifact.id)
+      const current = args.version === undefined ? versions[0] : versions.find(v => v.version === args.version)
+      if (!current) return fail(`产物没有版本 ${args.version}`)
+      const files = artifacts().files(artifact.id, current.version)
+      const path = String(args.path || '').trim()
+      const file = path ? await artifacts().readText(artifact.id, current.version, path) : null
+      if (path && !file) return fail(`版本 ${current.version} 没有文件：${path}`)
+      const { sessionId, ...info } = artifact
+      return ok({
+        ...info, current: artifactVersionInfo(current), versions: versions.map(v => v.version),
+        files: files.slice(0, MAX_ARTIFACT_FILES_LISTED), filesTruncated: files.length > MAX_ARTIFACT_FILES_LISTED,
+        ...(file ? { file } : {}),
+      })
+    },
+  })
+
+  // 52. write_todos (#364): the build session's plan, replaced as a whole and kept on the card for its lifetime.
+  register({
+    name: 'write_todos',
+    description: `仅限正在执行的任务卡构建会话调用。维护本卡的结构化待办清单，每次传入完整的最新清单并整份替换，空数组表示清空。任务有多个步骤时先建计划再动手，每推进一步或完成一项就立即更新；同一时刻最多 1 项 in_progress，结果确认有效后才标 completed，收尾时把所有完成项标为 completed。最多 ${MAX_AGENT_TODOS} 项，每项只含 content（1–${MAX_AGENT_TODO_CHARS} 字，自动脱敏凭据）和 status（只能是 ${AGENT_TODO_STATUSES.join(' / ')}）。状态无效、content 为空或超长、含未知字段、超过 ${MAX_AGENT_TODOS} 项或有 2 项及以上 in_progress 时整份拒绝，不写入。清单会保存到任务结束后，并把当前进行中的步骤同步为本卡一句话进展。`,
+    workerAllowed: true,
+    inputSchema: {
+      type: 'object',
+      required: ['todos'],
+      additionalProperties: false,
+      properties: {
+        todos: {
+          type: 'array',
+          minItems: 0,
+          maxItems: MAX_AGENT_TODOS,
+          description: '当前完整的待办清单，按执行顺序排列；空数组表示清空',
+          items: {
+            type: 'object',
+            required: ['content', 'status'],
+            additionalProperties: false,
+            properties: {
+              content: { type: 'string', minLength: 1, maxLength: MAX_AGENT_TODO_CHARS, description: '这一步要做什么（勿含凭据）' },
+              status: {
+                type: 'string',
+                enum: [...AGENT_TODO_STATUSES],
+                description: 'pending 待执行，in_progress 正在进行（最多 1 项），completed 已完成且结果确认有效',
+              },
+            },
+          },
+        },
+        todo_id: {
+          type: 'string',
+          description: '可选；如传入必须与当前会话所属任务卡 ID 完全一致，留空自动作用于本卡',
+        },
+      },
+    },
+    execute: async (args, run) => {
+      const { todo, refusal } = reportingCard(args, run, { tool: 'write_todos', field: 'todos', what: '待办清单' })
+      if (refusal) return refusal
+      const { agentTodos: todos } = orchestrator.updateAgentTodos({ todoId: todo.id, todos: args.todos })
+      const data = { ok: true, todos, state: { todos }, summary: summarizeAgentTodos(todos) }
+      return ok(data, `${JSON.stringify(data)}\n\n${WRITE_TODOS_REMINDER}`)
     },
   })
 

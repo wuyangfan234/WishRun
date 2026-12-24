@@ -1,3 +1,4 @@
+// @tier render @area projects shell
 // #146 Phone top bar on one row (language / theme / sign-out in a 「更多」 tray) and the setup guide: hidden everywhere
 // once onboarding is complete and reopened only from 设置 → 通用. Opening / closing it by hand does not write
 // onboardingCompleted; finishing the wizard still saves onboardingCompleted: true.
@@ -43,7 +44,7 @@ test('#146 contract: no top-bar quick-start button, guide gated on onboardingCom
   assert.doesNotMatch(css, /grid-template-rows:\s*auto auto;\s*row-gap:\s*2px/)
 })
 
-// Layout fixture only: a signed-in session, activity counts and topics waiting on the user, so the action group is
+// Layout fixture only: a signed-in session, activity counts and cards waiting on the user, so the action group is
 // as crowded as it gets. The kernel is a real --no-engine instance; nothing runs.
 function crowdedFixture() {
   const q = new URLSearchParams(location.search)
@@ -57,14 +58,15 @@ function crowdedFixture() {
       return Response.json({ enabled: true, authenticated: true, username: 'demo', hasPassword: true, sessionDays: 30 })
     }
     const res = await fetch0(...args)
+    if (url === '/api/rpc/list-cards' && res.ok && waiting && JSON.parse(args[1].body).input.kinds) {
+      const data = await res.json()
+      data.result.cards = Array.from({ length: waiting }, (_, i) => ({ id: 'card-w' + i, kind: 'decision', status: 'open', title: 'q' + i, questions: [], createdAt: i + 1 }))
+      return Response.json(data)
+    }
     if (url !== '/api/rpc/get-state' || !res.ok) return res
     const data = await res.json()
     data.result.activeBuilds = Array.from({ length: builds }, (_, i) => 'build-' + i)
     data.result.activeReviews = Array.from({ length: reviews }, (_, i) => 'review-' + i)
-    const base = data.result.topics?.[0]
-    if (base && waiting) {
-      data.result.topics = Array.from({ length: waiting }, (_, i) => ({ ...base, id: base.id + '-w' + i, waiting: { question: 'q' + i, at: 1 } }))
-    }
     return Response.json(data)
   }
 }
@@ -83,7 +85,9 @@ async function measureTopbar() {
   const flatten = el => (getComputedStyle(el).display === 'contents' ? [...el.children].flatMap(flatten) : [el])
   const name = el => el.dataset.testid || el.querySelector('[data-testid]')?.dataset.testid
     || (el.classList.contains('ic-badge') ? 'badge' : String(el.className))
-  const identity = [['menu', '.ic-mobile-menu-btn'], ['logo', '.ic-topbar-brand svg'], ['sse', '.ic-sse-dot']]
+  // #372 A phone shows one block there (page name over project); its two lines share the bar's centre line together.
+  const phoneHead = bar.querySelector('.ic-phone-head')
+  const identity = (phoneHead ? [['head', '.ic-phone-head']] : [['logo', '.ic-topbar-brand svg'], ['sse', '.ic-sse-dot']])
     .map(([id, sel]) => [id, bar.querySelector(sel)]).filter(([, el]) => visible(el)).map(([id, el]) => ({ id, ...box(el) }))
   const actions = [...right.children].flatMap(flatten).filter(visible).map(el => {
     const button = el.matches('button') ? el : el.querySelector(':scope > button')
@@ -103,7 +107,8 @@ async function measureTopbar() {
   const all = [...identity, ...actions]
   const centerDelta = Math.max(...all.map(i => Math.abs(i.cy - barBox.cy)))
   const overlaps = actions.slice(1).filter((a, i) => a.left < actions[i].right - 0.5).map(a => a.id)
-  const brand = bar.querySelector('.ic-topbar-brand')
+  const brand = phoneHead || bar.querySelector('.ic-topbar-brand')
+  const tabBadge = document.querySelector('[data-testid="mobile-tab-badge-agents"]')
   const has = sel => visible(bar.querySelector(sel))
   return {
     width: innerWidth, locale: document.documentElement.lang.split('-')[0], theme: document.documentElement.dataset.theme,
@@ -119,6 +124,7 @@ async function measureTopbar() {
     barOverflow: bar.scrollWidth > bar.clientWidth + 0.5 || right.scrollWidth > right.clientWidth + 0.5,
     compass: Boolean(bar.querySelector('.lucide-compass')),
     more: has('[data-testid="topbar-more"]'),
+    tabBadge: visible(tabBadge) ? { text: tabBadge.textContent, inside: box(tabBadge).left >= 0 && box(tabBadge).right <= innerWidth && tabBadge.scrollWidth <= tabBadge.clientWidth } : null,
     inline: { locale: has('[data-testid="topbar-locale"]'), theme: has('[data-testid="topbar-theme"]'), logout: has('[data-testid="topbar-logout"]') },
     actions: actions.map(a => ({ id: a.id, left: +a.left.toFixed(1), w: +a.w.toFixed(1), h: +a.h.toFixed(1), cy: +a.cy.toFixed(1) })),
     identity: identity.map(i => ({ id: i.id, cy: +i.cy.toFixed(1) })),
@@ -177,7 +183,11 @@ function pageHelpers({ send, evaluate }) {
       await waitFor(() => evaluate(`document.documentElement.lang.startsWith('${locale}')`), 'locale ' + locale)
     }
   }
-  const viewport = (width, height = 844) => send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile: width <= 860 })
+  // #372 Phone and desktop have different top bars: resolve once the one for this width is on screen.
+  const viewport = async (width, height = 844) => {
+    await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile: width <= 860 })
+    await waitFor(() => evaluate(`!document.querySelector('.ic-topbar') || !!document.querySelector('${width <= 860 ? '.ic-phone-head' : '.ic-topbar-brand'}')`), 'top bar at ' + width)
+  }
   const shot = async (file, clip) => {
     if (!evidence) return
     mkdirSync(evidence, { recursive: true })
@@ -363,7 +373,7 @@ renderTest('#146 首启与设置引导、完成后的手机顶栏与工具托盘
     const h = pageHelpers(page)
     await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + crowdedFixture + ')()' })
     const report = { browser: (await send('Browser.getVersion')).product, deviceScaleFactor: 2,
-      fixture: 'main.mjs --no-engine. In the browser only /api/auth/state (signed in) and get-state (activeBuilds / activeReviews / waiting topics) are padded to crowd the action group. Units are CSS px.',
+      fixture: 'main.mjs --no-engine. In the browser only /api/auth/state (signed in) get-state (activeBuilds / activeReviews) and list-cards (open decisions) are padded to crowd the action group. Units are CSS px.',
       checks: [], trays: [] }
     const scenarios = [
       { name: 'crowded', query: 'counts=12,12,12&auth=1', signedIn: true },
@@ -403,7 +413,8 @@ renderTest('#146 首启与设置引导、完成后的手机顶栏与工具托盘
             assert.deepEqual(row.inline, { locale: !phone, theme: !phone, logout: !phone && s.signedIn }, where)
             if (s.name === 'crowded') {
               const ids = row.actions.map(a => a.id)
-              assert.equal(ids.filter(id => /badge/.test(id)).length, 2, 'both activity counts stay visible ' + where)
+              assert.equal(ids.filter(id => /badge/.test(id)).length, phone ? 0 : 2, 'both activity counts stay visible ' + where)
+              assert.deepEqual(row.tabBadge, phone ? { text: '24', inside: true } : null, 'phones add them up on the Agent tab ' + where)
               assert.ok(ids.includes('approval-inbox-btn') && ids.includes('topbar-search-trigger'), where)
             }
             if (evidence && s.name === 'crowded' && [360, 390, 430, 1280].includes(width)) {
@@ -425,7 +436,7 @@ renderTest('#146 首启与设置引导、完成后的手机顶栏与工具托盘
           const tray = await evaluate('(' + measureTray + ')()')
           const where = JSON.stringify(tray)
           assert.equal(tray.expanded, 'true', where)
-          assert.deepEqual(tray.items.map(i => i.id), ['topbar-locale', 'topbar-logout', 'topbar-theme'], where)
+          assert.deepEqual(tray.items.map(i => i.id), ['topbar-settings', 'topbar-locale', 'topbar-logout', 'topbar-theme'], where)
           for (const item of tray.items) {
             assert.ok(item.w >= 40 && item.h >= 40, 'tray target ' + where)
             assert.ok(item.left >= 0 && item.right <= width && item.top >= tray.barBottom, 'tray inside viewport ' + where)
@@ -442,7 +453,7 @@ renderTest('#146 首启与设置引导、完成后的手机顶栏与工具托盘
           // A pointer outside the tray closes it.
           await h.click('[data-testid="topbar-more"]')
           await waitFor(() => h.exists('[data-testid="topbar-tools"].is-open'), 'tray reopened')
-          const blank = await evaluate(`(() => { const b = document.querySelector('.ic-topbar-brand').getBoundingClientRect(); return { x: b.right + 6, y: b.top + b.height / 2 } })()`)
+          const blank = await evaluate(`(() => { const b = document.querySelector('.ic-phone-head').getBoundingClientRect(); return { x: b.right + 6, y: b.top + b.height / 2 } })()`)
           await h.clickAt(blank.x, blank.y)
           await waitFor(async () => !(await h.exists('[data-testid="topbar-tools"].is-open')), 'tray closed by outside pointer')
         }
@@ -504,9 +515,7 @@ renderTest('#146 首启与设置引导、完成后的手机顶栏与工具托盘
       await h.viewport(320)
       const row = await evaluate('(' + measureTopbar + ')()')
       const where = JSON.stringify({ scenario: 'crowded-wide-metric', wideCal, ...row })
-      const badges = row.actions.filter(a => a.id === 'badge')
-      assert.equal(badges.length, 2, 'both activity badges visible under wide font ' + where)
-      assert.ok(badges.every(b => b.w >= 37.3), 'badges must exercise Ubuntu >=37.3px width ' + where)
+      assert.deepEqual(row.tabBadge, { text: '24', inside: true }, 'activity count visible under wide font ' + where)
       assert.ok(Math.abs(row.barH - row.barMinH) <= 0.5, 'bar height under wide font ' + where)
       assert.ok(row.centerDelta <= 1, 'centre line under wide font ' + where)
       assert.deepEqual(row.outsideBar, [], where)

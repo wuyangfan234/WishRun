@@ -1,3 +1,4 @@
+// @tier integration @area engine
 // #65 second adapter family: stream-json transport.
 //   • protocol routing (acp | stream-json | absent → acp) and manifest rules of the family;
 //   • the JSON-lines reader on hostile chunking (half line, cut UTF-8, log lines, blank, CRLF, giant, trailing);
@@ -69,8 +70,8 @@ function collect(adapter) {
 }
 
 // ── 1. protocol routing ────────────────────────────────────────────────────────────────────────────────────────
-test('k65 protocol: manifest without protocol is acp; acp|stream-json accepted; anything else refused', () => {
-  assert.deepEqual([...HARNESS_PROTOCOLS], ['acp', 'stream-json'])
+test('k65 protocol: manifest without protocol is acp; acp|stream-json|pi-rpc accepted; anything else refused', () => {
+  assert.deepEqual([...HARNESS_PROTOCOLS], ['acp', 'stream-json', 'pi-rpc'])
   assert.equal(DEFAULT_HARNESS_PROTOCOL, 'acp')
   const legacy = validateHarnessManifest(acpManifest())
   assert.equal(legacy._meta['infinite-code'].protocol, undefined, 'a pre-#65 manifest stays valid without protocol')
@@ -98,22 +99,26 @@ test('k65 protocol: createProtocolAdapterBuilder routes by protocol; a protocol 
   assert.match(map.failed[0].error, /no adapter for protocol "stream-json"/)
 })
 
-test('k65 protocol: the shipped registry routes 11 ACP + 4 stream-json manifests and the real factories build them', async () => {
+test('k65 protocol: the shipped registry routes 12 ACP + 4 stream-json + 1 pi-rpc manifests and the real factories build them', async () => {
   const reg = createHarnessRegistry({ log: quiet })
   assert.deepEqual(reg.skipped(), [])
   const byProto = p => reg.list().filter(m => protocolOf(m) === p).map(m => m.id)
   assert.deepEqual(byProto('stream-json'), ['amp-cli', 'cursor-cli', 'qoder-cli', 'zcode-cli'])
-  assert.equal(byProto('acp').length, 11)
+  assert.equal(byProto('acp').length, 12)
+  assert.deepEqual(byProto('pi-rpc'), ['pi-rpc'])
   const { createAcpAdapter } = await import('../src/harness/acp/adapter.mjs')
+  const { createPiRpcAdapter } = await import('../src/harness/pi-rpc/adapter.mjs')
   const map = createHarnessAdapters({
     registry: reg,
     log: quiet,
     build: createProtocolAdapterBuilder({
       acp: m => createAcpAdapter({ manifest: m, log: quiet }),
       'stream-json': m => createStreamJsonAdapter({ manifest: m, log: quiet }),
+      'pi-rpc': m => createPiRpcAdapter({ manifest: m, log: quiet }),
     }),
   })
   assert.deepEqual(map.failed, [])
+  assert.equal(map.get('pi').protocol, 'pi-rpc')
   for (const id of byProto('stream-json')) {
     const a = [...map.values()].find(x => x.id === id)
     assert.equal(a.protocol, 'stream-json', id)

@@ -1,6 +1,8 @@
 // The caller holds both finalization locks around the live Git operation. Replays
 // consume only its durable outcome and never run Git or repeat worktree cleanup.
 import { randomBytes } from 'node:crypto'
+import { MAX_LAST_ERROR_CHARS, clampText } from './diff-budget.mjs'
+import { MERGE_PLACE_RE } from './merge-queue.mjs'
 import { isSqliteLockError } from './outbox-helpers.mjs'
 import { isWorkspaceProject } from './project-setup.mjs'
 import { skillsMergedTimelineText } from './skill-ledger.mjs'
@@ -9,6 +11,9 @@ import { canTransition, isTerminalPhase, transitionPhase } from './state-machine
 export function mergedDetail(merge, skillsLine) {
   return `已合入 ${merge.baseBranch} (${merge.mergeCommitSha.slice(0, 8)})${skillsLine ? `；${skillsLine}` : ''}`
 }
+
+// The commit the card's own gate record speaks for.
+const testedSha = todo => (todo.testGate?.executed ? todo.testGate.headSha : '')
 
 export function mergeReplayWake(result) {
   if (!result?.applied) return null
@@ -22,7 +27,7 @@ export function mergeReplayWake(result) {
 }
 
 export function createMergeSettlement({
-  db, runtime, clock, emit, log, mergeWorktreeBranch, worktreesRoot, hygieneService,
+  db, runtime, clock, emit, log, mergeWorktreeBranches, worktreesRoot, hygieneService,
   scheduleOutboxRetry, readDurableOutbox, withSettlementTransaction, stampSettlement, emitCollectedEvents,
   settleSupersededCardsForTodo, createAutoMergedSummaryCardSync,
 }) {
@@ -59,35 +64,41 @@ export function createMergeSettlement({
     return unlocked
   }
 
-  function recordMergeStart({ todo, baseBranch, unreviewedNote, preMergeDrift }) {
+  function recordMergeStart({ todo, baseBranch, notes = [], preMergeDrift }) {
     const curBeforeMerge = db.getTodo(todo.id) || todo
     const mergingPhase = curBeforeMerge.phase === 'merging' ? 'merging' : transitionPhase(curBeforeMerge.phase, 'START_MERGE')
     db.updateTodo(todo.id, {
       phase: mergingPhase,
       unreviewedMergeAskSha: '',
+      ...(MERGE_PLACE_RE.test(curBeforeMerge.progress || '') ? { progress: '' } : {}),
       timeline: [
         ...(curBeforeMerge.timeline || []),
-        ...(unreviewedNote ? [{ at: clock(), event: unreviewedNote }] : []),
+        ...notes.filter(Boolean).map(event => ({ at: clock(), event })),
         {
           at: clock(),
+          kind: 'merge.start',
           event: `开始合入分支 ${todo.branchName} -> ${baseBranch}${preMergeDrift?.behind > 0 && !preMergeDrift.alreadyMerged ? `（合入前基准分支 ${baseBranch} 已前进 ${preMergeDrift.behind} 提交）` : ''}`,
         },
       ],
     })
   }
 
-  function mergeBranch({ todo, project, baseBranch, commitMessage, expectedGateSha, confirmedHeadSha }) {
-    return mergeWorktreeBranch({
+  // Every card in `cars` lands, or none. `candidate` is its merge commit, `confirmedHeadSha` the commit the user let in
+  // without a review.
+  function landBranches({ project, baseBranch, cars }) {
+    return mergeWorktreeBranches({
       repoPath: project.repoPath,
-      worktreePath: todo.worktreePath,
-      branchName: todo.branchName,
       baseBranch,
-      commitMessage: commitMessage || `feat(#${todo.number}): ${todo.title}`,
-      expectedGateSha,
-      expectedReviewSha: todo.reviewSha,
-      confirmedHeadSha,
       deleteBranchAfterMerge: true,
       allowedRoot: worktreesRoot,
+      landings: cars.map(({ todo, candidate, confirmedHeadSha }) => ({
+        worktreePath: todo.worktreePath,
+        branchName: todo.branchName,
+        candidate,
+        expectedGateSha: testedSha(todo),
+        expectedReviewSha: todo.reviewSha,
+        confirmedHeadSha,
+      })),
     })
   }
 
@@ -103,9 +114,7 @@ export function createMergeSettlement({
     })
   }
 
-  function settleMergedBranch({
-    todo, mergeRes, mergedSkills, acceptanceResults, caller, callerSessionId, autoMerged, expectedGateSha,
-  }) {
+  function settleMergedBranch({ todo, mergeRes, mergedSkills, acceptanceResults, caller, callerSessionId, autoMerged }) {
     const skillsLine = skillsMergedTimelineText(mergeRes.baseBranch, mergedSkills)
     const mergeRunId = `merge:${todo.id}:${mergeRes.mergeCommitSha}`
     const mergePayload = {
@@ -126,7 +135,7 @@ export function createMergeSettlement({
       callerSessionId,
       autoMerged: Boolean(autoMerged),
       reviewSha: todo.reviewSha || '',
-      expectedGateSha,
+      expectedGateSha: testedSha(todo),
       endedAt: clock(),
     }
     const settled = commitMergeOutcome(mergeRunId, todo.id, 'merge_completed', mergePayload)
@@ -386,7 +395,9 @@ export function createMergeSettlement({
         const failed = db.updateTodo(cur.id, {
           phase: failedPhase,
           lastError: errMsg,
-          timeline: [...(cur.timeline || []), { at: appliedAt, event: `合入失败：${errMsg}` }],
+          timeline: [...(cur.timeline || []), {
+            at: appliedAt, kind: 'merge.failed', error: clampText(errMsg, MAX_LAST_ERROR_CHARS), event: `合入失败：${errMsg}`,
+          }],
         })
         if (rid) {
           db.recordAppliedSettlement({
@@ -434,7 +445,7 @@ export function createMergeSettlement({
   }
 
   return {
-    recordMergeStart, mergeBranch, settleMergedBranch, settleMergeFailure, settleNonGitCompletion,
+    recordMergeStart, landBranches, settleMergedBranch, settleMergeFailure, settleNonGitCompletion,
     consumeMergeSettlementSync, unlockDependentTodos, syncWorkJournal,
   }
 }

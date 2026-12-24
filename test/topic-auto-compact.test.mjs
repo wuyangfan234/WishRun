@@ -1,3 +1,4 @@
+// @tier integration @area topics
 // Opt-in kernel-side automatic compaction of a Chief topic (createCoreEngine({ autoCompact: true }); main.mjs sets it
 // from INFINITE_CODE_AUTO_COMPACT=1). With it on: a settled Chief turn at >= contextWarnPercent compacts in the
 // background; below the threshold, compaction=false, no session, a non-empty queue or a busy topic never compact; one

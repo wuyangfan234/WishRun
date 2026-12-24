@@ -1,6 +1,8 @@
-import { decisionTitle, kernelText, roleName } from '../lib/i18n/kernel.js'
+import { kernelText, roleName } from '../lib/i18n/kernel.js'
+import { countPendingCardsByTopic, isDecisionPutAside } from '../lib/card-deck.js'
+import DecisionNotice from './DecisionNotice.jsx'
 import { localeTag, t as translate, tZh } from '../lib/i18n/index.js'
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import React, { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import {
   AlertTriangle,
@@ -22,7 +24,6 @@ import {
   LoaderCircle,
   Maximize2,
   MessageSquarePlus,
-  MessagesSquare,
   Minimize2,
   PanelLeftOpen,
   PanelRightClose,
@@ -68,6 +69,7 @@ import {
   rpc,
   snapshotSubmittedAt,
   uploadAttachment,
+  workbenchStreamDisconnected,
 } from '../lib/api.js'
 import { BrandHeroIllustration, NoCardsIllustration, NoTopicsIllustration } from './BrandIllustrations.jsx'
 
@@ -88,8 +90,10 @@ import ModelPicker from './ModelPicker.jsx'
 import { describeModelSwitch, effortChoicesForSelection, resolveTopicModelView } from '../lib/model-picker.js'
 import useTopicStream from './useTopicStream.js'
 import useTopicHistory from './useTopicHistory.js'
+import useLocalSends from './useLocalSends.js'
+import { acceptSend, addSend, createLocalSend, dropSend, expectsQueue, repliesAbove, rowIdOf, unsettledSends } from '../lib/local-sends.js'
 import OlderMessagesLoader from './OlderMessagesLoader.jsx'
-import { formatDuration, resolveReplyDuration } from '../lib/chat-stream.js'
+import { formatDuration, replyLengthInfo, resolveReplyDuration } from '../lib/chat-stream.js'
 import { formatComposerContextLabel, groupTopicMessages, isAutomatedWakeMessage, summarizeAutomatedWake } from '../lib/workbench-ui.js'
 import {
   buildComposedPrompt,
@@ -99,6 +103,7 @@ import {
   parseDraggedCard,
   readComposerDraft,
   orderedTopicQueue,
+  draftAfterReject,
   draftAfterSend,
   draftAfterWithdraw,
   writeComposerDraft,
@@ -116,6 +121,7 @@ import {
   readingAnchors, releaseReplyRange, restoreMessageAnchor, survivingAnchor, visibleMessageAnchor,
 } from '../lib/chat-scroll.js'
 import { doneLaneMore, serverProgress } from '../lib/state-view.js'
+import { boardTopics } from '../lib/topic-scope.js'
 import {
   briefRows,
   briefStartsExpanded,
@@ -149,6 +155,7 @@ import {
 } from '../lib/board-view.js'
 
 const PHONE_QUERY = '(max-width: 860px)'
+const NO_MODEL_WINDOWS = {}
 const BOARD_SCOPES = [
   { value: 'all', get label() { return translate('board.scope.all') }, icon: Layers },
   { value: 'project', get label() { return translate('board.scope.project') }, icon: Folder },
@@ -231,7 +238,7 @@ export default function WorkbenchView({
   activeProject,
   boardProjectId,
   onChangeBoardScope,
-  activeTopic,
+  activeTopic: topicSnapshot,
   catalogRevision = 0,
   incomingCardRef = null,
   onConsumeIncomingCard,
@@ -240,16 +247,24 @@ export default function WorkbenchView({
   onOpenCreateTodo,
   onCreateTopic,
   onStateUpdated,
+  onRefreshState,
   onLoadMoreTodos,
   notify,
   onAssignTopic,
+  deckCards = [],
+  onOpenDeck,
+  // #372 Phones only: the panel on screen ('home' | 'board' | 'chat', owned by App) and what App puts into it.
+  phonePanel = 'home',
+  onPhonePanel,
+  phoneHome = null,
+  phoneBack = null,
+  phoneActions = null,
 }) {
   const WORKBENCH_SLOGAN = translate('brand.slogan')
   const [rightTab, setRightTab] = useState('board')
   const isPhone = useMediaQuery(PHONE_QUERY)
   const hasHover = useMediaQuery('(hover: hover) and (pointer: fine)')
   const [desktopMode, setLayoutModeState] = useState(() => readWorkbenchLayout())
-  const [phonePanel, setPhonePanel] = useState('chat')
   const layoutMode = isPhone ? 'split' : desktopMode
   const setLayoutMode = useCallback(next => {
     setLayoutModeState(prev => {
@@ -268,7 +283,6 @@ export default function WorkbenchView({
   const handleCardTopic = useCallback(topicId => {
     if (!topicId) return
     onSelectTopic?.(topicId)
-    setPhonePanel('chat')
     if (!isPhone) setLayoutMode(prev => (prev === 'board' ? 'split' : prev))
   }, [onSelectTopic, setLayoutMode, isPhone])
   const workbenchRef = useRef(null)
@@ -281,6 +295,18 @@ export default function WorkbenchView({
   const headNarrowRef = useRef(false)
   const headCompactRef = useRef(false)
   const [boardFilters, setBoardFilters] = useState(() => ({ ...DEFAULT_BOARD_FILTERS }))
+  // #349 Reserve places in the history window for the open topic's chat echoes only. The session cursor below
+  // consumes the untouched snapshot: a local press is not a new report of which run is active.
+  const { sends, sendsRef, updateSends } = useLocalSends({
+    topics: state?.topics, snapshotAt: state?.[snapshotSubmittedAt], topicId: topicSnapshot?.id, refresh: onRefreshState,
+  })
+  const topicSends = useMemo(() => sends.filter(s => s.topicId === topicSnapshot?.id), [sends, topicSnapshot?.id])
+  const queueEchoes = topicSends.filter(s => s.queued).map(s => s.row)
+  const chatEchoes = useMemo(() => topicSends.filter(s => !s.queued && !s.offline), [topicSends])
+  const outbox = topicSends.filter(s => !s.queued && s.offline)
+  const sending = topicSends.some(s => !s.acceptedAt)
+  const activeTopic = useMemo(() => chatEchoes.length
+    ? { ...topicSnapshot, arriving: chatEchoes.length } : topicSnapshot, [topicSnapshot, chatEchoes.length])
   // #69: the brief card is folded to one summary line by default; a pending decision always opens it.
   const [showBrief, setShowBrief] = useState(() => briefStartsExpanded({
     waitingOnYou: activeTopic?.brief?.waitingOnYou,
@@ -292,9 +318,6 @@ export default function WorkbenchView({
   const currentDraftRef = useRef(initialDraftRef.current)
   const [input, setInput] = useState(() => initialDraftRef.current.text)
   const [referencedCards, setReferencedCards] = useState(() => initialDraftRef.current.cards)
-  const pendingSends = useRef(new Set())
-  const [sendingTopics, setSendingTopics] = useState([])
-  const sending = sendingTopics.includes(activeTopic?.id)
   const [sendPress, setSendPress] = useState('idle') // 'idle' | 'pressing' | 'rebounding'
   const sendPressRef = useRef('idle')
   const sendPressTimerRef = useRef(0)
@@ -327,8 +350,25 @@ export default function WorkbenchView({
   const [stopping, setStopping] = useState(false)
   const [queueActionBusy, setQueueActionBusy] = useState(false)
   const pendingWithdrawals = useRef(Promise.resolve())
+  // A withdrawal may precede the send response. The first source to reveal the real queue id wins, including
+  // the topic snapshot when the HTTP response is delayed or lost.
+  const queueAnswers = useRef(new Map())
+  useLayoutEffect(() => {
+    for (const [id, pending] of queueAnswers.current) {
+      // Keep the answer available for clicks on the pending row until React commits its replacement.
+      if (sends.some(s => s.id === id && !s.acceptedAt)) continue
+      const topic = state?.topics?.find(t => t.id === pending.topicId)
+      const matches = row => row.meta?.clientSendId === id
+      const queued = topic?.queue?.find(matches)
+      if (queued) pending.resolve(queued.id)
+      else if (topic?.messages?.some(matches)) pending.resolve('')
+      else pending.resolve(null)
+      queueAnswers.current.delete(id)
+    }
+  }, [state?.topics, sends])
+  const withdrawing = useRef(new Set())
   const [expandedWakes, setExpandedWakes] = useState('')
-  const hasQueue = activeTopic?.queue?.length > 0
+  const hasQueue = activeTopic?.queue?.length > 0 || queueEchoes.length > 0
   const [queueCollapsed, setQueueCollapsed] = useState(isPhone)
   const [liveCollapsed, setLiveCollapsed] = useState(false)
   const [archivedTodos, setArchivedTodos] = useState([])
@@ -418,7 +458,8 @@ export default function WorkbenchView({
     const tid = activeTopic?.id || ''
     if (!tid || draftTopicIdRef.current !== tid) return
     currentDraftRef.current = { text: input, cards: referencedCards, attachments: pendingAttachments }
-    writeComposerDraft(tid, currentDraftRef.current)
+    if (input || referencedCards.length || pendingAttachments.length) writeComposerDraft(tid, currentDraftRef.current)
+    else clearComposerDraft(tid)
   }, [activeTopic?.id, input, referencedCards, pendingAttachments])
 
   useLayoutEffect(() => {
@@ -437,14 +478,12 @@ export default function WorkbenchView({
     setReferencedCards(restored.cards)
     setPendingAttachments(restored.attachments)
     setExpandedWakes('')
-    setPhonePanel('chat')
     setEditingTitle(false)
   }, [activeTopic?.id])
 
   // Accept one-tap "发到总管" card references triggered from TodoDetailDrawer (mobile & desktop friendly).
   useEffect(() => {
     if (!incomingCardRef?.card) return
-    setPhonePanel('chat')
     setReferencedCards(prev => mergeReferencedCard(prev, incomingCardRef.card))
     if (!isPhone) setLayoutMode(prev => (prev === 'board' ? 'split' : prev))
     onConsumeIncomingCard?.()
@@ -483,15 +522,15 @@ export default function WorkbenchView({
   }
   // During a turn the active run wins over the selector, which may already target the next turn.
   const streamTopic = useMemo(() => {
-    if (activeTopic?.executorRun) {
-      const { sessionId, runId } = activeTopic.executorRun
-      return { ...activeTopic, sessionId, activeRunId: runId }
+    if (topicSnapshot?.executorRun) {
+      const { sessionId, runId } = topicSnapshot.executorRun
+      return { ...topicSnapshot, sessionId, activeRunId: runId }
     }
-    if (!activeTopic?.running && executorId) {
-      return { ...activeTopic, sessionId: activeTopic.executorSessions?.[executorId] || '' }
+    if (!topicSnapshot?.running && executorId) {
+      return { ...topicSnapshot, sessionId: topicSnapshot.executorSessions?.[executorId] || '' }
     }
-    return activeTopic
-  }, [activeTopic, executorId])
+    return topicSnapshot
+  }, [topicSnapshot, executorId])
   const allTodos = state?.todos || []
   const todosById = useMemo(() => new Map(allTodos.map(t => [t.id, t])), [allTodos])
   const boardScope = boardProjectId ? 'project' : 'all'
@@ -504,9 +543,14 @@ export default function WorkbenchView({
     () => boardLaneCounts({ todos: visibleTodos, progress, filtered: boardFiltered }),
     [visibleTodos, progress, boardFiltered],
   )
-  const doneMore = useMemo(() => doneLaneMore(state, boardProjectId, projectTodos), [state, boardProjectId, projectTodos])
+  // #349 The board is memoized: everything handed to it keeps its identity while what the board shows is unchanged.
+  const { hasMore: doneHasMore, remaining: doneRemaining } = doneLaneMore(state, boardProjectId, projectTodos)
+  const doneMore = useMemo(() => ({ hasMore: doneHasMore, remaining: doneRemaining }), [doneHasMore, doneRemaining])
+  const clearBoardFilters = useCallback(() => setBoardFilters({ ...DEFAULT_BOARD_FILTERS }), [])
   // #80 Cards name the topic they came from; resolved against every live topic in get-state.
-  const topicsById = useMemo(() => new Map((state?.topics || []).map(t => [t.id, t])), [state?.topics])
+  const boardTopicsRef = useRef(null)
+  const topicsById = useMemo(() => boardTopics(state?.topics, boardTopicsRef.current), [state?.topics])
+  boardTopicsRef.current = topicsById
 
   const stickRef = useRef(true)
   const lastScrollTopRef = useRef(0)
@@ -829,9 +873,10 @@ export default function WorkbenchView({
   }, [])
   const history = useTopicHistory(activeTopic, { onBeforePrepend: notePrepend })
   const topicMessages = history.messages
-  const messageCount = Number(activeTopic?.messagesOmitted || 0) + (activeTopic?.messages?.length || 0)
+  // An echo counts like the message it stands for, so the kernel's row taking over is not new content.
+  const messageCount = Number(activeTopic?.messagesOmitted || 0) + (activeTopic?.messages?.length || 0) + chatEchoes.length + outbox.length
   const showLiveBlock = Boolean(activeTopic && (liveRunning || live.tools.length > 0 || live.text || live.reasoning))
-  const hasHistory = Boolean(topicMessages.length || showLiveBlock || handoffs.size)
+  const hasHistory = Boolean(topicMessages.length || chatEchoes.length || outbox.length || showLiveBlock || handoffs.size)
 
   const scrollToBottom = useCallback(behavior => {
     const el = messagesRef.current
@@ -894,6 +939,23 @@ export default function WorkbenchView({
     return pending
   }, [handoffs, topicMessages, live.runId, settled, snapshotAt])
 
+  // #349 An echo sits where the kernel's message will: at the end of the list, so that message takes over its DOM
+  // node. Replies that were already drawn below the list when it was sent (held or live) stay above it; the reply to
+  // the echo itself never does, so nothing moves when that reply ends.
+  const tailRuns = useMemo(() => [
+    ...holdingReplies.keys(), ...(showLiveBlock && live.runId ? [live.runId] : []),
+  ], [holdingReplies, showLiveBlock, live.runId])
+  const echoesUnder = useMemo(() => {
+    const rows = Array.from({ length: tailRuns.length + 1 }, () => [])
+    for (const send of chatEchoes) rows[repliesAbove(send, tailRuns)].push(send.row)
+    return rows
+  }, [chatEchoes, tailRuns])
+  const shownMessages = useMemo(() => {
+    const inline = echoesUnder[0]
+    return inline.length ? [...topicMessages, ...inline] : topicMessages
+  }, [topicMessages, echoesUnder])
+  const lastShownId = outbox.at(-1)?.id || (shownMessages.length ? rowIdOf(shownMessages.at(-1)) : '')
+
   const restoreReading = useCallback(() => {
     const el = messagesRef.current
     if (stickRef.current || !el?.clientHeight) return
@@ -954,11 +1016,13 @@ export default function WorkbenchView({
       : 0
     followCountsRef.current = { topicId, messages: messageCount, tools: toolCount }
     if (stickRef.current) {
-      scrollToBottom(followBehavior({ streaming: liveRunning }))
+      // #349 A message of one's own lands at the end at once. Its turn is about to stream, and the browser would add
+      // what is left of a smooth scroll to the reader's next one.
+      scrollToBottom(followBehavior({ streaming: liveRunning || topicSends.length > 0 }))
     } else if (added > 0) {
       setUnread(prev => prev + added)
     }
-  }, [activeTopic?.id, layoutMode, phonePanel, messageCount, topicMessages.at(-1)?.id, live.text, live.reasoning, live.tools.length, liveRunning, scrollToBottom])
+  }, [activeTopic?.id, layoutMode, phonePanel, messageCount, lastShownId, live.text, live.reasoning, live.tools.length, liveRunning, scrollToBottom])
 
   // The viewport and its contents resize independently (composer, images, tools, code).
   // Don't interrupt a smooth follow already aimed at the same bottom.
@@ -1255,48 +1319,85 @@ export default function WorkbenchView({
       return
     }
     const topicId = activeTopic.id
-    if (pendingSends.current.has(topicId)) return
-    pendingSends.current.add(topicId)
-    setSendingTopics([...pendingSends.current])
+    // One request per topic at a time: a message must not overtake one that may still be refused.
+    if (sendsRef.current.some(s => s.topicId === topicId && !s.acceptedAt)) return
+    const id = randomLocalId('send')
     const sent = { text: input, cards: referencedCards, attachments: readyAttachments }
+    const content = buildComposedPrompt(trimmed, referencedCards)
+    const send = createLocalSend({
+      id, topicId, content,
+      cards: referencedCards,
+      attachments: readyAttachments.map(it => it.attachment),
+      executor: executorId ? { id: executorId, name: executorName } : null,
+      // Until the session stream has spoken, the snapshot is the only word on whether a turn is running.
+      queued: expectsQueue({ topic: activeTopic, liveRunning: liveRunning || (activeTopic.running && !liveSynced), sends: sendsRef.current }),
+      offline: workbenchStreamDisconnected(),
+      afterRuns: tailRuns,
+      at: performance.now(),
+      createdAt: Date.now(),
+    })
+    // #349 On screen before the request leaves; the draft is free for the next message.
+    if (send.queued) {
+      let resolve
+      const promise = new Promise(done => { resolve = done })
+      queueAnswers.current.set(id, { topicId, promise, resolve })
+    }
+    updateSends(list => addSend(list, send))
+    const rest = draftAfterSend(currentDraftRef.current, sent)
+    clearSubmittedText()
+    setReferencedCards(rest.cards)
+    setPendingAttachments(rest.attachments)
+    resumeFollowing('auto')
+
+    const inView = () => Boolean(workbenchRef.current) && draftTopicIdRef.current === topicId
+    const releasePreviews = () => {
+      for (const file of sent.attachments) {
+        if (file.previewUrl) URL.revokeObjectURL(file.previewUrl)
+      }
+    }
     try {
-      const attachmentIds = readyAttachments.map(it => it.attachment.id)
-      const outgoingContent = buildComposedPrompt(trimmed, referencedCards)
       const sentRes = await rpc('send-topic-message', {
-        topicId: activeTopic.id,
-        content: outgoingContent,
+        topicId,
+        content,
         executorAgentId: executorId,
-        ...(referencedCards.length > 0 ? { meta: { referencedCards } } : {}),
-        ...(attachmentIds.length > 0 ? { attachments: attachmentIds } : {}),
+        meta: { clientSendId: id, ...(sent.cards.length > 0 ? { referencedCards: sent.cards } : {}) },
+        ...(sent.attachments.length > 0 ? { attachments: sent.attachments.map(it => it.attachment.id) } : {}),
       })
+      // The event streams bring the message; a full refresh follows only if they do not (useLocalSends).
+      updateSends(list => acceptSend(list, id, {
+        queued: sentRes?.queued, row: sentRes?.queueItem || sentRes?.message, at: performance.now(),
+      }))
+      queueAnswers.current.get(id)?.resolve(sentRes?.queueItem?.meta?.clientSendId === id ? sentRes.queueItem.id : '')
+      releasePreviews()
       if (sentRes?.restored) notify?.(translate('workbench.restoredAutomatically', { title: activeTopic.title }), 'success') // #59
       if (sentRes?.queuePaused) notify?.(translate('workbench.addedToThePausedQueueSelect'), 'info')
-      // A late response belongs to its original topic. Preserve any edits and new files made in flight.
-      const inView = workbenchRef.current && draftTopicIdRef.current === topicId
-      const remaining = draftAfterSend(inView ? currentDraftRef.current : readComposerDraft(topicId), sent)
-      if (remaining.text || remaining.cards.length || remaining.attachments.length) writeComposerDraft(topicId, remaining)
-      else clearComposerDraft(topicId)
-      if (inView) {
-        if (currentDraftRef.current.text === input) {
-          clearSubmittedText()
-        }
-        setReferencedCards(remaining.cards)
-        setPendingAttachments(remaining.attachments)
-        for (const file of sent.attachments) {
-          if (file.previewUrl) URL.revokeObjectURL(file.previewUrl)
-        }
+      if (inView()) {
         if (sentRes?.executor) setSentExecutor({ ...sentRes.executor, runId: sentRes.runId })
         connectSent(sentRes?.sessionId)
-        resumeFollowing('auto')
       }
     } catch (err) {
+      const shown = () => !sendsRef.current.some(s => s.id === id)
+      let delivered = shown()
+      if (!delivered && !err?.status) {
+        // No HTTP status: the answer got lost, which is not a refusal. Look for the message before taking it back.
+        const next = await rpc('get-state', { activeTopicId: topicId }).catch(() => null)
+        delivered = shown() || Boolean(next && !unsettledSends([send], next.topics).length)
+        const queued = next?.topics?.find(t => t.id === topicId)?.queue?.find(item => item.meta?.clientSendId === id)
+        if (queued) queueAnswers.current.get(id)?.resolve(queued.id)
+        if (next && inView()) onStateUpdated?.(next)
+      }
+      if (delivered) {
+        updateSends(list => acceptSend(list, id, { at: performance.now() }))
+        releasePreviews()
+        return
+      }
+      updateSends(list => dropSend(list, id))
+      if (!inView()) releasePreviews()
+      changeDraft(topicId, draft => draftAfterReject(draft, sent))
       notify?.(String(err?.message || err), 'error')
-      return
     } finally {
-      pendingSends.current.delete(topicId)
-      setSendingTopics([...pendingSends.current])
+      queueAnswers.current.get(id)?.resolve(null)
     }
-    try { await refreshState() } catch { notify?.(translate('workbench.messageReceivedCannotRefreshProgressYet'), 'info') }
   }
 
   const handleStopRun = async () => {
@@ -1391,20 +1492,6 @@ export default function WorkbenchView({
     }
   }
 
-  const handleClearWaiting = async (replyText = '') => {
-    if (!activeTopic) return
-    try {
-      const res = await rpc('clear-topic-waiting', { topicId: activeTopic.id })
-      if (res.state) onStateUpdated?.(res.state)
-      if (replyText) {
-        await rpc('send-topic-message', { topicId: activeTopic.id, content: replyText, replyToWaiting: true })
-        await refreshState()
-      }
-    } catch (err) {
-      notify?.(String(err?.message || err), 'error')
-    }
-  }
-
   const handlePromoteQueue = async itemId => {
     if (!activeTopic) return
     try {
@@ -1416,18 +1503,29 @@ export default function WorkbenchView({
     }
   }
 
-  const restoreQueuedMessage = (topicId, item) => {
+  // Change a topic's draft, on screen or stored. A caret in the text keeps its distance from the end, so whatever is
+  // put in front of it does not move the reader's place.
+  const changeDraft = (topicId, change) => {
     if (!workbenchRef.current || draftTopicIdRef.current !== topicId) {
-      writeComposerDraft(topicId, draftAfterWithdraw(readComposerDraft(topicId), item))
-      return
+      writeComposerDraft(topicId, change(readComposerDraft(topicId)))
+      return false
     }
-    const draft = draftAfterWithdraw(currentDraftRef.current, item)
-    // Commit the textarea and its height before moving the caret or applying the next withdrawal.
+    const draft = change(currentDraftRef.current)
+    const ta = textareaRef.current
+    const caret = ta && document.activeElement === ta
+      ? [ta.selectionStart, ta.selectionEnd].map(at => ta.value.length - at) : null
+    // Commit the textarea and its height before moving the caret or applying the next change.
     flushSync(() => {
       setInput(draft.text)
       setReferencedCards(draft.cards)
       setPendingAttachments(draft.attachments)
     })
+    if (caret) ta.setSelectionRange(...caret.map(fromEnd => Math.max(0, ta.value.length - fromEnd)))
+    return true
+  }
+
+  const restoreQueuedMessage = (topicId, item) => {
+    if (!changeDraft(topicId, draft => draftAfterWithdraw(draft, item))) return
     const ta = textareaRef.current
     if (ta) {
       ta.focus()
@@ -1436,14 +1534,26 @@ export default function WorkbenchView({
     }
   }
 
-  const handleCancelQueue = itemId => {
+  const handleCancelQueue = item => {
     const topicId = activeTopic.id
+    const key = rowIdOf(item)
+    if (withdrawing.current.has(key)) return
+    withdrawing.current.add(key)
     const onError = err => { notify?.(String(err?.message || err), 'error') }
     // Cancel immediately so a later item cannot start while we wait. Apply replies in click order.
-    const request = rpc('cancel-topic-queue-item', { id: itemId }).catch(onError)
+    const cancel = async () => {
+      // Only the server's row id is cancellable. A refusal already restored the draft, and a direct send is
+      // no longer a queue item. Neither should interrupt a running turn.
+      const id = item.sending ? await queueAnswers.current.get(key)?.promise : item.id
+      if (id == null) return
+      if (!id) return { deleted: false }
+      return rpc('cancel-topic-queue-item', { id })
+    }
+    const request = cancel().catch(onError)
     pendingWithdrawals.current = pendingWithdrawals.current.then(async () => {
       const res = await request
       if (!res) return
+      if (res.deleted && res.item?.meta?.clientSendId === key) updateSends(list => dropSend(list, key))
       if (!res.deleted || !res.item) {
         notify?.(translate('workbench.queueItemGone'), 'error')
       } else if (isAutomatedWakeMessage(res.item)) {
@@ -1453,22 +1563,22 @@ export default function WorkbenchView({
         notify?.(translate('workbench.queuedMessageRestored'), 'success')
       }
       refreshState()
-    }).catch(onError)
+    }).catch(onError).finally(() => withdrawing.current.delete(key))
   }
 
   const showQueueSend = liveRunning && Boolean(input.trim() || readyAttachments.length || referencedCards.length)
   const phonePlaceholder = activeTopic?.queuePaused ? translate('workbench.queuePaused')
     : liveRunning ? translate('composer.phoneQueuePlaceholder') : translate('composer.phonePlaceholder')
-  const lastUserMessage = [...topicMessages].reverse().find(m => m.role === 'user')
+  const lastUserMessage = [...shownMessages].reverse().find(m => m.role === 'user')
   const liveFallbackStart = liveRunning ? Number(lastUserMessage?.createdAt || 0) : 0
   const brief = activeTopic?.brief || {}
   const briefFieldRows = briefRows(brief)
   const hasBriefContent = briefFieldRows.length > 0
+  const pending = useMemo(() => countPendingCardsByTopic(deckCards).get(activeTopic?.id) || 0, [deckCards, activeTopic?.id])
   const topicStatus = useMemo(() => {
     const cards = allTodos.filter(t => activeTopic?.id && t.topicId === activeTopic.id && !t.archived)
     const count = phases => cards.filter(t => phases.includes(t.phase)).length
     const active = count(['building', 'reviewing', 'merging'])
-    const pending = count(['confirm', 'review', 'failed'])
     const queued = count(['queued'])
     return [
       activeTopic?.queuePaused ? translate('workbench.queuePaused') : liveRunning ? translate('workbench.running') : '',
@@ -1476,9 +1586,12 @@ export default function WorkbenchView({
       queued ? translate('workbench.queued', { queued }) : '',
       pending ? translate('workbench.pending', { pending }) : '',
     ].filter(Boolean).join(' · ')
-  }, [localeTag(), allTodos, activeTopic?.id, activeTopic?.queuePaused, liveRunning])
+  }, [localeTag(), allTodos, pending, activeTopic?.id, activeTopic?.queuePaused, liveRunning])
   const briefSummary = pickBriefSummary(brief)
-  const waiting = activeTopic?.waiting || null
+  const question = activeTopic?.waiting
+  const waiting = question && !question.answeredAt && (!question.cardId || deckCards.some(c =>
+    c.id === question.cardId && (c.status === 'open' || c.status === 'put_aside')
+  )) ? question : null
   const senderOf = meta => meta?.role === 'executor'
     ? { ...agents.find(a => a.id === meta.agentId), id: meta.agentId, name: meta.agentName }
     : chiefAgent
@@ -1487,7 +1600,7 @@ export default function WorkbenchView({
   const replyLocation = meta => meta?.role === 'executor'
     ? { baseDir: meta.baseDir }
     : { projectId: activeTopic?.projectId || activeProject?.id || '' }
-  const modelWindows = state?.modelWindows || {}
+  const modelWindows = state?.modelWindows || NO_MODEL_WINDOWS
   const contextWarnPercent = state?.settings?.contextWarnPercent ?? 80
   const topicModelBadge = formatActiveModelLabel(
     activeTopic?.modelState,
@@ -1511,7 +1624,7 @@ export default function WorkbenchView({
         kernelText(topicModelBadge.reason) || '',
       ].filter(Boolean).join(' · ')
     : (modelCapsuleLabel || translate('workbench.defaultModel'))
-  const groupedMessages = useMemo(() => groupTopicMessages(topicMessages), [localeTag(), topicMessages])
+  const groupedMessages = useMemo(() => groupTopicMessages(shownMessages), [localeTag(), shownMessages])
 
   // ── #68 composer model picker (set-topic-model) ─────────────────────────────────────────────────────────────
   // Running topics may switch too: the backend keeps the in-flight run and the choice applies to the next turn,
@@ -1895,7 +2008,14 @@ export default function WorkbenchView({
     if (!activeTopicId) setComposerExpanded(false)
   }, [activeTopicId])
 
-  const renderTopicMessage = (msg, msgIndex) => {
+  const sendingLabel = (
+    <span className="ic-send-pending" data-testid="send-pending">
+      <LoaderCircle size={11} className="ic-spin" aria-hidden="true" />
+      {translate('workbench.sending')}
+    </span>
+  )
+
+  const renderTopicMessage = (msg, msgIndex, syncing = false) => {
     const msgAttachments = Array.isArray(msg.meta?.attachments) ? msg.meta.attachments : []
     const msgRemedy = msg.role === 'system' && msg.meta?.remedy ? String(msg.meta.remedy) : ''
     const msgErrorCode = msg.role === 'system' && msg.meta?.errorCode ? String(msg.meta.errorCode) : ''
@@ -1947,7 +2067,7 @@ export default function WorkbenchView({
     if (msg.role === 'assistant') {
       // A global refresh may contain the reply before the terminal SSE arrives.
       if (msg.runId && msg.runId === live.runId) return null
-      const duration = resolveReplyDuration(topicMessages, msgIndex, runTimings)
+      const duration = resolveReplyDuration(shownMessages, msgIndex, runTimings)
       const durationStr = duration ? formatDuration(duration.ms) : ''
       const clock = formatShanghaiTime(msg.createdAt)
       const statusLabel = durationStr ? translate('workbench.done', { durationStr, clock }) : translate('workbench.done2', { clock })
@@ -1959,16 +2079,14 @@ export default function WorkbenchView({
           key={msg.id}
           chatId={msg.runId || msg.id}
           initiallyExpanded={handoffs.has(msg.runId) || Boolean(readingReplyId && readingReplyId === msg.runId)}
-          showLabel={topicMessages[msgIndex - 1]?.role !== 'assistant' || topicMessages[msgIndex - 1]?.meta?.agentId !== msg.meta?.agentId}
+          showLabel={shownMessages[msgIndex - 1]?.role !== 'assistant' || shownMessages[msgIndex - 1]?.meta?.agentId !== msg.meta?.agentId}
           sender={senderOf(msg.meta)}
           statusLabel={statusLabel}
           statusTitle={statusTitle}
           copied={copiedMsgId === msg.id}
           onCopy={handleCopyMsg}
           footer={attachmentList}
-          lengthInfo={typeof msg.meta?.charCount === 'number'
-            ? { charCount: msg.meta.charCount, replyLimit: msg.meta.replyLimit, overLength: Boolean(msg.meta.overLength) }
-            : null}
+          lengthInfo={replyLengthInfo(msg.meta)}
         >
           {displayContent && (
             <RichContent content={displayContent} {...replyLocation(msg.meta)} notify={notify} />
@@ -1979,8 +2097,9 @@ export default function WorkbenchView({
     const isErrorMsg = Boolean(msgRemedy || msgErrorCode || msg.meta?.kind === 'run_failed' || msg.meta?.error)
     return (
       <div
-        key={msg.id}
-        data-chat-id={msg.id}
+        key={rowIdOf(msg)}
+        data-chat-id={rowIdOf(msg)}
+        data-sending={msg.sending || msg.awaitingSnapshot || undefined}
         className={`ic-msg ${msg.role}${isErrorMsg ? ' error' : ''}`}
         data-testid={isErrorMsg ? 'topic-error-message' : undefined}
       >
@@ -1988,7 +2107,7 @@ export default function WorkbenchView({
           <span>{msg.role === 'user' ? translate('workbench.you') : (msg.role === 'system' ? translate('workbench.system') : translate('agents.leadShort'))}</span>
           {msg.meta?.role === 'executor' && <span>→ {msg.meta.agentName}</span>}
           {msgErrorCode && <span className="ic-badge danger ic-mono">{msgErrorCode}</span>}
-          <span>{formatShanghaiTime(msg.createdAt)}</span>
+          {msg.sending ? sendingLabel : <span>{syncing ? translate('workbench.syncingMessage') : formatShanghaiTime(msg.createdAt)}</span>}
           <button
             type="button"
             className="ic-btn icon sm ghost"
@@ -2032,6 +2151,58 @@ export default function WorkbenchView({
     )
   }
 
+  // #352 The history is drawn when something its rows show has changed, not on every key press or streamed delta.
+  // The list below names everything renderTopicMessage and the failure groups read; a missing entry leaves old content
+  // on screen. #349 echoes come in through `shownMessages`, every text (`sendingLabel` too) through `localeTag()`.
+  const historyRows = useMemo(() => groupedMessages.map(entry => {
+    if (entry.type === 'message') {
+      return renderTopicMessage(entry.msg, entry.index)
+    }
+    const isExpanded = expandedFailureGroups.has(entry.id)
+    const count = entry.items.length
+    const latestSnippet = String(entry.latestMsg?.meta?.error || entry.latestMsg?.content || '').split('\n')[0].trim()
+    return (
+      <div
+        key={entry.id}
+        data-chat-id={entry.id}
+        className={`ic-failure-group ${isExpanded ? 'is-expanded' : ''}`}
+        data-testid="failure-group"
+        data-count={count}
+        data-expanded={isExpanded ? 'true' : 'false'}
+      >
+        <button
+          type="button"
+          className="ic-failure-group-bar"
+          onClick={() => toggleFailureGroup(entry.id)}
+          aria-expanded={isExpanded}
+          title={latestSnippet || translate('workbench.consecutiveSystemFailures', { count })}
+          data-testid="failure-group-toggle"
+        >
+          <span className="ic-failure-group-left">
+            <AlertTriangle size={13} className="ic-failure-group-icon" aria-hidden="true" />
+            <span className="ic-failure-group-label">
+              {isExpanded ? translate('workbench.showingFailures', { count }) : translate('workbench.hidingFailures', { count })}
+            </span>
+            {entry.latestErrorCode && (
+              <span className="ic-badge danger ic-mono">{entry.latestErrorCode}</span>
+            )}
+          </span>
+          <span className="ic-failure-group-action">
+            {isExpanded ? translate('common.collapse') : translate('workbench.view')}
+          </span>
+        </button>
+        {isExpanded && (
+          <div className="ic-failure-group-list" data-testid="failure-group-list">
+            {entry.items.map(it => renderTopicMessage(it.msg, it.index))}
+          </div>
+        )}
+      </div>
+    )
+  }), [
+    localeTag(), groupedMessages, shownMessages, expandedFailureGroups, toggleFailureGroup, copiedMsgId, todosById,
+    live.runId, runTimings, handoffs, readingReplyId, agents, chiefAgent, activeTopic, activeProject?.id, notify,
+  ])
+
   const headNarrow = boardHeadNarrow(headNarrowRef.current, boardWidth)
   headNarrowRef.current = headNarrow
   const headCompact = boardHeadCompact(headCompactRef.current, boardWidth)
@@ -2045,17 +2216,19 @@ export default function WorkbenchView({
       className={`ic-workbench ${layoutMode === 'board' ? 'board-only' : layoutMode === 'chat' ? 'chat-only' : 'is-split'} ${splitDragging ? 'is-resizing' : ''}`}
       style={layoutMode === 'split' && chatWidth ? { '--ic-chat-w': `${chatWidth}px` } : undefined}
     >
-      {isPhone && (
+      {isPhone && phonePanel !== 'chat' && (
         <nav className="ic-phone-panels" aria-label={translate('workbench.workspacePanels')}>
-          <button type="button" aria-pressed={phonePanel === 'chat'} onClick={() => setPhonePanel('chat')} data-testid="phone-chat">
-            <MessagesSquare size={15} />{translate('agents.lead')}{liveRunning && <span className="ic-pulse-dot" />}
+          <button type="button" aria-pressed={phonePanel === 'home'} onClick={() => onPhonePanel('home')} data-testid="phone-topics">
+            {translate('mobile.topics')}
           </button>
-          <button type="button" aria-pressed={phonePanel === 'board'} onClick={() => setPhonePanel('board')} data-testid="phone-board">
-            <OrbitBoardIcon size={15} />{translate('workbench.taskBoard')}
+          <button type="button" aria-pressed={phonePanel === 'board'} onClick={() => onPhonePanel('board')} data-testid="phone-board">
+            {translate('workbench.taskBoard')}
             {progress.total > 0 && <span className="ic-mono">{progress.done}/{progress.total}</span>}
           </button>
         </nav>
       )}
+      {/* Stays mounted behind the chat, so the list keeps its scroll position. */}
+      {isPhone && phoneHome}
       {/* Left/Main: Chief Conversation Stream */}
       {layoutMode !== 'board' && (
         <section
@@ -2086,6 +2259,7 @@ export default function WorkbenchView({
             </div>
           )}
           <div className="ic-chat-header" data-testid="chat-header">
+            {isPhone && phoneBack}
             <div className="ic-chat-title-wrap">
               <AgentAvatar
                 agent={activeSender}
@@ -2143,7 +2317,7 @@ export default function WorkbenchView({
                   data-testid="btn-toggle-brief"
                 >
                   <span>{translate('workbench.brief')}</span>
-                  {brief.waitingOnYou && <span className="ic-brief-dot" aria-hidden="true" />}
+                  {pending > 0 && brief.waitingOnYou && <span className="ic-brief-dot" aria-hidden="true" />}
                   {showBrief ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
                 </button>
               )}
@@ -2166,6 +2340,7 @@ export default function WorkbenchView({
                 {rightHidden ? <PanelRightOpen size={14} aria-hidden="true" /> : <PanelRightClose size={14} aria-hidden="true" />}
                 <span className="ic-sr-only">{rightHidden ? translate('workbench.showPanel') : translate('workbench.hidePanel')}</span>
               </button>
+              {isPhone && phoneActions}
             </div>
           </div>
 
@@ -2254,51 +2429,22 @@ export default function WorkbenchView({
           )}
 
           {/* Waiting Decision Card */}
-          {activeTopic && waiting && (
-            <div className="ic-waiting-card">
-              <div className="ic-between">
-                <strong style={{ color: 'var(--ic-warn)' }}>
-                  {translate('workbench.decisionNeeded')}{decisionTitle(waiting.title || waiting.waitingTitle) || translate('workbench.leadIsWaitingForInstructions')}
-                </strong>
-                <button type="button" className="ic-btn sm" onClick={() => handleClearWaiting('')}>
-                  {translate('workbench.clearWait')}
-                </button>
-              </div>
-              {(waiting.summary || waiting.why || waiting.waitingOnYou) && (
-                <div style={{ fontSize: '12.5px' }}>{waiting.summary || waiting.why || waiting.waitingOnYou}</div>
-              )}
-              {waiting.recommendation && (
-                <div className="ic-hint" data-testid="waiting-recommendation">{translate('workbench.recommended')}{waiting.recommendation}</div>
-              )}
-              {Array.isArray(waiting.options) && waiting.options.length > 0 && (() => {
-                const hasRecommended = waiting.options.some(o => typeof o === 'object' && o?.recommended)
-                return (
-                <div className="ic-row ic-waiting-options">
-                  {waiting.options.map((opt, idx) => {
-                    const label = typeof opt === 'string' ? opt : (opt.label || opt.id)
-                    const isRec = Boolean(typeof opt === 'object' && opt?.recommended)
-                    return (
-                      <button
-                        key={idx}
-                        type="button"
-                        className={`ic-btn sm ic-waiting-option${isRec || (!hasRecommended && idx === 0) ? ' primary' : ''}`}
-                        onClick={() => handleClearWaiting(label)}
-                      >
-                        {isRec ? `★ ${label}` : label}
-                      </button>
-                    )
-                  })}
-                </div>
-                )
-              })()}
-            </div>
+          {waiting && (
+            <DecisionNotice
+              question={waiting}
+              cards={deckCards}
+              heading={translate('workbench.decisionNeeded')}
+              fallbackTitle={translate('workbench.leadIsWaitingForInstructions')}
+              className="ic-waiting-card"
+              onOpenDeck={onOpenDeck}
+            />
           )}
 
           {/* Messages */}
           <div className="ic-chat-messages-wrap" ref={messagesWrapRef}>
           <div
             className="ic-chief-aurora"
-            data-state={activeTopic?.waiting && !activeTopic.waiting.answeredAt ? 'waiting' : (showLiveBlock ? 'running' : 'idle')}
+            data-state={waiting && !isDecisionPutAside(waiting, deckCards) ? 'waiting' : (showLiveBlock ? 'running' : 'idle')}
             aria-hidden="true"
           />
           <div
@@ -2354,58 +2500,17 @@ export default function WorkbenchView({
             ) : (
               <ChatHistory historyRef={historyRef}>
                 <OlderMessagesLoader history={history} />
-                {groupedMessages.map(entry => {
-                  if (entry.type === 'message') {
-                    return renderTopicMessage(entry.msg, entry.index)
-                  }
-                  const isExpanded = expandedFailureGroups.has(entry.id)
-                  const count = entry.items.length
-                  const latestSnippet = String(entry.latestMsg?.meta?.error || entry.latestMsg?.content || '').split('\n')[0].trim()
-                  return (
-                    <div
-                      key={entry.id}
-                      data-chat-id={entry.id}
-                      className={`ic-failure-group ${isExpanded ? 'is-expanded' : ''}`}
-                      data-testid="failure-group"
-                      data-count={count}
-                      data-expanded={isExpanded ? 'true' : 'false'}
-                    >
-                      <button
-                        type="button"
-                        className="ic-failure-group-bar"
-                        onClick={() => toggleFailureGroup(entry.id)}
-                        aria-expanded={isExpanded}
-                        title={latestSnippet || translate('workbench.consecutiveSystemFailures', { count })}
-                        data-testid="failure-group-toggle"
-                      >
-                        <span className="ic-failure-group-left">
-                          <AlertTriangle size={13} className="ic-failure-group-icon" aria-hidden="true" />
-                          <span className="ic-failure-group-label">
-                            {isExpanded ? translate('workbench.showingFailures', { count }) : translate('workbench.hidingFailures', { count })}
-                          </span>
-                          {entry.latestErrorCode && (
-                            <span className="ic-badge danger ic-mono">{entry.latestErrorCode}</span>
-                          )}
-                        </span>
-                        <span className="ic-failure-group-action">
-                          {isExpanded ? translate('common.collapse') : translate('workbench.view')}
-                        </span>
-                      </button>
-                      {isExpanded && (
-                        <div className="ic-failure-group-list" data-testid="failure-group-list">
-                          {entry.items.map(it => renderTopicMessage(it.msg, it.index))}
-                        </div>
-                      )}
-                    </div>
-                  )
-                })}
+                {historyRows}
 
-                {[...holdingReplies].map(([runId, handoff]) => (
-                  <div key={runId} data-chat-id={runId} className="ic-msg assistant" style={{ height: handoff.height, overflow: 'hidden' }}>
-                    <div className="ic-msg-bubble">
-                      <RichContent content={handoff.text} {...replyLocation(handoff.meta)} notify={notify} />
+                {[...holdingReplies].map(([runId, handoff], i) => (
+                  <Fragment key={runId}>
+                    <div data-chat-id={runId} className="ic-msg assistant" style={{ height: handoff.height, overflow: 'hidden' }}>
+                      <div className="ic-msg-bubble">
+                        <RichContent content={handoff.text} {...replyLocation(handoff.meta)} notify={notify} />
+                      </div>
                     </div>
-                  </div>
+                    {echoesUnder[i + 1].map(row => renderTopicMessage(row))}
+                  </Fragment>
                 ))}
                 {showLiveBlock && (
                   <LiveRunBlock
@@ -2415,7 +2520,7 @@ export default function WorkbenchView({
                     running={liveRunning}
                     synced={liveSynced || !streamTopic?.sessionId}
                     fallbackStartedAt={liveFallbackStart}
-                    showLabel={topicMessages[topicMessages.length - 1]?.role !== 'assistant'}
+                    showLabel={shownMessages[shownMessages.length - 1]?.role !== 'assistant'}
                     sender={activeSender}
                     collapsed={liveCollapsed}
                     onToggle={() => setLiveCollapsed(v => !v)}
@@ -2428,10 +2533,18 @@ export default function WorkbenchView({
                     )}
                   </LiveRunBlock>
                 )}
+                {echoesUnder[holdingReplies.size + 1]?.map(row => renderTopicMessage(row))}
               </ChatHistory>
             )}
             <div aria-hidden="true" />
           </div>
+          {/* Without workbench events the session can be ahead of the history. Keep unsynced sends visible by
+              the composer, even during a long reply. The first matching snapshot moves them into history. */}
+          {outbox.length > 0 && (
+            <div className="ic-chat-outbox" role="status">
+              {outbox.map(send => renderTopicMessage(send.row, undefined, true))}
+            </div>
+          )}
           {activeTopic && !atBottom && (
             <button
               type="button"
@@ -2485,9 +2598,9 @@ export default function WorkbenchView({
 
           {/* Serial Steering Queue Strip (height-capped, wake-collapsed, pause/resume/clear controls) */}
           {(hasQueue || (!isPhone && activeTopic?.queuePaused)) && (() => {
-            const queueList = Array.isArray(activeTopic.queue) ? activeTopic.queue : []
+            const queueList = [...(Array.isArray(activeTopic.queue) ? activeTopic.queue : []), ...queueEchoes]
             const groups = orderedTopicQueue(queueList, todosById)
-            const queueCount = activeTopic.queueCount ?? queueList.length
+            const queueCount = (activeTopic.queueCount ?? queueList.length - queueEchoes.length) + queueEchoes.length
             const isPaused = Boolean(activeTopic.queuePaused)
             return (
               <div
@@ -2537,8 +2650,9 @@ export default function WorkbenchView({
                 {!queueCollapsed && queueList.length > 0 && (
                   <div className="ic-steer-queue-list">
                   {groups.map(({ item, index: idx, wakes: qSum }) => !qSum ? (
-                    <div key={item.id} className="ic-queue-item ic-steer-queue-item" data-testid={`queue-item-${item.id}`}>
-                      <span className="ic-steer-queue-index ic-mono">{idx + 1}</span>
+                    <div key={rowIdOf(item)} className="ic-queue-item ic-steer-queue-item" data-testid={`queue-item-${item.id}`} data-sending={item.sending || item.awaitingSnapshot || undefined}>
+                      {/* A new message goes behind the ones the snapshot leaves out of its list. */}
+                      <span className="ic-steer-queue-index ic-mono">{idx + 1 + (queueEchoes.includes(item) ? queueCount - queueList.length : 0)}</span>
                       <span className="ic-steer-queue-text" title={item.text || translate('workbench.attachment')}>
                         {item.meta?.role === 'executor' && <span className="ic-badge">{item.meta.agentName}</span>} {item.text || translate('workbench.attachment')}
                         {Array.isArray(item.meta?.attachments) && item.meta.attachments.length > 0 && (
@@ -2547,8 +2661,9 @@ export default function WorkbenchView({
                           </span>
                         )}
                       </span>
+                      {item.sending && sendingLabel}
                       <div className="ic-row" style={{ gap: '2px', flexShrink: 0 }}>
-                        {idx > 0 && (
+                        {idx > 0 && !item.sending && (
                           <button
                             type="button"
                             className="ic-btn icon sm ghost"
@@ -2564,7 +2679,7 @@ export default function WorkbenchView({
                           className="ic-btn icon sm ghost"
                           title={translate('workbench.withdrawQueuedMessage')}
                           aria-label={translate('workbench.withdrawQueuedMessage')}
-                          onClick={() => handleCancelQueue(item.id)}
+                          onClick={() => handleCancelQueue(item)}
                         >
                           <X size={12} />
                         </button>
@@ -2595,7 +2710,7 @@ export default function WorkbenchView({
                             className="ic-btn icon sm ghost"
                             title={translate('workbench.dismissReminder')}
                             aria-label={translate('workbench.dismissReminder')}
-                            onClick={() => handleCancelQueue(qSum.wakeItems[0].item.id)}
+                            onClick={() => handleCancelQueue(qSum.wakeItems[0].item)}
                           >
                             <X size={12} />
                           </button>
@@ -2609,7 +2724,7 @@ export default function WorkbenchView({
                             className="ic-btn icon sm ghost"
                             title={translate('workbench.dismissReminder')}
                             aria-label={translate('workbench.dismissReminder')}
-                            onClick={() => handleCancelQueue(item.id)}
+                            onClick={() => handleCancelQueue(item)}
                           >
                             <X size={12} />
                           </button>
@@ -3348,6 +3463,7 @@ export default function WorkbenchView({
                 todos={visibleTodos}
                 progress={progress}
                 filtered={boardFiltered}
+                cards={deckCards}
               >
                 <OrbitBoardIcon size={14} />
                 <span>{translate('workbench.board')}</span>
@@ -3470,7 +3586,7 @@ export default function WorkbenchView({
                 onSelectTopic={handleCardTopic}
                 schedules={state?.schedules}
                 onOpenCreateTodo={onOpenCreateTodo}
-                onClearFilters={() => setBoardFilters({ ...DEFAULT_BOARD_FILTERS })}
+                onClearFilters={clearBoardFilters}
                 doneMore={doneMore}
                 onLoadMoreDone={onLoadMoreTodos}
               />

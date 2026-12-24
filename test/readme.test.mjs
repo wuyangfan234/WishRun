@@ -1,3 +1,4 @@
+// @tier unit
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
@@ -90,19 +91,31 @@ test('README 本地链接和图片路径可达', () => {
   }
 })
 
-test('README 事实核对清单的本地证据文件与引用行存在', () => {
+// #365: line numbers made every card that touched a listed file edit this checklist, and still pointed at the wrong
+// code within days. An anchor is a name declared in the file: function, class, constant, method, tool or message key.
+const declares = (text, symbol) => {
+  const name = symbol.replace(/[.$]/g, '\\$&')
+  return new RegExp(`(?:function\\*?|class|const|let|var)\\s+${name}(?![\\w$])|^\\s*(?:async\\s+)?${name}\\s*[(:]|(['"])${name}\\1`, 'm').test(text)
+}
+
+test('README 事实核对清单的本地证据文件与引用符号存在，不写行号', () => {
   const checklist = new URL('docs/readme-fact-check.md', source)
   const files = new Map()
+  let symbols = 0
   for (const row of readFileSync(checklist, 'utf8').split('\n')) {
     if (!row.startsWith('| ') || row.startsWith('| ---') || row.startsWith('| README ')) continue
-    const evidence = [...row.matchAll(/\[[^\]]+\]\((\.\.\/[^)#]+)(?:#L(\d+))?\)/g)]
+    const evidence = [...row.matchAll(/\[[^\]]+\]\((\.\.\/[^)#]+)(?:#([^)]*))?\)/g)]
     assert.ok(evidence.length, '核对项缺少本地依据 ' + row)
-    for (const [, path, line] of evidence) {
-      if (!files.has(path)) files.set(path, readFileSync(new URL(path, checklist), 'utf8').split('\n'))
-      if (line) assert.ok(files.get(path)[Number(line) - 1] !== undefined, '引用行不存在 ' + path + '#L' + line)
+    for (const [, path, symbol] of evidence) {
+      if (!files.has(path)) files.set(path, readFileSync(new URL(path, checklist), 'utf8'))
+      if (symbol === undefined) continue
+      assert.doesNotMatch(symbol, /^L\d/, '不要引用行号，改用符号 ' + path + '#' + symbol)
+      assert.match(symbol, /^[\w$.]+$/, '符号格式不对 ' + path + '#' + symbol)
+      assert.ok(declares(files.get(path), symbol), '引用的符号不存在 ' + path + '#' + symbol)
+      symbols++
     }
   }
-  assert.ok(files.size, '事实核对清单不得为空')
+  assert.ok(symbols > 100, '事实核对清单不得为空')
 })
 
 test('README 文档索引包含全部必备文档', () => {

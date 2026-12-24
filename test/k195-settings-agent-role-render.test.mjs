@@ -1,3 +1,4 @@
+// @tier render @area engine settings
 // #195 Real Chromium render verification for ported public PR #15 + PR #17:
 // - PR #15: Settings -> Advanced -> Config renders [data-testid="input-chief-reply-max-chars"] with
 //   min=400 / max=10000 / value=1200 from shared constants, clamps out-of-range edits on save, and stays

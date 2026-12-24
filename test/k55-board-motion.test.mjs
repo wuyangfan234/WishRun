@@ -1,3 +1,4 @@
+// @tier unit
 // #55 Board motion rules (pure) + the source / CSS invariants of the run effects and the confetti gate.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'

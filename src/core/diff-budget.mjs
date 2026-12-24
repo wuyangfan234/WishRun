@@ -27,6 +27,10 @@ export const MAX_MEMORY_TITLE_CHARS = 160
 export const MAX_QUESTION_TEXT_CHARS = 2000
 export const MAX_BRIEF_TEXT_CHARS = 2000
 export const MAX_TODO_PROGRESS_CHARS = 200
+// #364 the plan a build session keeps with write_todos
+export const AGENT_TODO_STATUSES = Object.freeze(['pending', 'in_progress', 'completed'])
+export const MAX_AGENT_TODOS = 30
+export const MAX_AGENT_TODO_CHARS = 200
 export const MAX_QUEUED_TEXT_CHARS = 12_000
 export const MAX_OPTION_ID_CHARS = 120
 export const MAX_CLONE_ROOT_CHARS = 1000
@@ -229,6 +233,15 @@ export function clampTags(tags) {
     .map(t => clampText(t, MAX_TAG_CHARS))
 }
 
+/** #364 A stored plan as the views may show it: only `content` and `status`, entries that are neither are left out. */
+export function clampAgentTodos(todos) {
+  if (!Array.isArray(todos)) return []
+  return todos
+    .map(item => ({ content: clampText(String(item?.content ?? '').trim(), MAX_AGENT_TODO_CHARS), status: item?.status }))
+    .filter(item => item.content && AGENT_TODO_STATUSES.includes(item.status))
+    .slice(0, MAX_AGENT_TODOS)
+}
+
 export function clampOptions(options, maxLabelChars = MAX_QUESTION_TEXT_CHARS) {
   if (!Array.isArray(options)) return options
   const seen = new Set()
@@ -322,7 +335,7 @@ export function todoCardStub(todo) {
     diffCount: Array.isArray(todo.diffs) ? todo.diffs.length : Number(todo.diffCount || 0),
     hasQuestion: Boolean(todo.phase === 'confirm' && todo.question && !todo.question.answeredAt),
     hasPlan: Boolean(todo.plan),
-    testGate: todo.testGate ? { executed: Boolean(todo.testGate.executed), exitCode: todo.testGate.exitCode, headSha: todo.testGate.headSha || '', summary: clampText(todo.testGate.summary || '', 240) } : null,
+    testGate: todo.testGate ? { executed: Boolean(todo.testGate.executed), exitCode: todo.testGate.exitCode, headSha: todo.testGate.headSha || '', ...(todo.testGate.scope ? { scope: todo.testGate.scope } : {}), summary: clampText(todo.testGate.summary || '', 240) } : null,
     review: todo.review
       ? {
           verdict: todo.review.verdict || '',
@@ -353,6 +366,7 @@ export function todoCardStub(todo) {
     ...(todo.liveActivity ? { liveActivity: todo.liveActivity } : {}),
     ...(todo.progress ? { progress: clampText(todo.progress, MAX_TODO_PROGRESS_CHARS) } : {}),
     ...(Number(todo.progressUpdatedAt || 0) > 0 ? { progressUpdatedAt: Number(todo.progressUpdatedAt) } : {}),
+    ...(todo.agentTodos?.length ? { agentTodos: clampAgentTodos(todo.agentTodos) } : {}),
     tags: clampTags(todo.tags || []),
     archived: Boolean(todo.archived),
     laneEnteredAt: Number(todo.laneEnteredAt || todo.createdAt || 0),

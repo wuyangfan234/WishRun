@@ -96,6 +96,19 @@ export function topicCardStats(todos) {
   return map
 }
 
+/**
+ * topicCardStats() with the kernel's per-topic counts on top: done / closed cards may be paged out of `todos`, so
+ * the total and the done count come from `todoCounts.byTopic` when it was sent.
+ */
+export function topicStats(todos, byTopic) {
+  const map = topicCardStats(todos)
+  for (const [tid, c] of Object.entries(byTopic || {})) {
+    const cur = map.get(tid) || { active: 0, human: 0, done: 0, total: 0 }
+    map.set(tid, { ...cur, done: Number(c.done || 0), total: Math.max(cur.total, Number(c.total || 0)) })
+  }
+  return map
+}
+
 export const EMPTY_TOPIC_STATS = Object.freeze({ active: 0, human: 0, done: 0, total: 0 })
 
 export function topicStatsTitle(stats) {
@@ -131,4 +144,17 @@ export function resolveCardTopic(card, topicsById) {
   if (!tp || tp.archived) return { ok: false, topicId: tid, label: translate('topicScope.topicUnavailable'), title: translate('topicScope.topicUnavailableDeletedOrArchived') }
   const title = String(tp.title || '').trim() || translate('app.untitledTopic')
   return { ok: true, topicId: tid, label: title, title: translate('topicScope.topic', { title }) }
+}
+
+const BOARD_TOPIC_FIELDS = ['number', 'title', 'projectId', 'archived']
+
+/**
+ * The topics as the board reads them: Map id → { number, title, projectId, archived }. A message, a run or a queue
+ * change replaces the topic row in the snapshot but nothing here, so `prev` comes back and the cards stay as they are.
+ */
+export function boardTopics(topics, prev = null) {
+  const list = (Array.isArray(topics) ? topics : []).filter(t => t?.id)
+  const same = prev?.size === list.length
+    && list.every(t => prev.has(t.id) && BOARD_TOPIC_FIELDS.every(key => prev.get(t.id)[key] === t[key]))
+  return same ? prev : new Map(list.map(t => [t.id, Object.fromEntries(BOARD_TOPIC_FIELDS.map(key => [key, t[key]]))]))
 }

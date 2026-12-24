@@ -1,3 +1,4 @@
+// @tier integration @area runtime server
 // Contract face 4/7 — host.sessions.stop: every affected run_id gets exactly one terminal, on both channels.
 // Historical contract origin (archived / 历史契约来源（已归档），非现役依赖): legacy plugin src/server/run-end-queue.mjs:13 (RUN_END_TYPES = chat.run.completed/failed/stopped) settles a run on
 // its business terminal; src/client/App.jsx:912 ends the live view on run.completed/run.failed/abort.completed/abort.

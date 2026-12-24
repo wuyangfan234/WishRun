@@ -1,7 +1,8 @@
+// @tier render @area projects shell
 // #71 首启向导真渲染：一台「没有任何引擎」的机器能从向导走到看板。
 //
-// 夹具：真实 main.mjs --no-engine，PATH 只含 node 本身、HOME 指向临时目录，所以 get-diagnostics 报告的每个
-// 引擎都是由 src/harness/status.mjs 真实判定的 not-installed（不是注入的假数据）。系统 Chromium 走 CDP 点击：
+// 夹具：真实 main.mjs --no-engine，PATH 只含 node 本身、HOME 指向临时目录，固定系统目录里真装的引擎命令对
+// 该内核不可见，所以 get-diagnostics 报告的每个引擎都是由 src/harness/status.mjs 真实判定的 not-installed（不是注入的假数据）。系统 Chromium 走 CDP 点击：
 // 第 0 步给出安装命令并允许「稍后配置」→ 第 1 步「跳过，先用示例项目」→ SSE 刷新不重置进行中的向导 →
 // 第 3 步确认摘要（引擎/模型/项目/四角色）→ 一键完成 → 看板出现示例卡、onboardingCompleted=true。
 // 只有本机找不到 Chromium / Chrome 时跳过（并写明原因）。
@@ -13,12 +14,17 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { DETECT_SPECS } from '../src/harness/detect-specs.mjs'
 import { fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, rpc, sleep, stop, waitFor } from './helpers/real-render.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const REPO = fileURLToPath(new URL('..', import.meta.url))
 const CHROMIUM = findChromium()
 const SHOTS = process.env.K71_SHOTS || ''
+const HOST_ENGINES = Object.values(DETECT_SPECS).flatMap(spec => [
+  ...['/opt/homebrew/bin', '/usr/local/bin'].flatMap(dir => spec.commands.map(command => join(dir, command))),
+  ...spec.desktopCopies,
+])
 
 function startEnginelessKernel(root, port, mcpPort, { testContext = true } = {}) {
   const bin = join(root, 'bin')
@@ -30,8 +36,15 @@ function startEnginelessKernel(root, port, mcpPort, { testContext = true } = {})
   const dataDir = join(root, 'data')
   // Intercept before main imports the checker. Even a broken test guard must never reach GitHub.
   const fetchLog = join(root, 'fetch.log')
+  // The CLI lookup also searches fixed host directories, which PATH and HOME cannot redirect: an engine really installed
+  // there (or a desktop copy) is hidden from this kernel only.
   const mock = 'data:text/javascript,' + encodeURIComponent(`
-    import { appendFileSync } from 'node:fs'
+    import fs, { appendFileSync } from 'node:fs'
+    import { syncBuiltinESMExports } from 'node:module'
+    const hidden = new Set(${JSON.stringify(HOST_ENGINES)})
+    const { statSync } = fs
+    fs.statSync = (path, ...args) => statSync(hidden.has(path) ? ${JSON.stringify(join(root, 'not-installed'))} : path, ...args)
+    syncBuiltinESMExports()
     globalThis.fetch = async url => {
       appendFileSync(${JSON.stringify(fetchLog)}, process.uptime() + '\\n')
       if (url !== 'https://api.github.com/repos/wuyangfan234/WishRun/releases/latest') throw new Error('unexpected request')

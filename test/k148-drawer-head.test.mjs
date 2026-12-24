@@ -1,3 +1,4 @@
+// @tier render @area todos cards merge
 // #148 Card detail drawer head on phones: the title keeps (nearly) the whole head width instead of being squeezed
 // into a narrow left column by the action buttons; on <= 860px the actions drop to their own right-aligned row.
 // IC_K148_EVIDENCE=1 node --test test/k148-drawer-head.test.mjs also writes head screenshots + report.json to

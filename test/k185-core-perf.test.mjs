@@ -1,3 +1,4 @@
+// @tier integration @area runtime board
 // #185 框架级调优的行为与结构守卫：
 // 1. 看板分页（listTodosPage 无项目）走 idx_todos_board，过滤与排序不再逐行回表；结果与逐卡过滤排序一致。
 // 2. 内核库连接的页缓存 = CORE_DB_CACHE_KIB（每次打开都设置）。

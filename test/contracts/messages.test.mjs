@@ -1,3 +1,4 @@
+// @tier integration @area runtime server
 // Contract face 3/7 — host.sessions.messages pagination shape.
 // Historical contract origin (archived / 历史契约来源（已归档），非现役依赖): legacy plugin docs/HOST_API.md:51 「messages(id,query?) … session、messages、total、offset、limit、hasMore」;
 // docs/HOST_API.md:61 「普通历史消息 timestamp 使用 Unix 秒」; orchestrator.mjs:7262 calls it with { limit: 60 }.

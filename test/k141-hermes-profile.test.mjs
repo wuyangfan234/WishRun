@@ -1,3 +1,4 @@
+// @tier render @area engine topics
 // #141 Agent-level Hermes profile passthrough & isolation tests:
 //   (a) Non-empty profile launches child Hermes process pinned to that profile's HERMES_HOME (and `--profile default`
 //       when explicitly selecting 'default'); empty profile preserves inherited default behaviour; invalid/missing

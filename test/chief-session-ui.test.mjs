@@ -1,3 +1,4 @@
+// @tier render @area topics runtime files
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { createOrchestrator } from '../src/core/index.mjs'

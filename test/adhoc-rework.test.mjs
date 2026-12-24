@@ -1,3 +1,4 @@
+// @tier integration @area todos projects schedules
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -201,6 +202,7 @@ for (const [action, phase] of [['confirmPlan', 'confirm'], ['answerQuestion', 'c
       db.updateTodo(todo.id, { sessionId: session.id, phase })
       const queued = phase === 'queued'
       const input = { todoId: todo.id, note: '继续' }
+      if (action === 'answerQuestion') input.offerId = (await orchestrator.askUser({ todoId: todo.id, title: '继续？' })).card.offerId
       if (queued) db.upsertTodoQueueResume({ ...input, projectId: todo.projectId, resume: { prompt: '继续' } })
       rmSync(cwd, { recursive: true })
       if (obstacle === '软链') symlinkSync(db.dataDir, cwd, process.platform === 'win32' ? 'junction' : 'dir')
@@ -347,12 +349,12 @@ for (const [kind, withPlan] of [['code', false], ['content', true]]) {
     for (const project of [adhoc, { mode: 'workspace', repoPath: '/plain' }]) {
       const prompt = buildWorkerPrompt({ ...input, project })
       assert.ok(prompt.includes(project.systemKey ? todo.deliverable.workspaceDir : '/plain'))
-      assert.doesNotMatch(prompt, /独立工作树|提交到当前分支|隔离分支|随本卡提交|合入基准分支|本卡没有可写|工作树清理后|运行项目测试命令/)
+      assert.doesNotMatch(prompt, /独立工作树|提交到当前分支|隔离分支|随本卡提交|合入基准分支|本卡没有可写|工作树清理后|运行项目测试命令|定向测试|全量测试/)
       assert.match(prompt, /目录.*产出/)
     }
     const repo = buildWorkerPrompt({ ...input, project: { mode: 'repo', repoPath: '/repo' } })
     assert.match(repo, /提交到当前分支/)
-    assert.match(repo, /运行项目测试命令/)
+    assert.match(repo, /完工前必须运行与本次改动相关的定向测试.*如实汇报改动文件、执行命令与退出码/)
     assert.doesNotMatch(repo, /临时任务默认存/)
   })
 }

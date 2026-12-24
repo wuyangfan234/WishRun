@@ -1,3 +1,4 @@
+// @tier unit
 // #68 front end: expand / collapse state machine (double-click guard), the source shape that makes a transition
 // possible at all (no conditional unmount, no max-height px↔undefined toggle), the model capsule as a real button
 // opening the picker, picker grouping / search / marks, and the CSS block placement (#81 stays last).

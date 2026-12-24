@@ -1,3 +1,4 @@
+// @tier integration @area merge
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
@@ -85,10 +86,15 @@ test('#64 核对后分支移动，Git 只合入已验证的 SHA，保留后来�
   assert.ok(existsSync(wt))
 })
 
+// #331：旧门禁失效后不再直接拒绝，而是对新提交重跑全量。v3 的门禁退出码是 7，所以仍不能合入。
 test('#64 已有门禁 SHA 与新提交不一致，强制合入也不能复用', async t => {
   const { db, id, o, repo, advance, v1 } = await setup(t)
-  db.updateTodo(id, { reviewSha: advance() })
-  await assert.rejects(o.mergeBuild({ todoId: id, caller: 'user', force: true }), /门禁.*不一致/)
+  const v3 = advance()
+  db.updateTodo(id, { reviewSha: v3 })
+  await assert.rejects(o.mergeBuild({ todoId: id, caller: 'user', force: true }), /测试门禁未通过.*7/)
+  const after = db.getTodo(id)
+  assert.ok(after.timeline.some(e => /门禁.*不一致/.test(e.event)))
+  assert.equal(after.testGate.headSha, v3)
   assert.equal(head(repo), v1)
 })
 

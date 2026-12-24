@@ -1,3 +1,4 @@
+// @tier render @area shell
 // IC_TOPBAR_EVIDENCE=1 node --test test/mobile-topbar.test.mjs regenerates the screenshots and measurements.
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -14,11 +15,13 @@ const repo = fileURLToPath(new URL('../', import.meta.url))
 const binary = findChromium()
 const evidence = process.env.IC_TOPBAR_EVIDENCE === '1' && evidenceOut('mobile-topbar')
 
-test('#40 活动文字仅在统一的 860px 断点折叠，不保留 540/560px 旧规则', () => {
+test('#40 / #372 顶栏的活动徽标只属于桌面：手机计入底栏 Agent 角标，不再有任何断点折叠文字', () => {
   const css = readFileSync(join(repo, 'frontend/src/styles/app.css'), 'utf8')
   const media = [...css.matchAll(/@media\s*\(max-width:\s*(\d+)px\)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/g)]
   const collapse = /\.ic-activity-label\s*\{[^}]*display:\s*none/
-  assert.deepEqual(media.filter(m => collapse.test(m[2])).map(m => Number(m[1])), [860])
+  assert.deepEqual(media.filter(m => collapse.test(m[2])).map(m => Number(m[1])), [])
+  const app = readFileSync(join(repo, 'frontend/src/App.jsx'), 'utf8')
+  for (const list of ['activeBuilds', 'activeReviews']) assert.match(app, new RegExp(`\\{!isMobile && state\\?\\.${list}\\?\\.length > 0 && \\(\\s*<span className="ic-badge`))
   assert.match(css, /\.ic-topbar-right\s*\{[^}]*min-width:\s*0/)
   assert.match(css, /\.ic-topbar-right > \.ic-badge\s*\{[^}]*flex:\s*none/)
 })
@@ -43,7 +46,9 @@ async function measure() {
   // On a desktop-to-phone resize the sidebar slides offscreen across the top bar.
   await Promise.allSettled(document.querySelector('.ic-sidebar').getAnimations().map(a => a.finished))
   const bar = document.querySelector('.ic-topbar')
-  const brand = bar.querySelector('.ic-topbar-brand')
+  // Phones name the page instead of the product, and carry both counts on the Agent tab (#372).
+  const brand = bar.querySelector('.ic-topbar-brand, .ic-phone-head')
+  const tab = document.querySelector('[data-testid=mobile-tab-agents]')
   const brandRight = brand.getBoundingClientRect().right
   const group = bar.querySelector('.ic-topbar-right')
   const rightLeft = group.getBoundingClientRect().left
@@ -53,14 +58,15 @@ async function measure() {
     return {
       text: el.innerText.trim(), title: el.title, aria: el.getAttribute('aria-label'),
       label: el.querySelector('.ic-activity-label').getClientRects().length > 0,
-      icon: el.querySelector('.ic-activity-icon').getBoundingClientRect().width > 0,
       gap: parseFloat(getComputedStyle(el).columnGap),
       hit: el.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)),
     }
   })
   const overflow = [bar, group, ...elements].some(el => el.scrollWidth > el.clientWidth)
   return { width: innerWidth, locale: document.documentElement.lang.split('-')[0], brandRight, rightLeft,
-    logoWidth: brand.querySelector('svg').getBoundingClientRect().width, overlap: brandRight > rightLeft, overflow, badges }
+    logoWidth: brand.querySelector('svg').getBoundingClientRect().width, overlap: brandRight > rightLeft, overflow, badges,
+    tab: tab && { count: tab.querySelector('.ic-tabbar-badge')?.textContent || '', aria: tab.getAttribute('aria-label'),
+      overflow: document.documentElement.scrollWidth > innerWidth } }
 }
 
 renderTest('#40 中英文顶栏保留完整语义，单、双徽标及两位数不挤占品牌区', {
@@ -86,7 +92,7 @@ renderTest('#40 中英文顶栏保留完整语义，单、双徽标及两位数�
     for (const [builds, reviews] of [[2, 1], [12, 12], [12, 0], [0, 12]]) {
       await send('Page.navigate', { url: kernel.base + '/?theme=light&counts=' + builds + ',' + reviews })
       await waitFor(() => evaluate(`location.search.endsWith('counts=${builds},${reviews}') &&
-        !!document.querySelector('.ic-shell[data-ic-ready="true"] .ic-activity-label')`), 'activity badges')
+        !!document.querySelector('.ic-shell[data-ic-ready="true"] :is(.ic-activity-label, .ic-tabbar-badge)')`), 'activity badges')
       for (const [locale, messages] of Object.entries({ zh, en })) {
         if (!await evaluate(`document.documentElement.lang.startsWith('${locale}')`)) {
           await evaluate("document.querySelector('.ic-locale-toggle').click()")
@@ -99,17 +105,21 @@ renderTest('#40 中英文顶栏保留完整语义，单、双徽标及两位数�
           assert.equal(row.width, width, where)
           assert.equal(row.locale, locale, where)
           assert.ok(row.logoWidth > 0 && !row.overlap && !row.overflow, where)
-          const expected = [['phase.building', builds], ['phase.reviewing', reviews]].filter(([, n]) => n)
+          const activity = messages['mobile.badgeActivity'].replace('{builds}', builds).replace('{reviews}', reviews)
+          assert.deepEqual(row.tab, mobile ? {
+            count: String(builds + reviews), overflow: false,
+            aria: messages['mobile.tabWithBadge'].replace('{label}', messages['nav.agents']).replace('{badge}', activity),
+          } : null, where)
+          const expected = mobile ? [] : [['phase.building', builds], ['phase.reviewing', reviews]].filter(([, n]) => n)
           assert.equal(row.badges.length, expected.length, where)
           expected.forEach(([key, n], i) => {
             const badge = row.badges[i]
             const name = messages[key] + ' ' + n
             assert.equal(badge.title, name, where)
             assert.equal(badge.aria, name, where)
-            assert.equal(badge.label, !mobile, where)
-            assert.equal(badge.icon, mobile, where)
+            assert.equal(badge.label, true, where)
             assert.ok(badge.hit && badge.gap > 0, where)
-            assert.equal(badge.text.replace(/\s/g, ''), mobile ? String(n) : messages[key].replace(/\s/g, '') + n, where)
+            assert.equal(badge.text.replace(/\s/g, ''), messages[key].replace(/\s/g, '') + n, where)
           })
           if (evidence && builds === 2 && phones.includes(width)) {
             mkdirSync(evidence, { recursive: true })

@@ -1,3 +1,4 @@
+// @tier integration @area quota
 // Failover chains must start the fallback config they selected, and must not bounce between configs when the
 // agent's ordinary cooldown is 0 minutes (modelCooldownMinutes=0):
 //   - review failover (run.failed / zero-output watchdog) used to call runIndependentReview without the chosen

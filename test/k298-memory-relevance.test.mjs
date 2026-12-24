@@ -1,3 +1,4 @@
+// @tier integration @area knowledge
 // #298 记忆注入任务相关性：FTS5 索引随写入同步与降级、索引归属、查询范围隔离、中文与标识符命中、约定与护栏先行、预算与计数、回退、越权零泄露、诊断兼容。
 import test from 'node:test'
 import assert from 'node:assert/strict'

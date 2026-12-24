@@ -9,6 +9,8 @@
 //     from the final `test:summary` without `file` (the whole run).
 //   {"type":"wrapper","file":<abs path>,"passed":bool}
 //     when Node also counts the file itself as a numbered test (empty selection or process-level failure).
+//   {"type":"fail","file":<abs path>,"name":<test name>}
+//     for a failed test that has no failed subtest of its own (#367, what the runner lists at the end of a run).
 // A file that dies before reporting (syntax error, process.exit) still gets its "file" line with passed=false.
 import { isAbsolute, normalize, sep } from 'node:path'
 
@@ -35,6 +37,10 @@ export function profileLine(event) {
   }
   if ((event.type === 'test:pass' || event.type === 'test:fail') && Number.isInteger(data.testNumber) && isFileWrapper(data)) {
     return { type: 'wrapper', file: data.file, passed: event.type === 'test:pass' }
+  }
+  if (event.type === 'test:fail' && data.file && data.todo === undefined && data.skip === undefined
+    && data.details?.error?.failureType !== 'subtestsFailed') {
+    return { type: 'fail', file: data.file, name: String(data.name || '') }
   }
   if (event.type === 'test:summary') {
     const base = { counts: { ...(data.counts || {}) }, durationMs: Number(data.duration_ms) || 0, success: data.success === true }

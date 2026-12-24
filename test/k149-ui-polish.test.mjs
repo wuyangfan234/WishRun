@@ -1,3 +1,4 @@
+// @tier render @area todos topics cards board shell knowledge
 // #149 Global UI polish & motion verification:
 // - Lamp-switch light/dark View Transitions + forced non-VT fallback veil + reduced-motion
 // - Send button tactile press/rebound under CDP trusted mouse/keyboard/touch & real form submission
@@ -1427,8 +1428,9 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     const tideMobileLight = await measureMobileList()
     assert.ok(tideMobileLight.treeRailCount === 0 && tideMobileLight.minRowH >= 44 && tideMobileLight.minBtnH >= 44 && tideMobileLight.rowLeftAligned && tideMobileLight.drawerOverflowX === 0 && tideMobileLight.docOverflowX === 0)
     await snap('14-mobile-390-tide-tree-light')
-    await evaluate("document.querySelector('.ic-sb-head button:not(.ic-sb-toggle)').click()")
-    await wait("!document.querySelector('.ic-sidebar.open')")
+    // #372 The composer belongs to the topic chat, which a phone opens from its row.
+    await evaluate("document.querySelector('.ic-sidebar .ic-topic-row').click()")
+    await wait("!document.querySelector('.ic-sidebar.open') && document.querySelector('[data-testid=btn-send-chat]')?.offsetHeight > 0")
 
     // Real CDP touchStart / touchEnd on mobile send button
     await setTextarea('移动端触屏按压验证')
@@ -1443,6 +1445,8 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await wait("!document.querySelector('[data-testid=btn-send-chat]').classList.contains('is-rebounding')")
 
     // Switch mobile Tide to dark + verify phone topbar 「更多」 tray enter/exit/rapid-toggle/Esc-focus-return/outside-click
+    await evaluate("document.querySelector('[data-testid=chat-back]').click()")
+    await wait("Boolean(document.querySelector('[data-testid=topbar-more]'))")
     await evaluate('document.startViewTransition = window.__origStartVT')
     await evaluate("document.querySelector('[data-testid=topbar-more]').click()")
     await wait("Boolean(document.querySelector('[data-testid=topbar-tools].is-open'))")
@@ -1475,7 +1479,7 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     // Outside click also closes tray cleanly
     await evaluate("document.querySelector('[data-testid=topbar-more]').click()")
     await wait("Boolean(document.querySelector('[data-testid=topbar-tools].is-open'))")
-    await evaluate("document.querySelector('.ic-topbar-brand').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))")
+    await evaluate("document.querySelector('.ic-phone-head').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))")
     await wait("document.querySelector('[data-testid=topbar-tools]')?.dataset?.presence === 'closed'")
 
     // Now open tray and switch mobile Tide to dark

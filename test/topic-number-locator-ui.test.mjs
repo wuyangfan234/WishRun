@@ -1,9 +1,10 @@
+// @tier render @area topics
 // Topic numbers (T-xx) and the failed-topic locator in the web UI.
 // Local main already ships #201 (topic.number, topic.lastError, exact number hits in search-workspace), so every
 // layer is checked on both paths: against the real #201 kernel as-is (with the fields), and with the RPC boundary
 // stripping topic.number / topic.lastError (without them, verifying graceful degradation on older kernels).
 //   A. pure helpers (frontend/src/lib/topic-locator.js)
-//   B. notifications, ⌘K, approvals inbox, schedule targets
+//   B. notifications, ⌘K, schedule targets
 //   C. wiring guards: chat header leads with topic title (no number badge in chat header or global top bar),
 //      sidebar/archived/flyout topic numbers stay quiet at rest, ?topic= sync never touches the view, CSS
 //      placement and tokens, paired i18n
@@ -17,7 +18,6 @@ import { fileURLToPath } from 'node:url'
 import * as L from '../frontend/src/lib/topic-locator.js'
 import * as notifications from '../frontend/src/lib/notifications.js'
 import * as palette from '../frontend/src/lib/command-palette.js'
-import { collectPendingApprovals } from '../frontend/src/lib/approvals.js'
 import { scheduleTargetView } from '../frontend/src/lib/schedule-view.js'
 import zh from '../frontend/src/lib/i18n/zh.js'
 import en from '../frontend/src/lib/i18n/en.js'
@@ -224,13 +224,7 @@ test('B2 ⌘K：副标题露出 T-xx；T-70 / 70 / #70 / ID 片段把目标话�
   assert.equal(palette.filterPaletteCommands(legacy, '首页').length, 0)
 })
 
-test('B3 收件箱与定时目标带 T-xx；缺号退回原标题，不重复加前缀', () => {
-  const items = collectPendingApprovals({ topics: [
-    { id: 't1', title: '要拍板', number: 3, waiting: { title: 'q' } },
-    { id: 't2', title: '旧话题', waiting: { title: 'q' } },
-    { id: 't3', title: '', number: 4, waiting: { title: 'q' } },
-  ] })
-  assert.deepEqual(items.map(i => i.title).sort(), ['T-03 要拍板', 'T-04 未命名话题', '旧话题'])
+test('B3 定时目标带 T-xx；缺号退回原标题，不重复加前缀', () => {
   const topics = [{ id: 'tp', title: '唤醒话题', number: 12 }, { id: 'tq', title: '无号' }]
   assert.equal(scheduleTargetView({ target: 'topic', topicId: 'tp', targetName: '唤醒话题' }, { topics }).name, 'T-12 唤醒话题')
   assert.equal(scheduleTargetView({ target: 'topic', topicId: 'tp', targetName: 'T-12 唤醒话题' }, { topics }).name, 'T-12 唤醒话题')
@@ -254,11 +248,11 @@ test('C1 接线：聊天头显示话题名称、无编号徽标（全局顶栏�
   const app = read('frontend/src/App.jsx')
   const topbar = sliceBetween(app, '<header className="ic-topbar">', '</header>')
   assert.doesNotMatch(topbar, /topicCode|ic-topic-code|chat-topic-code|topic-locator/, 'no topic number in the global top bar')
-  const sync = sliceBetween(app, 'const urlTopicId = activeTopic?.id', '}, [urlTopicId])')
+  const sync = sliceBetween(app, 'const urlTopicId = activeTopic?.id', '}, [urlTopicId, isMobile, phoneChat])')
   assert.match(sync, /window\.history\.replaceState\(window\.history\.state, '', next\)/)
   assert.match(sync, /withTopicParam\(window\.location\.href, urlTopicId\)/)
   assert.doesNotMatch(sync, /setView|setActiveView|pushState|setActiveTopicId/, 'the address sync never switches views or topics')
-  assert.match(app, /data-testid="toast-open-topic"/)
+  assert.match(app, /data-testid=\{t\.openEvent\.kind === 'topic-error' \? 'toast-open-topic' : 'toast-open-card'\}/)
 
   const wb = read('frontend/src/components/WorkbenchView.jsx')
   const header = sliceBetween(wb, '<div className="ic-chat-header" data-testid="chat-header">', '<div className="ic-chat-header-actions">')
@@ -303,7 +297,9 @@ test('C2 样式：整块位于 k170 之后、移动端触控目标块之前的�
   let depth = 0
   for (const ch of css.slice(0, head)) depth += ch === '{' ? 1 : ch === '}' ? -1 : 0
   assert.equal(depth, 0, 'the block starts at the top level, outside every @media')
-  const block = css.slice(head, css.lastIndexOf('/* ====', k81))
+  // The phone shell (#372) sits between this block and #81 and has type sizes of its own.
+  const block = css.slice(head, css.lastIndexOf('/* ====', css.indexOf(' * Card 372: phone shell', start)))
+  assert.ok(block.length > 0 && block.length < k81 - head)
   assert.doesNotMatch(block, /#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(/, 'tokens only, comments included')
   assert.doesNotMatch(block, /transition\s*:\s*all\b|@keyframes|!important/)
   for (const m of block.matchAll(/font-size:\s*([^;]+);/g)) assert.match(m[1], /^var\(--fs-(xs|sm|base)\)$/, m[0])

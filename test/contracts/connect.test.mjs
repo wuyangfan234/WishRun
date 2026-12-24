@@ -1,3 +1,4 @@
+// @tier integration @area runtime server
 // Contract face 5/7 — host.sessions.connect: first frame, handle shape, live stream names.
 // Historical contract origin (archived / 历史契约来源（已归档），非现役依赖): legacy plugin src/server/orchestrator.mjs:1327-1356 (liveness probe resolves on the first `resumed` and reads
 // isWorking/runStartedAt/queueLength), src/client/App.jsx:880-912 (resumed, message.created, terminal set),

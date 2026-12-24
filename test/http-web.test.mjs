@@ -1,3 +1,4 @@
+// @tier integration @area server engine
 // Tests for pure HTTP Origin/Host & LAN guards (src/http.mjs), MCP Origin/protocolVersion guards (G18),
 // standalone server HTTP/SSE/session endpoints (src/server.mjs), and main.mjs CLI loopback/LAN binding (G19).
 import { test } from 'node:test'

@@ -146,16 +146,13 @@ function followSummary(followed, companionVersion, adapter) {
 }
 
 /**
- * Status of one registered harness, as get-state.harnesses reports it.
- * @param {{ manifest: object, adapter?: object|null, noEngine?: boolean, PATH?: string, now?: () => number }} o
+ * #347 The filesystem half of a status row: which binaries this host has for the harness, what its next launch resolves
+ * to and the versions recorded for those files. Everything harnessStatus reads from disk is read here, so a caller that
+ * answers requests can keep the result (./install-detections.mjs) and still report live adapter state.
  */
-export function harnessStatus({ manifest, adapter = null, noEngine = false, PATH, env = process.env, home, discovery = null, probing = false, adapterCatalogSuperseded = false, update = null }) {
-  const setup = setupOf(manifest)
+export function detectHarnessInstall(manifest, { PATH, env = process.env, home } = {}) {
   const l = launchOf(manifest)
-  const base = { ...setup, command: [l.command, ...l.args].filter(Boolean).join(' '), via: l.via, ...(update ? { update } : {}) }
-  if (l.via === 'binary' && !manifest?.launch) {
-    return { ...base, installed: false, binaryPath: '', modelCount: 0, probing: false, state: 'not-installed', reason: 'distribution.binary 需要先下载解压，内核不会自动安装；请改用 launch.command 指向本机已装命令', stage: 'static', checkedAt: 0 }
-  }
+  if (l.via === 'binary' && !manifest?.launch) return { launcherCheck: null, native: null, followed: null, localInPlace: false, binaryPath: '', launchedVersion: '', companionVersion: '', hermesVersion: '' }
   const hasExplicitPath = PATH !== undefined
   const launcherCheck = l.via !== 'launch'
     ? resolveNativeBinary({}, { env, PATH, home, includeExtraDirs: !hasExplicitPath, fallbackCommand: l.command })
@@ -168,6 +165,36 @@ export function harnessStatus({ manifest, adapter = null, noEngine = false, PATH
   // manifest that names it (follow.commands; before #229 only dsh, by its detect spec).
   const followed = resolveHarnessLaunch(manifest, { env, PATH, home, includeExtraDirs: !hasExplicitPath })
   const localInPlace = l.via !== 'launch' && followed.source === 'local' && followed.found
+  const binaryPath = (localInPlace && followed.binaryPath) || native?.path || launcherCheck?.path || ''
+  const companion = followed.companion
+  return {
+    launcherCheck, native, followed, localInPlace, binaryPath,
+    // The version of what is launched from this host: its recorded `--version`, or the version its npm package states
+    // (known without running anything). '' until one of them is.
+    launchedVersion: (localInPlace || l.via === 'launch') && binaryPath
+      ? cliInstallVersion(manifest.id, binaryPath) || (followed.binaryPath === binaryPath ? followed.version : '') : '',
+    companionVersion: companion ? cliInstallVersion(companionVersionId(manifest.id), companion.path) || companion.version || '' : '',
+    hermesVersion: manifest?.id === 'hermes-acp' && native?.path ? hermesInstallVersion(native.path) : '',
+  }
+}
+
+/**
+ * Status of one registered harness, as get-state.harnesses reports it.
+ * `detection` is a kept detectHarnessInstall() result: with it nothing is read from disk. Absent = detect now. null =
+ * this host was not looked at yet: the row is unknown and not installed, whatever a session or a saved catalog says.
+ * @param {{ manifest: object, adapter?: object|null, noEngine?: boolean, PATH?: string, detection?: object|null }} o
+ */
+export function harnessStatus({ manifest, adapter = null, noEngine = false, PATH, env = process.env, home, discovery = null, probing = false, adapterCatalogSuperseded = false, update = null, detection = detectHarnessInstall(manifest, { PATH, env, home }) }) {
+  const setup = setupOf(manifest)
+  const l = launchOf(manifest)
+  const base = { ...setup, command: [l.command, ...l.args].filter(Boolean).join(' '), via: l.via, ...(update ? { update } : {}) }
+  if (l.via === 'binary' && !manifest?.launch) {
+    return { ...base, installed: false, binaryPath: '', modelCount: 0, probing: false, state: 'not-installed', reason: 'distribution.binary 需要先下载解压，内核不会自动安装；请改用 launch.command 指向本机已装命令', stage: 'static', checkedAt: 0 }
+  }
+  if (!detection) {
+    return { ...base, installed: false, binaryPath: '', modelCount: 0, probing: false, state: 'unknown', reason: '尚未检测本机安装，后台检测完成后自动更新', stage: 'static', checkedAt: 0 }
+  }
+  const { launcherCheck, native, followed, localInPlace, binaryPath, launchedVersion, companionVersion } = detection
   if (localInPlace) {
     base.via = 'launch'
     base.command = [followed.name, ...followed.args].join(' ')
@@ -186,21 +213,14 @@ export function harnessStatus({ manifest, adapter = null, noEngine = false, PATH
   }
   const adapterModels = Array.isArray(adapter?.models) ? adapter.models.length : 0
   const discoveredModels = Array.isArray(discovery?.models) ? discovery.models.length : 0
-  const binaryPath = (localInPlace && followed.binaryPath) || native?.path || launcherCheck?.path || ''
-  const companion = followed.companion
-  // The version of what is launched from this host: its recorded `--version`, or the version its npm package states
-  // (known without running anything). '' until one of them is.
-  const launchedVersion = base.via === 'launch' && binaryPath
-    ? cliInstallVersion(manifest.id, binaryPath) || (followed.binaryPath === binaryPath ? followed.version : '') : ''
-  const companionVersion = companion ? cliInstallVersion(companionVersionId(manifest.id), companion.path) || companion.version || '' : ''
   const extra = {
     installed: true,
     binaryPath,
     // #129 Hermes: its install stamp. #158 Any other CLI launched from this host (#229: also one replacing its
     // npx/uvx pin). #229 An ACP wrapper with a companion CLI: the version of that CLI (the agent that runs), with
     // the wrapper's own version in adapterVersion. A bare npx/uvx pin runs the manifest version: none.
-    ...(manifest?.id === 'hermes-acp' ? { installedVersion: hermesInstallVersion(native.path) }
-      : companion ? { installedVersion: companionVersion, adapterVersion: launchedVersion || followed.version || '' }
+    ...(manifest?.id === 'hermes-acp' ? { installedVersion: detection.hermesVersion }
+      : followed.companion ? { installedVersion: companionVersion, adapterVersion: launchedVersion || followed.version || '' }
         : base.via === 'launch' && binaryPath ? { installedVersion: launchedVersion } : {}),
     follow: followSummary(followed, companionVersion, adapter),
     modelCount: ((adapterCatalogSuperseded || adapter?.catalogStale) && discoveredModels > 0) ? discoveredModels : Math.max(adapterModels, discoveredModels),

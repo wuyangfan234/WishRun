@@ -1,3 +1,4 @@
+// @tier integration @area quota
 // #91 配额错误判不出：hermes acp 把上游 429 包成 JSON-RPC -32603 "Internal error"（data.details "admitted_turn_failed"），
 // 上游原文只出现在同一轮最后一条 agent_message_chunk 里（evidence/k91/wire/frames.jsonl，真实 hermes acp 写出）。
 // 本文件只 import 修复前就存在的模块，所以在旧代码上能逐条看到红 / 绿：

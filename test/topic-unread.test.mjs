@@ -1,3 +1,4 @@
+// @tier render @area topics
 // Sidebar unread-reply dot and "needs a look" filter guard (PR #30).
 // 1. Pure helpers in frontend/src/lib/topic-unread.js: the first-run baseline and its floor, the unread rule and the
 //    reply order, replies a tail window hides, marking read only on a visible workbench, pending kept separate,
@@ -156,18 +157,18 @@ test('mark read: only the workbench in a visible page; a cursor never moves back
   assert.equal(unread.markTopicRead(next, 't', null), next)
 })
 
-test('pending is separate: needs a look = unread or pending, and reading a topic never clears its decision', () => {
+test('pending is separate: needs a look = unread or a card waiting on the desk, and reading a topic never clears it', () => {
   const cursors = cursorsOf({ a: { id: 'a1', at: 10 }, b: { id: 'b1', at: 10 } })
   const a = topic('a', [msg('a1', 'assistant', 10), msg('a2', 'assistant', 20)])
   const b = topic('b', [msg('b1', 'assistant', 10)], { waiting: { question: 'q', askedAt: 15 } })
   const c = topic('c', [msg('c1', 'assistant', 99)], { archived: true, waiting: { question: 'q' } })
-  assert.equal(unread.isTopicWaiting(b), true)
-  assert.equal(unread.isTopicWaiting({ waiting: null }), false, 'the kernel clears waiting once answered')
+  // #350 The desk's cards decide. `topic.waiting` stays set while its card is put aside, so it is not asked.
+  const waitingOf = tp => ['b', 'c'].includes(tp.id)
   const unreadOf = tp => unread.isTopicUnread(tp, cursors)
-  assert.deepEqual(unread.topicAttentionCounts([a, b, c], unreadOf), { unread: 1, waiting: 1, attention: 2 })
-  assert.deepEqual(unread.topicAttentionCounts([a, b], () => false), { unread: 0, waiting: 1, attention: 1 })
+  assert.deepEqual(unread.topicAttentionCounts([a, b, c], unreadOf, waitingOf), { unread: 1, waiting: 1, attention: 2 })
+  assert.deepEqual(unread.topicAttentionCounts([a, b], () => false, waitingOf), { unread: 0, waiting: 1, attention: 1 })
+  assert.deepEqual(unread.topicAttentionCounts([a, b], () => false, () => false), { unread: 0, waiting: 0, attention: 0 }, 'put aside: nothing waits')
   assert.equal(unread.markTopicRead(cursors, 'b', unread.latestTopicReply(b)), cursors)
-  assert.equal(unread.isTopicWaiting(b), true, 'opening the topic clears the dot, never the decision')
 })
 
 test('storage: private mode, quota and corrupt values degrade silently; trimming raises the floor; tabs never undo each other', () => {
@@ -262,7 +263,7 @@ test('wiring: App owns the read state, the sidebar draws dot / filter / rail (wi
   }
 
   const sb = read('frontend/src/components/Sidebar.jsx')
-  has(sb, /import \{ isTopicUnread, isTopicWaiting, latestTopicReply, newerReply, topicAttentionCounts \} from '\.\.\/lib\/topic-unread\.js'/)
+  has(sb, /import \{ isTopicUnread, latestTopicReply, newerReply, topicAttentionCounts \} from '\.\.\/lib\/topic-unread\.js'/)
   // Running pulse dot > #210 fault red mark > PR #30 unread dot share the 10px slot without colliding.
   has(sb, /\{running && <span className="ic-pulse-dot" aria-hidden="true" data-testid=\{`topic-running-\$\{tp\.id\}`\} \/>\}\n\s*\{errMark && <span className="ic-topic-err-mark"[^>]+data-testid=\{`topic-error-\$\{tp\.id\}`\} \/>\}\n\s*\{!errMark && unread && <span className="ic-unread-dot" aria-hidden="true" data-testid=\{`topic-unread-\$\{tp\.id\}`\} \/>\}/)
   has(sb, /\$\{unread \? 'is-unread' : ''\}/)
@@ -277,7 +278,8 @@ test('wiring: App owns the read state, the sidebar draws dot / filter / rail (wi
   hasNot(sb, /ic-topic-tree-rail|data-tree-pos/, 'decorative tree rail removed')
   has(sb, /data-testid=\{`rail-topic-unread-\$\{tp\.id\}`\}/)
   has(sb, /translate\('topicUnread\.railTip', \{ base: railTopicsTip, unread: attention\.unread \}\)/)
-  has(sb, /\{tp\.waiting && <span className="ic-badge warn">\{translate\('sidebar\.pending'\)\}<\/span>\}/, 'pending badge untouched')
+  has(sb, /\{waiting && <span className="ic-badge warn">\{translate\('sidebar\.pending'\)\}<\/span>\}/)
+  hasNot(sb, /(?:tp|t)\.waiting\b/, '#350 the pending badge reads the desk cards, not topic.waiting')
 
   const css = read('frontend/src/styles/app.css')
   const start = css.indexOf(' * Sidebar unread-reply dot')
@@ -339,7 +341,7 @@ function seed(db) {
   db.appendTopicMessage(otherTp.id, { role: 'assistant', content: 'Initial answer' })
   ids.other = otherTp.id
 
-  db.updateTopic(ids.pending, { waiting: { question: 'Ship it?', askedAt: Date.now() } })
+  db.createCard({ kind: 'decision', projectId: db.getTopic(ids.pending).projectId, topicId: ids.pending, title: 'Ship it?', questions: [{ id: 'ship', prompt: 'Ship it?', options: [{ id: 'y', label: 'Yes' }] }] })
   return ids
 }
 

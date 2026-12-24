@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 // #317 `npm run test:profile`: per-file wall-time profile of the repository test suites.
 //
-// Runs the same suite runner as `npm test` (scripts/run-tests.mjs → runTestPlan: --suite selection, shared Chromium
-// owner, render-lock sweep, signal teardown) with one extra node --test reporter (scripts/test-profile-reporter.mjs)
-// that writes file-level JSON lines into a registered temp dir. Afterwards it prints the top-N slowest test files and
+// Runs the same suite runner as `npm test` (scripts/run-tests.mjs → runTestPlan: --suite selection, tracks, shared
+// Chromium owner, render-lock sweep, signal teardown) and collects the file-level JSON lines of its reporter
+// (scripts/test-profile-reporter.mjs) in a registered temp dir. Afterwards it prints the top-N slowest test files and
 // writes a JSON report. The exit code is the test run's exit code (2 for a usage error, nothing run).
 //
 // Usage:
-//   node scripts/test-profile.mjs [--suite all|unit|render] [--top N] [--out <path>] [node --test args...] [files...]
+//   node scripts/test-profile.mjs [--suite all|unit|integration|render|smoke] [--top N] [--out <path>] [node --test args...] [files...]
 //   npm run test:profile -- --suite render --top 10 --out /tmp/render-profile.json
 //   npm run test:profile -- test/readme.test.mjs test/k249-shared-chromium.test.mjs
 //
@@ -21,21 +21,21 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSyn
 import { availableParallelism, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { performance } from 'node:perf_hooks'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 import { makeRegisteredTemp, unregisterTemp } from '../src/shared/temp-registry.mjs'
 import {
   REPO_ROOT, TestRunArgError, VALUE_FLAGS, classifyTestFile, planTestRun, runTestPlan,
 } from './run-tests.mjs'
+import { flagValues } from './test-tracks.mjs'
 
 export const PROFILE_SCHEMA = 'wishrun-test-profile@1'
 export const DEFAULT_TOP = 20
-export const PROFILE_REPORTER_URL = pathToFileURL(fileURLToPath(new URL('./test-profile-reporter.mjs', import.meta.url))).href
 
 const USAGE = [
-  'Usage: node scripts/test-profile.mjs [--suite all|unit|render] [--top N] [--out <path>] [node --test args...] [files...]',
+  'Usage: node scripts/test-profile.mjs [--suite all|unit|integration|render|smoke] [--top N] [--out <path>] [node --test args...] [files...]',
   '',
   'Runs the test suite like `npm test` and reports per-file wall time, pass/fail/skip counts and totals.',
-  '  --suite   all (default) | unit (files without renderTest() calls) | render (files with renderTest() calls)',
+  '  --suite   all (default) | unit | integration | render (tier on the first line of each file) | smoke',
   `  --top     how many of the slowest files to print (default ${DEFAULT_TOP})`,
   '  --out     where to write the JSON report (default: a file under the OS temp dir, path printed at the end)',
   'Other arguments are passed to node --test unchanged (e.g. --test-concurrency=4, --test-name-pattern, test files).',
@@ -81,36 +81,6 @@ export function parseProfileArgs(argv = []) {
     i += 1
   }
   return { out, top, help, rest }
-}
-
-function countFlag(args, name) {
-  let n = 0
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]
-    if (arg === '--') break
-    if (arg === name) { n += 1; i += 1; continue }
-    if (arg.startsWith(`${name}=`)) { n += 1; continue }
-    if (VALUE_FLAGS.has(arg)) i += 1
-  }
-  return n
-}
-
-/**
- * Prefix the profile reporter (and a human-readable one) to the user's run-tests arguments. node --test pairs the
- * n-th --test-reporter with the n-th --test-reporter-destination, so the profile pair goes first and user reporters
- * without destinations get stdout, as node --test would give a single reporter.
- */
-export function buildProfileRunArgs(userArgs = [], jsonlPath = '') {
-  const args = Array.isArray(userArgs) ? userArgs.map(String) : []
-  const reporters = countFlag(args, '--test-reporter')
-  const destinations = countFlag(args, '--test-reporter-destination')
-  if (destinations > 0 && destinations !== reporters) {
-    throw new TestRunArgError(`got ${reporters} --test-reporter but ${destinations} --test-reporter-destination; give one destination per reporter or none`)
-  }
-  const prefix = [`--test-reporter=${PROFILE_REPORTER_URL}`, `--test-reporter-destination=${jsonlPath}`]
-  if (reporters === 0) prefix.push('--test-reporter=dot', '--test-reporter-destination=stdout')
-  else if (destinations === 0) for (let i = 0; i < reporters; i++) prefix.push('--test-reporter-destination=stdout')
-  return [...prefix, ...args]
 }
 
 function repoRoots(repoRoot) {
@@ -166,7 +136,7 @@ export function aggregateProfile(text, {
   classify = file => classifyTestFile(file, repoRoot),
 } = {}) {
   const byFile = new Map()
-  let total = null
+  const runs = []
   const row = file => {
     const key = toRepoPath(file, repoRoot)
     if (!byFile.has(key)) byFile.set(key, { file: key, durationMs: null, status: null, counts: null })
@@ -187,7 +157,7 @@ export function aggregateProfile(text, {
       r.counts = line.counts || {}
       if (r.status === null) r.status = line.success === true ? 'pass' : 'fail'
     } else if (line?.type === 'total') {
-      total = line
+      runs.push(line)
     }
   }
 
@@ -218,9 +188,11 @@ export function aggregateProfile(text, {
 
   const reported = new Set(files.map(f => f.file))
   const unreported = Array.isArray(selectedFiles) ? selectedFiles.filter(f => !reported.has(f)) : []
-  const nodeTotals = total
-    ? { ...fileCounts({ counts: total.counts, status: total.success ? 'pass' : 'fail' }), durationMs: Math.round(total.durationMs) }
-    : null
+  // One node --test per track, all running at once: counts add up, the run lasted as long as the longest.
+  const nodeTotals = runs.length ? { durationMs: Math.round(Math.max(...runs.map(run => run.durationMs))) } : null
+  for (const run of runs) {
+    for (const [key, n] of Object.entries(fileCounts({ counts: run.counts || {} }))) nodeTotals[key] = (nodeTotals[key] || 0) + n
+  }
   return { files, totals, suites, unreported, nodeTotals }
 }
 
@@ -278,8 +250,13 @@ export async function runProfile(argv = [], {
   const startedAt = new Date()
   const t0 = performance.now()
   try {
-    const plan = planTestRun(buildProfileRunArgs(opts.rest, jsonl), repoRoot)
-    const exitCode = await runTestPlan(plan, { repoRoot, env, stdio })
+    const reporters = flagValues(opts.rest, '--test-reporter').length
+    const destinations = flagValues(opts.rest, '--test-reporter-destination').length
+    if (destinations && destinations !== reporters) {
+      throw new TestRunArgError(`got ${reporters} --test-reporter but ${destinations} --test-reporter-destination; give one destination per reporter or none`)
+    }
+    const plan = planTestRun(reporters ? opts.rest : ['--test-reporter=dot', ...opts.rest], repoRoot)
+    const exitCode = await runTestPlan(plan, { repoRoot, env, stdio, eventsPath: jsonl })
     const wallMs = Math.round(performance.now() - t0)
     const text = existsSync(jsonl) ? readFileSync(jsonl, 'utf8') : ''
     const report = {

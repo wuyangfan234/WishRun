@@ -1,3 +1,4 @@
+// @tier integration @area topics
 // #69 话题简报显示限高：默认折叠一行摘要 + 展开限高内部滚动 + 单字段截断可展开。
 // 纯函数直测 frontend/src/lib/topic-brief.js；截断结果用前端同一个 parseBlocks 回解析，证明 Markdown 结构不被切坏。
 // 渲染几何（折叠一行、限高内部滚动、滚到底不带动外层）由 evidence/k69/render-probe.py 守护。
@@ -161,9 +162,9 @@ test('#69 前端接线：WorkbenchView 用同一状态驱动 /brief、按钮与�
   assert.doesNotMatch(block, /#[0-9a-fA-F]{3,8}\b/, 'no hard-coded hex in #69 block')
 })
 
-test('#69 MCP 工具数（总计 48）', t => {
+test('#69 MCP 工具数（总计 52）', t => {
   const { root, defer } = tempDir(t, 'ic-k69-')
   const engine = createCoreEngine({ dataDir: root })
   defer(() => engine.dispose())
-  assert.equal(engine.tools.size, 48)
+  assert.equal(engine.tools.size, 52)
 })

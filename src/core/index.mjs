@@ -20,6 +20,7 @@ export * from './mcp-tools.mjs'
 
 export function createCoreEngine({
   dataDir,
+  coreDb,
   workspaceDir = process.cwd(),
   runtime = null,
   bridge = null,
@@ -29,6 +30,9 @@ export function createCoreEngine({
   emitEvent = () => {},
   doctorFn = null,
   faults = null,
+  // #360 the running event loop pulse, and how the previous kernel run ended
+  pulse = null,
+  lastExit = null,
   log = console,
   schedulePollMs = 0,
   watchdogPollMs = 0,
@@ -37,6 +41,7 @@ export function createCoreEngine({
   hermesErrorLogPath = '',
   clock = () => Date.now(),
   testGateTimeoutMs = undefined,
+  mergeTrainLimit = undefined,
   startupRecovery = true,
   drainOnStartup = true,
   quotaProbe = null,
@@ -63,6 +68,7 @@ export function createCoreEngine({
 } = {}) {
   const orchestrator = createOrchestrator({
     dataDir,
+    coreDb,
     workspaceDir,
     runtime,
     bridge,
@@ -72,6 +78,8 @@ export function createCoreEngine({
     emitEvent,
     doctorFn,
     faults,
+    pulse,
+    lastExit,
     log,
     schedulePollMs,
     watchdogPollMs,
@@ -80,6 +88,7 @@ export function createCoreEngine({
     hermesErrorLogPath,
     clock,
     testGateTimeoutMs,
+    mergeTrainLimit,
     startupRecovery,
     drainOnStartup,
     quotaProbe,

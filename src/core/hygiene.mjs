@@ -15,10 +15,11 @@
 // thrown: hygiene must not block a card transition or the maintenance tick.
 import { lstat, open, readdir, readFile, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
+import { BACKUP_LOCK, BACKUP_MANAGED_NAME, BACKUP_SETS_DIRNAME, sweepBackupTemps } from './backup.mjs'
 import { gitExec, isBootstrapSymlinkEntry, removeWorktree } from './git-engine.mjs'
 import { DEFAULT_LOG_ROTATE_BYTES, logHygiene } from './log-retention.mjs'
-import { makeProtection, pathBytes, protectedReason, safeRemove, within } from '../shared/safe-remove.mjs'
+import { canonicalPathProblem, makeProtection, pathBytes, protectedReason, safeRemove, within } from '../shared/safe-remove.mjs'
 import {
   CHROME_SINGLETON_NAME, EXCLUDED_TEMP_NAME, OWNED_TEMP_NAME, TEMP_FAMILY_PREFIX, TEMP_REGISTRY_DIRNAME, canonicalPath,
   entryHolders, holderAlive, inspectTempRegistry, isProcessAlive, nameAllowedForKind, processGroupAlive,
@@ -378,6 +379,38 @@ async function isSqliteFile(p) {
   }
 }
 
+// #363 Resolve aliases above backups/ (e.g. /var on macOS), but never adopt a link target as the backup root.
+async function backupRoot(path, res) {
+  const item = { dir: dirname(path), name: basename(path), kind: 'backup-dir' }
+  try {
+    const dir = join(await realpath(item.dir), item.name)
+    const st = await lstat(dir)
+    if (st.isDirectory()) return dir
+    tally(res, item, { reason: st.isSymbolicLink() ? 'symlink' : 'not-directory' })
+  } catch (err) {
+    if (err?.code !== 'ENOENT') tally(res, item, { reason: 'stat-failed' })
+  }
+}
+
+// Dirents describe the listing, not necessarily the path at the time we enter it or read a header.
+async function checkBackupPath(res, path, kind) {
+  const reason = await canonicalPathProblem(path)
+  if (!reason) return true
+  tally(res, { dir: dirname(path), name: basename(path), kind }, { reason })
+  return false
+}
+
+// The lock owner reads the lock and can unlink a stale one. Only a missing or regular lock file is safe here.
+async function backupLockProblem(dir) {
+  try {
+    const lock = await lstat(join(dir, BACKUP_LOCK))
+    if (lock.isSymbolicLink()) return 'symlink'
+    return lock.isFile() ? '' : 'lock-unreadable'
+  } catch (err) {
+    return err?.code === 'ENOENT' ? '' : 'lock-unreadable'
+  }
+}
+
 /**
  * Backup retention for the kernel's backup dirs. Recognised (ownership by content, not by name):
  *  - SQLite snapshot files (16-byte SQLite header) together with their -wal / -shm / -journal companions;
@@ -386,21 +419,50 @@ async function isSqliteFile(p) {
  *  - -wal / -shm / -journal companions whose snapshot is gone.
  * Per kind the newest `keep` groups always stay; older groups go once older than retentionDays. Anything else
  * (plists, notes, unknown dirs) is listed as unknown and never removed.
+ *
+ * #355 What src/core/backup.mjs and an in-place restore make (db-sets/, and groups and raw-* copies wherever they are)
+ * is theirs to keep or drop: counted as managed, never aged out here. Only the .tmp-* directories of interrupted
+ * backups are removed, only while no backup holds the lock of their directory.
+ *
+ * A linked backup root is skipped as a whole. Links inside a real root (including db-sets/) stay unknown.
  */
 export async function pruneBackups({ dirs = [], keep = 3, retentionDays = 30, now = Date.now(), dryRun = false, protect, budget = { entries: 50_000 } } = {}) {
   const keepN = Math.max(1, Math.floor(Number(keep) || 1))
   const cutoff = now - Math.max(1, Number(retentionDays) || 30) * DAY
-  const res = newResult({ dryRun, keep: keepN, retentionDays: Math.max(1, Number(retentionDays) || 30), dirs: [], kept: 0, unknown: [] })
-  for (const dir of await uniqueReal(dirs)) {
+  const res = newResult({ dryRun, keep: keepN, retentionDays: Math.max(1, Number(retentionDays) || 30), dirs: [], kept: 0, managed: 0, unknown: [] })
+  const backupProtection = { ...protect, requireCanonical: true }
+  for (const path of new Set(dirs.filter(Boolean).map(d => resolve(d)))) {
+    const dir = await backupRoot(path, res)
+    if (!dir || res.dirs.includes(dir) || !await checkBackupPath(res, dir, 'backup-dir')) continue
     res.dirs.push(dir)
     let entries = []
-    try { entries = await readdir(dir, { withFileTypes: true }) } catch { continue }
+    try { entries = await readdir(dir, { withFileTypes: true }) } catch {
+      tally(res, { dir: dirname(dir), name: basename(dir), kind: 'backup-dir' }, { reason: 'scan-failed' })
+      continue
+    }
     const files = new Set(entries.filter(e => e.isFile()).map(e => e.name))
+    const links = new Set()
+    const tempDirs = [dir]
     const claimed = new Set()
     const groups = []
     for (const e of entries) {
-      if (!e.isFile() || COMPANION.test(e.name)) continue
-      if (await isSqliteFile(join(dir, e.name))) {
+      if (e.isSymbolicLink()) {
+        links.add(e.name)
+        tally(res, { dir, name: e.name, kind: 'backup-entry' }, { reason: 'symlink' })
+        continue
+      }
+      if (e.isDirectory()) {
+        if (e.name === BACKUP_SETS_DIRNAME) tempDirs.push(join(dir, e.name))
+        else if (!BACKUP_MANAGED_NAME.test(e.name)) continue
+      } else if (!e.isFile() || e.name !== BACKUP_LOCK) continue
+      claimed.add(e.name)
+      res.managed += 1
+    }
+    for (const e of entries) {
+      if (!e.isFile() || claimed.has(e.name) || COMPANION.test(e.name)) continue
+      const file = join(dir, e.name)
+      if (!await checkBackupPath(res, file, 'file')) { claimed.add(e.name); continue }
+      if (await isSqliteFile(file)) {
         const members = [e.name, ...['-wal', '-shm', '-journal'].map(s => e.name + s).filter(n => files.has(n))]
         members.forEach(n => claimed.add(n))
         groups.push({ kind: 'sqlite', name: e.name, members, dir: false })
@@ -410,15 +472,20 @@ export async function pruneBackups({ dirs = [], keep = 3, retentionDays = 30, no
       }
     }
     for (const e of entries) {
-      if (!e.isDirectory()) continue
+      if (!e.isDirectory() || claimed.has(e.name)) continue
+      const folder = join(dir, e.name)
+      if (!await checkBackupPath(res, folder, 'directory')) { claimed.add(e.name); continue }
       let sub = []
-      try { sub = await readdir(join(dir, e.name), { withFileTypes: true }) } catch { continue }
+      try { sub = await readdir(folder, { withFileTypes: true }) } catch { continue }
       const subFiles = new Set(sub.filter(s => s.isFile()).map(s => s.name))
       let snapshot = sub.length > 0 && sub.every(s => s.isFile())
       for (const s of sub) {
         if (!snapshot) break
         if (COMPANION.test(s.name)) snapshot = subFiles.has(s.name.replace(COMPANION, ''))
-        else snapshot = await isSqliteFile(join(dir, e.name, s.name))
+        else {
+          const file = join(folder, s.name)
+          snapshot = await checkBackupPath(res, file, 'file') && await isSqliteFile(file)
+        }
       }
       if (snapshot) {
         claimed.add(e.name)
@@ -450,7 +517,21 @@ export async function pruneBackups({ dirs = [], keep = 3, retentionDays = 30, no
       if (g.keep) { res.kept += 1; continue }
       for (const m of g.members) {
         const item = { dir, name: m, kind: g.kind, group: g.name }
-        tally(res, item, await safeRemove(join(dir, m), { root: dir, protect, dryRun, expect: g.dir ? 'dir' : 'file', budget }))
+        tally(res, item, await safeRemove(join(dir, m), { root: dir, protect: backupProtection, dryRun, expect: g.dir ? 'dir' : 'file', budget }))
+      }
+    }
+    for (const sets of tempDirs) {
+      if (!await checkBackupPath(res, sets, 'backup-dir')) continue
+      if (sets === dir && links.has(BACKUP_LOCK)) continue
+      const reason = await backupLockProblem(sets)
+      if (reason) {
+        tally(res, { dir: sets, name: BACKUP_LOCK, kind: 'backup-lock' }, { reason })
+        continue
+      }
+      const { busy, entries: temps } = await sweepBackupTemps({ dir: sets, dryRun, protect: backupProtection, budget })
+      for (const { name, ...r } of temps) {
+        if (sets === dir && links.has(name)) continue // already reported above
+        tally(res, { dir: sets, name, kind: 'backup-temp' }, busy ? { reason: 'backup-in-flight' } : r)
       }
     }
   }

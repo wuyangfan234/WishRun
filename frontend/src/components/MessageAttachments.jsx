@@ -125,18 +125,23 @@ export function AttachmentPreviewDrawer({ open, att, onClose, notify }) {
     return () => { alive = false }
   }, [isOpen, href, reload])
 
+  // The listener stays registered while the drawer is open: the parent passes a new onClose on every render, and React
+  // can render between two window keydown listeners; re-adding this one at that moment would drop the Esc (#328, #329).
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
   useEffect(() => {
     if (!isOpen) return undefined
     const onKey = e => {
-      if (e.key === 'Escape') {
-        e.stopPropagation()
-        onClose?.()
-      }
+      if (e.key !== 'Escape' || e.defaultPrevented) return
+      // A dialog or lightbox opened after the drawer takes Esc first.
+      if (document.querySelector('.ic-backdrop, .ic-lightbox-backdrop:not(.is-closing), [role="alertdialog"]')) return
+      e.stopPropagation()
+      onCloseRef.current?.()
     }
     window.addEventListener('keydown', onKey)
     closeRef.current?.focus?.()
     return () => window.removeEventListener('keydown', onKey)
-  }, [isOpen, onClose])
+  }, [isOpen])
 
   if (!mounted || !shownAtt || typeof document === 'undefined') return null
 

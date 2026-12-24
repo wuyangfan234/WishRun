@@ -1,3 +1,4 @@
+// @tier integration @area topics schedules
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createOrchestrator } from '../src/core/orchestrator.mjs'

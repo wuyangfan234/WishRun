@@ -1,3 +1,4 @@
+// @tier integration @area files
 // #71: in-conversation image/document attachments + configurable Host allowlist (public domain no longer 403).
 // - Host allowlist matching (with/without port, invalid values), settings persistence + strict validation
 // - Real main.mjs start: settings.allowedHosts is merged into the guard; empty setting = today's behaviour

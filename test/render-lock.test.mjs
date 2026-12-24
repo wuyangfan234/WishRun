@@ -1,8 +1,9 @@
+// @tier render
 // Keep these checks in the npm test glob, using private locks for the probes.
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import {
-  appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync,
+  appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync,
   utimesSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -14,6 +15,7 @@ import {
   acquireRenderLock, defaultGlobalRenderSlots, renderLockDir, renderLockWaitMs, renderQuota, renderQuotaDir, renderQuotaRoot,
   reserveProbeQuota, resolveGlobalRenderSlots, slotLockDir, sweepRenderLocks, waitFor,
 } from './helpers/real-render.mjs'
+import { copyWithImports } from './helpers/fake-worktree.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const helper = new URL('./helpers/real-render.mjs', import.meta.url)
@@ -229,12 +231,7 @@ const deadPid = () => spawnSync(process.execPath, ['-e', '']).pid
 
 /** Copy the helper into a fake worktree so its lock namespace derives from that root. */
 function fakeWorktree(root, name) {
-  const wt = join(root, name)
-  for (const rel of ['test/helpers/real-render.mjs', 'src/harness/cli-process.mjs', 'src/shared/temp-registry.mjs', 'src/shared/safe-remove.mjs', 'src/lock.mjs']) {
-    mkdirSync(dirname(join(wt, rel)), { recursive: true })
-    copyFileSync(fileURLToPath(new URL(`../${rel}`, import.meta.url)), join(wt, rel))
-  }
-  return pathToFileURL(join(wt, 'test/helpers/real-render.mjs')).href
+  return pathToFileURL(join(copyWithImports(join(root, name), 'test/helpers/real-render.mjs'), 'test/helpers/real-render.mjs')).href
 }
 
 test('render-lock 默认命名空间取自 worktree 真实路径的哈希，IC_RENDER_LOCK_KEY 可覆盖', () => {
@@ -655,6 +652,85 @@ test('render-lock #318 多槽屏障只占一张 FIFO 票，取消时归还已经
   release()
   ;(await late)()
   assert.deepEqual(readdirSync(root), [])
+
+  // #365: a machine that stays full costs the probe a bounded wait, not a failure, and no partial reservation stays.
+  const others = await reserveProbeQuota(1, { label: 'others', signal: t.signal })
+  const without = await reserveProbeQuota(3, { label: 'crowded out', signal: t.signal, waitMs: 60 })
+  assert.deepEqual([0, 1, 2].filter(i => existsSync(slotLockDir(dir, i))), [0])
+  assert.deepEqual(tickets(dir), [])
+  without()
+  assert.equal(existsSync(slotLockDir(dir, 0)), true)
+  others()
+  assert.deepEqual(readdirSync(root), [])
+})
+
+// Stands in for a Chromium: its own process group and a command line with a --user-data-dir. It lives on its stdin, so
+// it cannot outlive this test process.
+function standInBrowser(t, dir) {
+  const proc = spawn(process.execPath, ['-e', 'process.stdin.pipe(process.stdout); process.stdout.write("up")', '--', `--user-data-dir=${dir}`, 'about:blank'], {
+    detached: true, stdio: ['pipe', 'pipe', 'ignore'],
+  })
+  proc.stdin.on('error', () => {})
+  t.after(() => { proc.kill('SIGKILL') })
+  const says = () => new Promise(resolve => proc.stdout.once('data', data => resolve(String(data))))
+  const gone = new Promise(resolve => proc.once('exit', (code, signal) => resolve(signal)))
+  return {
+    pid: proc.pid,
+    up: says(),
+    // 'alive', or the signal that ended it. A signal sent before the ping arrives first, so a killed one cannot answer.
+    ping: () => { const answer = says(); proc.stdin.write('alive'); return Promise.race([answer, gone]) },
+  }
+}
+
+function hostMarker(quotaDir, { slot = 0, owner, record }) {
+  const dir = `${slotLockDir(quotaDir, slot)}.host`
+  const marker = join(dir, `${owner}-${Date.now()}-host${slot}`)
+  mkdirSync(marker, { recursive: true })
+  writeFileSync(join(marker, 'holder.json'), JSON.stringify(record))
+  return dir
+}
+
+test('render-lock #365 属主已死的宿主一律让出令牌；只结束命令行里 profile 路径与记录完全一致的浏览器', { skip: process.platform === 'win32', timeout: 30_000 }, async t => {
+  const root = isolatedRoot(t)
+  const dead = deadPid()
+  const profile = join(root, 'chrome-Ab12Cd')
+  const cases = {
+    orphan: { ran: profile, recorded: profile, owner: dead, browser: 'SIGKILL', kept: false },
+    longerPath: { ran: `${profile}-other`, recorded: profile, owner: dead, browser: 'alive', kept: false },
+    unrecorded: { ran: profile, recorded: undefined, owner: dead, browser: 'alive', kept: false },
+    ownerAlive: { ran: profile, recorded: profile, owner: process.pid, browser: 'alive', kept: true },
+  }
+  for (const [slot, c] of Object.values(cases).entries()) {
+    c.proc = standInBrowser(t, c.ran)
+    c.dir = hostMarker(renderQuotaDir({ root }), { slot, owner: c.owner, record: { browserPid: c.proc.pid, userDataDir: c.recorded } })
+  }
+  await Promise.all(Object.values(cases).map(c => c.proc.up))
+  sweepRenderLocks(root)
+  for (const [name, c] of Object.entries(cases)) {
+    assert.equal(await c.proc.ping(), c.browser, `${name}: browser`)
+    assert.equal(existsSync(c.dir), c.kept, `${name}: marker`)
+  }
+})
+
+test('render-lock #365 属主已死、浏览器还活着的旧格式宿主不挡排队者', { timeout: 30_000 }, async t => {
+  const root = isolatedRoot(t)
+  const quota = { dir: renderQuotaDir({ root }), slots: 2 }
+  const take = () => acquireRenderLock({ dir: join(root, 'render.lock'), slots: 1, quota, timeoutMs: 5_000, signal: t.signal })
+  ;(await take())() // the sweep on first use is over: from here on only the waiter itself can deal with a dead host
+  const browser = standInBrowser(t, join(root, 'chrome'))
+  await browser.up
+  // As found on a real machine: a record from before #365 has no userDataDir, its launcher was killed, its browser runs.
+  // It used to count as an idle host: it was asked to retire, never answered, and used up the only request per round.
+  const legacy = hostMarker(quota.dir, { slot: 0, owner: deadPid(), record: { browserPid: browser.pid, hostKey: 'gone' } })
+  const live = hostMarker(quota.dir, { slot: 1, owner: process.pid, record: { browserPid: browser.pid, hostKey: 'other gate' } })
+
+  const release = await take()
+  assert.equal(release.quota.slot, 0)
+  assert.equal(existsSync(legacy), false, 'the dead host is dropped, not returned')
+  const [marker] = readdirSync(live)
+  assert.equal(existsSync(join(live, marker, 'retire')), false, 'a live host is not disturbed while a token is free')
+  release()
+  assert.equal(await browser.ping(), 'alive', 'a pid without a recorded profile path is never signalled')
 })
 
 test('render-lock #318 等配额超时报出持有者、令牌、时长、排队与步骤，并退还本 worktree 槽位', async t => {
@@ -786,8 +862,10 @@ test('render-lock #318 清扫机器级配额的死令牌、死票与暂存目录
   writeFileSync(join(root, `${quota}.queue`, `000000000001-${dead}-${now}-abcdef`), '{}')
   const keep = [
     mk(`${quota}.slot-1`, `${process.pid}-${now}-cccccc`), mk(`${quota}.bak`, `${dead}-${now}-dddddd`),
-    mk(`${quota}.host`, `${process.pid}-${now - 180_000}-warm`), mk(`${quota}.slot-1.host`, `${dead}-${now}-orphan`),
+    mk(`${quota}.host`, `${process.pid}-${now - 180_000}-warm`),
   ]
+  // #365: also when the recorded browser pid is alive; nobody is left who could release this host.
+  mk(`${quota}.slot-1.host`, `${dead}-${now}-orphan`)
   writeFileSync(join(root, `${quota}.slot-1.host`, `${dead}-${now}-orphan`, 'holder.json'), JSON.stringify({ browserPid: process.pid }))
   sweepRenderLocks(root)
   assert.deepEqual(readdirSync(root).sort(), keep.sort())

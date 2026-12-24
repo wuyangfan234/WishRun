@@ -23,6 +23,7 @@ import { USAGE_SCOPES } from '../../shared/usage-accounting.mjs'
 import { effortFailure, formatEffortLabel, modelEfforts, normalizeEfforts } from '../../shared/reasoning-effort.mjs'
 import { compileRedactPatterns } from '../../shared/redact.mjs'
 import { hermesBinaryId } from '../hermes-version.mjs'
+import { parseCliVersion } from '../cli-version.mjs'
 import {
   authFingerprintFor, detectSpecFor, hermesProfileId, hermesProfileLaunchArgs,
   resolveHermesAgentProfile, resolveHermesDiscoveryHome, resolveNativeBinary, windowsLaunchCommand,
@@ -35,6 +36,7 @@ import {
 } from './model-options.mjs'
 import { isKnownSessionUpdate, mapSessionUpdate } from './map-update.mjs'
 import { releaseSession } from './session-cleanup.mjs'
+import { agentTurnLimits, createAgentTurnWatch, createCompactionWatch, isAgentBusyRejection, isTurnReply } from './agent-turns.mjs'
 import { createFollowingAcpAdapter } from './follow.mjs'
 // hermes-acp: drop the gateway's duplicated "💭 reasoning block + same reply" tail frame.
 import { filterHermesReasoningTail, isHermesAcpManifest, newReasoningTailState } from './hermes-reasoning-tail.mjs'
@@ -144,6 +146,7 @@ export function resolveAcpManifest(manifest) {
       timeouts[k] = v
     }
   }
+  const agentTurns = agentTurnLimits(meta.agentTurns, (field, msg) => { throw manifestError(id, `${field} ${msg}`) })
   const caps = meta.capabilities || {}
   for (const k of ['loadSession', 'resumeSession', 'usage', 'http_mcp']) {
     if (caps[k] !== undefined && typeof caps[k] !== 'boolean') throw manifestError(id, `capabilities.${k} must be boolean`)
@@ -182,6 +185,7 @@ export function resolveAcpManifest(manifest) {
     readOnlySessionMeta: plainObject(meta.readOnlySessionMeta) ? deepFreezeJson(structuredClone(meta.readOnlySessionMeta)) : null,
     readOnlyLock: Boolean(meta.readOnlyMode) || meta.readOnlyWorkerTools !== undefined || plainObject(meta.readOnlySessionMeta),
     timeouts: Object.freeze(timeouts),
+    agentTurns, // limits for turns the engine starts by itself (#339, ./agent-turns.mjs); null = it never does
     capabilities: Object.freeze({
       loadSession: caps.loadSession === true,
       resumeSession: caps.resumeSession === true,
@@ -286,7 +290,7 @@ export const KERNEL_MCP_SERVER_NAME = 'infinite-code'
 export const REVIEWER_KERNEL_MCP_READ_TOOLS = Object.freeze([
   'list_projects', 'inspect_project_repo', 'list_agents', 'list_todos', 'get_todo_conversation', 'get_todo_detail',
   'get_todo_diff', 'get_system_config', 'list_memories', 'get_memory', 'list_schedules', 'list_documents', 'get_document',
-  'get_topic_messages', 'list_cards', 'get_card', 'get_delivery_snapshot',
+  'get_topic_messages', 'list_cards', 'get_card', 'get_delivery_snapshot', 'list_artifacts', 'read_artifact',
 ])
 const KERNEL_MCP_READ_TOOL_SET = new Set(REVIEWER_KERNEL_MCP_READ_TOOLS)
 const KERNEL_MCP_QUALIFIED_RE = new RegExp(`^mcp__${KERNEL_MCP_SERVER_NAME}__([a-z_]+)$`)
@@ -341,6 +345,23 @@ const ANTIGRAVITY_MCP_CALL = 'call_mcp_tool'
 const ANTIGRAVITY_KERNEL_SERVER_RE = new RegExp(`^${KERNEL_MCP_SERVER_NAME}(?:_[0-9a-f]{8})?$`)
 const ANTIGRAVITY_MCP_INPUT_KEYS = Object.freeze(['Arguments', 'ServerName', 'ToolName'])
 const plainObject = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v)
+
+// #356 Grok Build (`grok agent stdio`, manifest engine `grok`) names its tool only in `_meta["x.ai/tool"].name`. A
+// subagent spawn is asked as kind `other` with a free-text title, so only rawInput.variant `Task` identifies it. The
+// manifest also turns subagents off (GROK_SUBAGENTS=0); this check holds if a Grok version ignores that switch.
+export const GROK_ENGINE = 'grok'
+const GROK_SUBAGENT_VARIANT = 'Task'
+
+// Grok's UseTool omits the usual mcp__ prefix. Require the recorded title and raw identity to agree,
+// then let the same kernel read allowlist decide. Any extra identity or command is ambiguous.
+function grokReadOnlyMcpTool(call) {
+  const raw = call.rawInput
+  const prefix = `${KERNEL_MCP_SERVER_NAME}__`
+  if (call.kind !== 'other' || typeof raw.tool_name !== 'string' || !raw.tool_name.startsWith(prefix)) return ''
+  if (call.title !== raw.tool_name || !plainObject(raw.tool_input) || Object.keys(raw).length !== 3) return ''
+  if ([call.name, call.toolName, call.tool, call.input, call.command].some(v => v != null)) return ''
+  return raw.tool_name.slice(prefix.length)
+}
 
 // The read-only kernel tool an antigravity `call_mcp_tool` names, or ''. Everything must match the recorded shape: the
 // exact name, no other identity or command field, rawInput with exactly the three keys, a kernel bridge server, a
@@ -397,6 +418,7 @@ export function evaluatePermissionPolicy({ sessionRole = 'chief', policy = 'allo
       || SUBAGENT_TOOL_RE.test(kind)
       || (toolName && SUBAGENT_TOOL_RE.test(toolName))
       || (checkTitleForSubagent && title && SUBAGENT_TOOL_RE.test(title))
+      || (engine === GROK_ENGINE && toolCall?.rawInput?.variant === GROK_SUBAGENT_VARIANT)
     ) {
       return { effectivePolicy: 'reject', reason: '任务卡执行/审查会话禁止再自主派生子 Agent' }
     }
@@ -405,18 +427,21 @@ export function evaluatePermissionPolicy({ sessionRole = 'chief', policy = 'allo
     return { effectivePolicy: 'reject', reason: '只读会话默认拒绝沙箱命令访问网络' }
   }
   // An MCP identity must pass the list check even if a conflicting kind labels the call as a read or command.
-  const mcpIdentity = locked && KERNEL_MCP_IDENTITY_FIELDS.some(read => {
+  const grokMcp = engine === GROK_ENGINE && toolCall?.rawInput?.variant === 'UseTool'
+  const mcpIdentity = grokMcp || (locked && KERNEL_MCP_IDENTITY_FIELDS.some(read => {
     const value = read(toolCall)
     return typeof value === 'string' && (value.startsWith('mcp__') || value.startsWith(`${KERNEL_MCP_SERVER_NAME}: `))
-  })
+  }))
   if (guarded && (!READ_ONLY_KINDS.has(kind) || mcpIdentity)) {
     const who = role === 'reviewer' ? '独立审查' : '当前'
     const pass = basis => ({ effectivePolicy: policy, reason: policy === 'allow' ? `${who}只读放行：${basis}` : '' })
     const hay = [toolName, title, cmd].filter(Boolean).join(' ')
-    if (REVIEWER_WRITE_KINDS.has(kind) || REVIEWER_WRITE_RE.test(hay) || (locked && kind === 'execute' && READONLY_EXEC_WRITE_RE.test(cmd))) {
+    const checkWrites = locked || engine === GROK_ENGINE
+    if (REVIEWER_WRITE_KINDS.has(kind) || REVIEWER_WRITE_RE.test(hay) || (checkWrites && kind === 'execute' && READONLY_EXEC_WRITE_RE.test(cmd))) {
       return { effectivePolicy: 'reject', reason: `${who}会话处于只读模式，禁止修改文件或执行写命令` }
     }
-    const mcpTool = (kind === '' || kind === 'other') ? kernelMcpTool(toolCall, engine)
+    const mcpTool = grokMcp ? grokReadOnlyMcpTool(toolCall)
+      : (kind === '' || kind === 'other') ? kernelMcpTool(toolCall, engine)
       : (antigravity && kind === 'execute') ? antigravityReadOnlyMcpTool(toolCall) : ''
     if (KERNEL_MCP_READ_TOOL_SET.has(mcpTool)) return pass(`内核只读 MCP 工具 ${mcpTool}`)
     if (locked && allowWorkerTools === true && READONLY_WORKER_MCP_TOOL_SET.has(mcpTool)) {
@@ -493,7 +518,7 @@ export function normalizeMcpServer(server, i = 0, lookup = {}) {
  *   manifest: object, cwd?: string, env?: Record<string,string>, log?: object, frameLog?: string|null,
  *   permission?: 'allow'|'reject', mode?: string|null, clientFactory?: Function,
  *   prepareEnv?: () => Promise<{ env?: Record<string,string>, isolation?: object }>,
- *   mcpListed?: (o: { sessionId: string, since: number }) => boolean|Promise<boolean>,
+ *   mcpListed?: (o: { sessionId: string, since: number, waitMs: number, signal: AbortSignal }) => boolean|Promise<boolean>,
  * }} opts
  */
 function createSingleAcpAdapter({
@@ -506,8 +531,10 @@ function createSingleAcpAdapter({
   mode, // overrides manifest mode (INFINITE_CODE_ACP_MODE); null/'' = no session/set_mode
   clientFactory = createAcpClient,
   prepareEnv = async () => ({}),
-  // MCP self-check: did the agent fetch tools/list for this kernel session at/after `since`? The kernel's bridge
-  // answers it (bridge.toolsListedSince). Absent → no check (tests, or a harness whose MCP side is not ours).
+  // MCP self-check: did the agent fetch tools/list for this kernel session at/after `since`? Asked once per opened
+  // session; the kernel's bridge answers when it happens, or false after `waitMs` / on `signal`, and rejects with
+  // `revoked` when the session was removed (bridge.whenToolsListed). Absent → no check (tests, or a harness whose MCP
+  // side is not ours).
   mcpListed = null,
   reprobeCatalog = null,
   autoModeRetryDelayMs = AUTO_MODE_CLASSIFIER_RETRY_DELAY_MS,
@@ -519,6 +546,7 @@ function createSingleAcpAdapter({
   const retryDelayMs = normalizeAutoModeRetryDelayMs(autoModeRetryDelayMs)
   const autoModeMetrics = createAutoModeClassifierMetrics()
   const retryWaiters = new Map() // kernelId -> Set<() => void> for abortable retry backoff
+  const listWaits = new Set() // AbortControllers of the MCP self-checks in progress (waitListed)
 
   function wakeRetryWaiters(kernelId = null) {
     if (kernelId !== null && kernelId !== undefined) {
@@ -566,6 +594,10 @@ function createSingleAcpAdapter({
   // #130: Hermes turns whose session/prompt went out and whose own reply has not come back. The record goes only with
   // that reply, or by becoming an unconfirmed stop (releasePrompt) when this process gives the turn up.
   const gatewayTurns = new Set()
+  // #339: session entries inside runTurn after their prompt was answered or refused. Nothing of theirs is in `prompts`
+  // then, but the engine is still working for them, so the process must not be recycled. #362: also the watch of a
+  // compaction that goes on after its reply.
+  const following = new Set()
   const epochs = new Map() // A cancel invalidates even operations still awaiting their first session lookup.
   const gateway = m.engine === 'hermes' || m.id === 'hermes-acp'
   const isDsh = m.id === 'dsh-acp' || m.engine === 'dsh'
@@ -697,6 +729,7 @@ function createSingleAcpAdapter({
     agentInfo = null
     agentCapabilities = null
     for (const [sid, entry] of sessions) {
+      entry.exitError = err
       detached.set(sid, {
         acpSessionId: entry.acpSessionId,
         cwd: entry.cwd,
@@ -717,10 +750,17 @@ function createSingleAcpAdapter({
     ;(retiring ? log.info : log.warn)?.call(log, `[acp] ${m.id} process exited; ${n} session(s) detached, ${retiring ? 'its install was replaced: nothing respawns here' : 'next call respawns'}`, { error: String(err?.message || err) })
   }
 
+  // Decides before its first await, in the call stack that read the request: frames behind it cannot change the answer.
   async function answerPermission(params, gen) {
     const acpSessionId = String(params?.sessionId || '')
     const sess = sessions.get(byAcpId.get(acpSessionId))
-    if (!sess || gen !== generation || draining || [...stops].some(s => s.gen === gen && s.acpId === acpSessionId)) {
+    const stopped = stoppedWork(sess)
+    if (stopped) {
+      const title = String(params?.toolCall?.title || params?.toolCall?.toolCallId || 'tool').slice(0, 120)
+      log.info?.(`[acp] permission cancelled: ${title} — it may belong to a turn the user has stopped`, { harness: m.id, sessionId: acpSessionId })
+      if (sess.withheld) emitFor(acpSessionId, { type: 'status', phase: 'working', message: `permission cancelled: ${title} — 无法确认它不属于已停止的回合，已取消；${stopped.backgroundTasks ? '已停止的后台任务结束后' : '本轮正常结束后'}恢复` })
+    }
+    if (!sess || gen !== generation || draining || stopped || [...stops].some(s => s.gen === gen && s.acpId === acpSessionId)) {
       return { outcome: { outcome: 'cancelled' } }
     }
     const sessionRole = sess.sessionRole
@@ -774,6 +814,61 @@ function createSingleAcpAdapter({
     log.info?.(`[acp] elicitation ${decision}: ${question}`, { harness: m.id, sessionId: acpSessionId, mode: String(params?.mode || '') })
     if (ours) emitFor(acpSessionId, { type: 'status', phase: 'working', message: `elicitation ${decision}: ${question}` })
     return { action }
+  }
+
+  // #339 What the user has stopped after the reply. Kimi can cancel neither a turn it started itself nor a background task,
+  // so both run on. As long as either field below is set, whatever arrives is dropped and every approval request is
+  // cancelled. Only runTurn clears them, and never on a timer. Both hold the watch of the stopped run:
+  //   • `entry.stoppedTurn`: the turn. Over when a prompt is sent after its end signal with no task left (watch.over), or
+  //     when a prompt sent earlier is answered by a turn of its own (isTurnReply).
+  //   • `entry.stoppedBackground`: the tasks that have not reported by then. A task may take minutes, so it outlasts any
+  //     number of answered prompts, and only its own notification turn settles it (watch.passed).
+  const stoppedWork = entry => entry?.stoppedTurn || entry?.stoppedBackground || null
+
+  // `entry.withheld` exists while a prompt sent under that isolation is unanswered. Its frames cannot be told from those of
+  // the stopped work. A usage_update ends an earlier turn, as the prompt's own comes after its reply: what precedes it is
+  // dropped, what follows is kept until the reply says whose it was.
+  function withhold(sess, acpSessionId, update) {
+    const held = sess.withheld
+    if (update?.sessionUpdate === 'usage_update') {
+      held.over = true
+      held.frames.length = 0
+    } else if (mapSessionUpdate(update).length) { // progress frames show nothing and can be many megabytes
+      if (!held.over) held.dropped++
+      else if (held.frames.push(update) === 1) {
+        emitFor(acpSessionId, { type: 'status', phase: 'working', message: '上次停止后引擎可能还有未结束的回合：本轮输出在引擎回包后一并显示，期间的权限请求会自动取消' })
+      }
+    }
+    emitFor(acpSessionId, { type: 'prompt.held' })
+  }
+
+  /** What one session/update means for the run: last step of onNotification. */
+  function takeUpdate(sess, kid, acpSessionId, update) {
+    const kind = update?.sessionUpdate
+    if (sess?.agentTurn?.observe(update)) wakeRetryWaiters(kid)
+    if (stoppedWork(sess)) return
+    if (sess && sess.turnTail) trackTurnTail(sess.turnTail, kind, update)
+    if (sess && sess.autoModeTurn && (kind === 'tool_call' || kind === 'tool_call_update')) {
+      const hit = sess.autoModeTurn.observeUpdate(kind, update)
+      if (hit?.transient) {
+        autoModeMetrics.recordTransientBlock({ sessionId: kid, kind: hit.kind, reason: hit.reason, toolName: hit.toolName })
+        log.warn?.(`[acp] ${m.id}: auto-mode classifier transient block observed on tool call`, {
+          harness: m.id, sessionId: kid, acpSessionId, toolName: hit.toolName, callId: hit.callId, kind: hit.kind, reason: hit.reason,
+        })
+      } else if (hit?.realDenial) {
+        autoModeMetrics.recordRealDenial({ sessionId: kid, kind: hit.kind, reason: hit.reason, toolName: hit.toolName })
+      }
+    }
+    if (!isKnownSessionUpdate(kind) && !unknownKinds.has(String(kind))) {
+      unknownKinds.add(String(kind))
+      log.warn?.(`[acp] ${m.id} sent a session/update kind outside ACP v1: ${String(kind).slice(0, 80)} (dropped)`)
+    }
+    if (!m.capabilities.usage && kind === 'usage_update') return
+    // hermes-acp only: the tail frame repeating the streamed reply behind a "💭 reasoning" block is dropped
+    // (or cut to its unstreamed suffix); agent_thought_chunk is untouched.
+    const mapped = sess && sess.reasoningTail ? filterHermesReasoningTail(sess.reasoningTail, update) : update
+    if (!mapped) return
+    for (const event of mapSessionUpdate(mapped)) emitFor(acpSessionId, event)
   }
 
   function makeClient(envForChild, gen, command) {
@@ -842,28 +937,10 @@ function createSingleAcpAdapter({
         )) {
           sess.lastUpdateAt = Date.now()
         }
-        if (sess && sess.turnTail) trackTurnTail(sess.turnTail, kind, update)
-        if (sess && sess.autoModeTurn && (kind === 'tool_call' || kind === 'tool_call_update')) {
-          const hit = sess.autoModeTurn.observeUpdate(kind, update)
-          if (hit?.transient) {
-            autoModeMetrics.recordTransientBlock({ sessionId: kid, kind: hit.kind, reason: hit.reason, toolName: hit.toolName })
-            log.warn?.(`[acp] ${m.id}: auto-mode classifier transient block observed on tool call`, {
-              harness: m.id, sessionId: kid, acpSessionId, toolName: hit.toolName, callId: hit.callId, kind: hit.kind, reason: hit.reason,
-            })
-          } else if (hit?.realDenial) {
-            autoModeMetrics.recordRealDenial({ sessionId: kid, kind: hit.kind, reason: hit.reason, toolName: hit.toolName })
-          }
-        }
-        if (!isKnownSessionUpdate(kind) && !unknownKinds.has(String(kind))) {
-          unknownKinds.add(String(kind))
-          log.warn?.(`[acp] ${m.id} sent a session/update kind outside ACP v1: ${String(kind).slice(0, 80)} (dropped)`)
-        }
-        if (!m.capabilities.usage && kind === 'usage_update') return
-        // hermes-acp only: the tail frame repeating the streamed reply behind a "💭 reasoning" block is dropped
-        // (or cut to its unstreamed suffix); agent_thought_chunk is untouched.
-        const mapped = sess && sess.reasoningTail ? filterHermesReasoningTail(sess.reasoningTail, update) : update
-        if (!mapped) return
-        for (const event of mapSessionUpdate(mapped)) emitFor(acpSessionId, event)
+        stoppedWork(sess)?.observe(update)
+        if (sess?.compaction?.observe(update)) wakeRetryWaiters(kid)
+        if (sess?.withheld) withhold(sess, acpSessionId, update)
+        else takeUpdate(sess, kid, acpSessionId, update)
       },
       async onRequest(method, params) {
         if (gen === generation) activity++
@@ -934,6 +1011,11 @@ function createSingleAcpAdapter({
       // dsh's ACP plugin reports its own version (0.0.1), independently of the CLI package.
       // Ask the same native executable. Keep the handshake version if the CLI has no --version.
       let info = result.agentInfo || { name: m.id, version: 'unknown' }
+      // Grok 1.0.62 omits agentInfo. Read just its version, never expose the rest of the host metadata.
+      if (m.engine === GROK_ENGINE && !result.agentInfo?.version && typeof result._meta?.agentVersion === 'string') {
+        const version = parseCliVersion(result._meta.agentVersion)
+        if (version) info = { ...info, version }
+      }
       if (m.id === 'dsh-acp' && manifest.distribution?.npx && m.command !== 'npx') {
         const version = await new Promise(resolve => {
           execCli(m.command, ['--version'], { cwd, timeout: 2500, maxBuffer: 4096, windowsHide: true },
@@ -1072,13 +1154,24 @@ function createSingleAcpAdapter({
 
   const sleep = ms => new Promise(r => setTimeout(r, ms))
 
-  async function waitListed(kernelId, since) {
-    const deadline = Date.now() + m.timeouts.mcpListedMs
-    for (;;) {
-      try { if (await mcpListed({ sessionId: kernelId, since })) return true } catch (err) { log.warn?.('[acp] mcpListed check failed', { error: String(err?.message || err) }) }
-      if (Date.now() >= deadline) return false
-      await sleep(50)
+  /** Whether the agent fetched the tools of this opened session. A removed session is closed and fails right here. */
+  async function waitListed(kernelId, opened) {
+    const abort = new AbortController()
+    listWaits.add(abort)
+    try {
+      const listed = await mcpListed({ sessionId: kernelId, since: opened.since, waitMs: m.timeouts.mcpListedMs, signal: abort.signal })
+      if (listed) return true
+    } catch (err) {
+      if (err?.revoked) {
+        await retireAcpSession(opened.acpSessionId, false, opened.how !== 'new' && gateway)
+        throw err
+      }
+      log.warn?.('[acp] mcpListed check failed', { error: String(err?.message || err) })
+    } finally {
+      listWaits.delete(abort)
     }
+    if (disposed) throw new Error(`${m.id}: adapter disposed`)
+    return false
   }
 
   // Prompts have their own cancellation lifecycle. Track every other RPC until its
@@ -1103,7 +1196,7 @@ function createSingleAcpAdapter({
   }
 
   function clientBusy({ duringOpen = false, exceptTurn = null } = {}) {
-    return opening > (duringOpen ? 1 : 0) || pendingRpcs.size > 0
+    return opening > (duringOpen ? 1 : 0) || pendingRpcs.size > 0 || following.size > 0
       || [...prompts].some(turn => turn !== exceptTurn)
   }
 
@@ -1384,7 +1477,7 @@ function createSingleAcpAdapter({
       // Tool-list self-check. session/new must be followed by a fresh tools/list; after resume/load an earlier
       // listing counts, because Hermes' gateway keeps the session's MCP client across `hermes acp` restarts and
       // does not list again, yet the tools work (measured: resume → no tools/list, then tools/call succeeds).
-      if (mcpListed && m.mcp.verifyListed && servers.length && !(await waitListed(kernelId, opened.how === 'new' ? opened.since : 0))) {
+      if (mcpListed && m.mcp.verifyListed && servers.length && !(await waitListed(kernelId, opened))) {
         // Closing a new attempt can yield to another run. Check shared-client activity afterwards.
         if (opened.how === 'new') await retireAcpSession(opened.acpSessionId)
         const busy = clientBusy({ duringOpen: true })
@@ -1399,8 +1492,9 @@ function createSingleAcpAdapter({
           let restored = false
           if (prev) {
             const back = await reattach(kernelId, { ...prev, prompting: false }, sessionParams)
-            if (back && await waitListed(kernelId, 0)) {
-              opened = { acpSessionId: prev.acpSessionId, result: back.result, how: back.method, since: 0 }
+            const again = back && { acpSessionId: prev.acpSessionId, result: back.result, how: back.method, since: 0 }
+            if (again && await waitListed(kernelId, again)) {
+              opened = again
               notes.push('MCP tools were not listed; agent restarted and session restored')
               restored = true
             } else {
@@ -1409,7 +1503,7 @@ function createSingleAcpAdapter({
           }
           if (!restored) {
             opened = await newSession(sessionParams)
-            if (!(await waitListed(kernelId, opened.since))) {
+            if (!(await waitListed(kernelId, opened))) {
               await retireAcpSession(opened.acpSessionId)
               failNotListed()
             }
@@ -1420,7 +1514,7 @@ function createSingleAcpAdapter({
         } else {
           if (opened.how !== 'new') await retireAcpSession(opened.acpSessionId, false, gateway)
           opened = await newSession(sessionParams)
-          if (!(await waitListed(kernelId, opened.since))) {
+          if (!(await waitListed(kernelId, opened))) {
             await retireAcpSession(opened.acpSessionId)
             failNotListed()
           }
@@ -1543,8 +1637,9 @@ function createSingleAcpAdapter({
       }
     } catch (err) {
       // #58: a session that could not be opened (MCP refused, tools never listed, auth, exit) is what the user must
-      // see in get-state.harnesses, not the earlier session/new success of a half-opened attempt.
-      failHealth(err, 'session/new')
+      // see in get-state.harnesses, not the earlier session/new success of a half-opened attempt. A session removed
+      // while it was opening says nothing about the harness.
+      if (!err?.revoked) failHealth(err, 'session/new')
       throw err
     } finally {
       opening--
@@ -1775,6 +1870,148 @@ function createSingleAcpAdapter({
     }
   }
 
+  // #339 One prompt from start to finish on an engine that also starts turns by itself (manifest `agentTurns`; any other
+  // engine is a plain requestPrompt). Two additions:
+  //   • refused with turn.agent_busy: nothing was started, so the same prompt is sent again when the running turn ends
+  //     or after a growing wait, until busyMaxMs. A timeout of the prompt's own (a compaction) covers all attempts
+  //     together. Past either bound nothing more is sent and the engine's rejection is the result;
+  //   • answered end_turn (`follow`): the call returns only when no agent-started turn is left. The caller's run stays
+  //     open meanwhile, so that turn's output lands in the same reply and new messages queue instead of being refused.
+  // cancel, discard, dispose and shutdown end either wait at once.
+  async function runTurn(entry, text, opts, { cancelled, follow }) {
+    if (!m.agentTurns) return requestPrompt(entry, text, opts)
+    const kernelId = byAcpId.get(entry.acpSessionId)
+    const { busyRetryMs, busyMaxMs } = m.agentTurns
+    const startedAt = performance.now()
+    const timeoutAt = opts?.timeoutMs ? startedAt + opts.timeoutMs : Infinity
+    const giveUpAt = Math.min(startedAt + busyMaxMs, timeoutAt)
+    const aborted = () => Boolean(entry.exitError) || cancelled(entry)
+    const sleep = ms => waitRetryBackoff(kernelId, ms, aborted)
+    const where = { harness: m.id, sessionId: kernelId, acpSessionId: entry.acpSessionId }
+    try {
+      for (let attempt = 0; ; attempt++) {
+        const watch = entry.agentTurn = createAgentTurnWatch(m.agentTurns)
+        const stopped = stoppedWork(entry)
+        entry.stoppedBackground = null
+        entry.stoppedTurn = stopped?.over ? null : stopped
+        const held = entry.withheld = entry.stoppedTurn ? { over: !stopped.running, frames: [], dropped: 0 } : null
+        const budget = attempt && opts?.timeoutMs ? { timeoutMs: Math.max(1, Math.floor(timeoutAt - performance.now())) } : null
+        // In the reply's own call stack: the frames behind it in the same chunk are already handled by what it decided.
+        const onReply = frame => {
+          entry.withheld = null
+          const taken = isTurnReply(text, frame)
+          if (stopped && isAgentBusyRejection(frame.error)) {
+            stopped.busy()
+            entry.stoppedTurn = stopped
+          } else if (held) {
+            if (taken) entry.stoppedTurn = null
+            const updates = held.dropped + held.frames.length
+            if (taken && held.over) {
+              for (const update of held.frames) takeUpdate(entry, kernelId, entry.acpSessionId, update)
+            } else if (updates) {
+              log.warn?.(`[acp] ${m.id}: output that may belong to a stopped turn was dropped`, { ...where, updates })
+              if (!aborted()) emitFor(entry.acpSessionId, { type: 'status', phase: 'working', message: '无法确认部分输出是否属于已停止的回合，已丢弃；如回复不完整，请重新发送' })
+            }
+            const tasksLeft = stopped.passed({ blocked: !held.over, taken })
+            if (taken && tasksLeft) entry.stoppedBackground = stopped // from the next frame on, not for those just shown
+          }
+          watch.answered({ refused: Boolean(frame.error) })
+        }
+        let result
+        try {
+          result = await requestPrompt(entry, text, { ...opts, ...budget, onReply })
+        } catch (err) {
+          if (!isAgentBusyRejection(err)) throw err
+          following.add(entry)
+          watch.answered({ refused: true })
+          emitFor(entry.acpSessionId, { type: 'prompt.refused' })
+          const left = giveUpAt - performance.now()
+          if (left >= 1) {
+            if (!attempt) {
+              log.info?.(`[acp] ${m.id}: prompt refused, the engine is running a turn of its own; waiting to resend`, where)
+              emitFor(entry.acpSessionId, { type: 'status', phase: 'working', message: '引擎会话仍有未结束的回合，等待空闲后自动重发' })
+            }
+            await sleep(Math.min(busyRetryMs * 2 ** Math.min(attempt, 3), left))
+            if (entry.exitError) throw entry.exitError
+            if (cancelled(entry)) {
+              entry.stoppedTurn ||= watch
+              return { stopReason: 'cancelled', usage: null }
+            }
+            if (giveUpAt - performance.now() >= 1) continue
+          }
+          log.warn?.(`[acp] ${m.id}: session still busy with a turn of its own; giving up`, { ...where, attempts: attempt + 1 })
+          throw err
+        }
+        watch.answered()
+        if (!follow || (result?.stopReason && result.stopReason !== 'end_turn')) return result
+        if (stoppedWork(entry)) { // whatever follows is dropped, so there is nothing to wait for
+          if (entry.stoppedBackground && watch.backgroundTasks) {
+            emitFor(entry.acpSessionId, { type: 'status', phase: 'working', message: `已停止的后台任务还没有结束，本轮留下的 ${watch.backgroundTasks} 个后台任务无法与它区分，后续结果不会显示` })
+          }
+          return result
+        }
+        following.add(entry)
+        if (watch.backgroundTasks) {
+          emitFor(entry.acpSessionId, { type: 'status', phase: 'working', message: `引擎还有 ${watch.backgroundTasks} 个后台任务未结束，等待其完成通知（可随时停止）` })
+        }
+        const outcome = await watch.settled({ sleep, aborted })
+        if (watch.updates) {
+          log[outcome === 'max' ? 'warn' : 'info']?.(`[acp] ${m.id}: followed a turn the engine started after end_turn (${outcome})`, { ...where, updates: watch.updates, ms: watch.elapsedMs })
+        }
+        if (outcome !== 'aborted') return result
+        if (entry.exitError) {
+          // The answered turn was complete; only a turn cut off by the exit is a failure.
+          if (watch.updates) throw entry.exitError
+          return result
+        }
+        entry.stoppedTurn = watch
+        return { ...result, stopReason: 'cancelled' }
+      }
+    } finally {
+      if (entry.withheld) { // given up without a reply: the stopped work stays isolated
+        entry.stoppedTurn.passed({ blocked: !entry.withheld.over, taken: false })
+        entry.withheld = null
+      }
+      entry.agentTurn = null
+      if (following.delete(entry)) {
+        if (!entry.prompting) entry.toolCalls.clear()
+        observeIdleStops()
+        maybeFlushDeferredRestart()
+      }
+    }
+  }
+
+  // One compaction command, start to finish. #362: Kimi answers it at once and compacts in the background, so its reply
+  // proves nothing. The call returns when Kimi says how it ended, within the same compactMs. A reply that announces no
+  // background work is the result as it stands, as for every other engine.
+  async function runCompaction(entry, body, cancelled) {
+    const timeoutMs = m.timeouts.compactMs
+    if (m.engine !== 'kimi') return runTurn(entry, body, { timeoutMs }, { cancelled, follow: false })
+    const kernelId = byAcpId.get(entry.acpSessionId)
+    const timeoutAt = performance.now() + timeoutMs
+    const aborted = () => Boolean(entry.exitError) || cancelled(entry)
+    const watch = entry.compaction = createCompactionWatch()
+    following.add(watch) // before the reply: the process must not be recycled under the compaction that starts there
+    try {
+      const result = await runTurn(entry, body, { timeoutMs }, { cancelled, follow: false })
+      if (result?.stopReason && result.stopReason !== 'end_turn') return result
+      while (watch.pending && !aborted()) {
+        const left = timeoutAt - performance.now()
+        if (left <= 0) throw Object.assign(new Error(`ACP compaction not finished after ${timeoutMs}ms`), { code: 'ACP_TIMEOUT' })
+        await waitRetryBackoff(kernelId, left, aborted)
+      }
+      if (watch.outcome && !watch.outcome.ok) throw new Error(watch.outcome.text)
+      if (!watch.pending) return result
+      if (entry.exitError) throw entry.exitError
+      return { ...result, stopReason: 'cancelled' }
+    } finally {
+      if (entry.compaction === watch) entry.compaction = null
+      following.delete(watch)
+      observeIdleStops()
+      maybeFlushDeferredRestart()
+    }
+  }
+
   function expirePrompt(turn) {
     const { entry, kernelId } = turn
     if (turn.stop) turn.stop.expired = true
@@ -1868,6 +2105,7 @@ function createSingleAcpAdapter({
       client?.disarmPromptTimeout?.(turn.request)
     }
     notifyActiveCancellations()
+    wakeRetryWaiters()
     return draining
   }
 
@@ -2750,7 +2988,7 @@ function createSingleAcpAdapter({
       entry.reasoningTail = isHermesAcpManifest(m) ? newReasoningTailState() : null
       let result
       try {
-        result = await requestPrompt(entry, body, { timeoutMs: m.timeouts.compactMs })
+        result = await runCompaction(entry, body, cancelled)
       } catch (err) {
         if (err?.code === 'ACP_TIMEOUT') {
           log.error?.(`[acp] ${m.id}: compact (${cmd}) timed out after ${m.timeouts.compactMs} ms for session ${sessionId}`)
@@ -2787,7 +3025,7 @@ function createSingleAcpAdapter({
         // New turn → new reasoning-tail segment (hermes-acp only).
         entry.reasoningTail = isHermesAcpManifest(m) ? newReasoningTailState() : null
         try {
-          result = await requestPrompt(entry, attemptBody, reqOpts)
+          result = await runTurn(entry, attemptBody, reqOpts, { cancelled, follow: !isCompact })
           // codex-acp can end the turn normally after the provider rejects the selected model.
           // Only recognize the complete provider diagnostic, never a passage in a worker report.
           if (m.id === 'codex-acp' && !isCompact && !turnTail.usedTool && (!result?.stopReason || result.stopReason === 'end_turn')
@@ -3003,6 +3241,7 @@ function createSingleAcpAdapter({
     async dispose() {
       if (prompts.size || [...stops].some(stop => !stop.exited)) await cancelActivePrompts()
       disposed = true
+      for (const abort of listWaits) abort.abort()
       wakeRetryWaiters()
       epochs.clear()
       earlyState.clear()

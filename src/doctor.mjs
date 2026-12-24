@@ -349,7 +349,7 @@ function checkHarnesses({ harnessesDir, selectedHarness, env, platform, which })
       command = hermesCommand
     } else {
       try {
-        command = protocolOf(m) === 'stream-json' ? m.launch.command : resolveAcpManifest(m).command
+        command = protocolOf(m) === 'acp' ? resolveAcpManifest(m).command : m.launch.command
         if (!m.launch && followed?.source === 'local' && followed.found) command = followed.command
       } catch (err) {
         resolveError = String(err?.message || err)

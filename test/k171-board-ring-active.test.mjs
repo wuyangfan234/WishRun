@@ -1,3 +1,4 @@
+// @tier render @area board
 // #171 Board ProgressRing: exclude completed cards so unfinished proportions (active / review / todo) stay readable,
 // while keeping the BoardSummary popover trigger, hit area, ARIA, keyboard behavior and content unchanged.
 import test from 'node:test'

@@ -206,10 +206,6 @@ code, pre, .ic-mono {
   display: none;
 }
 
-.ic-topbar-right > .ic-badge .ic-activity-icon {
-  display: none;
-}
-
 .ic-topbar-context .ic-badge.ic-mono {
   border: 0;
   background: var(--surface-row);
@@ -1339,10 +1335,6 @@ code, pre, .ic-mono {
   height: 28px;
 }
 
-.ic-mobile-menu-btn {
-  display: none;
-}
-
 /* ==========================================================================
  * Page Containers
  * ========================================================================== */
@@ -2076,6 +2068,22 @@ code, pre, .ic-mono {
   gap: var(--space-3);
 }
 
+.ic-chat-outbox {
+  position: relative;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  max-height: 35%;
+  overflow-y: auto;
+  padding: 0 var(--space-4) var(--space-3);
+  border-top: 1px dashed var(--border-default);
+}
+
+.ic-chat-outbox > .ic-msg {
+  flex: none;
+}
+
 .ic-chat-history {
   display: flex;
   flex-direction: column;
@@ -2127,6 +2135,17 @@ code, pre, .ic-mono {
 
 .ic-msg.user .ic-msg-meta {
   justify-content: flex-end;
+}
+
+/* k349: pending indicator in the bubble or beside the queue's withdrawal action. */
+.ic-send-pending {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  font-size: 11px;
+  white-space: nowrap;
+  color: var(--text-secondary);
 }
 
 .ic-msg-bubble {
@@ -3072,54 +3091,62 @@ code, pre, .ic-mono {
   }
 }
 
-.ic-row.ic-waiting-options {
-  min-width: 0;
-  gap: 6px;
-}
-
-.ic-btn.ic-waiting-option {
-  min-width: 0;
-  max-width: 100%;
-  min-height: 28px;
-  height: auto;
-  padding-block: 4px;
-  white-space: normal;
-  overflow-wrap: anywhere;
-  text-align: left;
-  line-height: 1.35;
-}
-
-/* k159 Card detail pending-question options: a long option (a sentence, a repo path, a token without any break
- * opportunity) wraps inside its button instead of pushing the button past the card and the viewport. Phones stack
- * the options as full-width rows; desktop keeps them inline and lets a long one wrap at the row width. The card's
- * title / why / recommendation break long tokens too, and on phones the plan card's note + two actions wrap. */
+/* k346 An open decision outside the Wish Desk (card detail, topic chat): a summary and the way to its card. Long
+ * tokens break inside it (k159); a long first question is clamped, since the desk shows all of it. */
 .ic-card.ic-question-card {
   overflow-wrap: anywhere;
+  border-color: var(--status-warn-border);
+  background: var(--status-warn-bg);
 }
 
-.ic-row.ic-question-options {
-  min-width: 0;
+.ic-decision-notice-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
 }
 
-.ic-btn.ic-question-option {
+.ic-decision-notice-head strong {
+  flex: 1;
   min-width: 0;
-  max-width: 100%;
-  min-height: 28px;
-  height: auto;
-  padding-block: 4px;
-  justify-content: flex-start;
-  white-space: normal;
-  overflow-wrap: anywhere;
-  text-align: left;
-  line-height: 1.35;
+  color: var(--status-warn);
+}
+
+.ic-decision-notice-head .ic-badge {
+  flex-shrink: 0;
+}
+
+.ic-decision-notice-brief {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
+.ic-decision-notice > .ic-btn {
+  align-self: flex-start;
+}
+
+.ic-decision-notice.is-put-aside {
+  border-color: var(--border-default);
+  background: var(--surface-base);
+}
+
+.ic-decision-notice.is-put-aside .ic-decision-notice-head strong,
+.ic-decision-notice.is-put-aside .ic-decision-notice-brief {
+  color: var(--text-secondary);
 }
 
 @media (max-width: 860px) {
-  .ic-row.ic-question-options {
-    flex-direction: column;
-    align-items: stretch;
+  .ic-decision-notice > .ic-btn {
+    align-self: stretch;
+    justify-content: center;
+    min-height: 40px;
   }
 
+  /* k159 The plan card's note and its two actions wrap on phones. */
   .ic-card.ic-plan-card > .ic-input-row {
     flex-wrap: wrap;
   }
@@ -5533,12 +5560,16 @@ code, pre, .ic-mono {
 .ic-artifact-open {
   flex: 1;
   min-width: 0;
-  padding: 12px 16px;
+  padding: 12px 0 12px 16px;
   text-align: left;
   background: transparent;
   border: 0;
   color: var(--text-secondary);
   cursor: pointer;
+}
+
+.ic-artifact-open > svg {
+  flex-shrink: 0;
 }
 
 .ic-artifact-open > span {
@@ -5548,6 +5579,11 @@ code, pre, .ic-mono {
 .ic-artifact-open .ic-kb-row-title {
   display: block;
   margin-bottom: 3px;
+}
+
+.ic-artifact-open .ic-kb-row-meta {
+  flex-wrap: wrap;
+  row-gap: 2px;
 }
 
 .ic-kb-row {
@@ -5779,6 +5815,436 @@ code, pre, .ic-mono {
   white-space: nowrap;
   font-size: 11.5px;
   padding: 1px 5px;
+}
+
+/* ==========================================================================
+ * k333 Visual blocks (`wishrun-visual` fences): bar, line and step flow.
+ * The width is definite because size containment gives the block no intrinsic width, and a chat bubble shrinks to
+ * fit its content. Every text colour is set here, so a block pasted into the accent-filled user bubble stays legible.
+ * ========================================================================== */
+.ic-viz {
+  container: viz / inline-size;
+  box-sizing: border-box;
+  width: 640px;
+  max-width: 100%;
+  margin: 0;
+  padding: var(--space-3) var(--space-4) var(--space-4);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.ic-viz ul,
+.ic-viz ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ic-viz-num {
+  font-variant-numeric: tabular-nums;
+}
+
+.ic-viz-title {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text-heading);
+}
+
+.ic-viz-summary {
+  margin: 2px 0 0;
+  color: var(--text-primary);
+}
+
+.ic-viz-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--space-3);
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.ic-viz .is-s1 { --viz-ink: var(--viz-1); }
+.ic-viz .is-s2 { --viz-ink: var(--viz-2); }
+.ic-viz .is-s3 { --viz-ink: var(--viz-3); }
+.ic-viz .is-s4 { --viz-ink: var(--viz-4); }
+.ic-viz .is-s5 { --viz-ink: var(--viz-5); }
+.ic-viz .is-s6 { --viz-ink: var(--viz-6); }
+
+.ic-viz-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px var(--space-4);
+  padding-top: var(--space-2) !important;
+  color: var(--text-secondary);
+}
+
+.ic-viz-legend li {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ic-viz-legend .ic-viz-num {
+  color: var(--text-primary);
+}
+
+.ic-viz-key {
+  flex: 0 0 auto;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  background: var(--viz-ink);
+}
+
+/* Bars: one grid for the whole chart, so every track has the same width and lengths compare across rows. */
+.ic-viz-bars {
+  --viz-zero: 0%; /* zero line; VisualBlock.jsx sets it per chart */
+  display: grid;
+  grid-template-columns: fit-content(34%) minmax(0, 1fr) max-content;
+  align-items: center;
+  gap: 8px var(--space-3);
+  margin-top: var(--space-3) !important;
+}
+
+.ic-viz-bars.is-grouped {
+  row-gap: 2px;
+}
+
+.ic-viz-bars li {
+  display: contents;
+}
+
+.ic-viz-bar-label {
+  grid-column: 1;
+  color: var(--text-primary);
+}
+
+.ic-viz-track {
+  grid-column: 2;
+  position: relative;
+  height: 16px;
+}
+
+.is-grouped .ic-viz-track {
+  height: 12px;
+}
+
+.is-grouped .ic-viz-bar-label,
+.is-grouped .ic-viz-bar-label + .ic-viz-track,
+.is-grouped .ic-viz-bar-label + .ic-viz-track + .ic-viz-bar-value {
+  margin-top: 8px;
+}
+
+.ic-viz-track::before {
+  content: "";
+  position: absolute;
+  inset: -4px auto -4px var(--viz-zero);
+  width: 1px;
+  background: var(--border-strong);
+}
+
+.ic-viz-fill {
+  position: absolute;
+  inset-block: 0;
+  min-width: 2px;
+  border-radius: 0 4px 4px 0;
+  background: var(--viz-ink);
+}
+
+.ic-viz-fill.is-negative {
+  border-radius: 4px 0 0 4px;
+}
+
+.ic-viz-bar-value {
+  grid-column: 3;
+  text-align: right;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+/* Line: the SVG stretches to the plot box; dots and labels are HTML placed by percentage, so text never distorts. */
+.ic-viz-line {
+  display: grid;
+  grid-template: 184px 20px / max-content minmax(0, 1fr);
+  column-gap: var(--space-2);
+  /* Room for a value printed above a dot that touches the top grid line. */
+  margin-top: var(--space-6);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+.ic-viz-line.is-low {
+  grid-template-rows: 184px 36px;
+}
+
+.ic-viz-yaxis {
+  display: grid;
+  text-align: right;
+}
+
+.ic-viz-yaxis span {
+  grid-area: 1 / 1;
+  align-self: start;
+  position: relative;
+  line-height: 1;
+  transform: translateY(-50%);
+}
+
+.ic-viz-plot,
+.ic-viz-xaxis {
+  --viz-label: 48%; /* widest label; VisualBlock.jsx sets it per chart */
+  position: relative;
+  margin-inline: 6px;
+}
+
+.ic-viz-plot svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.ic-viz-grid {
+  stroke: var(--border-default);
+  stroke-width: 1px;
+  vector-effect: non-scaling-stroke;
+}
+
+.ic-viz-path {
+  fill: none;
+  stroke: var(--viz-ink);
+  stroke-width: 2px;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.ic-viz-dot {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-full);
+  background: var(--viz-ink);
+  box-shadow: 0 0 0 2px var(--surface-raised);
+  transform: translate(-50%, -50%);
+}
+
+.ic-viz-end {
+  position: absolute;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1;
+  white-space: nowrap;
+  /* Halo in the block's own colour: grid lines and steep segments never strike through a value. */
+  text-shadow: 0 0 2px var(--surface-raised), 0 0 2px var(--surface-raised), 0 0 3px var(--surface-raised), 0 0 3px var(--surface-raised);
+  transform: translate(-50%, calc(-100% - 9px));
+}
+
+.ic-viz-end.is-below { transform: translate(-50%, 9px); }
+.ic-viz-end.is-start { transform: translate(-4px, calc(-100% - 9px)); }
+.ic-viz-end.is-start.is-below { transform: translate(-4px, 9px); }
+.ic-viz-end.is-end { transform: translate(calc(-100% + 4px), calc(-100% - 9px)); }
+.ic-viz-end.is-end.is-below { transform: translate(calc(-100% + 4px), 9px); }
+
+.ic-viz-xaxis {
+  grid-column: 2;
+}
+
+.ic-viz-xaxis span {
+  position: absolute;
+  bottom: 0;
+  max-width: var(--viz-label);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.2;
+  transform: translateX(-50%);
+}
+
+.ic-viz-xaxis .is-start { transform: translateX(-4px); }
+.ic-viz-xaxis .is-end { transform: translateX(calc(-100% + 4px)); }
+
+.ic-viz-more {
+  margin-top: var(--space-3);
+}
+
+.ic-viz-more > summary {
+  width: fit-content;
+  cursor: pointer;
+  color: var(--text-secondary);
+}
+
+.ic-viz-more[open] > summary {
+  margin-bottom: var(--space-2);
+}
+
+.ic-viz-table-wrap {
+  overflow-x: auto;
+}
+
+.ic-viz-table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+.ic-viz .ic-viz-table th,
+.ic-viz .ic-viz-table td {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border-default);
+  color: var(--text-primary);
+  font-weight: 400;
+  text-align: right;
+}
+
+.ic-viz .ic-viz-table thead th {
+  color: var(--text-secondary);
+}
+
+.ic-viz .ic-viz-table th:first-child {
+  text-align: left;
+}
+
+/* Steps: status is icon + word + colour, never colour alone. */
+.ic-viz-steps {
+  margin-top: var(--space-3) !important;
+}
+
+.ic-viz-steps li {
+  --step-ink: var(--status-todo);
+  --step-bg: var(--status-todo-bg);
+  --step-line: var(--status-todo-border);
+  position: relative;
+  display: flex;
+  gap: var(--space-3);
+  padding-bottom: var(--space-3);
+}
+
+.ic-viz-steps li:last-child {
+  padding-bottom: 0;
+}
+
+.ic-viz-steps .is-done { --step-ink: var(--diff-add-text); --step-bg: var(--diff-add-bg); --step-line: color-mix(in srgb, var(--diff-add-text) 40%, transparent); }
+.ic-viz-steps .is-doing { --step-ink: var(--status-info); --step-bg: var(--status-info-bg); --step-line: var(--status-info-border); }
+.ic-viz-steps .is-blocked { --step-ink: var(--status-warn); --step-bg: var(--status-warn-bg); --step-line: var(--status-warn-border); }
+.ic-viz-steps .is-failed { --step-ink: var(--status-danger); --step-bg: var(--status-danger-bg); --step-line: var(--status-danger-border); }
+
+.ic-viz-steps li:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  top: 26px;
+  bottom: 2px;
+  left: 11px;
+  width: 2px;
+  background: var(--border-default);
+}
+
+.ic-viz-step-icon {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  box-sizing: border-box;
+  border: 1px solid var(--step-line);
+  border-radius: var(--radius-full);
+  background: var(--step-bg);
+  color: var(--step-ink);
+}
+
+.ic-viz-steps .is-todo .ic-viz-step-icon {
+  border-style: dashed;
+}
+
+.ic-viz-step-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-top: 2px;
+}
+
+.ic-viz-step-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.ic-viz-step-label {
+  min-width: 0;
+  font-weight: 600;
+}
+
+.ic-viz-step-status {
+  flex: 0 0 auto;
+  padding: 0 7px;
+  border: 1px solid var(--step-line);
+  border-radius: var(--radius-full);
+  background: var(--step-bg);
+  color: var(--step-ink);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ic-viz-step-note {
+  color: var(--text-secondary);
+}
+
+.ic-viz.is-invalid {
+  border-color: var(--status-warn-border);
+}
+
+.ic-viz-invalid-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  color: var(--status-warn);
+}
+
+.ic-viz-invalid-head span {
+  color: var(--text-secondary);
+}
+
+@container viz (max-width: 400px) {
+  .ic-viz-bars {
+    grid-template-columns: minmax(0, 1fr) max-content;
+    row-gap: 2px;
+  }
+
+  .ic-viz-bars .ic-viz-bar-label {
+    grid-row: auto !important;
+    grid-column: 1 / -1;
+    margin-top: 6px;
+  }
+
+  .ic-viz-bars .ic-viz-track {
+    grid-column: 1;
+  }
+
+  .ic-viz-bars .ic-viz-bar-value {
+    grid-column: 2;
+  }
+
+  .is-grouped .ic-viz-bar-label + .ic-viz-track,
+  .is-grouped .ic-viz-bar-label + .ic-viz-track + .ic-viz-bar-value {
+    margin-top: 0;
+  }
+
+  .ic-viz-xaxis span {
+    max-width: max(var(--viz-label), 21%);
+  }
+
+  .ic-viz-xaxis .is-minor {
+    display: none;
+  }
 }
 
 .ic-media-figure {
@@ -7203,22 +7669,6 @@ code, pre, .ic-mono {
 }
 
 @media (max-width: 860px) {
-  .ic-topbar {
-    height: auto;
-    padding: 0 var(--space-3);
-    gap: var(--space-2);
-  }
-
-  /* Reserve the menu, planet and connection indicator before wrapping actions. */
-  .ic-topbar-left { min-width: 102px; }
-
-  .ic-topbar-brand {
-    border-right: none;
-    padding-right: 0;
-  }
-
-  .ic-topbar-context,
-  .ic-brand-version,
   .ic-search-pill-text,
   .ic-search-pill-kbd,
   .ic-topbar-add-project,
@@ -7230,11 +7680,6 @@ code, pre, .ic-mono {
     width: 34px;
     padding: 0;
     justify-content: center;
-  }
-
-  .ic-btn.ic-mobile-menu-btn,
-  .ic-mobile-menu-btn {
-    display: inline-flex;
   }
 
   .ic-mobile-scrim {
@@ -7363,13 +7808,6 @@ code, pre, .ic-mono {
     overflow: hidden;
   }
 
-  .ic-phone-panels {
-    display: flex;
-    padding: 0 var(--space-3);
-    border-bottom: 1px solid var(--border-default);
-    background: var(--surface-base);
-  }
-
   /* Keep transient feedback clear of the composer and Stop. Show the latest update first. */
   .ic-toasts {
     top: max(var(--space-2), env(safe-area-inset-top));
@@ -7386,35 +7824,9 @@ code, pre, .ic-mono {
     overflow-wrap: anywhere;
   }
 
-  .ic-phone-panels button {
-    flex: 1;
-    min-height: 42px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    font-size: 13px;
-    font-weight: 550;
-    border: 0;
-    border-bottom: 2px solid transparent;
-    color: var(--text-secondary);
-    background: transparent;
-  }
-
-  .ic-phone-panels button[aria-pressed="true"] {
-    color: var(--text-accent);
-    border-bottom-color: var(--accent-block);
-  }
-
-  .ic-phone-panels .ic-mono {
-    font-size: 11px;
-    background: var(--surface-row);
-    border-radius: var(--radius-full);
-    padding: 2px 6px;
-  }
-
-  .ic-workbench[data-phone-panel="chat"] .ic-board-pane,
-  .ic-workbench[data-phone-panel="board"] .ic-chat-pane {
+  .ic-workbench:not([data-phone-panel="chat"]) > .ic-chat-pane,
+  .ic-workbench:not([data-phone-panel="board"]) > .ic-board-pane,
+  .ic-workbench:not([data-phone-panel="home"]) > .ic-phone-home {
     display: none;
   }
 
@@ -9141,15 +9553,6 @@ button.ic-drawer-dependency-chip:hover {
   font-variant-numeric: tabular-nums;
 }
 
-.ic-msg-len.is-over {
-  padding: 0 6px;
-  border: 1px solid var(--status-warn-border);
-  border-radius: var(--radius-xs);
-  background: var(--status-warn-bg);
-  color: var(--status-warn);
-  font-weight: 600;
-}
-
 /* ==========================================================================
  * k172 Phone quota strip: supersedes the old multi-row wrap below 768px.
  * On narrow viewports (<= 860px), the strip stays on one horizontal row with pinned
@@ -9663,6 +10066,12 @@ button.ic-drawer-dependency-chip:hover {
  * ========================================================================== */
 .ic-quota-page-acts {
   flex-wrap: wrap;
+}
+
+.ic-quota-auto {
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
 }
 
 /* Auto-fit instead of a fixed 3 columns: at 1120 a third column leaves ~250px cards whose action row wraps. */
@@ -11134,13 +11543,6 @@ button.ic-drawer-dependency-chip:hover {
 /* Top bar: only the live-stream dot remains next to the wordmark. */
 .ic-brand-live {
   padding: 0 2px;
-}
-
-/* <=860px used to hide the whole version pill (dot + text); with the text gone the 7px dot fits, so keep it. */
-@media (max-width: 860px) {
-  .ic-brand-version.ic-brand-live {
-    display: inline-flex;
-  }
 }
 
 /* ==========================================================================
@@ -12853,10 +13255,7 @@ button.ic-drawer-dependency-chip:hover {
   color: var(--text-muted);
 }
 
-/* Topbar approval inbox */
-.ic-inbox-wrap {
-  position: relative;
-}
+/* Topbar button of the Wish Desk */
 .ic-inbox-pill {
   display: inline-flex;
   align-items: center;
@@ -12887,96 +13286,6 @@ button.ic-drawer-dependency-chip:hover {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-}
-.ic-inbox-popover {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 8px);
-  z-index: 60;
-  width: 340px;
-  max-width: calc(100vw - 24px);
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-default);
-  background: var(--surface-raised);
-  box-shadow: var(--shadow-modal);
-  overflow: hidden;
-}
-.ic-inbox-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 11px 14px;
-  border-bottom: 1px solid var(--border-subtle);
-  font-size: 13px;
-}
-.ic-inbox-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-  padding: 22px 16px 24px;
-  font-size: 12.5px;
-  color: var(--text-secondary);
-  text-align: center;
-  background-image: radial-gradient(64% 58% at 50% 0%, color-mix(in srgb, var(--brand-core) 7%, transparent) 0%, transparent 74%);
-}
-.ic-inbox-list {
-  max-height: 340px;
-  overflow-y: auto;
-  padding: 4px;
-}
-.ic-inbox-item {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 9px 10px;
-  border: none;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text-primary);
-  text-align: left;
-  cursor: pointer;
-}
-.ic-inbox-item:hover {
-  background: var(--surface-control-hover);
-}
-.ic-inbox-item-icon,
-.ic-inbox-item-arrow {
-  color: var(--text-muted);
-  flex-shrink: 0;
-}
-.ic-inbox-item-body {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.ic-inbox-item-top {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-.ic-inbox-item-title {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-size: 12.5px;
-  font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.ic-inbox-item-top > .ic-badge {
-  flex-shrink: 0;
-}
-.ic-inbox-item-sub {
-  font-size: 11.5px;
-  color: var(--text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 /* Command palette enhancements */
@@ -13056,29 +13365,7 @@ button.ic-drawer-dependency-chip:hover {
 }
 
 @media (max-width: 560px) {
-  .ic-topbar { padding: 0 10px; gap: 6px; position: relative; }
-  .ic-topbar-left { gap: 6px; min-width: 92px; }
-  .ic-topbar-brand { gap: 6px; }
-  .ic-brand-name { font-size: clamp(13.5px, 4vw, 15px); letter-spacing: 0.015em; }
-  .ic-topbar-right { gap: 3px; }
-  .ic-topbar-right .ic-btn.icon,
-  .ic-topbar-right .ic-search-pill { padding: 0 6px; min-width: 30px; height: 30px; }
-  .ic-inbox-pill { padding: 0 6px; gap: 4px; }
-  .ic-inbox-pill-text { display: none; }
-  .ic-inbox-pill-count { padding: 0 4px; }
-  .ic-inbox-wrap { position: static; }
-  .ic-inbox-popover { right: 12px; }
   .ic-set-dir-row { min-width: 0; max-width: none; width: 100%; }
-}
-/* Card 146/162 The planet and the status dot stay side by side (no column stacking): tighten chrome at <=355px so
-   wider Linux/fallback font metrics keep clear space between the brand mark and crowded actions down to 320px. */
-@media (max-width: 355px) {
-  .ic-topbar { padding-inline: 4px; gap: 2px; }
-  .ic-topbar-left { gap: 2px; min-width: 80px; }
-  .ic-topbar-brand { gap: 3px; }
-  .ic-brand-live { padding: 0; }
-  .ic-inbox-pill { padding: 0 5px; gap: 3px; }
-  .ic-inbox-pill-count { padding: 0 3px; min-width: 16px; }
 }
 /* Keep the planet and the connection indicator when extra inbox/logout actions need the space. */
 @container identity (max-width: 178px) {
@@ -14183,6 +14470,10 @@ button.ic-drawer-dependency-chip:hover {
   min-width: 0;
 }
 
+.ic-artifact-drawer {
+  width: min(1200px, 94vw);
+}
+
 .ic-file-preview-head {
   display: flex;
   align-items: center;
@@ -14320,6 +14611,10 @@ button.ic-drawer-dependency-chip:hover {
   flex-shrink: 0;
 }
 
+.ic-file-preview-banner svg {
+  flex-shrink: 0;
+}
+
 .ic-file-preview-body:not(.is-flush) .ic-file-preview-banner {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
@@ -14421,6 +14716,16 @@ button.ic-drawer-dependency-chip:hover {
   min-height: 360px;
   border: 0;
   background: var(--surface-base);
+}
+
+/* A page without its own background expects white paper and black text, also inside the dark theme. */
+.ic-artifact-frame {
+  color-scheme: light;
+  background: Canvas;
+}
+
+.ic-select.ic-artifact-version {
+  width: auto;
 }
 
 .ic-file-preview-media-stage {
@@ -14550,6 +14855,69 @@ button.ic-drawer-dependency-chip:hover {
   white-space: normal;
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+
+/* Card 364: the plan under the progress line. The current step is marked by icon, weight, tint and a label. */
+.ic-agent-todo-count {
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+.ic-agent-todos {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0 -8px;
+  padding: 0;
+  list-style: none;
+}
+
+.ic-agent-todo {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--text-primary);
+}
+
+.ic-agent-todo > svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--text-secondary);
+}
+
+.ic-agent-todo-text {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ic-agent-todo[data-status="completed"] {
+  color: var(--text-secondary);
+}
+
+.ic-agent-todo[data-status="completed"] > svg,
+.ic-agent-todo[data-status="in_progress"] > svg {
+  color: var(--text-accent);
+}
+
+.ic-agent-todo[data-status="in_progress"] {
+  background: var(--accent-soft);
+  font-weight: 600;
+}
+
+.ic-agent-todo-now {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-accent);
 }
 
 .ic-todo-card[draggable="true"] {
@@ -14802,7 +15170,7 @@ html:lang(en) .ic-board-pane > .ic-subtabs .ic-tab-btn {
     flex: none;
   }
   /* Card 146 One row only: wrapping left a lone icon on a second line and centred the logo between the two lines.
-     Group order: activity badges | approval inbox | search | "More" (language, sign-out, theme in a tray). */
+     Group order: approval inbox | search | "More" (settings, language, sign-out, theme in a tray). */
   .ic-topbar-right {
     gap: 0;
     flex-wrap: nowrap;
@@ -14823,7 +15191,7 @@ html:lang(en) .ic-board-pane > .ic-subtabs .ic-tab-btn {
   .ic-topbar-tools.is-closing {
     display: flex;
     position: absolute;
-    top: calc(100% + 10px);
+    top: calc(100% + 14px);
     right: 0;
     z-index: 60;
     gap: 4px;
@@ -14850,20 +15218,10 @@ html:lang(en) .ic-board-pane > .ic-subtabs .ic-tab-btn {
   .ic-topbar-right .ic-inbox-wrap:has(> .ic-inbox-pill) {
     margin-inline: 4px;
   }
-  .ic-topbar-right > .ic-badge {
-    padding-inline: 3px;
-    gap: 2px;
-  }
-  .ic-topbar-right > .ic-badge + .ic-badge { margin-inline-start: 3px; }
-  .ic-topbar-right > .ic-badge .ic-activity-label { display: none; }
-  .ic-topbar-right > .ic-badge .ic-activity-icon { display: inline-block; }
   html:lang(en) .ic-board-pane > .ic-subtabs > .ic-tab-group .ic-tab-btn svg:not(.ic-progress-ring) {
     display: none;
   }
 }
-
-/* Card 146 The <=389px rule that stacked both activity counts in one column is gone: with language / theme / sign-out
-   in the "More" tray the counts fit side by side down to 320px, so every phone width keeps a single row. */
 
 @media (max-width: 600px) {
   .ic-settings-minimal .ic-settings-nav-bar .ic-settings-tabs {
@@ -16051,7 +16409,6 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 }
 
 .ic-board-summary.is-closing,
-.ic-inbox-popover.is-closing,
 .ic-new-menu.is-closing,
 .ic-filter-pop.is-closing,
 .ic-effort-menu.is-closing,
@@ -16068,7 +16425,6 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 
 .ic-new-menu,
 .ic-rail-pop,
-.ic-inbox-popover,
 .ic-filter-pop,
 .ic-ctx-panel,
 .ic-effort-menu,
@@ -16614,6 +16970,36 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   overflow-wrap: anywhere;
 }
 
+.ic-diag-stalls {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0 12px;
+  list-style: none;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--surface-base);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ic-diag-stalls li {
+  display: grid;
+  grid-template-columns: 8.5em minmax(max-content, 1fr) auto;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 7px 0;
+  color: var(--text-secondary);
+}
+
+.ic-diag-stalls li + li {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.ic-diag-stalls strong {
+  color: var(--text-heading);
+}
+
 .ic-diag-details {
   display: flex;
   flex-direction: column;
@@ -16917,7 +17303,6 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   .ic-thinking-box.is-thinking-live .ic-thinking-icon.is-active,
   .ic-card-live-icon.is-thinking,
   .ic-loading-ring,
-  .ic-inbox-popover.is-closing,
   .ic-new-menu.is-closing,
   .ic-filter-pop.is-closing,
   .ic-effort-menu.is-closing,
@@ -16956,7 +17341,6 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   .ic-board-summary.is-closing,
   .ic-new-menu,
   .ic-rail-pop,
-  .ic-inbox-popover,
   .ic-filter-pop,
   .ic-ctx-panel,
   .ic-effort-menu,
@@ -17088,51 +17472,6 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
    Token-only colors (zero hex / rgb / rgba literals) across all 5 palettes.
    ========================================================================== */
 
-.ic-inbox-head-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.ic-inbox-deck-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 26px;
-  padding: 0 9px;
-  border-radius: var(--radius-full);
-  border: 1px solid var(--accent-border);
-  background: var(--accent-soft);
-  color: var(--text-accent);
-  font-size: 11.5px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background var(--motion-fast) ease, border-color var(--motion-fast) ease;
-}
-
-.ic-inbox-deck-btn:hover {
-  background: color-mix(in srgb, var(--accent-block) 16%, var(--surface-raised));
-  border-color: var(--accent-block);
-}
-
-.ic-inbox-deck-btn:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
-}
-
-.ic-inbox-foot-deck {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 8px 12px;
-  border-top: 1px solid var(--border-subtle);
-  background: var(--surface-header-band);
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
 .ic-shortcuts-section-title {
   margin-top: 10px;
   padding: 8px 16px 4px;
@@ -17144,6 +17483,31 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 }
 
 /* Centered full-stage backdrop & shell */
+/* Keep feedback clear of the next card's answer buttons, including during rapid submissions. */
+.ic-toasts[data-desk-open] {
+  top: max(8px, env(safe-area-inset-top));
+  bottom: auto;
+  max-height: 28dvh;
+  overflow-y: auto;
+  flex-direction: column-reverse;
+}
+
+.ic-toasts[data-desk-open] .ic-toast {
+  flex-shrink: 0;
+}
+
+.ic-toasts[data-desk-open] .ic-toast:is(.success, .info):not(:last-child):not(:has(.ic-toast-open)) {
+  display: none;
+}
+
+@media (min-width: 861px) {
+  .ic-toasts[data-desk-open] {
+    /* Leave the tabs on the left and the refresh/close buttons on the right accessible. */
+    right: max(120px, calc(50vw - 460px));
+    max-width: min(380px, calc(100vw - 640px));
+  }
+}
+
 .ic-deck-backdrop {
   position: fixed;
   inset: 0;
@@ -17158,8 +17522,8 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 }
 
 .ic-deck-stage {
-  width: min(920px, 100%);
-  max-height: calc(100dvh - 40px);
+  width: min(1120px, 100%);
+  height: min(760px, calc(100dvh - 40px));
   display: flex;
   flex-direction: column;
   border-radius: var(--radius-xl);
@@ -17172,9 +17536,8 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   animation: ic-modal-enter var(--motion-enter) var(--ease-enter) both;
 }
 
-.ic-deck-stage.is-list-mode,
-.ic-deck-stage.has-thread {
-  width: min(1160px, 100%);
+.ic-deck-stage:focus {
+  outline: none;
 }
 
 .ic-deck-stage.is-closing {
@@ -17300,6 +17663,14 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   color: var(--status-warn);
 }
 
+/* k346 Notes stay on the pending tab without counting as pending. */
+.ic-deck-tab-notes {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
 /* Non-intrusive arrival banner */
 .ic-deck-arrival-bar {
   display: flex;
@@ -17329,16 +17700,325 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   flex-shrink: 0;
 }
 
-/* Main stage body */
+/* k350 Main stage body: the list on the left, the selected card on the right, each with its own scrolling. */
 .ic-deck-body {
   flex: 1 1 auto;
   min-height: 0;
   min-width: 0;
-  overflow-y: auto;
-  padding: 18px 20px 20px;
+  display: grid;
+  grid-template-columns: clamp(280px, 34%, 380px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+
+/* k370 The left column: archive filter (handled tab), the scrolling list, and the pager that stays at the bottom. */
+.ic-deck-side {
+  min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  border-right: 1px solid var(--border-default);
+  container: deck-side / inline-size;
+}
+
+.ic-deck-filter {
+  flex: none;
+  display: flex;
+  gap: 4px;
+  padding: 8px 12px 4px;
+}
+
+.ic-deck-list {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px 8px 10px;
+}
+
+.ic-deck-group {
+  flex: none;
+}
+
+.ic-deck-pager {
+  flex: none;
+  padding: 2px 10px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ic-deck-list > .ic-deck-pager {
+  margin-top: auto;
+  border-top: none;
+}
+
+.ic-deck-pager-info,
+.ic-deck-pages,
+.ic-deck-page-size {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.ic-deck-pager-info {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  min-height: 24px;
+  column-gap: 8px;
+}
+
+.ic-deck-pages {
+  padding: 2px 0 4px;
+}
+
+.ic-deck-page-step:first-child {
+  margin-right: auto;
+}
+
+.ic-deck-page-step:last-child {
+  margin-left: auto;
+}
+
+.ic-deck-page-btn,
+.ic-deck-page-step {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-width: 26px;
+  height: 26px;
+  padding: 0 6px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ic-deck-page-size .ic-deck-page-btn {
+  height: 22px;
+}
+
+.ic-deck-page-btn:hover,
+.ic-deck-page-step:hover {
+  background-color: var(--surface-control);
+  color: var(--text-primary);
+}
+
+.ic-deck-page-btn[aria-current],
+.ic-deck-page-btn[aria-pressed="true"] {
+  background-color: var(--accent-soft);
+  color: var(--text-accent);
+  font-weight: 600;
+}
+
+.ic-deck-page-step[aria-disabled="true"] {
+  background-color: transparent;
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.ic-deck-page-btn:focus-visible,
+.ic-deck-page-step:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+/* Five numbers, two gaps and both words need this much. Below it the arrows stand alone, still named for a reader. */
+@container deck-side (max-width: 330px) {
+  .ic-deck-page-step span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+
+.ic-deck-group-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  margin: 0;
+  padding: 0 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.ic-deck-group.is-redline .ic-deck-group-head {
+  color: var(--status-danger);
+}
+
+.ic-deck-group-count {
+  font-variant-numeric: tabular-nums;
+}
+
+.ic-deck-group-hint {
+  font-weight: 400;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ic-deck-read-all {
+  flex: none;
+  height: 24px;
+  margin: 0 -6px 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-accent);
+  font: inherit;
+  cursor: pointer;
+}
+
+.ic-deck-read-all:hover:not(:disabled) {
+  background: var(--surface-control);
+}
+
+.ic-deck-read-all:disabled {
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.ic-deck-group.is-notes:not(:first-child) {
+  margin-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.ic-deck-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.ic-deck-row {
+  position: relative;
+  height: 44px;
+}
+
+.ic-deck-row.is-note {
+  height: 32px;
+}
+
+.ic-deck-row-main {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.ic-deck-row.is-note .ic-deck-row-main {
+  padding-right: 84px;
+}
+
+.ic-deck-row-main:hover {
+  background: var(--surface-row);
+}
+
+.ic-deck-row.is-active .ic-deck-row-main {
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--accent-block);
+}
+
+.ic-deck-row-main:focus-visible,
+.ic-deck-read-all:focus-visible,
+.ic-deck-row-read:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.ic-deck-row-title,
+.ic-deck-row-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ic-deck-row-title {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 18px;
+}
+
+.ic-deck-row.is-note .ic-deck-row-title {
+  font-weight: 400;
+}
+
+.ic-deck-row-meta {
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--text-secondary);
+}
+
+.ic-deck-row-read {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 4px;
+  margin: auto 0;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ic-deck-row-read:hover:not(:disabled) {
+  background: var(--surface-control);
+  color: var(--text-primary);
+}
+
+.ic-deck-detail {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Nothing to list: the empty state takes the whole stage. */
+.ic-deck-detail:only-child {
+  grid-column: 1 / -1;
+}
+
+.ic-btn.ic-deck-back {
+  display: none;
+}
+
+.ic-deck-empty-title:focus,
+.ic-deck-card-title:focus {
+  outline: none;
+  box-shadow: none;
 }
 
 .ic-deck-empty {
@@ -17368,133 +18048,13 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   line-height: 1.55;
 }
 
-/* Stack pager strip */
-.ic-deck-pager {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
-.ic-deck-pager-nav {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.ic-deck-pager-index {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-
-.ic-deck-pager-dots {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  max-width: 100%;
-  overflow-x: auto;
-  padding: 2px 0;
-}
-
-.ic-deck-pager-dot {
-  width: 24px;
-  height: 7px;
-  border-radius: var(--radius-full);
-  border: 1px solid var(--border-default);
-  background: var(--surface-control);
-  cursor: pointer;
-  padding: 0;
-  flex-shrink: 0;
-  transition: width var(--motion-fast) ease, background var(--motion-fast) ease, border-color var(--motion-fast) ease;
-}
-
-.ic-deck-pager-dot.is-active {
-  width: 36px;
-  background: var(--accent-block);
-  border-color: var(--accent-block);
-}
-
-.ic-deck-pager-dot:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
-}
-
-/* Centered card + optional docked thread split */
-.ic-deck-stack-layout {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 16px;
-  align-items: start;
-  min-width: 0;
-}
-
-.ic-deck-stack-layout.has-thread {
-  grid-template-columns: minmax(0, 1.45fr) minmax(290px, 0.9fr);
-}
-
-/* Tactile stacked-paper depth behind active card */
-.ic-deck-stack-shell {
-  position: relative;
-  min-width: 0;
-  padding-bottom: 0;
-}
-
-.ic-deck-stack-shell.has-depth-1 {
-  padding-bottom: 9px;
-}
-
-.ic-deck-stack-shell.has-depth-2 {
-  padding-bottom: 16px;
-}
-
-.ic-deck-stack-shell.has-depth-1::before,
-.ic-deck-stack-shell.has-depth-2::before {
-  content: "";
-  position: absolute;
-  left: 14px;
-  right: 14px;
-  bottom: 0;
-  height: 18px;
-  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
-  border: 1px solid var(--border-default);
-  background: var(--surface-panel);
-  z-index: 0;
-  pointer-events: none;
-}
-
-.ic-deck-stack-shell.has-depth-2::before {
-  bottom: 7px;
-}
-
-.ic-deck-stack-shell.has-depth-2::after {
-  content: "";
-  position: absolute;
-  left: 28px;
-  right: 28px;
-  bottom: 0;
-  height: 16px;
-  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
-  border: 1px solid var(--border-subtle);
-  background: var(--surface-row);
-  z-index: 0;
-  pointer-events: none;
-}
-
-/* Active centered card (header, host-authoritative facts bar and footer stay pinned while body scrolls) */
+/* The selected card (header, host-authoritative facts bar and footer stay pinned while body scrolls) */
 .ic-deck-card {
-  position: relative;
-  z-index: 1;
+  flex: 1 1 auto;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  max-height: calc(100dvh - 178px);
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--border-default);
   background: var(--surface-raised);
-  box-shadow: var(--shadow-floating);
   overflow: hidden;
   min-width: 0;
 }
@@ -17534,6 +18094,8 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 
 .ic-deck-card-title {
   margin: 0;
+  max-height: 14vh;
+  overflow-y: auto;
   font-family: var(--font-serif);
   font-size: 19px;
   font-weight: 600;
@@ -17597,6 +18159,7 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 
 /* Card content sections (independently scrollable so facts bar & footer remain anchored) */
 .ic-deck-card-sections {
+  position: relative;
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
@@ -17904,14 +18467,15 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   border-radius: var(--radius-sm);
   border: 1px dashed var(--border-strong);
   background: var(--surface-raised);
-  padding: 8px 12px;
+  padding: 3px 12px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 5px;
   transition: border-color var(--motion-fast) ease, background var(--motion-fast) ease;
 }
 
 .ic-deck-custom-wrap.is-active {
+  padding-bottom: 10px;
   border-style: solid;
   border-color: var(--accent-block);
   background: var(--accent-soft);
@@ -17922,6 +18486,7 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   align-items: center;
   gap: 9px;
   width: 100%;
+  min-height: 34px;
   border: none;
   background: transparent;
   padding: 2px 0;
@@ -18628,15 +19193,28 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   font-size: 13px;
 }
 
+.ic-deck-reply-undelivered {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--status-danger-border);
+  background: var(--status-danger-bg);
+  color: var(--status-danger);
+}
+
 /* In-card discussion thread panel */
 .ic-deck-thread-panel {
   border-radius: var(--radius-lg);
   border: 1px solid var(--border-default);
   background: var(--surface-raised);
-  box-shadow: var(--shadow-card);
   display: flex;
   flex-direction: column;
-  max-height: 620px;
+  flex-shrink: 0;
+  max-height: 420px;
   min-width: 0;
   overflow: hidden;
 }
@@ -18737,117 +19315,186 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   font-size: 12px;
 }
 
-/* List mode grid */
-.ic-deck-list-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-  min-width: 0;
-}
-
-.ic-deck-list-item {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 14px 16px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-default);
-  background: var(--surface-raised);
-  box-shadow: var(--shadow-card);
-  text-align: left;
-  min-width: 0;
-  transition: border-color var(--motion-fast) ease, box-shadow var(--motion-fast) ease;
-}
-
-.ic-deck-list-item:hover {
-  border-color: var(--accent-border);
-  box-shadow: var(--shadow-floating);
-}
-
-.ic-deck-list-item.is-active {
-  border-color: var(--accent-block);
-  box-shadow: inset 0 0 0 1px var(--accent-border), var(--shadow-card);
-}
-
-.ic-deck-list-item-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.ic-deck-list-item-title {
-  margin: 0;
-  font-family: var(--font-serif);
-  font-size: 15.5px;
-  font-weight: 600;
-  color: var(--text-heading);
-  line-height: 1.35;
-  overflow-wrap: anywhere;
-}
-
-.ic-deck-list-item-summary {
-  margin: 0;
-  font-size: 12.5px;
-  color: var(--text-secondary);
-  line-height: 1.48;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  overflow-wrap: anywhere;
-}
-
-.ic-deck-list-item-foot {
-  margin-top: auto;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border-subtle);
-  flex-wrap: wrap;
-}
-
-@media (max-width: 1040px) {
-  .ic-deck-stack-layout.has-thread {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
 @media (max-width: 860px) {
   .ic-deck-backdrop {
     padding: 0;
     align-items: stretch;
   }
 
-  .ic-deck-stage,
-  .ic-deck-stage.is-list-mode,
-  .ic-deck-stage.has-thread {
+  .ic-deck-stage {
     width: 100%;
-    max-height: 100dvh;
     height: 100dvh;
     border-radius: 0;
     border: none;
   }
 
+  /* One row, so the list keeps the height: the tabs say what the brand would. */
   .ic-deck-topbar {
-    padding: 10px 12px;
-    gap: 8px;
+    padding: 6px 10px;
+    gap: 6px;
+    flex-wrap: nowrap;
+  }
+
+  .ic-deck-topbar-left,
+  .ic-deck-topbar-right {
+    gap: 2px;
+    flex-wrap: nowrap;
+  }
+
+  .ic-deck-brand,
+  .ic-deck-tab-notes {
+    display: none;
+  }
+
+  .ic-deck-topbar .ic-deck-tab-btn {
+    padding: 0 8px;
+  }
+
+  .ic-deck-stage .ic-deck-topbar .ic-deck-topbar-right .ic-btn.icon {
+    width: 44px;
+    height: 44px;
   }
 
   .ic-deck-body {
-    padding: 12px;
-    gap: 10px;
+    grid-template-columns: minmax(0, 1fr);
   }
 
-  .ic-deck-card {
-    max-height: none;
+  .ic-deck-body[data-pane="detail"] .ic-deck-side,
+  .ic-deck-body[data-pane="list"] .ic-deck-detail:not(.is-empty) {
+    display: none;
   }
 
-  .ic-deck-card-sections {
-    overflow-y: visible;
+  .ic-deck-body:has(> .ic-deck-side + .ic-deck-detail.is-empty) {
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .ic-deck-side:not(.is-bare) + .ic-deck-detail.is-empty {
+    order: -1;
+  }
+
+  .ic-deck-side + .ic-deck-detail.is-empty .ic-deck-empty {
+    padding: 24px 20px;
+  }
+
+  .ic-deck-side {
+    border-right: none;
+  }
+
+  .ic-deck-list {
+    padding: 0 6px 6px;
+  }
+
+  .ic-deck-filter {
+    padding: 0 8px;
+  }
+
+  .ic-deck-pager {
+    padding: 0 6px env(safe-area-inset-bottom);
+  }
+
+  .ic-deck-pages {
+    gap: 0;
+    padding: 0;
+  }
+
+  .ic-deck-page-btn,
+  .ic-deck-page-step,
+  .ic-deck-page-size .ic-deck-page-btn {
+    min-width: 40px;
+    height: 40px;
+    border: 4px solid transparent;
+    border-radius: calc(var(--radius-xs) + 4px);
+    background-clip: padding-box;
+    font-size: 13px;
+  }
+
+  /* The same, with numbers as wide as a finger. */
+  @container deck-side (max-width: 385px) {
+    .ic-deck-page-step span {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+  }
+
+  .ic-deck-group-head {
+    height: 24px;
+  }
+
+  .ic-deck-group.is-notes .ic-deck-group-head,
+  .ic-deck-read-all {
+    height: 40px;
+  }
+
+  /* 14 rows fit on one screen: the button reaches into the gap above the section instead of making it taller. */
+  .ic-deck-group.is-notes:not(:first-child) .ic-deck-group-head {
+    height: 36px;
+    padding-bottom: 4px;
+  }
+
+  .ic-deck-row {
+    height: 54px;
+  }
+
+  .ic-deck-row.is-note,
+  .ic-deck-row-read {
+    height: 40px;
+  }
+
+  .ic-deck-row-title {
+    font-size: 14px;
+    line-height: 20px;
+  }
+
+  .ic-deck-row-meta {
+    font-size: 12px;
+    line-height: 17px;
+  }
+
+  /* Another card is one tap away in the list, not beside this one. */
+  .ic-deck-row.is-active .ic-deck-row-main {
+    background: transparent;
+    box-shadow: none;
+  }
+
+  .ic-btn.ic-deck-back {
+    display: inline-flex;
+    margin-left: -8px;
+  }
+
+  /* Four classes: the k81 block at the end sets 40px with up to three, and this is a decision, not a toolbar. */
+  .ic-deck-stage .ic-deck-body .ic-deck-detail .ic-btn,
+  .ic-deck-stage .ic-deck-body .ic-deck-detail .ic-deck-option,
+  .ic-deck-stage .ic-deck-body .ic-deck-detail .ic-deck-compare-mode-btn,
+  .ic-deck-stage .ic-deck-body .ic-deck-detail .ic-deck-custom-toggle,
+  .ic-deck-stage .ic-deck-body .ic-deck-detail .ic-input {
+    min-height: 44px;
+  }
+
+  .ic-deck-stage .ic-deck-body .ic-deck-detail .ic-btn.icon {
+    min-width: 44px;
+  }
+
+  .ic-deck-card-head {
+    padding-top: 6px;
+    padding-bottom: 10px;
+  }
+
+  .ic-deck-footer {
+    padding-top: 8px;
+    padding-bottom: calc(8px + env(safe-area-inset-bottom));
+    gap: 8px;
+  }
+
+  .ic-deck-actions-primary {
+    flex: 1 1 auto;
+  }
+
+  .ic-deck-actions-primary .ic-btn {
+    flex: 1 1 auto;
+    justify-content: center;
   }
 
   .ic-deck-card-head,
@@ -18858,7 +19505,6 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
     padding-right: 14px;
   }
 
-  .ic-deck-list-grid,
   .ic-deck-compare-sbs {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -18867,20 +19513,25 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .ic-deck-tab-btn,
-  .ic-deck-compare-mode-btn,
-  .ic-deck-actions-row .ic-btn,
-  .ic-deck-pager-nav .ic-btn {
-    min-height: 36px;
+  .ic-deck-stage .ic-deck-topbar .ic-deck-tabs .ic-deck-tab-btn {
+    min-height: 44px;
   }
 
-  .ic-deck-note-row {
-    flex-direction: column;
-    align-items: stretch;
-  }
-
-  .ic-deck-shortcut-foot {
+  .ic-deck-shortcut-foot,
+  .ic-deck-stage .ic-kbd {
     display: none;
+  }
+}
+
+/* A very low window (a phone on its side) has no room for pinned bars: the whole card scrolls. */
+@media (max-height: 560px) {
+  .ic-deck-card {
+    overflow-y: auto;
+  }
+
+  .ic-deck-card-sections {
+    flex: none;
+    overflow: visible;
   }
 }
 
@@ -19840,6 +20491,697 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 }
 
 /* ==========================================================================
+ * Card 372: phone shell (<= 860px): grey canvas, page head, bottom tab bar, rounded cards.
+ * The topic chat is a detail screen without page head and tab bar; its header carries the back button and the #81
+ * block below fits it to the keyboard. None of these elements is rendered on the desktop.
+ * ========================================================================== */
+@media (max-width: 860px) {
+  .ic-shell {
+    background: var(--surface-canvas);
+  }
+
+  /* --- Page head --- */
+  .ic-topbar {
+    height: auto;
+    min-height: calc(var(--phone-head-h) + env(safe-area-inset-top, 0px));
+    padding: env(safe-area-inset-top, 0px) 10px 0 var(--phone-gutter);
+    gap: var(--space-2);
+    background: transparent;
+    border: 0;
+  }
+
+  .ic-phone-head {
+    position: relative;
+    display: grid;
+    gap: 3px;
+    min-width: 0;
+    padding-block: 4px;
+  }
+
+  .ic-phone-head-title {
+    margin: 0;
+    overflow: hidden;
+    font-family: var(--font-sans);
+    font-size: 26px;
+    line-height: 1.2;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-heading);
+  }
+
+  .ic-phone-head-sub,
+  .ic-phone-head-live,
+  .ic-phone-head .ic-mobile-menu-btn {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    font: 500 13px/1.4 var(--font-sans);
+    color: var(--text-secondary);
+  }
+
+  .ic-phone-head-live {
+    flex: none;
+  }
+
+  .ic-phone-head .ic-mobile-menu-btn {
+    gap: 2px;
+    padding: 0;
+    border: 0;
+    background: none;
+    cursor: pointer;
+  }
+
+  /* Title and sub-row are one target: the whole block opens the drawer. */
+  .ic-phone-head .ic-mobile-menu-btn::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: var(--radius-sm);
+  }
+
+  .ic-phone-head-context {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ic-phone-head .ic-mobile-menu-btn > svg {
+    flex: none;
+  }
+
+  /* The three actions are plain icons; the desk carries the same badge as its tab. */
+  .ic-topbar .ic-search-pill {
+    background: transparent;
+  }
+
+  .ic-inbox-pill {
+    justify-content: center;
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--text-secondary);
+  }
+
+  .ic-inbox-pill > svg {
+    width: 17px;
+    height: 17px;
+  }
+
+  .ic-inbox-pill-text {
+    display: none;
+  }
+
+  .ic-inbox-pill-count {
+    position: absolute;
+    left: 21px;
+    top: 3px;
+    background: var(--badge-attention);
+    color: var(--badge-attention-text);
+  }
+
+  /* --- Tab bar --- */
+  .ic-tabbar {
+    display: grid;
+    flex: none;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 112px);
+    justify-content: center;
+    padding: 0 env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+    border-top: 1px solid var(--border-subtle);
+    background: var(--surface-raised);
+  }
+
+  .ic-tabbar-item {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    min-width: 0;
+    min-height: var(--phone-tabbar-h);
+    padding: 0 2px;
+    border: 0;
+    background: none;
+    font: 500 11px/1.2 var(--font-sans);
+    color: var(--text-secondary);
+    cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .ic-tabbar-item.is-active {
+    font-weight: 700;
+    color: var(--text-heading);
+  }
+
+  .ic-tabbar-item:active .ic-tabbar-icon {
+    opacity: 0.6;
+  }
+
+  .ic-tabbar-icon {
+    position: relative;
+    display: inline-flex;
+  }
+
+  .ic-tabbar-label {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ic-tabbar-badge {
+    position: absolute;
+    left: calc(100% - 8px);
+    top: -6px;
+    display: grid;
+    place-items: center;
+    min-width: 17px;
+    height: 17px;
+    padding: 0 4px;
+    border-radius: var(--radius-full);
+    box-shadow: 0 0 0 2px var(--surface-raised);
+    font-size: 10.5px;
+    font-weight: 700;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ic-tabbar-badge.is-warn {
+    background: var(--badge-attention);
+    color: var(--badge-attention-text);
+  }
+
+  .ic-tabbar-badge.is-accent {
+    background: var(--accent-block);
+    color: var(--text-on-accent);
+  }
+
+  /* --- Workbench root: topics | board, then the summary and the topic list --- */
+  .ic-quota-strip {
+    border: 0;
+    background: transparent;
+  }
+
+  .ic-workbench {
+    background: transparent;
+  }
+
+  .ic-phone-panels {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+    margin: 2px var(--phone-gutter) 6px;
+    padding: 2px;
+    border-radius: var(--radius-lg);
+    background: var(--surface-control);
+  }
+
+  .ic-phone-panels button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 40px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-md);
+    background: transparent;
+    font: 600 14px/1 var(--font-sans);
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+
+  .ic-phone-panels button[aria-pressed="true"] {
+    border-color: var(--border-default);
+    background: var(--surface-raised);
+    color: var(--text-heading);
+    box-shadow: var(--shadow-control);
+  }
+
+  .ic-phone-panels .ic-mono {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .ic-phone-home {
+    min-height: 0;
+    overflow-y: auto;
+    padding: 0 var(--phone-gutter) var(--space-6);
+  }
+
+  .ic-phone-sec {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    min-height: 40px;
+    padding: 0 4px;
+    font-size: 13px;
+    color: var(--text-secondary);
+  }
+
+  .ic-phone-card + .ic-phone-sec {
+    margin-top: var(--space-3);
+  }
+
+  .ic-phone-sec h2 {
+    margin: 0;
+    font: 600 13px/1.4 var(--font-sans);
+  }
+
+  .ic-phone-sec-note {
+    font-size: 12px;
+  }
+
+  .ic-phone-sec-act,
+  .ic-phone-more {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    min-height: 40px;
+    padding: 0 4px;
+    border: 0;
+    background: none;
+    font: 600 13px/1.4 var(--font-sans);
+    color: var(--text-accent);
+    cursor: pointer;
+  }
+
+  .ic-phone-more {
+    width: 100%;
+    margin-top: var(--space-2);
+  }
+
+  .ic-phone-card {
+    overflow: hidden;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-card);
+    background: var(--surface-raised);
+  }
+
+  .ic-phone-empty {
+    padding: var(--space-6);
+    text-align: center;
+    font-size: 13px;
+    color: var(--text-secondary);
+  }
+
+  .ic-phone-stats {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    padding: 14px 0;
+  }
+
+  .ic-phone-stat {
+    display: grid;
+    gap: 4px;
+    min-height: 44px;
+    padding: 0 var(--space-4);
+    border: 0;
+    border-left: 1px solid var(--border-subtle);
+    background: none;
+    text-align: left;
+    font: 500 12px/1.3 var(--font-sans);
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+
+  .ic-phone-stat:first-child {
+    border-left: 0;
+  }
+
+  .ic-phone-stat strong {
+    font-size: 24px;
+    line-height: 1.1;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-heading);
+  }
+
+  .ic-phone-stat.is-warn strong {
+    color: var(--status-warn);
+  }
+
+  .ic-phone-row {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    width: 100%;
+    min-height: 64px;
+    padding: 10px 12px 10px 14px;
+    border: 0;
+    background: none;
+    text-align: left;
+    font-family: var(--font-sans);
+    cursor: pointer;
+  }
+
+  .ic-phone-row:active,
+  .ic-phone-stat:active {
+    background: var(--surface-row);
+  }
+
+  .ic-phone-row + .ic-phone-row::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 62px;
+    right: 0;
+    height: 1px;
+    background: var(--border-subtle);
+  }
+
+  .ic-phone-row-icon {
+    position: relative;
+    display: inline-flex;
+    flex: none;
+  }
+
+  .ic-phone-row-icon > .ic-pulse-dot {
+    position: absolute;
+    right: -3px;
+    bottom: -3px;
+    width: 11px;
+    height: 11px;
+    border: 2px solid var(--surface-raised);
+  }
+
+  .ic-phone-row-glyph {
+    display: grid;
+    place-items: center;
+    width: 36px;
+    height: 36px;
+    border-radius: var(--radius-md);
+    background: var(--surface-control);
+    color: var(--text-secondary);
+  }
+
+  .ic-phone-row-main {
+    display: grid;
+    flex: 1;
+    gap: 3px;
+    min-width: 0;
+  }
+
+  .ic-phone-row-title {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    font-size: 15px;
+    line-height: 1.35;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .ic-phone-row-title > span,
+  .ic-phone-row-sub {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ic-phone-row-title > svg {
+    flex: none;
+    color: var(--text-secondary);
+  }
+
+  .ic-phone-row-sub {
+    font-size: 12.5px;
+    line-height: 1.35;
+    color: var(--text-secondary);
+  }
+
+  .ic-phone-row-go {
+    flex: none;
+    color: var(--text-muted);
+  }
+
+  .ic-phone-pill {
+    flex: none;
+    padding: 3px 9px;
+    border-radius: var(--radius-full);
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .ic-phone-pill.is-warn {
+    background: var(--status-warn-bg);
+    color: var(--status-warn);
+  }
+
+  /* --- Root pages: the page head names them, their content starts with cards --- */
+  .ic-page-head-text {
+    display: none;
+  }
+
+  .ic-page-scroll {
+    padding: 4px var(--phone-gutter) var(--space-6);
+  }
+
+  .ic-page-inner {
+    gap: var(--space-4);
+  }
+
+  .ic-main {
+    --font-serif: var(--font-sans);
+  }
+
+  .ic-page-head-text + .ic-row {
+    margin-left: auto;
+  }
+
+  .ic-main :is(.ic-card, .ic-set-list, .ic-quota-provider, .ic-agent-chief-tile, .ic-agent-member-tile, .ic-kb-row) {
+    border-color: var(--border-subtle);
+    border-radius: var(--radius-card);
+    box-shadow: none;
+  }
+
+  .ic-main .ic-quota-provider.is-danger {
+    border-color: var(--status-danger-border);
+  }
+
+  .ic-settings-inner:not(.is-advanced) .ic-set-section + .ic-set-section {
+    margin-top: var(--space-2);
+  }
+
+  /* The sticky section links use the page gutter too, so all four fit at 360px. */
+  .ic-adv-nav {
+    margin-inline: calc(-1 * var(--phone-gutter));
+  }
+
+  .ic-adv-nav-track {
+    padding-inline: calc(var(--phone-gutter) - 4px);
+  }
+
+  .ic-set-section-head {
+    padding: 0 4px;
+  }
+
+  .ic-set-section-title {
+    font-size: 13px;
+    color: var(--text-secondary);
+  }
+
+  .ic-board-pane > .ic-subtabs {
+    padding: 0 var(--phone-gutter) 8px;
+    border: 0;
+    background: transparent;
+  }
+
+  /* "New agent" shares the row of the first group label. */
+  .ic-agents-overview {
+    position: relative;
+  }
+
+  .ic-agents-topbar {
+    position: absolute;
+    top: 0;
+    right: 0;
+  }
+
+  .ic-agents-tier:first-child > .ic-agents-tier-label {
+    display: flex;
+    align-items: center;
+    min-height: 40px;
+  }
+
+  /* Quota: the monitors card dissolves into a group label, each source is a card of its own. */
+  .ic-quota-page-head {
+    flex-wrap: nowrap;
+  }
+
+  .ic-quota-auto {
+    margin-top: 0;
+    font-size: 13px;
+  }
+
+  .ic-quota-auto > .ic-hint,
+  .ic-quota-reload-text {
+    display: none;
+  }
+
+  .ic-quota-page-acts {
+    flex-wrap: nowrap;
+    margin-left: auto;
+  }
+
+  .ic-quota-page-acts > [data-testid="quota-reload"] {
+    width: 40px;
+    padding: 0;
+  }
+
+  .ic-main .ic-quota-monitors {
+    gap: 4px;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: none;
+  }
+
+  .ic-quota-monitors > .ic-card-head {
+    padding: 0 4px;
+  }
+
+  .ic-quota-monitors > .ic-card-head .ic-card-title {
+    font-size: 13px;
+    color: var(--text-secondary);
+  }
+
+  .ic-quota-monitors > .ic-card-head .ic-card-title > svg {
+    display: none;
+  }
+
+  .ic-quota-monitors > .ic-card-head .ic-btn {
+    padding: 0 4px;
+    border: 0;
+    background: none;
+    box-shadow: none;
+    color: var(--text-accent);
+  }
+
+  .ic-quota-provider {
+    padding: var(--space-4);
+    background: var(--surface-raised);
+  }
+
+  .ic-quota-provider-name {
+    font-size: 16px;
+  }
+
+  /* One line per window: name, bar, percent; the reset time sits under the bar. */
+  .ic-quota-win-row {
+    display: grid;
+    grid-template-columns: fit-content(40%) minmax(0, 1fr) auto;
+    gap: 2px 10px;
+    align-items: center;
+  }
+
+  .ic-quota-win-head {
+    display: contents;
+  }
+
+  .ic-quota-win-name {
+    grid-area: 1 / 1;
+    min-width: 28px;
+    font-size: 13px;
+  }
+
+  .ic-quota-win-bar {
+    grid-area: 1 / 2;
+  }
+
+  .ic-quota-win-val {
+    grid-area: 1 / 3;
+    font-size: 13px;
+  }
+
+  .ic-quota-win-reset {
+    grid-area: 2 / 2 / auto / -1;
+    text-align: left;
+  }
+
+  /* "Remaining" repeats the window lines right above it. */
+  .ic-quota-windows ~ .ic-quota-facts > :nth-child(-n + 2) {
+    display: none;
+  }
+
+  .ic-quota-provider-acts {
+    gap: 6px;
+    margin-top: 4px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .ic-quota-probe {
+    display: contents;
+  }
+
+  .ic-quota-probe > .ic-hint {
+    order: 1;
+    flex: 1 0 100%;
+  }
+
+  /* --- Chat detail --- */
+  .ic-workbench[data-phone-panel="chat"] {
+    grid-template-rows: minmax(0, 1fr);
+  }
+
+  .ic-shell:has(.ic-workbench[data-phone-panel="chat"]) {
+    padding-top: env(safe-area-inset-top, 0px);
+    background: var(--surface-base);
+  }
+
+  .ic-chat-back {
+    margin-left: -8px;
+  }
+
+  .ic-chat-chief-avatar {
+    display: none;
+  }
+}
+
+/* Landscape phones: head and tab bar each shrink to one line. */
+@media (max-width: 860px) and (max-height: 480px) {
+  .ic-shell {
+    --phone-head-h: 44px;
+    --phone-tabbar-h: 48px;
+  }
+
+  .ic-phone-head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    min-height: 40px;
+    padding-block: 0;
+  }
+
+  .ic-phone-head-title {
+    flex: none;
+    font-size: 19px;
+  }
+
+  .ic-tabbar-item {
+    flex-direction: row;
+    gap: 12px;
+    font-size: 12px;
+  }
+
+  .ic-tabbar {
+    grid-auto-columns: minmax(0, 140px);
+  }
+}
+
+/* ==========================================================================
  * #81 Mobile touch targets & composer (<= 860px only; desktop sizes untouched)
  * Tap height floor is 40px: the practical minimum for dense tool rows on a 360-390px screen (44px HIG
  * would push the board toolbar past one line). Icons keep their drawn size: plain/transparent controls
@@ -20083,7 +21425,7 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   }
 
   /* Only typing, sending or expanding the editor reclaims keyboard space.
-     Focusing options or their controls must leave the quota strip and navigation available. */
+     Focusing options or their controls must leave the quota strip and the back button available. */
   @container chat-shell (max-height: 700px) {
     .ic-workbench-shell:has(.ic-steer-queue):has(.ic-composer-textarea:focus, .ic-composer-actions:focus-within, .ic-composer-box.is-expanded) .ic-quota-strip,
     .ic-chat-pane:has(.ic-steer-queue) .ic-composer-expand-strip {
@@ -20098,7 +21440,7 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   /* Reclaim space from secondary panels only while editing with a small visual viewport. */
   @container chat-shell (max-height: 620px) {
     .ic-workbench-shell:has(.ic-composer-textarea:focus, .ic-composer-actions:focus-within, .ic-composer-box.is-expanded)
-      :is(.ic-quota-strip, .ic-chat-header, .ic-brief-card, .ic-waiting-card, .ic-steer-queue, .ic-composer-expand-strip) {
+      :is(.ic-quota-strip, .ic-brief-card, .ic-waiting-card, .ic-steer-queue, .ic-composer-expand-strip) {
       display: none;
     }
 
@@ -20122,7 +21464,6 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
     .ic-workbench[data-phone-panel="chat"]:not(:has(.ic-composer-textarea:focus, .ic-composer-actions:focus-within, .ic-composer-box.is-expanded)) {
       order: -2;
       flex: 1 0 auto;
-      grid-template-rows: auto 1fr;
     }
 
     /* Long history scrolls within the stream instead of increasing the pane's intrinsic height. */
@@ -20136,16 +21477,8 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   }
 
   @container chat-shell (max-height: 400px) {
-    .ic-shell:has(.ic-composer-textarea:focus, .ic-composer-actions:focus-within, .ic-composer-box.is-expanded) .ic-topbar {
+    .ic-chat-pane:has(.ic-composer-textarea:focus, .ic-composer-actions:focus-within, .ic-composer-box.is-expanded) .ic-chat-header {
       display: none;
-    }
-
-    .ic-workbench[data-phone-panel="chat"]:has(.ic-composer-textarea:focus, .ic-composer-actions:focus-within, .ic-composer-box.is-expanded) .ic-phone-panels {
-      display: none;
-    }
-
-    .ic-workbench[data-phone-panel="chat"] .ic-chat-pane {
-      grid-row: 2;
     }
   }
 
@@ -20167,13 +21500,11 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
     .ic-kb-header {
       grid-template-columns: minmax(0, 1fr) auto;
       grid-template-areas:
-        "title core"
         "tabs tabs"
-        "secondary secondary"
+        "secondary core"
         "hint hint";
-      column-gap: var(--space-2);
-      row-gap: 0;
-      align-items: end;
+      gap: var(--space-2);
+      align-items: start;
     }
 
     .ic-kb-head-actions {
@@ -20190,7 +21521,6 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
       grid-area: secondary;
       justify-self: start;
       flex-wrap: wrap;
-      margin-top: var(--space-2);
       min-height: 40px;
     }
 
@@ -20199,7 +21529,7 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
       width: 100%;
       max-width: 100%;
       justify-self: stretch;
-      margin-top: var(--space-3);
+      margin-top: 0;
       overflow-x: hidden;
     }
 
@@ -20211,10 +21541,6 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   }
 
   @media (max-width: 420px) {
-    .ic-kb-title-block .ic-page-title {
-      font-size: 22px;
-    }
-
     .ic-kb-primary-slot > .ic-kb-primary-btn,
     .ic-kb-primary-sizer {
       padding: 0 10px;

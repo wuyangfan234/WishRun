@@ -1,7 +1,8 @@
-// k159 Card detail drawer, pending question ("decision needed") card on phones: a long option (a sentence, a repo
-// path, a token without any break opportunity) wraps inside its button instead of pushing the button past the card
-// and the viewport. Phones stack the options as full-width rows; desktop keeps them inline (a long one wraps at the
-// row width). Selecting an option, the note input and "submit reply" keep working.
+// @tier render @area cards
+// k159 / #346 Card detail drawer, pending question on phones and desktop: the drawer shows a summary (title, number of
+// questions, the first one) and the way to its card on the Wish Desk, where it is answered. Long sentences, repo paths
+// and tokens without any break opportunity stay inside the card. The question is seeded without a card, as an older
+// kernel left it: the boot backfill gives it one.
 // The sibling decision surfaces of the drawer (plan approval, deploy approval, unreviewed merge) are measured in the
 // same pass; the workbench waiting card is covered by test/waiting-overflow.test.mjs.
 // IC_K159_EVIDENCE=1 node --test test/k159-question-options.test.mjs also writes screenshots + report.json to
@@ -18,7 +19,7 @@ import { openWithPreferences } from './helpers/render-matrix.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const repo = fileURLToPath(new URL('../', import.meta.url))
-const MARK = 'k159 Card detail pending-question options'
+const read = rel => readFileSync(join(repo, rel), 'utf8')
 
 /** Rule body of `selector {` inside `css` (first match), without the braces. */
 function ruleBody(css, selector, from = 0) {
@@ -27,47 +28,21 @@ function ruleBody(css, selector, from = 0) {
   return css.slice(css.indexOf('{', at) + 1, css.indexOf('}', at))
 }
 
-/** The k159 block: from its marker comment to the end of its `@media (max-width: 860px)` block (brace-matched). */
-function k159Block(css) {
-  const at = css.indexOf(MARK)
-  assert.ok(at >= 0, 'missing k159 block')
-  const open = css.indexOf('@media (max-width: 860px) {', at)
-  assert.ok(open > at, 'k159 phone rules must live in an 860px media query')
-  let depth = 0
-  for (let i = css.indexOf('{', open); i < css.length; i++) {
-    if (css[i] === '{') depth++
-    else if (css[i] === '}' && --depth === 0) return { base: css.slice(at, open), phone: css.slice(open, i + 1) }
+test('k159 / #346 抽屉与聊天区只放决策摘要：长词可断、首题限高、手机端按钮整行；两处都不再提交答复', () => {
+  const css = read('frontend/src/styles/app.css')
+  assert.match(ruleBody(css, '.ic-card.ic-question-card'), /overflow-wrap: anywhere;/)
+  assert.match(ruleBody(css, '.ic-waiting-card'), /overflow-wrap: anywhere;/)
+  assert.match(ruleBody(css, '.ic-decision-notice-brief'), /-webkit-line-clamp: 3;/)
+  const phone = css.indexOf('@media (max-width: 860px) {', css.indexOf('.ic-decision-notice.is-put-aside {'))
+  assert.match(ruleBody(css, '.ic-decision-notice > .ic-btn', phone), /align-self: stretch;/)
+  assert.match(ruleBody(css, '.ic-card.ic-plan-card > .ic-input-row', phone), /flex-wrap: wrap;/, 'plan note + two actions wrap on phones')
+  assert.match(read('web/dist/app.css'), /\.ic-decision-notice-brief\{[^}]*-webkit-line-clamp:3/, 'web/dist ships the rules')
+  for (const name of ['TodoDetailDrawer', 'WorkbenchView']) {
+    const jsx = read(`frontend/src/components/${name}.jsx`)
+    assert.match(jsx, /<DecisionNotice\s/, name)
+    assert.doesNotMatch(jsx, /answer_question|clear-topic-waiting|replyToWaiting: true|resolve-card/, `${name} never answers a decision`)
   }
-  throw new Error('unbalanced k159 media block')
-}
-
-const QUESTION_OPTION_DECLS = [
-  /white-space: normal;/, /overflow-wrap: anywhere;/, /height: auto;/, /min-height: 28px;/, /text-align: left;/,
-  /max-width: 100%;/, /min-width: 0;/, /line-height: 1\.35;/,
-]
-
-test('k159 待确认选项换行规则：基础规则可换行不撑宽，手机端纵向整行，JSX 挂上专用类且保留选中态；工作台 waiting 选项规则未被改动', () => {
-  const src = readFileSync(join(repo, 'frontend/src/styles/app.css'), 'utf8')
-  const { base, phone } = k159Block(src)
-  const option = ruleBody(base, '.ic-btn.ic-question-option')
-  for (const decl of QUESTION_OPTION_DECLS) assert.match(option, decl, `.ic-btn.ic-question-option needs ${decl}`)
-  assert.match(ruleBody(base, '.ic-row.ic-question-options'), /min-width: 0;/)
-  assert.match(ruleBody(base, '.ic-card.ic-question-card'), /overflow-wrap: anywhere;/, 'title / why / recommendation break long tokens')
-  assert.doesNotMatch(base, /flex-direction|align-items: stretch|flex-wrap/, 'the stacked / wrapped layouts stay on phones')
-  const row = ruleBody(phone, '.ic-row.ic-question-options')
-  assert.match(row, /flex-direction: column;/)
-  assert.match(row, /align-items: stretch;/)
-  assert.match(ruleBody(phone, '.ic-card.ic-plan-card > .ic-input-row'), /flex-wrap: wrap;/, 'plan note + two actions wrap on phones')
-  // The workbench waiting option (already correct since #86) keeps every wrap declaration.
-  const waiting = ruleBody(src, '.ic-btn.ic-waiting-option')
-  for (const decl of QUESTION_OPTION_DECLS) assert.match(waiting, decl, `.ic-btn.ic-waiting-option lost ${decl}`)
-  const dist = readFileSync(join(repo, 'web/dist/app.css'), 'utf8')
-  assert.match(dist, /\.ic-btn\.ic-question-option\{[^}]*overflow-wrap:anywhere/, 'web/dist ships the rules')
-  const jsx = readFileSync(join(repo, 'frontend/src/components/TodoDetailDrawer.jsx'), 'utf8')
-  assert.match(jsx, /<div key=\{round\} className="ic-card ic-question-card" /)
-  assert.match(jsx, /<div className="ic-card ic-plan-card" /)
-  assert.match(jsx, /<div className="ic-row ic-question-options">\s*\{openQuestion\.options\.map\(/)
-  assert.match(jsx, /className=\{`ic-btn sm ic-question-option\$\{reply\.optionId === oid \? ' primary' : ''\}`\}\s*onClick=\{\(\) => setReply\(\{ \.\.\.reply, optionId: oid \}\)\}/)
+  assert.match(read('frontend/src/components/TodoDetailDrawer.jsx'), /<div className="ic-card ic-plan-card" /)
 })
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -84,7 +59,6 @@ const OPTIONS = [
   { id: 'c', label: `C. 只读排查后再决定：${TOKEN}` },
   { id: 'd', label: 'D. 稍后再定' },
 ]
-const LABELS = OPTIONS.map(o => o.label)
 const NOTE = '先修两处再全量'
 // [key, title, phase, kind, extra]
 const CARDS = [
@@ -152,30 +126,21 @@ const measureFixture = `(() => {
     }
     return out
   }
-  window.k159Measure = labels => {
+  window.k159Measure = () => {
     const drawer = document.querySelector('.ic-drawer')
     const body = drawer && drawer.querySelector('.ic-modal-body')
     if (!body) return null
-    const buttons = [...body.querySelectorAll('button')]
-    const opts = labels.map(text => buttons.find(b => b.textContent.trim() === text)).filter(Boolean)
     const cards = [...body.querySelectorAll(':scope > .ic-card')].filter(el => el.getBoundingClientRect().width > 0)
+    const card = body.querySelector('.ic-question-card')
     let question = null
-    if (opts.length) {
-      const card = opts[0].closest('.ic-card'), row = opts[0].parentElement
-      const input = card.querySelector('input'), submit = input && input.parentElement.querySelector('button')
+    if (card) {
+      const [title, badge] = card.querySelector('.ic-decision-notice-head').children
+      const brief = card.querySelector('.ic-decision-notice-brief'), open = card.querySelector('[data-testid="decision-open-desk"]')
       question = {
-        card: box(card), content: inner(card), row: box(row), rowInner: inner(row), rowDirection: getComputedStyle(row).flexDirection,
-        input: input && box(input), submit: submit && { ...box(submit), clipped: clipped(submit) },
-        options: opts.map(el => {
-          const ls = lines(el)
-          return {
-            text: el.textContent.trim(), primary: el.classList.contains('primary'), className: el.className,
-            whiteSpace: getComputedStyle(el).whiteSpace, scrollWidth: el.scrollWidth, clientWidth: el.clientWidth,
-            scrollHeight: el.scrollHeight, clientHeight: el.clientHeight, lines: ls.length,
-            textOutside: ls.filter(x => x.l < el.getBoundingClientRect().left - 0.5 || x.r > el.getBoundingClientRect().right + 0.5).length,
-            ...box(el),
-          }
-        }),
+        cardId: card.dataset.cardId, content: inner(card), buttons: card.querySelectorAll('button, input, textarea').length,
+        title: { text: title.textContent, lines: lines(title).length }, badge: { text: badge.textContent, lines: lines(badge).length },
+        brief: { text: brief.textContent, h: brief.clientHeight, lineHeight: parseFloat(getComputedStyle(brief).lineHeight), lines: lines(brief).length },
+        open: { ...box(open), text: open.textContent.trim(), clipped: clipped(open), lines: lines(open).length },
       }
     }
     return {
@@ -189,12 +154,12 @@ const measureFixture = `(() => {
     }
   }
   // Same numbers across two frames = the drawer finished sliding in and the layout is stable.
-  window.k159Settled = async labels => {
+  window.k159Settled = async () => {
     await document.fonts.ready
     const frame = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
-    const a = JSON.stringify(k159Measure(labels))
+    const a = JSON.stringify(k159Measure())
     await frame()
-    const b = JSON.stringify(k159Measure(labels))
+    const b = JSON.stringify(k159Measure())
     return a === b ? JSON.parse(b) : null
   }
   // Scroll an element into view and return its centre (for real mouse clicks) and whether the centre hits it.
@@ -217,36 +182,23 @@ function judge(m, { phone, key }) {
   if (key !== 'question') return p
   const q = m.question
   if (!q) return [...p, 'question card not rendered']
-  if (q.options.length !== LABELS.length) p.push(`expected ${LABELS.length} options, got ${q.options.length}`)
-  const right = Math.min(q.content.r, m.vw)
-  for (const o of q.options) {
-    const tag = o.text.slice(0, 2)
-    if (o.scrollWidth > o.clientWidth) p.push(`${tag} scrollWidth ${o.scrollWidth} > clientWidth ${o.clientWidth}`)
-    if (o.scrollHeight > o.clientHeight) p.push(`${tag} scrollHeight ${o.scrollHeight} > clientHeight ${o.clientHeight}`)
-    if (o.r > right + 0.5) p.push(`${tag} right edge ${r1(o.r)} past card/viewport ${r1(right)}`)
-    if (o.l < q.content.l - 0.5) p.push(`${tag} starts left of the card`)
-    if (o.textOutside) p.push(`${tag} ${o.textOutside} text line(s) outside the button`)
-    if (o.whiteSpace !== 'normal') p.push(`${tag} white-space ${o.whiteSpace}`)
-    if (phone && o.h < 40) p.push(`${tag} ${r1(o.h)}px tall < 40px on a phone`)
-  }
-  const [a, b, c, d] = q.options
+  if (!q.cardId) p.push('the summary does not name its card')
+  if (q.buttons !== 1) p.push(`${q.buttons} controls in the summary, expected only the way to the desk`)
+  if (!q.title.text.includes('k149-ui-polish')) p.push(`title "${q.title.text}"`)
+  if (!q.brief.text.includes(TOKEN)) p.push('the reason is missing')
+  if (!/1/.test(q.badge.text) || q.badge.lines !== 1) p.push(`question count "${q.badge.text}" on ${q.badge.lines} line(s)`)
+  if (q.brief.h > q.brief.lineHeight * 3 + 1) p.push(`the summary is ${r1(q.brief.h)}px tall, more than three lines`)
+  if (q.open.clipped || q.open.lines !== 1) p.push('the button to the desk is clipped or wraps')
+  const width = q.content.r - q.content.l
   if (phone) {
-    if (q.rowDirection !== 'column') p.push(`phone options not stacked (flex-direction ${q.rowDirection})`)
-    for (const o of q.options) if (Math.abs(o.w - (q.rowInner.r - q.rowInner.l)) > 1) p.push(`${o.text.slice(0, 2)} not a full-width row (${r1(o.w)}px)`)
-    for (const o of [a, b, c]) if (o && o.lines < 2) p.push(`${o.text.slice(0, 2)} long option did not wrap`)
-    for (let i = 1; i < q.options.length; i++) if (q.options[i].t < q.options[i - 1].b - 0.5) p.push('stacked options overlap')
-  } else {
-    if (q.rowDirection !== 'row') p.push(`desktop options stacked (flex-direction ${q.rowDirection})`)
-    if (d && d.w > (q.row.w / 2)) p.push(`desktop short option stretched to ${r1(d.w)}px`)
-    if (d && d.lines !== 1) p.push('desktop short option wraps')
-  }
-  if (c && c.lines < 2) p.push('the unbroken token did not break')
-  if (q.submit?.clipped) p.push('submit reply button clipped')
-  if (q.input && q.input.w < 80) p.push(`reply input squeezed to ${r1(q.input.w)}px`)
+    if (q.title.lines < 2) p.push('the long title did not wrap')
+    if (q.open.h < 40) p.push(`button ${r1(q.open.h)}px tall < 40px on a phone`)
+    if (Math.abs(q.open.w - width) > 1) p.push(`button is not a full-width row (${r1(q.open.w)}px)`)
+  } else if (q.open.w > width / 2) p.push(`desktop button stretched to ${r1(q.open.w)}px`)
   return p
 }
 
-renderTest('k159 真渲染：任务卡详情待确认长选项 360/390/430 手机纵向整行换行、1280/1440 桌面不撑破，中英 × 明暗；同屏方案确认/部署放行/未审合入卡不溢出；真点击选中 + 补充说明 + 提交答复', {
+renderTest('k159 真渲染：任务卡详情的决策摘要 360/390/430 手机与 1280/1440 桌面不撑破，中英 × 明暗；同屏方案确认/部署放行/未审合入卡不溢出；真点击「去许愿台处理」定位同一张卡并答复', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 120000,
 }, async signal => {
   const [port, mcpPort, debugPort] = await freePorts(3)
@@ -272,21 +224,27 @@ renderTest('k159 真渲染：任务卡详情待确认长选项 360/390/430 手�
       }
     }
     const settled = (width, what) => waitFor(async () => {
-      const got = await evaluate(`k159Settled(${JSON.stringify(LABELS)})`)
+      const got = await evaluate('k159Settled()')
       return got && got.vw === width && got.drawer.r <= width + 0.5 && got
     }, what)
     const shot = async (name, m) => {
       const { data } = await send('Page.captureScreenshot', { format: 'png', clip: { x: m.drawer.l, y: 0, width: m.drawer.w, height: m.vh, scale: 1 } })
       writeFileSync(join(evidence, `${name}.png`), Buffer.from(data, 'base64'))
     }
-    const optionCentre = i => evaluate(`(() => { const b = [...document.querySelectorAll('.ic-drawer .ic-modal-body button')].find(x => x.textContent.trim() === ${JSON.stringify(LABELS[i])}); return b ? k159Centre(b) : null })()`)
+    const tap = async selector => {
+      const at = await waitFor(async () => {
+        const got = await evaluate(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); return el && !el.disabled ? k159Centre(el) : null })()`)
+        return got?.hit && got
+      }, `${selector} is hittable`)
+      await click(at.x, at.y)
+    }
 
     for (const [locale, theme] of COMBOS) {
       for (const [key] of CARDS) {
         await viewport(...WIDTHS[0])
         await openWithPreferences(page, `${kernel.base}/?theme=${theme}&welcome=0&todo=${ids[key]}`, { locale }, signal)
         await waitFor(() => evaluate(`document.documentElement.dataset.theme === '${theme}' && document.documentElement.lang.startsWith('${locale}')`), `theme/locale ${locale} ${theme}`)
-        await waitFor(() => evaluate(`!!document.querySelector('.ic-drawer .ic-modal-body > .ic-card')${key === 'question' ? ' && !!k159Measure(' + JSON.stringify(LABELS) + ')?.question' : ''}`), `${key} card`)
+        await waitFor(() => evaluate(`!!document.querySelector('.ic-drawer .ic-modal-body > .ic-card')${key === 'question' ? ' && !!k159Measure()?.question' : ''}`), `${key} card`)
         for (const [width, height] of WIDTHS) {
           const phone = width <= 860
           await viewport(width, height)
@@ -297,20 +255,12 @@ renderTest('k159 真渲染：任务卡详情待确认长选项 360/390/430 手�
           for (const issue of issues) problems.push(`${tag}: ${issue}`)
           const shotName = evidence && (width <= 430 || width === 1440) && (key === 'question' || width === 390) ? tag : null
           if (shotName) await shot(shotName, m)
-          if (shotName && phone && key === 'question') {
-            // Second phone shot with the last option and the reply row scrolled into view.
-            await evaluate("document.querySelector('.ic-drawer .ic-question-card input')?.scrollIntoView({ block: 'end' }); true")
-            await shot(`${tag}-options`, await settled(width, `${tag} scrolled`))
-          }
           report.cases.push({
             card: key, width, height, locale, theme, problems: issues, screenshot: shotName ? `${shotName}.png` : null,
             overflow: m.overflow, cards: m.cards.map(c => ({ title: c.title, l: r1(c.l), r: r1(c.r), offenders: c.offenders.length })),
             ...(m.question ? {
-              rowDirection: m.question.rowDirection, cardContent: { l: r1(m.question.content.l), r: r1(m.question.content.r) },
-              options: m.question.options.map(o => ({
-                text: o.text.slice(0, 2), l: r1(o.l), r: r1(o.r), w: r1(o.w), h: r1(o.h), lines: o.lines,
-                scrollWidth: o.scrollWidth, clientWidth: o.clientWidth, textOutside: o.textOutside,
-              })),
+              cardContent: { l: r1(m.question.content.l), r: r1(m.question.content.r) }, titleLines: m.question.title.lines,
+              open: { l: r1(m.question.open.l), r: r1(m.question.open.r), w: r1(m.question.open.w), h: r1(m.question.open.h) },
             } : {}),
           })
         }
@@ -321,36 +271,26 @@ renderTest('k159 真渲染：任务卡详情待确认长选项 360/390/430 手�
     const writeReport = () => evidence && writeFileSync(join(evidence, 'report.json'), JSON.stringify(report, null, 2) + '\n')
     writeReport() // geometry first, so a run that fails below still leaves its measurements
 
-    // Interaction at 390 (phone): real clicks select an option (primary highlight moves), the note input takes text,
-    // submit reply sends the selected option id + the note.
+    // Interaction at 390 (phone), real clicks: the summary leads to its own card, and the desk records the answer.
     await viewport(390, 844)
     await send('Page.navigate', { url: `${kernel.base}/?theme=light&welcome=0&todo=${ids.question}` })
-    await waitFor(() => evaluate(`!!k159Measure(${JSON.stringify(LABELS)})?.question`), 'question card for interaction')
-    const primaryOf = async () => (await settled(390, 'selection')).question.options.map(o => o.primary)
-    assert.deepEqual(await primaryOf(), [false, false, false, false], 'no option is selected before a click')
-    for (const [i, want] of [[2, [false, false, true, false]], [0, [true, false, false, false]]]) {
-      const at = await optionCentre(i)
-      assert.ok(at?.hit, `option ${LABELS[i].slice(0, 2)} centre is hittable at 390px`)
-      await click(at.x, at.y)
-      await waitFor(async () => JSON.stringify(await primaryOf()) === JSON.stringify(want) || null, 3000, `select ${LABELS[i].slice(0, 2)}`)
-    }
-    if (evidence) await shot('interaction-selected-390', await settled(390, 'selected shot'))
-    const inputAt = await evaluate(`(() => { const b = [...document.querySelectorAll('.ic-drawer .ic-modal-body button')].find(x => x.textContent.trim() === ${JSON.stringify(LABELS[0])}); return k159Centre(b.closest('.ic-card').querySelector('input')) })()`)
-    assert.ok(inputAt.hit, 'reply note input is hittable')
-    await click(inputAt.x, inputAt.y)
+    await waitFor(() => evaluate('!!k159Measure()?.question'), 'question card for interaction')
+    const { cardId } = (await settled(390, 'summary for interaction')).question
+    await tap('[data-testid="decision-open-desk"]')
+    await waitFor(() => evaluate(`document.querySelector('[data-testid="deck-active-card"]')?.dataset.cardId === ${JSON.stringify(cardId)} && !document.querySelector('.ic-drawer')`), 'the desk shows the same card and the drawer is gone')
+    await tap('[data-testid="deck-opt-q-1-a"]')
+    await waitFor(() => evaluate(`document.querySelector('[data-testid="deck-opt-q-1-a"]').dataset.selected === 'true'`), 'option selected')
+    await tap('[data-testid="deck-note-input"]')
     await send('Input.insertText', { text: NOTE })
-    await waitFor(() => evaluate(`document.activeElement?.value === ${JSON.stringify(NOTE)} || null`), 3000, 'note typed')
-    const submitAt = await evaluate(`(() => { const i = document.activeElement; return k159Centre(i.parentElement.querySelector('button')) })()`)
-    assert.ok(submitAt.hit, 'submit reply is hittable')
-    await click(submitAt.x, submitAt.y)
+    await tap('[data-testid="deck-btn-submit"]')
     const answered = await waitFor(async () => {
       const res = (await rpc(kernel.base, 'get-todo-detail', { todoId: ids.question })).result
       const q = (res.todo || res).question
       return q?.answeredAt ? q : null
     }, 'answer recorded')
     assert.equal(answered.answeredOptionId, 'a')
-    assert.equal(answered.answeredText, `选择: a；${NOTE}`)
-    report.interaction = { selectedAfterClicks: 'A', answeredOptionId: answered.answeredOptionId, answeredText: answered.answeredText }
+    assert.match(answered.answeredText, new RegExp(NOTE))
+    report.interaction = { cardId, answeredOptionId: answered.answeredOptionId, answeredText: answered.answeredText }
     writeReport()
     assert.equal(report.cases.length, COMBOS.length * CARDS.length * WIDTHS.length)
     assert.deepEqual(problems, [])

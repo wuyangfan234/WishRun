@@ -559,19 +559,22 @@ export function AssistantMessage({ chatId, initiallyExpanded = false, showLabel 
         {lengthInfo && <span className="ic-msg-act-sep" aria-hidden="true" />}
         {lengthInfo && (
           <span
-            className={`ic-msg-len${lengthInfo.overLength ? ' is-over' : ''}`}
-            title={lengthInfo.overLength
-              ? translate('chat.replyHasCharactersLimitIsThe', { charCount: lengthInfo.charCount, replyLimit: lengthInfo.replyLimit })
-              : translate('chat.charactersLimit', { charCount: lengthInfo.charCount, replyLimit: lengthInfo.replyLimit })}
+            className="ic-msg-len"
+            title={lengthTitle(lengthInfo)}
             data-testid="msg-length"
             data-over={lengthInfo.overLength ? 'true' : 'false'}
           >
-            {lengthInfo.overLength ? translate('chat.charsOverLimit', { charCount: lengthInfo.charCount }) : translate('chat.chars2', { charCount: lengthInfo.charCount })}
+            {translate('chat.chars2', { charCount: lengthInfo.charCount })}
           </span>
         )}
       </div>
     </div>
   )
+}
+
+function lengthTitle({ charCount, replyLimit, visualBlocks }) {
+  if (visualBlocks) return translate('chat.proseCharactersLimit', { charCount, replyLimit, visualBlocks })
+  return translate('chat.charactersLimit', { charCount, replyLimit })
 }
 
 /**

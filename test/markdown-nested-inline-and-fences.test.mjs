@@ -1,3 +1,4 @@
+// @tier integration @area topics
 // Markdown renderer: emphasis that contains inline code, inline-code line breaking, and fenced code blocks that are
 // indented under list items (up to 3 spaces) or use 4+ backticks. Column-0 ``` fences keep their old behaviour.
 import test from 'node:test'

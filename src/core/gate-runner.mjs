@@ -265,6 +265,29 @@ export function applyTempEnv(targetEnv, tempDir, windows = process.platform === 
   return targetEnv
 }
 
+// Written by scripts/run-tests.mjs while it queues for the full-run lock: the milliseconds waited so far.
+const GATE_QUEUED_FILE = 'gate-queued-ms'
+const MAX_QUEUED_MS = 60 * 60_000
+
+function readQueuedMs(file) {
+  try {
+    const ms = Number(readFileSync(file, 'utf8'))
+    return ms > 0 ? Math.min(ms, MAX_QUEUED_MS) : 0
+  } catch { return 0 }
+}
+
+// Written by scripts/run-tests.mjs at the end of a run (#367): how many test files really ran, how many took over an
+// earlier pass on the same inputs, and how many of the runs left no result to take over.
+const GATE_COVERAGE_FILE = 'gate-coverage.json'
+
+function readCoverage(file) {
+  try {
+    const { executed, cacheHits, uncachedRuns } = JSON.parse(readFileSync(file, 'utf8'))
+    const counts = { executed, cacheHits, uncachedRuns }
+    return Object.values(counts).every(n => Number.isSafeInteger(n) && n >= 0) ? { testFiles: counts } : {}
+  } catch { return {} }
+}
+
 export async function runDeterministicTestGate({
   command,
   cwd,
@@ -274,6 +297,8 @@ export async function runDeterministicTestGate({
   todoId = '',
   todoNumber = null,
   tempBase = '',
+  // Keep the whole stdout (up to this many bytes) on the result as `stdout`, for commands whose output is the answer.
+  maxStdoutBytes = 0,
 } = {}) {
   const cmd = String(command || '').trim()
   if (!cmd) {
@@ -337,6 +362,8 @@ export async function runDeterministicTestGate({
     // dumping untracked scratch into the host temp dir), registered under the gate process group and removed on finish.
     gateTempDir = mkdtempSync(join(baseDir, gateTempPrefix))
     applyTempEnv(childEnv, gateTempDir, windows)
+    childEnv.IC_GATE_QUEUED_FILE = join(gateTempDir, GATE_QUEUED_FILE)
+    childEnv.IC_GATE_COVERAGE_FILE = join(gateTempDir, GATE_COVERAGE_FILE)
   } catch (err) {
     if (shimDir) releaseGateShim(shimDir)
     if (gateTempDir) releaseGateTemp(gateTempDir)
@@ -348,6 +375,8 @@ export async function runDeterministicTestGate({
     let timedOut = false
     let aborted = false
     let buf = ''
+    const stdoutChunks = []
+    let stdoutBytes = 0
     const timers = []
     const collector = createFailureCollector()
 
@@ -433,6 +462,8 @@ export async function runDeterministicTestGate({
         outputTail: buf.slice(-3000),
         failures,
         failureCount,
+        ...(maxStdoutBytes ? { stdout: stdoutBytes <= maxStdoutBytes ? Buffer.concat(stdoutChunks).toString('utf8') : '' } : {}),
+        ...readCoverage(childEnv.IC_GATE_COVERAGE_FILE),
         ...nodeInfo,
         ...(aborted ? { aborted: true } : {}),
         ...(timedOut ? { timedOut: true } : {}),
@@ -456,15 +487,30 @@ export async function runDeterministicTestGate({
     }
 
     child.stdout?.on('data', append)
+    if (maxStdoutBytes) {
+      child.stdout?.on('data', chunk => {
+        stdoutBytes += chunk.length
+        if (stdoutBytes <= maxStdoutBytes) stdoutChunks.push(chunk)
+      })
+    }
     child.stderr?.on('data', append)
 
     const effectiveTimeout = Math.max(200, Number(timeoutMs) || DEFAULT_TEST_GATE_TIMEOUT_MS)
-    timers.push(setTimeout(() => {
+    // #365: time the test runner spent queueing for another full run is not test time. The timeout is moved back by it.
+    let credited = 0
+    const onTimeout = () => {
+      const queued = readQueuedMs(childEnv.IC_GATE_QUEUED_FILE)
+      if (queued > credited) {
+        timers.push(setTimeout(onTimeout, queued - credited))
+        credited = queued
+        return
+      }
       timedOut = true
       killTree(child, 'SIGTERM')
       timers.push(setTimeout(() => killTree(child, 'SIGKILL'), 1500))
       timers.push(setTimeout(() => finish(summarize(124)), 3000))
-    }, effectiveTimeout))
+    }
+    timers.push(setTimeout(onTimeout, effectiveTimeout))
 
     child.on('error', err => {
       finish({

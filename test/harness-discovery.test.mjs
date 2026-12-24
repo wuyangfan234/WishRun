@@ -1,3 +1,4 @@
+// @tier integration @area engine
 // Hermetic tests for native harness binary detection, credential-change auto-activation,
 // zero-token per-harness model discovery parsers & disk cache, and catalog direct topic selection.
 import { test } from 'node:test'
@@ -104,8 +105,8 @@ test('resolveNativeBinary & harnessStatus: npx-distributed harness without nativ
   assert.equal(authFailed.reason, 'expired')
 }))
 
-test('DETECT_SPECS covers all 15 built-in harnesses', () => {
-  assert.equal(Object.keys(DETECT_SPECS).length, 15)
+test('DETECT_SPECS covers all 17 built-in harnesses', () => {
+  assert.equal(Object.keys(DETECT_SPECS).length, 17)
 })
 
 test('model output parsers normalize full metadata per CLI format', () => {

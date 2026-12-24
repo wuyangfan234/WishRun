@@ -1,3 +1,4 @@
+// @tier integration @area todos runtime
 // #256 (OPT-5 Slice 2): Dual-DB Outbox Settlement Transaction for Task Cards (build / review / merge + boot reconciliation)
 // Covers:
 //   T1. Build single-tx atomicity (kernel.sqlite + infinite-code.sqlite), lock rollback/buffer, durability invariant & pending-outbox 409/orphan guards
@@ -744,7 +745,7 @@ test('T4: merge outbox recovers from core/kernel write locks without duplicate m
   assert.equal(env.db.getTodo(cardKLock.id).mergeCommitSha, kLockRes.merge.mergeCommitSha)
 
   // 4D. Two concurrent cards in the SAME repo with autoMergeAfterReview=true:
-  //     enqueueRepoAutoMerge serializes both cleanly, 1 summary card each, zero duplicate merges!
+  //     the merge queue serializes both cleanly, 1 summary card each, zero duplicate merges!
   env.db.updateProject(project.id, { autoMergeAfterReview: true })
   const c1 = await (async () => {
     nextReply = '完成并发1'
@@ -777,7 +778,7 @@ test('T4: merge outbox recovers from core/kernel write locks without duplicate m
   await env.o.runIndependentReview({ todoId: c2.id, reviewerAgentId: reviewer.id })
   await adapter.waitPrompt(rIdx2)
 
-  // Release BOTH reviews simultaneously to exercise enqueueRepoAutoMerge + merge outbox!
+  // Release BOTH reviews simultaneously to exercise the merge queue + merge outbox!
   adapter.prompts[rIdx1].resolve({ stopReason: 'end_turn' })
   adapter.prompts[rIdx2].resolve({ stopReason: 'end_turn' })
   await waitUntil(() => env.db.getTodo(c1.id).phase === 'done' && env.db.getTodo(c2.id).phase === 'done', { label: 'T4D both auto-merged' })

@@ -1,3 +1,4 @@
+// @tier render @area knowledge
 // #207 Knowledge Base primary tabs & action-slot layout stability regression test:
 // - Verifies primary tabs (Memories / Documents / Artifacts) keep exact 0px fixed position, size, and order
 //   across all tab switches, count digit growth (1 -> 2 -> 3 digits) + refresh, viewports (1440/1280/1024/768/390/360),

@@ -259,7 +259,7 @@ export default function SchedulesView({ state, notify }) {
     <div className="ic-page-scroll">
       <div className={`ic-page-inner ${schedules.length === 0 ? 'ic-page-fill' : ''}`}>
         <div className="ic-between">
-          <div>
+          <div className="ic-page-head-text">
             <div className="ic-eyebrow">AUTONOMOUS CADENCE</div>
             <h1 className="ic-page-title">{translate('nav.schedules')}</h1>
             <div className="ic-hint">{translate('schedules.buildCardsOrWakeTopicsOn')}</div>

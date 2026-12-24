@@ -1,3 +1,4 @@
+// @tier render @area topics
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { rmSync } from 'node:fs'
@@ -159,10 +160,14 @@ renderTest('浏览器连按回车只提交一次，迟到的响应不清空其�
     db.updateTopic('other', { title: '离线期间更新' })
     await wait("stream.readyState === 1 && byId('chat-header').textContent.includes('离线期间更新')")
     await viewport(390, 844)
+    await wait("byId('chat-back')?.offsetHeight > 0 && input().offsetHeight > 0")
+    await page.evaluate("byId('chat-back').click()")
     await wait("byId('phone-board')?.offsetHeight > 0")
     await page.evaluate("byId('phone-board').click()")
     await wait("byId('board-tab')?.offsetHeight > 0 && !input().offsetHeight")
-    await page.evaluate("byId('phone-chat').click()")
+    await page.evaluate("byId('phone-topics').click()")
+    await wait("byId('mobile-topic-other')?.offsetHeight > 0")
+    await page.evaluate("byId('mobile-topic-other').click()")
     await wait("input().offsetHeight > 0")
     assert.equal(await page.evaluate('input().value'), '乙的下一步')
     assert.equal(await page.evaluate('document.body.scrollWidth'), 390)

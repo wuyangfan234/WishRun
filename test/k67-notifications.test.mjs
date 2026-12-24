@@ -1,3 +1,4 @@
+// @tier integration @area notify
 // #67 Notification engine: settings switches (db + RPC), snapshot diff on real get-state snapshots (dedup key
 // stability, ≤3 per diff), channel routing (switches off = no side effects) and silent degradation of the
 // browser APIs (no Web Audio / not unlocked / insecure context / permission denied).
@@ -78,7 +79,7 @@ test('#67 migration: db without the columns gets them with defaults 1/1/0, idemp
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('#67 RPC: get-state exposes the switches, save-settings writes them, tool count unchanged (48)', async () => {
+test('#67 RPC: get-state exposes the switches, save-settings writes them, tool count unchanged (52)', async () => {
   const dir = tmp()
   const engine = createCoreEngine({ dataDir: dir, workspaceDir: dir, log: quiet, startupRecovery: false, drainOnStartup: false })
   try {
@@ -88,7 +89,7 @@ test('#67 RPC: get-state exposes the switches, save-settings writes them, tool c
     assert.equal(saved.settings.notifySound, false)
     assert.equal(saved.state.settings.notifySound, false)
     assert.equal(saved.state.settings.notifyPopup, true)
-    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 48)
+    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 52)
   } finally {
     engine.dispose()
     rmSync(dir, { recursive: true, force: true })

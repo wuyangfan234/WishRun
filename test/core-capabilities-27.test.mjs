@@ -1,3 +1,4 @@
+// @tier integration @area merge todos cards engine
 // Todo #27 tests: real model config application + fallback, non-code card semantics (question/content/deploy),
 // merge safety valves (confirmUnreviewedMerge + stall watchdog), skill ledger, and backward-compatible DB schema.
 import { test } from 'node:test'
@@ -1053,8 +1054,9 @@ test('deploy redline bypass prevention: with_plan, confirm_plan, message_todo, a
     assert.equal(msgRes.ok, false, 'MCP message_todo must be blocked by deploy redline')
     assert.match(msgRes.error, /部署类任务必须由用户放行/)
 
+    const { card: asking } = await engine.orchestrator.askUser({ todoId: dTodo.id, title: '继续部署？', caller: 'chief' })
     await assert.rejects(
-      () => engine.orchestrator.answerQuestion({ todoId: dTodo.id, note: '继续', caller: 'chief' }),
+      () => engine.orchestrator.answerQuestion({ todoId: dTodo.id, note: '继续', caller: 'chief', offerId: asking.offerId }),
       /部署类任务必须由用户放行/,
     )
     engine.db.updateTodo(dTodo.id, { phase: 'review' })
@@ -1125,7 +1127,7 @@ test('MCP safety valve protection: configure_chief and configure_project cannot 
       log: quiet,
     })
     engine = createCoreEngine({ dataDir, workspaceDir: repoDir, runtime, adapters, defaultHarness: 'hermes-acp', log: quiet })
-    assert.equal(engine.tools.size, 48, 'MCP tool count must remain 48 (#36 added 2 memory tools, #154 added 2 document read tools, #191 added get_topic_messages, #192 added delete_todo, #235 added update_todo_progress, #248 added 4 card/delivery tools)')
+    assert.equal(engine.tools.size, 52, 'MCP tool count must remain 52 (#36 added 2 memory tools, #154 added 2 document read tools, #191 added get_topic_messages, #192 added delete_todo, #235 added update_todo_progress, #248 added 4 card/delivery tools, #359 added 3 artifact tools, #364 added write_todos)')
 
     // Schema must NOT expose safety valve / deploy redline toggles
     const chiefProps = engine.tools.get('configure_chief').inputSchema.properties

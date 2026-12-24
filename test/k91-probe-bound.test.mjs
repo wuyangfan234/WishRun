@@ -1,3 +1,4 @@
+// @tier integration @area quota
 // #91 兜底额度探测：只在包装类错误码（-32603 / RPC_INTERNAL_ERROR / ACP_EXIT / HARNESS_STREAM_ERROR）且尚未归为
 // 额度类时触发；同一 Agent 10 分钟窗口最多 3 次（第 4 次不探测、按原错误处理并留痕）；探测报「未耗尽」/ 抛错 / 超时
 // 一律保持原错误，只有 exhausted === true 才改记 provider_quota_exceeded。旧代码没有这些导出与接线，整文件红。

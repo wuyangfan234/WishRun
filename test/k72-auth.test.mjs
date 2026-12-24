@@ -1,3 +1,4 @@
+// @tier integration @area server
 // #72: username/password login — scrypt hash, signed session cookie, per ip|username rate limit, settings
 // edits applied per request, static shell public / every /api/* data entry gated, off by default.
 import { test } from 'node:test'

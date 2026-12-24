@@ -1,3 +1,4 @@
+// @tier integration @area schedules
 // #61 定时推进解耦卡：schedules.target = card | topic，话题级定时唤醒（wake_log 带 wakeKey）、
 // 额度/限流失败后按策略重试（先探测再放行，退避 + 上限），连续失败自动停用，话题归档/删除自动失活，
 // 每次触发写 schedule_runs 审计；旧卡级定时行为不变。

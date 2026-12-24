@@ -1,3 +1,4 @@
+// @tier integration @area cards notify
 // #262 Webhook Notification Verification for Actionable Declarative Cards:
 // - `core.card.created` / `core.card.revised` wired to existing `ask_user` & `deploy_pending` switches (zero new switches)
 // - Actionable open `decision` / `plan` / `delivery` cards trigger redacted notifications with deep links (`?card=`)

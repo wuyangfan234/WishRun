@@ -1,3 +1,4 @@
+// @tier integration @area ops
 // #93: CLI output read through a pipe must be complete, whatever its size.
 //
 // Root cause (evidence/k93/root-cause.md): main.mjs wrote the JSON and then called process.exit() at once. On macOS

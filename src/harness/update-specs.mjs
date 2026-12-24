@@ -55,6 +55,10 @@ export const HARNESS_UPDATE_SPECS = Object.freeze({
     selfUpdateArgs: Object.freeze(['upgrade', '--yes']),
     manualCommand: 'kimi upgrade --yes',
   }),
+  'grok-acp': Object.freeze({
+    npmPackage: '@xai-official/grok',
+    manualCommand: 'grok update',
+  }),
   'antigravity-cli': Object.freeze({
     manualCommand: 'agy update',
     manualReason: 'Antigravity CLI 为原生官方安装器，请用自带命令更新',
@@ -62,6 +66,10 @@ export const HARNESS_UPDATE_SPECS = Object.freeze({
   'dsh-acp': Object.freeze({
     npmPackage: '@deepseek-ai/dsh',
     manualCommand: 'npm install -g @deepseek-ai/dsh@latest',
+  }),
+  'pi-rpc': Object.freeze({
+    npmPackage: '@earendil-works/pi-coding-agent',
+    manualCommand: 'pi update',
   }),
   'opencode-acp': Object.freeze({
     npmPackage: 'opencode-ai',

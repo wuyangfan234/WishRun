@@ -1,3 +1,4 @@
+// @tier unit
 // Quota page: when the kernel's cycle pace line says consumption runs ahead, the provider card must not keep a green
 // "ok" badge next to it. The badge switches to the warn tone with a "pace ahead" label (bilingual), the pace line
 // itself renders as a warning, and every other card state is unchanged. The pace text comes from the real kernel

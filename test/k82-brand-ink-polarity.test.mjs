@@ -1,3 +1,4 @@
+// @tier unit
 // Orbital Saturn BrandMark (方案 A · 星环母星): verify planet ink (`--illust-ink`) and orbital ring / moon
 // (`--brand-core`) contrast against `--brand-plate` across every palette × light/dark cell in tokens.css.
 import test from 'node:test'

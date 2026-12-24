@@ -1,3 +1,4 @@
+// @tier render @area merge todos
 // IC_K273_CAPTURE=before|after takes matching screenshots. IC_K273_BASE_DIST selects the baseline build.
 import assert from 'node:assert/strict'
 import { mkdirSync, writeFileSync } from 'node:fs'
@@ -203,7 +204,12 @@ renderTest('#273 调度、看板、提示条、行内代码与仓库差异 · Ch
     await shot('bubble', '.ic-msg.assistant .ic-msg-bubble')
     if (!before) assert.deepEqual(scene.bubble, { styles: ['nowrap', 'break-spaces', 'normal', 'nowrap'], overflows: 0 })
 
-    if (mobile) await click('[data-testid="phone-board"]')
+    if (mobile) {
+      // #372 A phone opens ?topic= on the chat; the board is one step back.
+      await click('[data-testid="chat-back"]')
+      await wait(`!!q('[data-testid="phone-board"]')`)
+      await click('[data-testid="phone-board"]')
+    }
     await waitCssSettled(evaluate, '.ic-kanban-grid', { extraExpr: `document.querySelectorAll('.ic-todo-card[data-flip-id]').length === ${phases.length}` })
     scene.board = await evaluate(`${JSON.stringify(phases)}.map(id => {
       const head = q('[data-flip-id="' + id + '"] .ic-todo-card-head')

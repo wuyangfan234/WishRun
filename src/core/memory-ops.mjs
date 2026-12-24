@@ -2,7 +2,7 @@
 // Zero external dependencies (Node built-ins only).
 import { createHash } from 'node:crypto'
 import { hasSecret, redactText } from '../shared/redact.mjs'
-import { MAX_TODO_PROGRESS_CHARS, clampText } from './diff-budget.mjs'
+import { AGENT_TODO_STATUSES, MAX_AGENT_TODOS, MAX_AGENT_TODO_CHARS, MAX_TODO_PROGRESS_CHARS, clampText } from './diff-budget.mjs'
 
 export const READD_GUARD_WINDOW_MS = 14 * 24 * 60 * 60 * 1000
 export const READD_SIMILARITY_THRESHOLD = 0.8
@@ -358,6 +358,48 @@ export function normalizeTodoProgress(raw, maxChars = MAX_TODO_PROGRESS_CHARS) {
   const truncated = originalChars > limit
   const progress = clampText(cleaned, limit)
   return { ok: true, progress, redacted, truncated, originalChars, maxChars: limit }
+}
+
+const AGENT_TODO_KEYS = new Set(['content', 'status'])
+
+/** #364 The list one write_todos call hands over: all of it is valid, or nothing is written and `error` says why. */
+export function normalizeAgentTodos(raw) {
+  const refuse = error => ({ ok: false, error })
+  if (!Array.isArray(raw)) return refuse('todos 必须是数组（传空数组表示清空清单）')
+  if (raw.length > MAX_AGENT_TODOS) return refuse(`todos 最多 ${MAX_AGENT_TODOS} 项，本次传入 ${raw.length} 项，请合并步骤后重试`)
+  const todos = []
+  for (const [index, item] of raw.entries()) {
+    const where = `第 ${index + 1} 项`
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return refuse(`${where}必须是含 content 与 status 的对象`)
+    const unknown = Object.keys(item).filter(key => !AGENT_TODO_KEYS.has(key))
+    if (unknown.length) return refuse(`${where}含未知字段：${unknown.join(', ')}，只允许 content 与 status`)
+    if (!AGENT_TODO_STATUSES.includes(item.status)) {
+      return refuse(`${where}的 status 无效：${clampText(JSON.stringify(item.status) ?? '未传', 60)}，只允许 ${AGENT_TODO_STATUSES.join(' / ')}`)
+    }
+    if (typeof item.content !== 'string') return refuse(`${where}的 content 必须是字符串`)
+    const chars = item.content.trim().length
+    if (chars > MAX_AGENT_TODO_CHARS) return refuse(`${where}的 content 有 ${chars} 字，上限 ${MAX_AGENT_TODO_CHARS} 字`)
+    const text = normalizeTodoProgress(item.content, MAX_AGENT_TODO_CHARS)
+    if (!text.ok) return refuse(`${where}的 content 不能为空`)
+    todos.push({ content: text.progress, status: item.status })
+  }
+  const running = todos.flatMap((item, index) => (item.status === 'in_progress' ? [index + 1] : []))
+  if (running.length > 1) return refuse(`同一时刻最多 1 项 in_progress，本次有 ${running.length} 项（第 ${running.join('、')} 项）`)
+  return { ok: true, todos }
+}
+
+export function summarizeAgentTodos(todos = []) {
+  const count = status => todos.filter(item => item.status === status).length
+  return { pending: count('pending'), inProgress: count('in_progress'), completed: count('completed'), total: todos.length }
+}
+
+/** The card's one-line progress as its plan has it. '' for an empty plan: the line then stays as it was. */
+export function agentTodosProgressLine(todos = []) {
+  const current = todos.find(item => item.status === 'in_progress')
+  if (current) return current.content
+  const { completed, total } = summarizeAgentTodos(todos)
+  if (!total) return ''
+  return completed === total ? `全部 ${total} 项待办已完成` : `待办已完成 ${completed}/${total} 项`
 }
 
 /** Strip backtick fences and control characters so injected data cannot spoof structural turn markers. */

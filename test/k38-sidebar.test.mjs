@@ -1,3 +1,4 @@
+// @tier unit
 // #38 Sidebar shape: 252px column / 68px icon rail, one icon guide, persisted fold state, the legacy plugin type scale.
 import test from 'node:test'
 import assert from 'node:assert/strict'

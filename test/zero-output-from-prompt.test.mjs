@@ -1,3 +1,4 @@
+// @tier integration @area engine runtime
 // The zero-output fast-fail (firstResponseTimeoutMs) must be counted from the moment the runtime sends
 // session/prompt, not from the kernel's launch: session/new (MCP servers start before it answers) and model
 // selection can legitimately take a while on a cold engine, and a run killed there was never given to the model.

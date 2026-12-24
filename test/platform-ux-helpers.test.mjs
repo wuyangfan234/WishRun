@@ -1,4 +1,5 @@
-// Unit tests for platform UX upgrade pure helpers: approvals inbox, ⌘K command palette,
+// @tier unit
+// Unit tests for platform UX upgrade pure helpers: ⌘K command palette,
 // model picker discovered catalog grouping / reasoning effort / synthetic catalog:* view,
 // and harness install splitting.
 import test from 'node:test'
@@ -6,7 +7,6 @@ import assert from 'node:assert/strict'
 import { formatActiveModelLabel, refreshMissingEfforts } from '../frontend/src/lib/api.js'
 import { t, writeLocale } from '../frontend/src/lib/i18n/index.js'
 import { kernelText } from '../frontend/src/lib/i18n/kernel.js'
-import { collectPendingApprovals } from '../frontend/src/lib/approvals.js'
 import { buildPaletteCommands, filterPaletteCommands } from '../frontend/src/lib/command-palette.js'
 import { defaultAgentHarness, splitHarnessesByInstall } from '../frontend/src/lib/harness-matrix.js'
 import {
@@ -110,31 +110,6 @@ test('model picker appends discovered installed models, skips uninstalled/duplic
   assert.deepEqual(efforts.levels.map(l => l.value), ['', 'low', 'medium', 'high', 'xhigh'])
   assert.equal(efforts.currentEffort, 'xhigh')
   assert.equal(effortChoicesForSelection({ currentConfig: { harness: 'claude-acp', model: '' }, catalogModels }), null)
-})
-
-test('collectPendingApprovals gathers and prioritizes all 5 approval gates and ignores archived/done/answered', () => {
-  const items = collectPendingApprovals({
-    projects: [{ id: 'p1', displayName: 'Core' }],
-    topics: [
-      { id: 't1', title: '架构讨论', projectId: 'p1', waiting: { question: '选方案 B 吗？', at: 10 } },
-      { id: 't2', title: '已答复', waiting: { question: 'x', answeredAt: 99 } },
-      { id: 't3', title: '已归档', archived: true, waiting: { question: 'x' } },
-    ],
-    todos: [
-      { id: 'd1', number: 1, title: '实施计划', projectId: 'p1', phase: 'confirm', hasPlan: true, updatedAt: 50 },
-      { id: 'd2', number: 2, title: '提问中', projectId: 'p1', phase: 'confirm', hasPlan: true, hasQuestion: true, updatedAt: 40 },
-      { id: 'd3', number: 3, title: '生产发布', projectId: 'p1', phase: 'review', kind: 'deploy', gateOwner: 'human', updatedAt: 20 },
-      { id: 'd4', number: 4, title: '未审合入', projectId: 'p1', phase: 'review', unreviewedMergeAskSha: 'abc1234', updatedAt: 30 },
-      { id: 'd5', number: 5, title: '已完成', phase: 'done', hasQuestion: true },
-    ],
-  })
-  assert.deepEqual(items.map(i => i.kind), [
-    'todo-deploy',
-    'todo-unreviewed-merge',
-    'topic-waiting',
-    'todo-question',
-    'todo-plan',
-  ])
 })
 
 test('command palette hides searchOnly entries on empty query and matches installed catalog models + palettes when typing', () => {

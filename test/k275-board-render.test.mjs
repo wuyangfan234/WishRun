@@ -1,3 +1,4 @@
+// @tier render @area board
 // IC_K275_CAPTURE=before (with IC_K275_BASE_DIST) or after records the same interactions on either bundle.
 import assert from 'node:assert/strict'
 import { mkdirSync, writeFileSync } from 'node:fs'
@@ -146,7 +147,12 @@ renderTest('#275 定时话题查号、窄看板切列、折叠记忆与手机布
     await waitFor(() => evaluate(`location.href === '${url}' && innerWidth === ${width} &&
       document.documentElement.lang.startsWith('${lang}') && document.documentElement.dataset.theme === '${theme}' &&
       !!document.querySelector('.ic-shell[data-ic-ready="true"] .ic-kanban-grid')`), 'new board')
-    if (mobile) await click('phone-board')
+    if (mobile) {
+      // #372 A phone opens ?topic= on the chat; the board is one step back.
+      await click('chat-back')
+      await waitFor(() => evaluate(`!!document.querySelector('[data-testid="phone-board"]')`), 'topic list')
+      await click('phone-board')
+    }
     await evaluate('document.fonts.ready.then(() => true)')
     await settled(`+document.querySelector('.ic-board-pane').dataset.boardWidth > 0 && !document.querySelector('.ic-welcome-overlay')`)
     let b = await board()

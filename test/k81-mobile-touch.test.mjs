@@ -1,3 +1,4 @@
+// @tier unit
 // #81 Mobile UI: touch targets >= 40px, uncrowded composer, schedules table without sideways overflow.
 // Source-level guards only; rendered sizes / hit areas / overflow are locked by evidence/k81/render-probe.py.
 import { zhSource } from './helpers/zh-source.mjs'

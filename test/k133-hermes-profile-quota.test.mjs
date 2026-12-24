@@ -1,3 +1,4 @@
+// @tier integration @area quota engine
 // #133 One Hermes profile selection for the model catalog, quota/credential reads, orchestrator calls and error
 // hints; Kimi region/alias attribution (Hermes v1.0.4 kimi-coding / kimi-coding-cn); unknown never guessed.
 import { test } from 'node:test'

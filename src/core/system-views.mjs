@@ -7,6 +7,9 @@ import { inspectProjectRepoReadOnly } from './git-engine.mjs'
 import { memoryRelevanceEnabled } from './memory-fts.mjs'
 import { listTeamSkills } from './skill-ledger.mjs'
 
+// #347 Storage sizes in the diagnostics answer may be this old. The capacity page (get-storage-stats) measures on demand.
+const DIAGNOSTICS_SIZES_MAX_AGE_MS = 5 * 60 * 1000
+
 export function createSystemViews({
   db, clock, logDir, MCP_SERVER_NAME, MAINTENANCE_KV,
   runtime, bridge, doctorFn, faults, outboxConflicts,
@@ -100,15 +103,13 @@ export function createSystemViews({
     const active = quotaGateSnapshot()
     const history = db.listQuotaPauseHistory(20).map(p => ({ ...p, agentName: db.getAgent(p.agentId)?.name || p.agentId }))
     const lastResume = history.find(p => p.resumedAt > 0) || null
-    const blocked = db.listTodos({ includeArchived: false }).filter(t => t.quotaBlockedAt > 0)
-      .map(t => ({ id: t.id, number: t.number, title: t.title, quotaFailCount: t.quotaFailCount, quotaBlockedAt: t.quotaBlockedAt }))
     return {
       paused: active.length > 0,
       active,
       queuedCount: active.reduce((n, p) => n + p.queuedCount, 0),
       lastResume: lastResume ? { agentId: lastResume.agentId, agentName: lastResume.agentName, at: lastResume.resumedAt, by: lastResume.resumedBy, note: lastResume.resumeNote } : null,
       history,
-      blockedTodos: blocked,
+      blockedTodos: db.listQuotaBlockedTodos(),
       settings: {
         quotaFailLimit: settings.quotaFailLimit,
         quotaAutoResume: settings.quotaAutoResume,
@@ -128,6 +129,8 @@ export function createSystemViews({
       outboxReplayed: report.outboxReplayed?.length || 0,
       todoOutboxReplayed: report.todoOutboxReplayed?.length || 0,
       outboxConflicts: report.outboxConflicts?.length || 0,
+      cardsBackfilled: report.cardsBackfilled?.length || 0, // #346
+      cardsTruncated: report.cardsBackfilled?.filter(c => c.truncated).length || 0,
       errors: report.errors?.length || 0,
       // #64: { wakesRequeued, resumesScheduled, resumeLimitReached } from the autonomy boot step; null = switch off.
       autonomy: report.autonomy || null,
@@ -260,7 +263,7 @@ export function createSystemViews({
       autonomy: autonomyDiagnostics(),
       // #59: process load + in-memory table sizes, and the storage capacity view (rows / bytes per table).
       load: runtimeLoad(),
-      storage: db.storageStats({ logDir }),
+      storage: db.storageStats({ logDir, sizesMaxAgeMs: DIAGNOSTICS_SIZES_MAX_AGE_MS }),
       // #298: task relevance of the memory home: the switch, and whether this process ranks through the FTS5 index.
       memoryRelevance: { enabled: memoryRelevanceEnabled(), index: db.memoryFtsStatus() },
     }

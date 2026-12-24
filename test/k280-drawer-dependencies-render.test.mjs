@@ -1,3 +1,4 @@
+// @tier render @area todos
 // IC_K280_CAPTURE=before|after with the matching revision built. Normal tests never read screenshots.
 import assert from 'node:assert/strict'
 import { mkdirSync, writeFileSync } from 'node:fs'

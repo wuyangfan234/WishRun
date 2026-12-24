@@ -1,3 +1,4 @@
+// @tier integration @area todos ops
 // #305 Startup recovery, the #64 autonomy loops and the #59 daily maintenance moved out of the orchestrator. These
 // cases use only the public engine surface (createCoreEngine, startupRecovery, tickAutonomy, tickWatchdog,
 // tickMaintenance, getDiagnostics and RPCs), so the same file runs unchanged against the pre-split orchestrator
@@ -136,6 +137,7 @@ test('#305 启动对账：卡片中断、排队补行、话题复位、自主循
     todoOutboxReplayed: [],
     outboxConflicts: [],
     topicsReset: [{ topicId: true, wasRunning: true, previousRunId: 'run-old', pendingQueue: 0 }],
+    cardsBackfilled: [], // #346
     autonomy: { wakesRequeued: 1, resumesScheduled: 3, resumeLimitReached: 0 },
     drained: 1,
   })
@@ -183,7 +185,8 @@ test('#305 启动对账：卡片中断、排队补行、话题复位、自主循
   const diag = await ctx.o.getDiagnostics()
   assert.deepEqual(diag.startupRecovery, {
     at: T0, interrupted: 3, requeued: 1, topicsReset: 1, outboxReplayed: 0, todoOutboxReplayed: 0,
-    outboxConflicts: 0, errors: 0, autonomy: { wakesRequeued: 1, resumesScheduled: 3, resumeLimitReached: 0 },
+    outboxConflicts: 0, cardsBackfilled: 0, cardsTruncated: 0, errors: 0, // #346
+    autonomy: { wakesRequeued: 1, resumesScheduled: 3, resumeLimitReached: 0 },
   })
   // Restart resumes: the two cards interrupted now are due one base later, the earlier one at once; never the merge.
   assert.deepEqual(diag.autonomy.loops.restartResume.scheduled.map(x => [x.title, x.attempt, x.dueAt, x.remaining]).sort(), [

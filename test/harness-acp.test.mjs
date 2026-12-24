@@ -1,3 +1,4 @@
+// @tier integration @area engine
 // K6-1: generic ACP adapter (src/harness/acp/adapter.mjs), its manifest, the session/update mapper, and the three
 // fixes G8 / G13 / G14. G13 and G14 run against a real child process (test/fixtures/fake-acp-agent.mjs).
 import { test } from 'node:test'
@@ -661,7 +662,7 @@ async function bridgeRig(envExtra, metaExtra = {}) {
   const adapter = createAcpAdapter({
     manifest: manifest({ meta: { timeouts: { mcpListedMs: 400 }, ...metaExtra } }), log: quiet(),
     env: { FAKE_ACP_LOG: agentLog, ...envExtra(dir) },
-    mcpListed: ({ sessionId, since }) => bridge.toolsListedSince(sessionId, since),
+    mcpListed: ({ sessionId, since, waitMs, signal }) => bridge.whenToolsListed(sessionId, since, waitMs, { signal }),
   })
   const rt = await runtimeWith(adapter, { mcpUrlFor })
   return { ...rt, adapter, agentLog, cleanup: async () => { await rt.cleanup(); await bridge.close(); rmSync(dir, { recursive: true, force: true }) } }

@@ -1,3 +1,4 @@
+// @tier render @area shell projects
 // #309 Sidebar UI fixes:
 //   1. The topic section head is ONE row at every desktop sidebar width (196px floor up to 420px): title + the four
 //      scope controls, never wrapped, truncated, clipped or overlapped; the title reads 「话题」 / 「Topics」. If a

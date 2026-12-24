@@ -17,10 +17,11 @@ export default function useTopicHistory(topic, { onBeforePrepend } = {}) {
   const topicId = topic?.id || ''
   const windowMessages = Array.isArray(topic?.messages) ? topic.messages : NO_MESSAGES
   const omitted = Number(topic?.messagesOmitted || 0)
+  const incoming = topic?.messagesWindow === 'full' ? topic.arriving || 0 : 0
   const [hist, setHist] = useState(emptyHistory)
   const summary = useMemo(
-    () => historySummary(hist, topicId, windowMessages, omitted),
-    [hist, topicId, windowMessages, omitted],
+    () => historySummary(hist, topicId, windowMessages, omitted, incoming),
+    [hist, topicId, windowMessages, omitted, incoming],
   )
 
   // Follow the snapshot: reset on a topic switch, keep messages that slide out of the window once expanded.

@@ -1,3 +1,4 @@
+// @tier integration @area todos topics
 // #64 autonomy loops: wake ledger (pending → delivered → settled / dropped, wake_key dedupe, resend after restart),
 // gate resweep + stall resweep (time buckets, per-gate limit), heal reopen after the stall watchdog's hard heal,
 // automatic retry_continue after KERNEL_RESTART_INTERRUPTED (N × base backoff, limit), detached launch (a drain pass
@@ -567,7 +568,7 @@ test('#64 diagnostics: each loop switch, limits and last result next to startupR
     assert.equal(saved.autonomy.unknownKey, undefined)
     assert.equal((await ctx.engine.dispatchRpc('get-autonomy-settings', {})).autonomy.gateResweepMax, 10)
     const toolNames = [...ctx.engine.tools.keys()]
-    assert.equal(toolNames.length, 48, 'MCP tool count unchanged')
+    assert.equal(toolNames.length, 52, 'MCP tool count unchanged')
     assert.ok(!toolNames.some(n => /autonom/i.test(n)), 'no MCP tool touches the switches')
   } finally { ctx.close() }
 })

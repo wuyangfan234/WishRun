@@ -1,3 +1,4 @@
+// @tier integration @area runtime
 // #48: an async runtime-event handler that rejects must never kill the kernel or vanish silently.
 // Test 1 runs the real main.mjs (byte-for-byte; a module-loader preload only makes handleRuntimeEvent reject) and
 // is the falsifiable regression: on the pre-fix main.mjs the child exits 1 on the first runtime event.

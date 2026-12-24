@@ -1,3 +1,4 @@
+// @tier integration @area todos merge
 // #304 Build and review settlement moved out of the orchestrator. These cases use only the public engine surface
 // (createOrchestrator, flushPendingTodoOutbox, and createCoreEngine with a real session runtime for held stops), so
 // the same file runs unchanged against the pre-split orchestrator (base 1d609682) to show that terminal states,
@@ -238,6 +239,10 @@ test('#304 审查结论绑定派审 SHA，返工按次计数，超过上限转�
   assert.equal(escalated.reworkCount, 3)
   assert.equal(escalated.question.title, '已连续返工 2 次（达上限 2），请拍板是否继续返工或人工介入')
   assert.deepEqual(escalated.question.options.map(o => o.id), ['continue', 'review'])
+  // #346 The question has a card on the Wish Desk, committed with the settlement.
+  const limitCards = db.listCards({ todoId: limit.id, includeClosed: true }).cards
+  assert.deepEqual(limitCards.map(c => [c.kind, c.status, c.id, c.offerId]), [['decision', 'open', escalated.question.cardId, escalated.question.offerId]])
+  assert.deepEqual(limitCards[0].questions[0].options.map(o => o.id), ['continue', 'review'])
   assert.deepEqual(applied(db, 'rev-limit'), {
     stage: 'review', outcome: 'rework_limit', verdict: 'CHANGES_REQUESTED', phase: 'confirm', reworkCount: 3,
   })
@@ -352,8 +357,11 @@ test('#304 同一仓库两张卡同时审查通过：结论先提交，自动合
     assert.equal(git(repo, ['merge-base', '--is-ancestor', head, 'main']), '')
   }
   // Per card: the verdict commits before the run database is stamped, then approval, merge and the merged wake.
+  // #365: whichever card queues second shows its place, once while waiting and once when its turn comes.
+  const second = events.filter(([type]) => type === 'core.todo.merged').at(-1)[1].todo.id
   for (const { todo } of cards) {
-    assert.deepEqual(sequenceOf(todo.id), ['stamp:committed', 'core.todo.review.approved', 'core.todo.merged', 'core.wake'], todo.title)
+    const places = todo.id === second ? ['core.todo.progress', 'core.todo.progress'] : []
+    assert.deepEqual(sequenceOf(todo.id), ['stamp:committed', 'core.todo.review.approved', ...places, 'core.todo.merged', 'core.wake'], todo.title)
   }
   assert.deepEqual(wakes(events), ['merged', 'merged'])
 })

@@ -1,3 +1,4 @@
+// @tier integration @area schedules
 // create_schedule / update_schedule MCP tools: target card | topic, topic_id, retry_after. The scheduler and the
 // orchestrator already support topic schedules; these cases lock the MCP layer forwarding them, the explicit
 // missing-ID errors, the archived-topic guard reached through MCP, and that old todo_id-only calls are unchanged.
@@ -33,8 +34,8 @@ async function setup() {
 test('create_schedule / update_schedule schemas expose target, topic_id and retry_after; todo_id is no longer required', async () => {
   const ctx = await setup()
   try {
-    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 48, 'native MCP tool count stays 48')
-    assert.equal(ctx.tools.size, 48)
+    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 52, 'native MCP tool count stays 52')
+    assert.equal(ctx.tools.size, 52)
     const create = ctx.tools.get('create_schedule').inputSchema
     assert.deepEqual(create.required, ['frequency'])
     assert.deepEqual(create.properties.target.enum, ['card', 'topic'])

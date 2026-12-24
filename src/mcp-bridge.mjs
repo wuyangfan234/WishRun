@@ -70,6 +70,8 @@ export function createMcpBridge({ tools = null, getTools = null, makeRun, log = 
   // sessionId -> last time a harness fetched tools/list with that session's token. The adapter's MCP self-check
   // reads it: a session whose harness never listed the tools would run without them, silently.
   const listedAt = new Map()
+  // #347 sessionId -> waits of whenToolsListed still pending. Each holds one timer; all go with the session's token.
+  const listWaits = new Map()
   let server = null
   let listening = null
   // Resolved per call so tools registered during engine startup are visible once the bridge listens.
@@ -90,6 +92,43 @@ export function createMcpBridge({ tools = null, getTools = null, makeRun, log = 
     const sid = String(sessionId)
     for (const [token, entry] of tokens) if (entry.sessionId === sid) tokens.delete(token)
     listedAt.delete(sid)
+    rejectListWaits(sid)
+  }
+
+  const toolsListedSince = (sessionId, since = 0) => (listedAt.get(String(sessionId)) ?? -1) >= since
+  const revokedError = sid => Object.assign(new Error(`MCP access of session ${sid} was revoked`), { revoked: true })
+  const rejectListWaits = sid => { for (const wait of [...(listWaits.get(sid) || [])]) wait.reject(revokedError(sid)) }
+
+  /**
+   * #347 Resolves true as soon as the session's harness has fetched tools/list at or after `since`, false when that
+   * did not happen within `waitMs` or `signal` aborted first. Rejects with `revoked: true` when the session has no
+   * token (any more): nothing can list its tools then. No polling, and nothing stays behind once it settles.
+   */
+  function whenToolsListed(sessionId, since = 0, waitMs = 0, { signal = null } = {}) {
+    const sid = String(sessionId)
+    if (toolsListedSince(sid, since)) return Promise.resolve(true)
+    if (!(waitMs > 0) || signal?.aborted) return Promise.resolve(false)
+    if (![...tokens.values()].some(entry => entry.sessionId === sid)) return Promise.reject(revokedError(sid))
+    const { promise, resolve, reject } = Promise.withResolvers()
+    const settle = finish => value => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', stop)
+      const waits = listWaits.get(sid)
+      waits?.delete(wait)
+      if (!waits?.size) listWaits.delete(sid)
+      finish(value)
+    }
+    const wait = { since, resolve: settle(resolve), reject: settle(reject) }
+    const stop = () => wait.resolve(toolsListedSince(sid, since))
+    const timer = setTimeout(stop, waitMs)
+    signal?.addEventListener('abort', stop, { once: true })
+    if (!listWaits.has(sid)) listWaits.set(sid, new Set())
+    listWaits.get(sid).add(wait)
+    return promise
+  }
+
+  function wakeListWaits(sid) {
+    for (const wait of [...(listWaits.get(sid) || [])]) if (toolsListedSince(sid, wait.since)) wait.resolve(true)
   }
   function resolveToken(token) {
     const entry = tokens.get(String(token || ''))
@@ -175,7 +214,8 @@ export function createMcpBridge({ tools = null, getTools = null, makeRun, log = 
     }
     if (method === 'ping') return {}
     if (method === 'tools/list') {
-      if (token) listedAt.set(token.sessionId, Date.now())
+      // A token revoked while its request was still being read leaves no record behind.
+      if (token && tokens.has(token.raw)) listedAt.set(token.sessionId, Date.now())
       return { tools: listTools() }
     }
     if (method === 'tools/call') {
@@ -237,6 +277,8 @@ export function createMcpBridge({ tools = null, getTools = null, makeRun, log = 
         }
       }
       if (!answers.length) { res.writeHead(202, { 'mcp-session-id': match[1] }); return res.end() }
+      // Whoever waits for the listing sends the prompt next: wake them once the harness has been sent its tools.
+      if (token && batch.some(msg => msg?.method === 'tools/list')) res.once('close', () => wakeListWaits(token.sessionId))
       return sendJson(res, 200, Array.isArray(body) ? answers : answers[0], { 'mcp-session-id': match[1] })
     }, { log, label: '[mcp]' }))
   }
@@ -247,7 +289,10 @@ export function createMcpBridge({ tools = null, getTools = null, makeRun, log = 
     resolveToken,
     listTools,
     /** True when the session's harness fetched tools/list at or after `since` (ms epoch). */
-    toolsListedSince(sessionId, since = 0) { return (listedAt.get(String(sessionId)) ?? -1) >= since },
+    toolsListedSince,
+    whenToolsListed,
+    /** Waits of whenToolsListed that have not settled. */
+    get pendingListWaits() { return [...listWaits.values()].reduce((n, waits) => n + waits.size, 0) },
     get port() { return listening?.port || null },
     urlFor(token) {
       if (!listening) throw new Error('MCP bridge is not listening yet')
@@ -261,6 +306,7 @@ export function createMcpBridge({ tools = null, getTools = null, makeRun, log = 
       })
     },
     close() {
+      for (const sid of [...listWaits.keys()]) rejectListWaits(sid)
       if (!server) return Promise.resolve()
       const s = server
       server = null

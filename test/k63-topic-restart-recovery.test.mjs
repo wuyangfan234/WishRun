@@ -1,3 +1,4 @@
+// @tier integration @area topics runtime
 // #63: topics.running / active_run_id survive a hard kill (kill -9, crash, launchctl kickstart -k) while the run
 // behind them lived only in memory (activeTopicRuns). Residual running=1 made sendTopicMessage queue every new
 // message forever. Covers: boot reconciliation of the topic side (same one-time phase as #52), activeRunId

@@ -1,3 +1,4 @@
+// @tier render @area runtime todos topics
 // IC_K130_EVIDENCE=1 node --test test/k130-stop-unconfirmed-render.test.mjs
 // #130: a stop the previous kernel could not confirm is held until the user confirms it in the card drawer.
 import assert from 'node:assert/strict'

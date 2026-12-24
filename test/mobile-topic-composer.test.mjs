@@ -1,3 +1,4 @@
+// @tier render @area topics
 // Real browser regression for #39 and #41. Exercise the same successful queue RPC as the chat view.
 import assert from 'node:assert/strict'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
@@ -57,7 +58,7 @@ async function phoneLabelFonts(page) {
   await page.send('CSS.enable')
   const { root } = await page.send('DOM.getDocument', { depth: 0 })
   const { nodeId } = await page.send('DOM.querySelector', {
-    nodeId: root.nodeId, selector: '[data-testid=phone-chat]',
+    nodeId: root.nodeId, selector: '.ic-chat-title-btn',
   })
   return (await page.send('CSS.getPlatformFontsForNode', { nodeId })).fonts
 }
@@ -159,7 +160,7 @@ renderTest('#39 / #41 compact composer, queue, and board progress at touch and m
       const secondary = JSON.stringify(['.ic-quota-strip', '.ic-auto-pill', '.ic-composer-meta', '[data-testid=btn-chat-mention]',
         '[data-testid=topic-model-capsule]', '[data-testid=composer-effort-btn]', '[data-testid=btn-composer-expand]'])
       const probe = `(${disclosureState})('${options}', [...${secondary}, '${options}', '.ic-composer-top',
-        '.ic-topbar', '.ic-phone-panels', '[data-testid=quota-strip-open]'])`
+        '[data-testid=chat-back]', '.ic-chat-header .ic-mobile-menu-btn', '[data-testid=quota-strip-open]'])`
       const openOptions = async label => {
         // A focused button can still miss the click if the layout changes between down and up.
         await page.evaluate(`(() => {

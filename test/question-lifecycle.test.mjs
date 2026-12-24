@@ -1,3 +1,4 @@
+// @tier render @area cards
 // IC_QUESTION_EVIDENCE=1 node --test test/question-lifecycle.test.mjs
 import assert from 'node:assert/strict'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
@@ -12,7 +13,7 @@ import { makeTempRoot } from './helpers/temp-dir.mjs'
 const binary = findChromium()
 const evidence = process.env.IC_QUESTION_EVIDENCE === '1' && evidenceOut('k120-question')
 
-renderTest('#120 真渲染：总管续跑和直接答复均清除待拍板、看板徽标和详情答复按钮', {
+renderTest('#120 真渲染：总管续跑和许愿台拍板均清除待拍板、看板徽标和详情里的决策摘要；修订后旧选择不带过去', {
   skip: !binary && !evidence && '未找到 Chromium 或 Chrome', timeout: 60000,
 }, async (signal, t) => {
   const [debugPort] = await freePorts(1)
@@ -68,7 +69,9 @@ renderTest('#120 真渲染：总管续跑和直接答复均清除待拍板、看
         constructor(...args) { super(...args); streams.push(this) }
       }
       window.card = () => document.querySelector('[data-testid="todo-card-${id}"]')
-      window.button = label => [...document.querySelectorAll('button')].find(b => b.innerText.trim() === label)
+      window.byId = id => document.querySelector('[data-testid="' + id + '"]')
+      window.notice = () => document.querySelector('.ic-drawer:not(.is-closing) [data-testid="decision-notice"]')
+      window.shown = () => byId('deck-active-card')?.dataset.cardId
     ` })
     await send('Page.navigate', { url: 'http://127.0.0.1:' + port + '/?theme=light' })
     await wait("!!card() && !!document.querySelector('.ic-inbox-idle')")
@@ -76,16 +79,23 @@ renderTest('#120 真渲染：总管续跑和直接答复均清除待拍板、看
     await ask()
     await wait("card()?.innerText.includes('待答复')")
     assert.equal(await evaluate("document.querySelector('.ic-inbox-pill-count')?.innerText"), '1')
-    await evaluate("document.querySelector('.ic-inbox-pill').click()")
-    await wait("document.querySelector('.ic-inbox-item')?.innerText.includes('导入观测点')")
     assert.equal(await evaluate("document.querySelector('.ic-toast')?.innerText.includes('等你回复')"), true)
     await capture('pending')
-    await evaluate("document.querySelector('.ic-inbox-item').click()")
-    await wait("!!button('保留收藏') && !!button('提交答复')")
-    await evaluate("button('保留收藏').click()")
+    const cardId = () => core.db.getTodo(id).question.cardId
+    const onDesk = () => wait(`shown() === '${cardId()}' && !document.querySelector('.ic-drawer')`)
+    const click = async testid => {
+      await wait(`!!byId('${testid}') && !byId('${testid}').disabled`)
+      await evaluate(`byId('${testid}').click()`)
+    }
+    await evaluate("document.querySelector('.ic-inbox-pill').click()")
+    await onDesk()
     await capture('detail')
+    await click('deck-close-btn')
+    await wait("!byId('card-deck-stage')")
+    await evaluate('card().click()')
+    await wait("notice()?.innerText.includes('保留收藏？')")
     const cleared = async () => {
-      await wait("document.querySelector('.ic-inbox-idle') && card() && !card().innerText.includes('待答复') && !button('提交答复')")
+      await wait("document.querySelector('.ic-inbox-idle') && card() && !card().innerText.includes('待答复') && !notice()")
       assert.equal(await evaluate("document.querySelector('.ic-toasts')?.innerText.includes('等你回复') || false"), false)
     }
     const resumed = await core.tools.get('message_todo').execute({ todo_id: id, message: '继续' })
@@ -102,70 +112,77 @@ renderTest('#120 真渲染：总管续跑和直接答复均清除待拍板、看
     await runtime.stop(session.id)
     await waitFor(() => !runtime.isRunning(session.id), 'first turn stopped')
     await ask()
-    await wait("!!button('提交答复') && card()?.innerText.includes('待答复')")
-    await evaluate("button('保留收藏').click()")
-    await evaluate("button('提交答复').click()")
+    await wait("!!notice() && card()?.innerText.includes('待答复')")
+    await click('decision-open-desk')
+    await onDesk()
+    await click('deck-opt-q-1-opt-1')
+    await click('deck-btn-submit')
     await cleared()
     assert.ok(core.db.getTodo(id).question.answeredAt)
-    await wait("!!document.querySelector('[data-testid=drawer-tab-run]')")
     await capture('answered')
+    await click('deck-close-btn')
     await runtime.stop(session.id)
     await waitFor(() => !runtime.isRunning(session.id), 'second turn stopped')
+
+    // A revision reuses the option ids for other options: the choice goes, what was written stays.
     await ask()
-    await wait("!!button('保留收藏') && !!button('提交答复')")
-    await evaluate(`
-      window.originalDrawer = document.querySelector('.ic-drawer')
-      window.replyInput = () => button('提交答复').parentElement.querySelector('input')
-      button('保留收藏').click()
-      replyInput().focus()
-    `)
+    await wait("!byId('card-deck-stage') && card()?.innerText.includes('待答复')")
+    // The drawer still holds the task as it was with the second question. That one is answered and must not be offered.
+    const offered = await evaluate("card().click(); new Promise(done => setTimeout(() => done(notice()?.dataset.cardId || ''), 0))")
+    assert.ok(['', cardId()].includes(offered), offered)
+    await click('decision-open-desk')
+    await onDesk()
+    await click('deck-opt-q-1-opt-1')
+    await evaluate("byId('deck-note-input').focus()")
     await send('Input.insertText', { text: '仅第一轮' })
-    await wait("button('保留收藏').classList.contains('primary') && replyInput().value === '仅第一轮'")
+    await wait("byId('deck-opt-q-1-opt-1').dataset.selected === 'true' && byId('deck-note-input').value === '仅第一轮'")
     await capture('first-choice')
     const previous = core.db.getTodo(id).question
     await core.askUser({ todoId: id, title: '处理重复点？', options: ['删除重复点', '跳过重复点'] })
     const next = core.db.getTodo(id).question
-    assert.notEqual(previous.askedAt, next.askedAt)
+    assert.equal(previous.cardId, next.cardId)
+    assert.notEqual(previous.offerId, next.offerId)
     assert.equal(previous.options[0].id, next.options[0].id)
-    await wait("!!button('删除重复点')")
-    assert.equal(await evaluate("originalDrawer.isConnected && !button('删除重复点').classList.contains('primary') && !replyInput().value"), true)
-    assert.equal(await evaluate("getComputedStyle(button('删除重复点')).backgroundColor === getComputedStyle(button('跳过重复点')).backgroundColor"), true)
+    await click('deck-btn-reload-latest')
+    await wait("byId('deck-opt-q-1-opt-1')?.innerText.includes('删除重复点')")
+    assert.deepEqual(await evaluate("[byId('deck-opt-q-1-opt-1').dataset.selected, byId('deck-opt-q-1-opt-2').dataset.selected, byId('deck-note-input').value]"), ['false', 'false', '仅第一轮'])
     await capture('next-round')
-    await evaluate("button('跳过重复点').click()")
-    await wait("button('跳过重复点').classList.contains('primary')")
-    await evaluate("button('提交答复').click()")
+    await click('deck-opt-q-1-opt-2')
+    await click('deck-btn-submit')
     await cleared()
-    const answer = core.db.getTodo(id).question
-    assert.equal(answer.answeredOptionId, next.options[1].id)
-    assert.doesNotMatch(answer.answeredText, /仅第一轮/)
+    assert.equal(core.db.getTodo(id).question.answeredOptionId, next.options[1].id)
+    await click('deck-close-btn')
     await runtime.stop(session.id)
     await waitFor(() => !runtime.isRunning(session.id), 'third turn stopped')
+    await wait("!byId('card-deck-stage')")
+    await evaluate('card().click()')
+    await wait("!!document.querySelector('[data-testid=drawer-tab-run]')")
+    await evaluate("window.originalDrawer = document.querySelector('.ic-drawer'); true")
     await ask()
-    await wait("!!button('提交答复') && card()?.innerText.includes('待答复')")
+    await wait("!!notice() && card()?.innerText.includes('待答复')")
     assert.equal(await evaluate('originalDrawer.isConnected'), true)
-    assert.equal(await evaluate("!button('保留收藏').classList.contains('primary') && !replyInput().value"), true)
     // Omission from the live snapshot alone is insufficient: the detail still exists.
     const refresh = () => web.broadcast({ type: 'core.todo.updated', data: { todoId: id } })
     core.db.updateTodo(id, { archived: true })
     refresh()
     await wait('!card()')
-    assert.equal(await evaluate("originalDrawer.isConnected && !!button('提交答复')"), true)
+    assert.equal(await evaluate("originalDrawer.isConnected && !!notice()"), true)
     core.db.updateTodo(id, { archived: false })
     refresh()
     await wait("card()?.innerText.includes('待答复')")
     await core.deleteTodoSafely({ todoId: id })
     await wait("!card() && !!document.querySelector('.ic-inbox-idle')")
-    await wait("!document.querySelector('.ic-drawer') && !button('提交答复')")
+    await wait("!document.querySelector('.ic-drawer') && !notice()")
     await capture('external-delete')
     // Deep-link before the first snapshot. Miss the delete event and recover on the next get-state.
     const other = core.db.createTodo({ projectId: project.id, topicId: topic.id, title: '第二批观测点', kind: 'research' })
     await core.askUser({ todoId: other.id, title: '同步地图？', options: ['同步地图'] })
     await send('Page.navigate', { url: `http://127.0.0.1:${port}/?todo=${other.id}` })
-    await wait("!!button('同步地图') && !!document.querySelector('.ic-inbox-pill-count') && streams.some(s => s.readyState === EventSource.OPEN)")
+    await wait("notice()?.innerText.includes('同步地图？') && !!document.querySelector('.ic-inbox-pill-count') && streams.some(s => s.readyState === EventSource.OPEN)")
     dropDeleteEvent = true
     await core.deleteTodoSafely({ todoId: other.id })
     refresh()
-    await wait("!!document.querySelector('.ic-inbox-idle') && !document.querySelector('.ic-drawer') && !button('提交答复')")
+    await wait("!!document.querySelector('.ic-inbox-idle') && !document.querySelector('.ic-drawer') && !notice()")
   } catch (err) {
     if (page) t.diagnostic(await page.evaluate('document.body.innerText.slice(0, 650)').catch(() => ''))
     throw err

@@ -1,3 +1,4 @@
+// @tier render @area quota
 // #169: Token usage statistics accuracy (DB reconciliation, removal of unreliable cacheHitRate,
 // rich verifiable metrics, unbounded RPC aggregation) + quota window reset relative countdown
 // ("4h 18min 后重置" / "Resets in 4h 18min", live refresh, visibility correction, i18n, real render).
