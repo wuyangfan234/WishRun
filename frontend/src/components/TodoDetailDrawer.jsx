@@ -558,7 +558,7 @@ export default function TodoDetailDrawer({
                 {gateLabelKey && (
                   <button
                     type="button"
-                    className="ic-btn primary sm"
+                    className="ic-btn primary sm is-long"
                     disabled={Boolean(busyAction)}
                     onClick={openGate}
                     data-testid="drawer-open-gate"

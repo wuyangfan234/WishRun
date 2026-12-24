@@ -24,8 +24,6 @@ if (dir && isMainThread && process.env.NODE_TEST_CONTEXT && !process.execArgv.in
   const real = path => { try { return realpath(path) } catch { return path } }
   const cwd = process.cwd()
   const roots = [...new Set([cwd, real(cwd), process.env.PWD && real(process.env.PWD) === real(cwd) ? process.env.PWD : cwd])]
-  // Where tests put their own files, and Node itself.
-  const own = [...new Set([tmpdir(), real(tmpdir()), '/tmp', '/private/tmp', '/dev', dirname(dirname(process.execPath)), dirname(dirname(real(process.execPath)))])]
   // Tools that come with the system, whose version is part of the key, or that only run what is looked at below.
   const SYSTEM = new Set(['git', 'node', 'sh', 'bash', 'chmod', 'ps', 'kill', 'pgrep', 'mkfifo', 'touch', 'true', 'false', 'sleep', 'cat', 'ln', 'cp', 'tar', 'getconf', 'sysctl', 'lsof', 'uname'])
 
@@ -39,6 +37,14 @@ if (dir && isMainThread && process.env.NODE_TEST_CONTEXT && !process.execArgv.in
     const rel = relative(root, path)
     return rel === '' || (rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel)) ? rel : null
   }
+  // Where tests put their own files, and Node itself. A gate on Linux gets its temporary directory inside /tmp, and then
+  // the rest of /tmp belongs to others: what a test finds there is not in the key.
+  const temp = [tmpdir(), real(tmpdir())]
+  const shared = ['/tmp', '/private/tmp']
+  const own = [...new Set([
+    ...temp, ...(temp.some(path => shared.some(root => below(root, path))) ? [] : shared),
+    '/dev', dirname(dirname(process.execPath)), dirname(dirname(real(process.execPath))),
+  ])]
   /** Path in the repository ('' for its root), or null. */
   const inside = path => {
     for (const root of roots) {

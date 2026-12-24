@@ -116,6 +116,29 @@ test('#367 默认关闭；打开后只沿用真正通过且读过的东西全在
   assert.equal('testFiles' in forged, false)
 })
 
+// Linux 的门禁临时目录就在 /tmp 里。那里其余的文件不是这个测试自己的，读了就不能入库，和 macOS 一样。
+test('#381 临时目录在 /tmp 里面时，/tmp 的其余文件算外部状态', { skip: skip || (process.platform === 'win32' && '没有 /tmp') }, t => {
+  const outer = makeTempRoot('ic-k381-trace-', { base: '/tmp' })
+  t.after(() => removeTempRoot(outer))
+  const [own, traces] = ['own', 'traces'].map(name => join(outer, name))
+  for (const dir of [own, traces]) mkdirSync(dir)
+  const script = join(own, 'reads.mjs')
+  writeFileSync(script, `import * as fs from 'node:fs'\nfor (const path of process.argv.slice(2)) fs.existsSync(path)\n`)
+  const outside = tmp => {
+    const { status, stderr } = spawnSync(process.execPath, ['--import', new URL('../scripts/test-cache-trace.mjs', import.meta.url).href, script, join(own, 'mine'), join(outer, 'state')], {
+      cwd: own, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: process.env.HOME, NODE_TEST_CONTEXT: 'child', IC_TEST_TRACE_DIR: traces, TMPDIR: tmp },
+    })
+    assert.equal(status, 0, stderr)
+    const [name, ...rest] = readdirSync(traces)
+    assert.deepEqual(rest, [])
+    const { elsewhere } = JSON.parse(readFileSync(join(traces, name), 'utf8'))
+    rmSync(join(traces, name))
+    return elsewhere
+  }
+  assert.deepEqual(outside(own), [join(outer, 'state')])
+  assert.deepEqual(outside('/tmp'), [], '临时目录就是 /tmp 时，里面都算自己的')
+})
+
 test('#367 任何一项输入变了都重跑：间接依赖、数据文件、未跟踪的新文件、可执行位、环境变量、参数、运行器、安装的依赖', { skip }, t => {
   const f = fixture(t)
   f.run()

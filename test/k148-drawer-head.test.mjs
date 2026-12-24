@@ -12,7 +12,7 @@ import { openCoreDb } from '../src/core/db.mjs'
 import { fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, startKernel, stop, waitFor } from './helpers/real-render.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import { waitUntil } from './helpers/deterministic.mjs'
-import { openWithPreferences } from './helpers/render-matrix.mjs'
+import { openWithPreferences, useWideFont } from './helpers/render-matrix.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const repo = fileURLToPath(new URL('../', import.meta.url))
@@ -278,6 +278,19 @@ renderTest('#148 真渲染：手机抽屉标题占满头部、操作按钮独立
         if (!closed) problems.push(`${key}-${cw}-${locale}-${theme}: real click on close did not close the drawer`)
       }
     }
+    // #381 With a wide system font the button that names the pending decision is longer than the row: it wraps.
+    const [narrow, tall] = WIDTHS[0]
+    await viewport(narrow, tall)
+    await openWithPreferences(page, `${kernel.base}/?theme=light&todo=${ids.badges}`, { locale: 'en' }, signal)
+    await useWideFont(evaluate)
+    const wide = await waitUntil(async () => {
+      const got = await evaluate('k148Settled()')
+      return got && got.vw === narrow && got.drawer.r <= narrow + 0.5 && got
+    }, { label: 'wide font', timeoutMs: 25_000, signal })
+    for (const issue of judgeHead(wide, { phone: true, exportable: true, locale: 'en' })) problems.push(`wide font: ${issue}`)
+    const gate = await evaluate(`(el => { const r = el.getBoundingClientRect(); return { w: r.width, h: r.height, right: r.right, cut: el.scrollWidth > el.clientWidth, text: el.innerText } })(document.querySelector('[data-testid="drawer-open-gate"]'))`)
+    if (gate.cut || gate.right > narrow || gate.h < 40) problems.push(`wide font: ${JSON.stringify(gate)}`)
+
     report.problems = problems
     if (evidence) writeFileSync(join(evidence, 'report.json'), JSON.stringify(report, null, 2) + '\n')
     assert.equal(report.cases.length, COMBOS.length * CARDS.length * WIDTHS.length)

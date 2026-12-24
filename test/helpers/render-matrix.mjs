@@ -2,6 +2,9 @@ import { waitUntil } from './deterministic.mjs'
 
 let visit = 0
 
+// #381 Linux 的默认无衬线字体（DejaVu Sans）比 macOS 的宽，窄屏英文只在那边溢出。Verdana 宽度相近，macOS 自带。
+export const useWideFont = evaluate => evaluate(`document.documentElement.style.setProperty('--font-sans', 'Verdana, "DejaVu Sans", sans-serif'); true`)
+
 // 每格只导航一次。在应用首次读取偏好前写入目标源，null 表示恢复默认。
 // 同一 URL 也可能连续加载，等本次文档就绪后撤掉脚本，后续刷新仍读取真实保存值。
 export async function openWithPreferences({ send, evaluate }, url, preferences, signal) {

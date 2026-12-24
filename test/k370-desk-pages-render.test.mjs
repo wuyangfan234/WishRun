@@ -72,7 +72,8 @@ function pagesTest(name, body) {
           await wait(`(el => !!el && !el.disabled && el.getAttribute('aria-disabled') !== 'true')(byId(${q(id)}))`)
           await evaluate(`byId(${q(id)}).scrollIntoView({ block: 'nearest' })`)
           const at = await evaluate(`(r => ({ x: r.x + r.width / 2, y: r.y + r.height / 2 }))(byId(${q(id)}).getBoundingClientRect())`)
-          assert.equal(await evaluate(`document.elementFromPoint(${at.x}, ${at.y})?.closest('[data-testid]')?.dataset.testid`), id)
+          // What lies under the pointer is the button or a part of it, such as the count of a tab. Which part depends on the font.
+          assert.equal(await evaluate(`(hit => (byId(${q(id)}).contains(hit) ? ${q(id)} : hit?.closest('[data-testid]')?.dataset.testid))(document.elementFromPoint(${at.x}, ${at.y}))`), id)
           for (const type of ['mousePressed', 'mouseReleased']) {
             await send('Input.dispatchMouseEvent', { type, ...at, button: 'left', clickCount: 1 })
           }

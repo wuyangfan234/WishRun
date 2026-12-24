@@ -2,21 +2,21 @@
   "schema": "infinite-code/public-tree-manifest@1",
   "generatedBy": "scripts/export-public-tree.mjs",
   "source": {
-    "commit": "980fd79ccf517b287e670adf7d94119f0b403d47",
-    "tree": "dc1a6fc295ff1282f6c7928a71cce86f4524c1a6"
+    "commit": "dfbc4607b96571ac4501b8e4b208ef9de67842dd",
+    "tree": "d52216f42e60c0693892cc69efab5e549a40ff8f"
   },
   "counts": {
-    "sourceBlobs": 5832,
+    "sourceBlobs": 5845,
     "exportedBlobs": 841,
-    "excludedBlobs": 4991,
+    "excludedBlobs": 5004,
     "transformedFiles": 6
   },
-  "filesSha256": "5fb8ab34789676c0014b522e480c3dcb6def8c08600267e6f1e58872e4ca1185",
+  "filesSha256": "d7dccc9cab6e54ac6426f7c05b5d8309b96cf3cd141b4ad2bf8591f75fc98cf3",
   "excluded": {
     "evidence": {
       "reason": "真实进程取证件，不随公开树发布",
-      "count": 4941,
-      "pathsSha256": "be88ca147f2197649a07695388fddb5939fbcf6c1310615cd0e6f37a0820ea5f"
+      "count": 4954,
+      "pathsSha256": "fc15df4c1788daa39acab285cb181a5f908627d35b7634b8660c59827ba75979"
     },
     "local-runtime": {
       "reason": "本机运行时产物目录",
@@ -78,12 +78,12 @@
   "transforms": [
     {
       "path": "CHANGELOG.md",
-      "sourceBlob": "22824833ad4e1fcf16fd89b4d1d51bde9b064695",
+      "sourceBlob": "13ed823a85866a484f113ac73362e6a7cc5d4a78",
       "rules": [
         "unlink-excluded-targets"
       ],
       "unlinked": 5,
-      "exportedBlob": "e8b56466e271ae5941ffbb9bb4a7f876a2f2b489"
+      "exportedBlob": "72398d70cc567c214366ea9045e67b626fb35654"
     },
     {
       "path": "README.en.md",
@@ -463,7 +463,7 @@
     {
       "path": "CHANGELOG.md",
       "mode": "100644",
-      "blob": "e8b56466e271ae5941ffbb9bb4a7f876a2f2b489"
+      "blob": "72398d70cc567c214366ea9045e67b626fb35654"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -928,7 +928,7 @@
     {
       "path": "frontend/src/components/TodoDetailDrawer.jsx",
       "mode": "100644",
-      "blob": "53672de3b55937d85d2970db920d0a16a9405949"
+      "blob": "a3c3ef1cd6694dce71cd5dcb648bb5b70773452d"
     },
     {
       "path": "frontend/src/components/TokenUsageDashboard.jsx",
@@ -1348,7 +1348,7 @@
     {
       "path": "frontend/src/styles/app.css",
       "mode": "100644",
-      "blob": "f4d2da5155cfa4861cfe0553057394c89c490966"
+      "blob": "10971a2d62e1d8e0cdb4a89b26b0cc63c3255217"
     },
     {
       "path": "frontend/src/styles/tokens.css",
@@ -1658,7 +1658,7 @@
     {
       "path": "scripts/test-cache-trace.mjs",
       "mode": "100644",
-      "blob": "1cac65c76afcda694f25a9f26afa56933209f8b5"
+      "blob": "bd1e741ea5425a54e89b9f35c82b978031d51fa9"
     },
     {
       "path": "scripts/test-cache.mjs",
@@ -2983,7 +2983,7 @@
     {
       "path": "test/helpers/render-matrix.mjs",
       "mode": "100644",
-      "blob": "00a0be516a1d4c274c2971d7b74d04f2a4127089"
+      "blob": "15a9f4f827a2eabd24040bdcbccb51ce8698c8cb"
     },
     {
       "path": "test/helpers/runtime-event-forwarder.mjs",
@@ -3108,7 +3108,7 @@
     {
       "path": "test/k148-drawer-head.test.mjs",
       "mode": "100644",
-      "blob": "edee185a42f9d04af71e6c26964503ce7998f232"
+      "blob": "c766ea66f653d469abbfbd68a7587995a7a48fe7"
     },
     {
       "path": "test/k149-ui-polish.test.mjs",
@@ -3618,7 +3618,7 @@
     {
       "path": "test/k350-desk-render.test.mjs",
       "mode": "100644",
-      "blob": "cc82a7f3b1d87a8aff7e1956518c968951851e2a"
+      "blob": "64ca70792fc2badc3cd8d3c70f86935d511e8a99"
     },
     {
       "path": "test/k350-gate-cards.test.mjs",
@@ -3753,7 +3753,7 @@
     {
       "path": "test/k367-test-cache.test.mjs",
       "mode": "100644",
-      "blob": "0c2ae6a895ce638d1da6ccd052f1745466c90177"
+      "blob": "0770aa2574de887b1a9686e680f5a0bf4808d95c"
     },
     {
       "path": "test/k367-test-tiers.test.mjs",
@@ -3778,12 +3778,12 @@
     {
       "path": "test/k370-desk-pages-render.test.mjs",
       "mode": "100644",
-      "blob": "b052abba461e32da631b1a1c7a9947ccb439a4d8"
+      "blob": "d0257e0ddb1d21a93812045716d40970293540a8"
     },
     {
       "path": "test/k372-mobile-shell.test.mjs",
       "mode": "100644",
-      "blob": "0aa85384bad6261a295c03fb2426bd432e0f300c"
+      "blob": "2452d1a164ede18130156d6d5278eea962139696"
     },
     {
       "path": "test/k372-phone-nav.test.mjs",

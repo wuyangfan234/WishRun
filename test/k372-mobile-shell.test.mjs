@@ -10,6 +10,7 @@ import en from '../frontend/src/lib/i18n/en.js'
 import { settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
 import { REPO_ROOT } from './helpers/evidence-out.mjs'
 import { fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, startKernel, stop, waitFor } from './helpers/real-render.mjs'
+import { useWideFont } from './helpers/render-matrix.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
 const binary = findChromium()
@@ -114,6 +115,16 @@ renderTest('#372 bottom tab bar: size, labels, badges, page switching without a 
       assert.ok(m.bar.h >= 48 && m.bar.h <= 56 && m.bar.w === width && m.bar.bottom === height, where)
       assert.ok(m.body.bottom <= m.bar.top + 0.5, 'content ends above the bar ' + where)
       assert.ok(m.menuHit >= 40, 'page head hit area ' + where)
+    }
+
+    // With a wide system font a long label takes room from its neighbours, down to the narrowest phone.
+    for (const width of [360, 320]) {
+      await size(width, 640)
+      await go('', 'en')
+      await useWideFont(evaluate)
+      await settleFrames(evaluate)
+      const m = await evaluate(`(${measureShell})()`)
+      assert.deepEqual([m.problems, m.overflow], [[], false], JSON.stringify({ width, ...m }))
     }
 
     // A home indicator adds to the bar; the buttons stay above it.

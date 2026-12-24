@@ -11,7 +11,7 @@ import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createStandaloneServer } from '../src/server.mjs'
 import { armInPageObserver, createDeferredGate, settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
-import { findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
+import { DESKTOP_MOUSE_ARGS, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const binary = findChromium()
@@ -58,7 +58,7 @@ const PAGE_SETUP = `
 
 // Registers a test with one kernel, one page and the helpers it needs. Chromium starts inside the renderTest callback, so
 // nothing here can launch it without the render lock. The engine accepts a prompt and never answers.
-function deskTest(name, body) {
+function deskTest(name, body, { extraArgs } = {}) {
   renderTest(name, { skip: !binary && '未找到 Chromium 或 Chrome', timeout: 90000 }, async (signal, t) => {
     const [debugPort] = await freePorts(1)
     const root = makeTempRoot('ic-k350-')
@@ -79,7 +79,7 @@ function deskTest(name, body) {
       core.db.updateSettings({ onboardingCompleted: true })
       web = createStandaloneServer({ core, runtime })
       const { port } = await web.listen(0)
-      browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome') })
+      browser = await launchChromium({ binary, debugPort, userDataDir: join(root, 'chrome'), extraArgs })
       page = await openPage(debugPort)
       const { evaluate, send } = page
       const wait = expr => waitFor(() => evaluate(expr), expr)
@@ -359,6 +359,7 @@ for (const autoMergeAfterReview of [true, false]) {
   })
 }
 
+// The summary of the board opens on hover. Headless Chromium on a CI runner reports no mouse, and the board then waits for a tap.
 deskTest('#350 真渲染：真按键走完拍板流程，自动跳下一张、Esc 不误提交，顶栏/侧栏/聊天区/看板/通知同源', async ({ core, evaluate, send, wait, size, open, settle, click, focus, press, shot }) => {
   const { db } = core
   const project = db.createProject({ name: '星图', ownerAgentId: 'agent-builder', autoDispatch: false })
@@ -573,7 +574,7 @@ deskTest('#350 真渲染：真按键走完拍板流程，自动跳下一张、Es
   assert.equal((await toast.wait()).ok, true, '新决策弹出可打开的通知')
   await wait(`shown() === ${q(asking.id)}`)
   assert.equal(await evaluate("document.querySelector('.ic-inbox-pill-count').innerText"), '1')
-})
+}, { extraArgs: DESKTOP_MOUSE_ARGS })
 
 deskTest('#350 真渲染：输入法组合中的回车不拒绝，快捷键不拍板', async ({ core, evaluate, send, wait, size, open, click, focus, press }) => {
   const { db } = core

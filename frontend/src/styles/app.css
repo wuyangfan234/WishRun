@@ -835,12 +835,10 @@ code, pre, .ic-mono {
   max-width: 100%;
 }
 
+/* The dot keeps its place beside the first line, however long the text gets. */
 .ic-inline-empty {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 11px 14px;
+  position: relative;
+  padding: 11px 14px 11px 28px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
   background: color-mix(in srgb, var(--surface-header-band) 64%, var(--surface-base));
@@ -853,9 +851,11 @@ code, pre, .ic-mono {
 
 .ic-inline-empty::before {
   content: "";
+  position: absolute;
+  top: calc(11px + 0.775em - 3px);
+  left: 14px;
   width: 6px;
   height: 6px;
-  flex-shrink: 0;
   border-radius: var(--radius-full);
   background: color-mix(in srgb, var(--brand-core) 52%, var(--border-strong));
   box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--brand-core) 14%, transparent);
@@ -1322,6 +1322,21 @@ code, pre, .ic-mono {
   padding: 0 10px;
   font-size: 12px;
   border-radius: var(--radius-sm);
+}
+
+/* A label that names its target can be longer than a phone is wide: it wraps inside the button. */
+.ic-btn.is-long {
+  height: auto;
+  min-height: 28px;
+  max-width: 100%;
+  padding-block: 4px;
+  line-height: 1.35;
+  text-align: start;
+  white-space: normal;
+}
+
+.ic-btn.is-long > svg {
+  flex-shrink: 0;
 }
 
 .ic-btn.icon {
@@ -7569,6 +7584,10 @@ code, pre, .ic-mono {
   .ic-set-row {
     padding: 12px var(--space-3);
     flex-wrap: wrap;
+  }
+  /* A lone switch stays at the end of its row; a long description wraps beside it. */
+  .ic-set-row:has(> .ic-set-row-control > .ic-switch-btn:only-child) {
+    flex-wrap: nowrap;
   }
   .ic-set-row-control {
     flex-shrink: 1;
@@ -17254,6 +17273,22 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
     padding: var(--space-3);
   }
 
+  /* English pushes the button below the text. Title and button share a row instead, the description runs below both. */
+  html:lang(en) .ic-embedded-diag .ic-diag-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    row-gap: 0;
+  }
+
+  html:lang(en) .ic-embedded-diag .ic-diag-head-titles {
+    display: contents;
+  }
+
+  html:lang(en) .ic-embedded-diag .ic-diag-head .ic-set-section-desc {
+    grid-area: 2 / 1 / auto / -1;
+  }
+
   .ic-diag-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--space-2);
@@ -20606,23 +20641,24 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 
   /* --- Tab bar --- */
   .ic-tabbar {
-    display: grid;
+    display: flex;
     flex: none;
-    grid-auto-flow: column;
-    grid-auto-columns: minmax(0, 112px);
     justify-content: center;
     padding: 0 env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
     border-top: 1px solid var(--border-subtle);
     background: var(--surface-raised);
   }
 
+  /* Equal widths. A label that needs more (long word, wide system font) takes it from the shorter ones. */
   .ic-tabbar-item {
     display: flex;
+    flex: 1 1 0;
     flex-direction: column;
     align-items: center;
     justify-content: center;
     gap: 3px;
-    min-width: 0;
+    min-width: min-content;
+    max-width: 112px;
     min-height: var(--phone-tabbar-h);
     padding: 0 2px;
     border: 0;
@@ -21173,11 +21209,8 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   .ic-tabbar-item {
     flex-direction: row;
     gap: 12px;
+    max-width: 140px;
     font-size: 12px;
-  }
-
-  .ic-tabbar {
-    grid-auto-columns: minmax(0, 140px);
   }
 }
 
