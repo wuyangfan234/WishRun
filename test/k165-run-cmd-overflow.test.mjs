@@ -249,7 +249,6 @@ const measureScript = `(() => {
     const list = panel?.querySelector('.ic-runlog-list')
     const bar = panel?.querySelector('[data-testid="runlog-summary"]')
     const waiting = panel?.querySelector('[data-testid="runlog-waiting"]')
-    const alertEl = panel?.querySelector('[data-testid="runlog-loop-alert"]')
     const liveEl = panel?.querySelector('[data-testid="runlog-live-status"]')
 
     const toolRows = [...drawer.querySelectorAll('[data-testid="runlog-tool"]')].map((row, idx) => {
@@ -259,9 +258,13 @@ const measureScript = `(() => {
       const out = row.querySelector('.ic-runlog-tool-out')
       const tail = row.querySelector('.ic-runlog-tail')
       const time = row.querySelector('.ic-runlog-time')
-      const badges = [...tail.querySelectorAll('.ic-badge')].map(b => ({ text: b.textContent.trim(), sw: b.scrollWidth, cw: b.clientWidth, ...box(b) }))
       return {
         idx,
+        status: row.dataset.status,
+        rowClass: [...row.classList].join(' '),
+        stripe: getComputedStyle(row).boxShadow,
+        icon: row.querySelector('.ic-runlog-icon')?.className || '',
+        tailText: tail.textContent.trim(),
         nameText: name?.textContent || '',
         nameTitle: name?.getAttribute('title') || '',
         timeText: time?.textContent?.trim() || '',
@@ -272,7 +275,6 @@ const measureScript = `(() => {
         out: out ? { ...box(out), sw: out.scrollWidth, cw: out.clientWidth } : null,
         tail: box(tail),
         time: { ...box(time), sw: time.scrollWidth, cw: time.clientWidth },
-        badges,
       }
     })
 
@@ -343,7 +345,10 @@ const measureScript = `(() => {
         }
         return { ...wb, wrapH: wrap ? box(wrap).h : wb.h, labelGap, sw: waiting.scrollWidth, cw: waiting.clientWidth, title: waiting.getAttribute('title') || '' }
       })() : null,
-      alert: alertEl ? { ...box(alertEl), sw: alertEl.scrollWidth, cw: alertEl.clientWidth } : null,
+      notices: panel ? [...panel.querySelectorAll('[role="alert"], input')].map(el => el.outerHTML.slice(0, 120)) : [],
+      panelText: panel?.textContent || '',
+      rounds: panel ? panel.querySelectorAll('[data-testid="runlog-round-divider"]').length : 0,
+      toolCount: panel?.querySelector('[data-testid="runlog-toolcount"]')?.textContent || '',
       live: liveEl ? { ...box(liveEl), sw: liveEl.scrollWidth, cw: liveEl.clientWidth } : null,
       toolRows,
       textRows,
@@ -366,6 +371,9 @@ const measureScript = `(() => {
 const overlaps = (a, b) => Math.min(a.r, b.r) - Math.max(a.l, b.l) > 0.5 && Math.min(a.b, b.b) - Math.max(a.t, b.t) > 0.5
 const r1 = n => Math.round(n * 10) / 10
 
+// #404: a repeated call looks like any other call. No notice above the list, no threshold box, no counter, no tint.
+const REPEAT_HINT = /疑似死循环|已重复|重复第|第 1 次 \/ 共|循环告警|Possible loop|Repeat|First of|Loop warning/
+
 function judgeRun(m, { isLive = false, locale = 'zh' } = {}) {
   const p = []
   for (const [k, v] of Object.entries(m.overflow)) {
@@ -373,6 +381,12 @@ function judgeRun(m, { isLive = false, locale = 'zh' } = {}) {
   }
   if (m.drawer.r > m.vw + 0.5) p.push(`drawer right ${r1(m.drawer.r)} > vw ${m.vw}`)
   if (!m.toolRows.length) p.push('no tool rows rendered')
+  for (const html of m.notices) p.push(`notice or input inside the run log: ${html}`)
+  const hint = REPEAT_HINT.exec(m.panelText)
+  if (hint) p.push(`repeat hint "${hint[0]}" shown`)
+  if (m.rounds !== (isLive ? 1 : 2)) p.push(`${m.rounds} round dividers`)
+  // The latest run only: seven calls on the live card, two of the review round on the main card.
+  if (parseInt(m.toolCount, 10) !== (isLive ? 7 : 2)) p.push(`tool call count "${m.toolCount}"`)
 
   if (locale === 'en' && m.waiting) {
     if (!(m.waiting.labelGap > 2)) p.push(`en waiting label/value space collapsed (gap=${m.waiting.labelGap}px)`)
@@ -381,6 +395,9 @@ function judgeRun(m, { isLive = false, locale = 'zh' } = {}) {
 
   for (const r of m.toolRows) {
     const tag = `tool[${r.idx}] (${r.nameText.slice(0, 22)})`
+    if (r.rowClass !== 'ic-runlog-row is-tool' || r.stripe !== 'none') p.push(`${tag}: row is tinted (${r.rowClass}, ${r.stripe})`)
+    if (r.tailText !== r.timeText) p.push(`${tag}: "${r.tailText}" shown where only the time belongs`)
+    if (!r.icon.includes(`is-${r.status}`)) p.push(`${tag}: status icon "${r.icon}" for ${r.status}`)
     if (r.name) {
       if (r.name.r > r.main.r + 0.5) p.push(`${tag}: name right ${r1(r.name.r)} > main right ${r1(r.main.r)}`)
       if (overlaps(r.name, r.tail)) p.push(`${tag}: name overlaps tail (${r1(r.name.r)} vs tail ${r1(r.tail.l)})`)
@@ -399,10 +416,6 @@ function judgeRun(m, { isLive = false, locale = 'zh' } = {}) {
     if (r.time.w < 1 || r.time.h < 1) p.push(`${tag}: time not visible`)
     if (r.time.sw > r.time.cw + 0.5) p.push(`${tag}: time clipped (${r.time.sw} > ${r.time.cw})`)
     if (r.time.h > 24) p.push(`${tag}: time wrapped to multiple lines (h=${r1(r.time.h)})`)
-    for (const b of r.badges) {
-      if (b.sw > b.cw + 0.5) p.push(`${tag}: badge "${b.text}" clipped`)
-      if (overlaps(b, r.time)) p.push(`${tag}: badge "${b.text}" overlaps time`)
-    }
   }
 
   for (const t of m.textRows) {
@@ -413,7 +426,6 @@ function judgeRun(m, { isLive = false, locale = 'zh' } = {}) {
 
   if (isLive) {
     if (m.waiting && m.bar && m.waiting.r > m.bar.r + 1) p.push(`waiting right ${r1(m.waiting.r)} > bar right ${r1(m.bar.r)}`)
-    if (m.alert && m.alert.sw > m.alert.cw + 1) p.push(`loop alert overflows (${m.alert.sw} > ${m.alert.cw})`)
     if (m.live && m.live.sw > m.live.cw + 1) p.push(`live status overflows (${m.live.sw} > ${m.live.cw})`)
   }
   return p
@@ -561,11 +573,11 @@ renderTest('k165 真渲染：运行页长命令/无空格路径不遮挡耗时�
         })
       }
 
-      // Card B: live running card (long waiting.name + loop alert + live status)
+      // Card B: live running card (six identical calls in a row + long waiting.name + live status)
       await send('Page.navigate', { url: `${kernel.base}/?theme=${theme}&welcome=0&todo=${liveId}` })
       await waitFor(() => evaluate('!!document.querySelector("[data-testid=\\"drawer-tab-run\\"]")'), 'live drawer')
       await evaluate('document.querySelector("[data-testid=\\"drawer-tab-run\\"]").click(); true')
-      await waitFor(() => evaluate('!!document.querySelector("[data-testid=\\"runlog-loop-alert\\"]") && !!document.querySelector("[data-testid=\\"runlog-live-status\\"]")'), 'live run')
+      await waitFor(() => evaluate('document.querySelectorAll("[data-testid=\\"runlog-tool\\"]").length === 7 && !!document.querySelector("[data-testid=\\"runlog-live-status\\"]")'), 'live run')
       for (const [w, h] of [[360, 740], [390, 844], [1440, 900]]) {
         await viewport(w, h)
         const liveM = await settled(w, `live ${w}`)

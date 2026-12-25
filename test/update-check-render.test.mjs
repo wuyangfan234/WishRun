@@ -85,7 +85,8 @@ renderTest('#108 saving new-topic AUTO during manual refresh preserves the resul
         assert.equal(await attr(id, 'target'), '_blank')
         assert.equal(await attr(id, 'rel'), 'noopener noreferrer')
       }
-      assert.match(await text('settings-updates'), /git pull/)
+      // #377 The kernel says how it can be updated in an answer of its own.
+      await waitFor(async () => /git pull/.test(await text('settings-updates')), 'manual instructions')
       await shot(page, 'updated-zh')
       await click('locale-en')
       await waitFor(async () => await text('update-status') === 'Update available', 'English result')

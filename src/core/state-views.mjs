@@ -485,7 +485,7 @@ export function createStateViews({
   }
 
   return {
-    getStateSnapshot, getTodoDetail, getTodoConversation, annotateTodosForListing,
+    getStateSnapshot, getTodoDetail, getTodoConversation, annotateTodosForListing, resolveTodoLastErrorDiagnosis,
     collectKnownModelWindows, enrichModelStateWithContext, queuePositionMap,
     liveActivityView, unconfirmedStopView, topicStopView, sanitizeQuotaProviderForUi,
   }

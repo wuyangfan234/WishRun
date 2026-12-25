@@ -3,6 +3,7 @@
 // applies only to real test/*.test.mjs files while all probe subprocesses run in isolated temp roots.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import {
   existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync,
 } from 'node:fs'
@@ -403,6 +404,13 @@ export async function runMultiWorktreeSharedProbe(t) {
   assert.deepEqual(readTempRegistry(tmp), [], 'zero registry entries after concurrent multi-worktree runs')
 }
 
+/** How a probe child ended and what it printed. Its errors come first: a gate record keeps 300 characters of a message. */
+function childStory(label, { code, signal }, run) {
+  const output = `${run.stdout()}\n${run.stderr()}`
+  const errors = (output.match(/\b\w*error: [^]{0,100}/gi) || []).map(text => text.replace(/\s+/g, ' '))
+  return `${label} child ended with code=${code} signal=${signal}; ${errors.join(' / ') || 'no error printed'}\n${output}`
+}
+
 /** Verify in-process single-file node --test mode reuses 1 Chromium and cleans up cleanly on both pass and fail. */
 export async function runInProcessSingleFileProbe(t) {
   const binary = findChromium()
@@ -425,11 +433,13 @@ export async function runInProcessSingleFileProbe(t) {
       cwd: REPO_ROOT,
       env: cleanChildEnv(tmp, { IC_RENDER_LOCK_KEY: `k249-inproc-${mode}` }),
     })
-    const res = await run.exit
-    if (mode === 'pass') assert.equal(res.code, 0, `${run.stdout()}\n${run.stderr()}`)
-    else assert.notEqual(res.code, 0, 'fail fixture must fail')
-    const rows = readFileSync(recordPath, 'utf8').trim().split('\n').map(l => JSON.parse(l))
-    assert.equal(rows.length, 2)
+    const [code, signal] = await once(run.proc, 'close') // not `exit`, which can come before the last output
+    const said = childStory(mode, { code, signal }, run)
+    if (mode === 'pass') assert.equal(code, 0, said)
+    else assert.notEqual(code, 0, said)
+    // A child that never got as far as its records fails too. Then its own error is what matters, not a missing file.
+    const rows = existsSync(recordPath) ? readFileSync(recordPath, 'utf8').trim().split('\n').map(l => JSON.parse(l)) : []
+    assert.equal(rows.length, 2, said)
     assert.equal(rows[0].shared, true)
     assert.equal(rows[1].shared, true)
     assert.equal(rows[0].browserPid, rows[1].browserPid, `${mode}: both renderTests in one file reused 1 in-process Chromium`)

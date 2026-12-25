@@ -2,7 +2,10 @@ import { localeTag, t as translate } from '../lib/i18n/index.js'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
+  AlertTriangle,
   Archive,
+  ArrowUpCircle,
+  RefreshCw,
   RotateCcw,
   Check,
   ChevronDown,
@@ -39,6 +42,8 @@ import {
 } from '../lib/topic-scope.js'
 import { isTopicUnread, latestTopicReply, newerReply, topicAttentionCounts } from '../lib/topic-unread.js'
 
+const UPDATE_ICONS = { offer: ArrowUpCircle, busy: RefreshCw, done: RefreshCw, failed: AlertTriangle }
+
 /**
  * #38 Unified left sidebar (aligned with the legacy plugin's Sidebar):
  * 252px expanded column / 68px icon rail on desktop, off-canvas drawer (always expanded) on mobile.
@@ -46,7 +51,8 @@ import { isTopicUnread, latestTopicReply, newerReply, topicAttentionCounts } fro
  * and turns the project / topic lists into two flyout entries.
  */
 export default function Sidebar({
-  update,
+  update, // what sidebarUpdate() in lib/self-update.js makes of the version check and the updater, or null
+  onUpdate,
   navItems,
   settingsItem,
   view,
@@ -88,7 +94,8 @@ export default function Sidebar({
   onNotify,
 }) {
   const isRail = Boolean(rail) && !isMobile
-  const updateLabel = update?.updateAvailable === true && translate('updates.badge', { version: update.latestVersion })
+  const UpdateTag = update?.href ? 'a' : 'button'
+  const UpdateIcon = update && (update.href ? ExternalLink : UPDATE_ICONS[update.tone])
   const asideRef = useRef(null)
   const [projectsOpen, setProjectsOpen] = useState(false)
   const [projectsCollapsed, setProjectsCollapsed] = useState(() => readSidebarProjectsCollapsed())
@@ -883,12 +890,12 @@ export default function Sidebar({
       <nav className="ic-sb-foot" aria-label={translate('sidebar.mainNavigation')}>
         {navItems.map(navRow)}
         <div className="ic-sb-foot-divider" />
-        {updateLabel && (
-          <a className="ic-sb-row ic-sb-update" href={update.releaseUrl} target="_blank" rel="noopener noreferrer"
-            aria-label={updateLabel} {...tipAttr(updateLabel)} data-testid="sidebar-update">
-            <ExternalLink size={16} strokeWidth={1.6} aria-hidden="true" />
-            <span className="ic-sb-label">{updateLabel}</span>
-          </a>
+        {update && (
+          <UpdateTag className={`ic-sb-row ic-sb-update is-${update.tone}`} aria-label={update.label} {...tipAttr(update.label)} data-testid="sidebar-update"
+            {...(update.href ? { href: update.href, target: '_blank', rel: 'noopener noreferrer' } : { type: 'button', onClick: () => onUpdate(update.action) })}>
+            <UpdateIcon size={16} strokeWidth={1.6} className={update.tone === 'busy' ? 'ic-spin' : undefined} aria-hidden="true" />
+            <span className="ic-sb-label">{update.label}</span>
+          </UpdateTag>
         )}
         {navRow(settingsItem)}
       </nav>

@@ -48,6 +48,7 @@ const lineAfter = (text, heading) => { const l = linesOf(text); const i = l.inde
 const projectsNote = (omitted, total) => `- （另有 ${omitted} 个项目未列出，共 ${total} 个；需全量请调 \`list_projects\`，返回含各项目的专属主程与审查官绑定）`
 const activeNote = (omitted, total) => `- （另有 ${omitted} 张活跃任务卡未列出，共 ${total} 张；需全量请调 \`list_todos\`，hasMore 为 true 时带 cursor 翻页）`
 const carryTodosNote = (omitted, total) => `- （另有 ${omitted} 张关联任务卡未列出，共 ${total} 张；需全量请调 \`list_todos\`）`
+const gapNote = (omitted, total) => `…（中间省略 ${omitted} 字，原文 ${total} 字，可用工具查原文）…`
 const WHERE_ORIGINALS = '需要原文时：话题完整消息用 `get_topic_messages` 翻页读取（hasMore 为 true 时带 before_seq / cursor 翻页），任务卡细节用 `get_todo_detail` / `get_todo_conversation` 核对，长报告用 `list_documents` / `get_document` 读取）'
 
 /** A capped list either shows every row and no note, or `limit` rows followed directly by the one exact note. */
@@ -129,10 +130,10 @@ test('#186 携带包对话：超过 6 条写明更早的至少 N 条未带入；
   assert.deepEqual(rowsOf(atLimit), [`- [user]: ${exact}`], 'a 300-char message is not cut')
   assert.doesNotMatch(atLimit, OMISSION)
 
-  // One char over: the row keeps the old clip (299 chars + …) and now says it was cut and how long the original is.
+  // One char over: the row keeps both ends (#416) and says how much was left out and how long the original is.
   const over = `${exact}尾`
   const overText = pack([{ role: 'assistant', content: over }])
-  assert.deepEqual(rowsOf(overText), [`- [assistant]: ${exact.slice(0, 299)}…（已截断，原文 301 字）`])
+  assert.deepEqual(rowsOf(overText), [`- [assistant]: ${over.slice(0, 89)}${gapNote(32, 301)}${over.slice(-180)}`])
   assert.deepEqual(notesOf(overText), [`- （以上有 1 条超过 300 字已截断。${WHERE_ORIGINALS}`], 'no "earlier" clause when nothing earlier was dropped')
 
   // Seven short messages: only the earlier-messages clause.
@@ -147,9 +148,9 @@ test('#186 携带包对话：超过 6 条写明更早的至少 N 条未带入；
   const nineText = pack(nine)
   const nineRows = rowsOf(nineText)
   assert.equal(nineRows.length, 6)
-  assert.equal(nineRows.filter(r => r.includes('已截断')).length, 2)
-  assert.ok(nineRows[1].endsWith('…（已截断，原文 1234 字）'), nineRows[1].slice(-30))
-  assert.ok(nineRows[5].endsWith('…（已截断，原文 301 字）'), nineRows[5].slice(-30))
+  assert.equal(nineRows.filter(r => r.includes('中间省略')).length, 2)
+  assert.ok(nineRows[1].endsWith(`${gapNote(967, 1234)}${nine[4].content.slice(-178)}`), nineRows[1])
+  assert.ok(nineRows[5].endsWith(`${gapNote(32, 301)}${nine[8].content.slice(-180)}`), nineRows[5])
   assert.equal(nineText.includes('长1'), false, 'the dropped long message is not shown')
   assert.deepEqual(notesOf(nineText), [`- （仅带入最近 6 条，更早的至少 3 条未带入；以上有 2 条超过 300 字已截断。${WHERE_ORIGINALS}`])
   assert.equal(linesOf(nineText).at(-1), notesOf(nineText)[0], 'the note closes the message list')
@@ -312,7 +313,10 @@ test('#186 走真实存储与总管回合：新会话的提示词带显式说明
   assert.ok(Number(floor[1]) >= 1 && Number(floor[1]) <= 6, `"至少 ${floor[1]} 条" is a true floor of the six earlier messages`)
   assert.ok(carryNote.endsWith(WHERE_ORIGINALS))
   assert.deepEqual(linesOf(t1.text).filter(l => /^- \[(user|assistant)\]: /.test(l)).map(l => l.slice(0, 22)).filter(l => l.includes('历史第')), ['- [user]: 历史第7条', '- [user]: 历史第9条', '- [assistant]: 历史第10条', '- [assistant]: 历史第12条'])
-  assert.equal(linesOf(t1.text).filter(l => l.endsWith('…（已截断，原文 900 字）')).length, 2)
+  for (const i of [8, 11]) {
+    const long = filler(900, `长文${i}`)
+    assert.ok(linesOf(t1.text).includes(`- [${i % 2 ? 'user' : 'assistant'}]: ${long.slice(0, 89)}${gapNote(631, 900)}${long.slice(-180)}`), `message ${i} arrives with both ends`)
+  }
   await settle(t1, '收到')
 
   // Turn 2: the SOUL grows past 4000 chars. The live session gets the whole text in a rules update.

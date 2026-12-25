@@ -124,6 +124,7 @@ import QuotaView from './components/QuotaView.jsx'
 import { QUOTA_VIEW_ID } from './lib/quota-view.js'
 import SchedulesView from './components/SchedulesView.jsx'
 import SettingsView from './components/SettingsView.jsx'
+import { sidebarUpdate, useSelfUpdate } from './lib/self-update.js'
 import { normalizeSettingsTab, settingsTabLabel } from './lib/settings-view.js'
 import ShortcutsDialog from './components/ShortcutsDialog.jsx'
 import PaneResizeHandle from './components/PaneResizeHandle.jsx'
@@ -223,6 +224,9 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   const [state, setState] = useState(null)
   const updates = useUpdateCheck()
   const { confirmSettings, load: loadUpdateStatus } = updates
+  const release = updates.enabled ? updates.status : null
+  const selfUpdate = useSelfUpdate(release)
+  const { load: loadSelfUpdate } = selfUpdate
   const [systemInfo, setSystemInfo] = useState(null)
   const [bootError, setBootError] = useState('')
   const [autoQuotaRefreshError, setAutoQuotaRefreshError] = useState('')
@@ -244,6 +248,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   const [knowledgeFocus, setKnowledgeFocus] = useState(null) // { tab, id, seq }
   const [incomingCardRef, setIncomingCardRef] = useState(null) // { card, seq }
   const [settingsTab, setSettingsTab] = useState('general')
+  const [settingsFocus, setSettingsFocus] = useState(null) // { id } of the section to scroll to, new for every request
   const viewDirtyRef = useRef(false)
   const handleViewDirtyChange = useCallback(isDirty => {
     viewDirtyRef.current = Boolean(isDirty)
@@ -737,6 +742,8 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
         if (status === 'connected') {
           // The first settings frame can confirm the same switch value but miss a newer release.
           loadUpdateStatus()
+          // #377 This may be the kernel after its update, or the one it went back to.
+          loadSelfUpdate()
           // #188 The kernel behind a new connection may be another build: ask it for deltas again.
           sync.noteConnected()
           if (reconnecting) {
@@ -758,7 +765,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
       }
       closeSse()
     }
-  }, [applySnapshot, refreshState, confirmSettings, loadUpdateStatus, closeRemovedTodo, recordAchievementCompletions, syncGlobalDoneAchievements, refreshDeckCards, scheduleDeckRefresh])
+  }, [applySnapshot, refreshState, confirmSettings, loadUpdateStatus, loadSelfUpdate, closeRemovedTodo, recordAchievementCompletions, syncGlobalDoneAchievements, refreshDeckCards, scheduleDeckRefresh])
 
   const projects = state?.projects || []
   const topics = state?.topics || []
@@ -1016,7 +1023,18 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     if (targetView === 'settings') {
       setSettingsTab(normalizeSettingsTab(opts.tab))
     }
+    setSettingsFocus(opts.focus ? { id: opts.focus } : null)
     setSidebarOpen(false)
+  }
+
+  // #377 One click starts the update; the settings show how it goes, and ask when tasks are running.
+  const handleUpdate = action => {
+    if (action === 'reload') {
+      window.location.reload()
+      return
+    }
+    if (action === 'start') void selfUpdate.start()
+    void handleNavigate('settings', { tab: 'general', focus: 'settings-updates' })
   }
 
   const handleReferenceCardToChat = useCallback(card => {
@@ -1343,7 +1361,8 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
 
         {/* #38 Unified sidebar: 252px column / 68px icon rail (desktop), off-canvas drawer (mobile) */}
         <Sidebar
-          update={updates.enabled ? updates.status : null}
+          update={sidebarUpdate(selfUpdate, release)}
+          onUpdate={handleUpdate}
           navItems={PRIMARY_NAV}
           settingsItem={SETTINGS_NAV}
           view={view}
@@ -1576,6 +1595,8 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
                   <SettingsView
                     state={state}
                     updates={updates}
+                    selfUpdate={selfUpdate}
+                    focus={settingsFocus}
                     themePref={themePref}
                     activeTab={settingsTab}
                     onChangeTab={setSettingsTab}
@@ -1586,6 +1607,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
                     onAddProject={() => setProjectModal({ open: true, project: null })}
                     onEditProject={p => setProjectModal({ open: true, project: p })}
                     onNavigate={target => handleNavigate(target)}
+                    onOpenTopic={handleJumpToTopic}
                     onOpenOnboarding={openOnboardingGuide}
                     notify={notify}
                     auth={auth}

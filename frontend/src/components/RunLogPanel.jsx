@@ -1,13 +1,12 @@
 import { t as translate } from '../lib/i18n/index.js'
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, Check, ChevronDown, ChevronRight, CircleDot, Copy, FileText, Loader2, MessageSquare, RefreshCw, Wrench, X } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, CircleDot, Copy, FileText, Loader2, MessageSquare, RefreshCw, Wrench, X } from 'lucide-react'
 import { OrbitThinkingIcon } from './Icons.jsx'
 import { copyText, formatShanghaiTime, openWorkbenchStream, rpc } from '../lib/api.js'
 import { LoadingOrbitalIllustration, NoLogsIllustration } from './BrandIllustrations.jsx'
 import RichContent from './RichContent.jsx'
 import { deliverableBaseDir } from '../../../src/shared/local-file-kinds.mjs'
 import {
-  DEFAULT_LOOP_THRESHOLD,
   RUN_LOG_EVENT,
   aggregateRunLog,
   formatElapsed,
@@ -15,17 +14,8 @@ import {
 } from '../../../src/shared/run-log.mjs'
 
 // #55 「运行」 tab: the build / review session's assistant text + tool calls, oldest first, live while the
-// card runs. Purpose: tell at a glance whether a run is progressing or stuck in a loop.
-const THRESHOLD_KEY = 'infinite-code:runlog-loop-threshold'
-
-function readThreshold() {
-  try {
-    const v = Number(window.localStorage.getItem(THRESHOLD_KEY))
-    return Number.isFinite(v) && v >= 2 && v <= 50 ? Math.round(v) : DEFAULT_LOOP_THRESHOLD
-  } catch {
-    return DEFAULT_LOOP_THRESHOLD
-  }
-}
+// card runs. Purpose: tell at a glance what a run is doing. A repeated call looks like any other call (#404): an
+// ordinary run repeats its tests and reads many times.
 
 // Collapsed preview: Markdown markers stripped (the expanded view renders the Markdown).
 const plainPreview = text => String(text || '')
@@ -129,10 +119,9 @@ function TranscriptMessageCard({ msg, markdownProps }) {
   )
 }
 
-function ToolRow({ row, threshold, now, live }) {
-  const tone = row.repeat >= threshold ? 'danger' : (row.repeat >= 2 ? 'warn' : '')
+function ToolRow({ row, now, live }) {
   return (
-    <div className={`ic-runlog-row is-tool ${tone ? `is-${tone}` : ''}`} data-testid="runlog-tool" data-repeat={row.repeat} data-status={row.status}>
+    <div className="ic-runlog-row is-tool" data-testid="runlog-tool" data-status={row.status}>
       <span className={`ic-runlog-icon is-${row.status}`} aria-label={row.status === 'running' ? translate('common.running') : (row.status === 'failed' ? translate('common.failed') : translate('common.done'))}>
         {row.status === 'running' ? <Loader2 size={13} className="ic-runlog-spin" /> : row.status === 'failed' ? <X size={13} /> : <Check size={13} />}
       </span>
@@ -144,12 +133,6 @@ function ToolRow({ row, threshold, now, live }) {
         {row.out && <div className="ic-runlog-tool-out ic-mono" title={row.out}>{row.out}</div>}
       </div>
       <span className="ic-runlog-tail">
-        {row.repeat >= 2 && (
-          <span className={`ic-badge ${tone}`} data-testid="runlog-repeat">{translate('run.repeat', { count: row.repeat })}</span>
-        )}
-        {row.repeat === 1 && row.total >= 2 && (
-          <span className="ic-badge" data-testid="runlog-repeat-first" title={translate('run.sameToolAndArgumentsUsedTimes', { total: row.total })}>{translate('run.firstOf')} {row.total}</span>
-        )}
         <span className="ic-runlog-time ic-mono">
           {row.ms != null
             ? (row.ms < 1000 ? `${row.ms}ms` : formatElapsed(row.ms))
@@ -164,7 +147,6 @@ export default function RunLogPanel({ todo, running, builder = null, reviewer = 
   const todoId = todo?.id || ''
   const markdownProps = { projectId: todo?.projectId || '', baseDir: deliverableBaseDir(todo), notify }
   const [entries, setEntries] = useState(() => (Array.isArray(todo?.buildChat) ? todo.buildChat : []))
-  const [threshold, setThreshold] = useState(readThreshold)
   const [now, setNow] = useState(() => Date.now())
   const [viewMode, setViewMode] = useState('stream') // stream | transcript
   const [transcriptSrc, setTranscriptSrc] = useState(() => (todo?.phase === 'reviewing' || (!todo?.sessionId && todo?.reviewSessionId) ? 'review' : 'build'))
@@ -233,7 +215,7 @@ export default function RunLogPanel({ todo, running, builder = null, reviewer = 
     return () => clearInterval(t)
   }, [running])
 
-  const agg = useMemo(() => aggregateRunLog(entries, { threshold, now, running }), [entries, threshold, now, running])
+  const agg = useMemo(() => aggregateRunLog(entries, { now, running }), [entries, now, running])
   // The final reply of a run repeats that run's trailing text rows; show the reply, drop the duplicates.
   const rows = useMemo(() => {
     const finalRuns = new Set(agg.rows.filter(r => r.kind === 'message' && r.role === 'assistant' && r.runId).map(r => r.runId))
@@ -257,12 +239,6 @@ export default function RunLogPanel({ todo, running, builder = null, reviewer = 
     const el = scrollRef.current
     if (el && stickRef.current) el.scrollTop = el.scrollHeight
   }, [rows.length])
-
-  const saveThreshold = v => {
-    const n = Math.min(50, Math.max(2, Math.round(Number(v) || DEFAULT_LOOP_THRESHOLD)))
-    setThreshold(n)
-    try { window.localStorage.setItem(THRESHOLD_KEY, String(n)) } catch {}
-  }
 
   const { latest } = agg
   const isReviewMode = (running && todo?.phase === 'reviewing') || latest.src === 'review'
@@ -396,32 +372,9 @@ export default function RunLogPanel({ todo, running, builder = null, reviewer = 
             </button>
           </div>
         )}
-        {viewMode === 'stream' && (
-          <label className="ic-runlog-threshold" title={translate('run.warnWhenTheSameToolAnd')}>
-            {translate('run.loopWarningThreshold')}
-            <input
-              type="number"
-              min={2}
-              max={50}
-              className="ic-input sm"
-              value={threshold}
-              onChange={e => saveThreshold(e.target.value)}
-              data-testid="runlog-threshold"
-            />
-          </label>
-        )}
       </div>
       {viewMode === 'transcript' ? transcriptView : (
         <>
-          {latest.loop && (
-            <div className="ic-runlog-alert" role="alert" data-testid="runlog-loop-alert">
-              <AlertTriangle size={14} aria-hidden="true" />
-              <span>
-                {translate('run.possibleLoop')}<strong className="ic-mono">{latest.repeatPeak.name}</strong> {translate('run.repeated')} {latest.repeatPeak.count} {translate('diagnostics.times')}
-                {latest.repeatPeak.args ? <>{translate('punctuation.open')}<span className="ic-mono">{latest.repeatPeak.args}</span>{translate('punctuation.close')}</> : null}
-              </span>
-            </div>
-          )}
           {agg.truncated > 0 && (
             <div className="ic-hint" data-testid="runlog-truncated">{translate('run.truncated')} {agg.truncated} {translate('run.earlierEntries240MostRecentPer')}</div>
           )}
@@ -452,7 +405,7 @@ export default function RunLogPanel({ todo, running, builder = null, reviewer = 
                     </div>,
                   )
                 }
-                if (r.kind === 'tool') nodes.push(<ToolRow key={`s${r.seq}`} row={r} threshold={threshold} now={now} live={running} />)
+                if (r.kind === 'tool') nodes.push(<ToolRow key={`s${r.seq}`} row={r} now={now} live={running} />)
                 else if (r.kind === 'text') nodes.push(<TextRow key={`s${r.seq}`} row={r} markdownProps={markdownProps} onOpenTranscript={canOpenTranscript ? () => openTranscript(r.src === 'review' ? 'review' : 'build') : null} />)
                 else nodes.push(<TextRow key={`m${r.at}-${r.role}`} row={r} markdownProps={markdownProps} label={r.role === 'user' ? translate('run.followUp') : (r.src === 'review' ? translate('run.reviewResponse') : translate('run.finalResponse'))} onOpenTranscript={canOpenTranscript ? () => openTranscript(r.src === 'review' ? 'review' : 'build') : null} />)
               }

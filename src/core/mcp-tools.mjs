@@ -429,7 +429,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         override_reason: { type: 'string', description: 'allow_agent_override=true 时必填的具体原因（至少 4 字）' },
         config_id: { type: 'string', description: '可选，指定该 Agent 的某条模型配置 ID' },
         with_plan: { type: 'boolean', description: '为 true 时先输出方案进入 confirm，不直接改码' },
-        fresh: { type: 'boolean', description: '为 true 时丢弃旧会话上下文新开会话（仍保留 worktree）' },
+        fresh: { type: 'boolean', description: '为 true 时丢弃旧会话上下文新开会话（仍保留 worktree），为 false 时沿用原会话。一般不传：上次因上下文超限失败时，内核会自动换一次新会话' },
       },
     },
     execute: async args => {
@@ -444,7 +444,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         configId: args.config_id || '',
         explicitConfig: Boolean(args.config_id),
         withPlan: Boolean(args.with_plan),
-        fresh: Boolean(args.fresh),
+        ...(args.fresh === undefined || args.fresh === null ? {} : { fresh: Boolean(args.fresh) }), // #415: left out = the kernel decides
         caller: 'chief',
         allowAgentOverride: Boolean(args.allow_agent_override),
         overrideReason: String(args.override_reason || ''),

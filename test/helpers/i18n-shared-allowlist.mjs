@@ -207,8 +207,6 @@ export const allowedSharedKeys = {
   'diagnostics.documents': ['components/DiagnosticsView.jsx', 'components/DocsMemoriesView.jsx', 'lib/storage-view.js'],
   // 记录列表的条目计数单位，排除区间与回复统计
   'diagnostics.entries': ['components/DocsMemoriesView.jsx', 'components/SchedulesView.jsx'],
-  // 事件发生的次数，排除序号、调用数和失败上限
-  'diagnostics.times': ['components/DiagnosticsView.jsx', 'components/RunLogPanel.jsx'],
   // 前置总量标记，量词由计量对象单独提供
   'diagnostics.total2': ['components/DiagnosticsView.jsx', 'components/TodoDetailDrawer.jsx', 'components/WorkbenchView.jsx'],
   // 复制失败时建议手动选择文本
@@ -330,13 +328,11 @@ export const allowedSharedKeys = {
   // 同一非 Git 工作区类型名称
   'project.folderWorkspace': ['App.jsx', 'components/ProjectModal.jsx', 'components/TodoDetailDrawer.jsx'],
   // 闭合补充说明括号
-  'punctuation.close': ['components/AgentsView.jsx', 'components/DiagnosticsView.jsx', 'components/DocsMemoriesView.jsx', 'components/MessageAttachments.jsx', 'components/QuotaView.jsx', 'components/RunLogPanel.jsx'],
+  'punctuation.close': ['components/AgentsView.jsx', 'components/DiagnosticsView.jsx', 'components/DocsMemoriesView.jsx', 'components/MessageAttachments.jsx', 'components/QuotaView.jsx'],
   // 句内并列分隔符
   'punctuation.comma': ['lib/quota-view.js', 'lib/settings-view.js', 'lib/todo-delete.js'],
   // 列表项分隔符
   'punctuation.list': ['components/DocsMemoriesView.jsx', 'components/QuotaView.jsx', 'components/SettingsView.jsx', 'components/TodoDetailDrawer.jsx', 'lib/composer-draft.js', 'lib/settings-view.js', 'lib/todo-delete.js', 'lib/workbench-ui.js'],
-  // 打开补充说明括号
-  'punctuation.open': ['components/ProjectModal.jsx', 'components/RunLogPanel.jsx'],
   // 括号包裹额外说明
   'punctuation.parentheses': ['components/AgentsView.jsx', 'components/SettingsView.jsx', 'lib/markdown-export.js'],
   // 逗号连接的可选补充说明

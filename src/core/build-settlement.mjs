@@ -5,6 +5,7 @@
 import { existsSync } from 'node:fs'
 import { deliverableBaseDir } from '../shared/local-file-kinds.mjs'
 import { acpStopFailure } from '../session-runtime.mjs'
+import { CONTEXT_OVERFLOW_CODE, CONTEXT_OVERFLOW_REPEAT_REMEDY, autoFreshUsed } from './context-overflow.mjs'
 import { MAX_DELIVERABLE_TEXT_CHARS, MAX_LAST_ERROR_CHARS, clampText } from './diff-budget.mjs'
 import { QUOTA_COOLDOWN_CATEGORY, formatConfigLabel, mergeTriedConfigIds, selectNextFallbackConfig } from './failover.mjs'
 import { isSqliteLockError } from './outbox-helpers.mjs'
@@ -853,6 +854,11 @@ export function createBuildSettlement({
           })
           return { applied: true, failover: true, terminalKind: 'failed' }
         }
+      }
+
+      // #415 The fresh session overflowed as well: later reruns stay in it, so say what has to change instead.
+      if (failure.code === CONTEXT_OVERFLOW_CODE && autoFreshUsed(db.listAppliedSettlements({ todoId }), curAfterDiag.sessionId)) {
+        failure = { ...failure, remedy: CONTEXT_OVERFLOW_REPEAT_REMEDY }
       }
 
       const failDrift = await readTodoBaseDrift(curAfterDiag, project)

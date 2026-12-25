@@ -95,6 +95,8 @@
 | HARNESS_UPDATE_MANUAL_ONLY | HARNESS_UPDATE_MANUAL_ONLY | internal | 该引擎为原生安装器、桌面应用（.app）、Homebrew、环境变量指定路径、只读目录、未安装或已关闭本机版本跟随，内核不代为执行更新（HTTP 409） | 按界面给出的官方自带更新命令在终端手动更新，切勿由内核提权覆盖 | src/harness/update-service.mjs#createHarnessUpdateService.updateHarness |
 | HARNESS_UPDATE_IN_PROGRESS | HARNESS_UPDATE_IN_PROGRESS | internal | 该引擎正在执行一键更新（持有单引擎更新锁），并发更新请求、连接检测及该引擎上的新回合与构建暂拒（HTTP 409） | 等待当前引擎更新与预检完成并释放更新锁后再重试 | src/core/orchestrator.mjs#createOrchestrator.launchExecutorTurn |
 | HARNESS_UPDATE_BUSY | HARNESS_UPDATE_BUSY | internal | 请求一键更新时该引擎仍有活跃话题回合、构建/审查任务、检测或未确认停止，为避免打断在飞回合拒绝更新（HTTP 409） | 等待该引擎在飞回合或待确认停止全部结束后再点击更新 | src/harness/update-service.mjs#createHarnessUpdateService.updateHarness |
+| SELF_UPDATE_REFUSED | SELF_UPDATE_REFUSED | internal | 应用内更新的操作被拒绝：运行方式不支持、没有可装的正式版、已有更新在进行、当前阶段不能取消，或没有可用的总管话题（HTTP 409） | 按错误原文处理。不支持应用内更新时，用「版本更新」里的命令手动更新 | src/core/index.mjs#createCoreEngine.sendToChief |
+| SELF_UPDATE_BUSY | SELF_UPDATE_BUSY | internal | 请求应用内更新时仍有任务卡或对话在运行，且没有说明要等待还是中断（HTTP 409） | 选择等任务结束后重启，或确认可以中断后直接重启 | src/core/self-update.mjs#createSelfUpdater.start |
 | CARD_SCHEMA_INVALID | CARD_SCHEMA_INVALID | internal | 声明式卡片参数不合法：包含禁止的 HTML/JS/CSS/iframe 字段、预选选项、伪造 facts、非法风险/证据结构、缺少 offerId 或未答复必答题（HTTP 400） | 按声明式卡片 Schema 修正字段，勿传 HTML/JS/iframe、预选或伪造 facts | src/core/cards.mjs#cardSchemaError |
 | CARD_FORBIDDEN | CARD_FORBIDDEN | internal | 当前角色无权创建、跨范围修订、拍板、暂搁或拒绝该声明式卡片（拍板/暂搁/拒绝仅人类用户可执行，越权 fail-closed；HTTP 403） | 请由人类用户在工作台执行拍板/暂搁/拒绝，或核对当前会话所属任务卡范围 | src/core/cards.mjs#cardForbiddenError |
 | CARD_NOT_FOUND | CARD_NOT_FOUND | internal | 请求的声明式卡片 ID 或 lifecycle_id 不存在、已随任务卡/话题删除或超出调用方读取范围（HTTP 404） | 重新调用 list-cards 核对卡片是否仍在，切勿复用已删除卡片 ID | src/core/cards.mjs#cardNotFoundError |

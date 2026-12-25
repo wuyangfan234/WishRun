@@ -51,7 +51,7 @@ export const CONNECT_EVENTS = Object.freeze({
 export const PLUGIN_EVENTS = Object.freeze({
   queued: 'chat.run.queued', started: 'chat.run.started', completed: 'chat.run.completed', failed: 'chat.run.failed',
   stopped: 'chat.run.stopped', usage: 'chat.usage.updated', messageCreated: 'chat.message.created',
-  modelApplied: 'chat.model.applied',
+  modelApplied: 'chat.model.applied', sessionReplaced: 'chat.session.replaced',
 })
 export const TERMINAL_PLUGIN_EVENTS = Object.freeze([PLUGIN_EVENTS.completed, PLUGIN_EVENTS.failed, PLUGIN_EVENTS.stopped])
 export const TERMINAL_CONNECT_EVENTS = Object.freeze([CONNECT_EVENTS.completed, CONNECT_EVENTS.failed, CONNECT_EVENTS.stopped])
@@ -1607,6 +1607,7 @@ export function createSessionRuntime({
     })
     if (shuttingDown) discardAdapterSession(target, row.id)
     else ownedSessions.set(row.id, target)
+    if (created?.contextLost) emitPlugin(PLUGIN_EVENTS.sessionReplaced, { session_id: row.id })
     return { row, created: created && typeof created === 'object' ? created : null }
   }
 
@@ -2209,6 +2210,23 @@ export function createSessionRuntime({
     return queued.length
   }
 
+  // #414 The user is ending this card: until the returned function is called, stopping its run also ends the commands
+  // that run started in `worktreePath()`, the card's own ('' = it has none). Any other stop leaves them running.
+  const endingCards = new Set()
+  function endCard({ todoId, worktreePath }) {
+    const mark = { todoId: String(todoId || ''), worktreePath }
+    endingCards.add(mark)
+    return () => endingCards.delete(mark)
+  }
+
+  // What stop() asks the adapter to clean up: a topic has no worktree, its leftovers are only logged.
+  function reclaimOf(state) {
+    const todoId = state?.settlement?.todoId
+    const mark = todoId && [...endingCards].find(card => card.todoId === todoId)
+    if (mark) return { worktreePath: mark.worktreePath() }
+    return state?.stopIntent ? { worktreePath: '' } : null
+  }
+
   async function stop(sessionId, options = {}) {
     const sid = String(sessionId)
     const wantStopIntent = Boolean(options?.stopIntent)
@@ -2235,7 +2253,10 @@ export function createSessionRuntime({
       if (target) {
         try {
           if (restoredStops.has(sid)) await waitForStop(sid)
-          else await target.cancel(sid)
+          else {
+            const reclaim = reclaimOf(state)
+            await (reclaim ? target.cancel(sid, { reclaim }) : target.cancel(sid))
+          }
         } catch (err) {
           const message = String(err?.message || err)
           // #254: distinguish an explicit cancel rejection (turn still running, no terminal/outbox/pending stop)
@@ -2436,6 +2457,19 @@ export function createSessionRuntime({
     }
   }
 
+  // #417 Open engine sessions that their engine can close and restore later.
+  function parkableSessions() {
+    return [...ownedSessions].filter(([sid, target]) => target.canPark?.(sid)).map(([sid]) => sid)
+  }
+
+  /** Close an engine session nothing has used for `idleMs`; its next run restores it. `busy()`: the caller's reasons not to. */
+  async function parkSession(sessionId, { idleMs = 0, busy = () => false } = {}) {
+    const sid = String(sessionId || '')
+    const target = ownedSessions.get(sid)
+    if (!target?.parkSession) return false
+    return target.parkSession(sid, { idleMs, busy: () => active.has(sid) || busy() })
+  }
+
   function remove(sessionId) {
     const sid = String(sessionId)
     // Deleting the session row would delete its stop or in-flight record with it; the session stays until the turn's
@@ -2524,7 +2558,7 @@ export function createSessionRuntime({
 
   return {
     db,
-    createSession, listSessions, getSession, liveSnapshot, messages, settlementMessages, run, stop, waitForStop, pendingCancellation, connect,
+    createSession, listSessions, getSession, liveSnapshot, messages, settlementMessages, run, stop, endCard, waitForStop, pendingCancellation, connect,
     stopStatus, acknowledgeStop, pendingStopSessions,
     getRun, getLatestRunForSession, getOutboxEntry, listPendingOutbox, markOutboxApplied,
     commitExternalOutbox, hasPendingOutboxForTodo, removeTodoOutbox,
@@ -2532,6 +2566,7 @@ export function createSessionRuntime({
     flushPendingCommits, getAuthoritativeRunState,
     remove, rename, archive, setWorkspace, setCategory,
     setSessionModelConfig, getSessionModelConfig, getSessionModelState, hasLiveSession, getSessionContext,
+    parkableSessions, parkSession, isParked: sessionId => Boolean(ownedSessions.get(String(sessionId))?.isParked?.(String(sessionId))),
     setColdPromptProvider(fn) { coldPromptProvider = fn },
     isRunning: sessionId => active.has(String(sessionId)),
     reconciledOnBoot,

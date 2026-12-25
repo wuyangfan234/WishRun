@@ -1,4 +1,4 @@
-// #361 Stand-in for main.mjs in the releases of test/k361-deploy.test.mjs. mode.txt of the commit says how it behaves.
+// #361 Stand-in for main.mjs in the releases of test/helpers/release-sandbox.mjs. mode.txt of the commit says how it behaves.
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'

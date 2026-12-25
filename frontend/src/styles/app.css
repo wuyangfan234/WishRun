@@ -11201,47 +11201,6 @@ button.ic-drawer-dependency-chip:hover {
   font-weight: 600;
 }
 
-.ic-runlog-threshold {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  white-space: nowrap;
-}
-
-.ic-runlog-threshold .ic-input {
-  width: 56px;
-  min-height: 26px;
-  padding: 2px 6px;
-}
-
-.ic-runlog-alert {
-  position: sticky;
-  top: 0;
-  z-index: 2;
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 8px 10px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--status-danger-border);
-  background: var(--status-danger-bg);
-  color: var(--status-danger);
-  font-size: 12.5px;
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-
-.ic-runlog-alert > svg {
-  flex-shrink: 0;
-  margin-top: 2px;
-}
-
-.ic-runlog-alert > span {
-  min-width: 0;
-}
-
 .ic-runlog-list {
   display: flex;
   flex-direction: column;
@@ -11264,15 +11223,6 @@ button.ic-drawer-dependency-chip:hover {
 
 .ic-runlog-row:hover {
   background: var(--surface-row);
-}
-
-/* Repeats: a 3px stripe on the left keeps the row background neutral, so the tinted badge stays readable. */
-.ic-runlog-row.is-warn {
-  box-shadow: inset 3px 0 0 var(--status-warn);
-}
-
-.ic-runlog-row.is-danger {
-  box-shadow: inset 3px 0 0 var(--status-danger);
 }
 
 .ic-runlog-rich {
@@ -21211,6 +21161,179 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
     gap: 12px;
     max-width: 140px;
     font-size: 12px;
+  }
+}
+
+/* ==========================================================================
+ * k377 In-app update: progress, choice and failure inside 「版本更新」 in the settings.
+ * Token colours only. Sits before the #81 block because test/k81-mobile-touch.test.mjs requires #81 to stay last.
+ * ========================================================================== */
+.ic-sb-update.is-failed {
+  background: var(--status-danger-bg);
+  color: var(--status-danger);
+}
+button.ic-sb-update {
+  border: 0;
+  font-family: inherit;
+}
+.ic-upd {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px var(--space-4);
+  border-top: 1px solid var(--border-subtle);
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+.ic-upd + .ic-set-row {
+  border-top: 1px solid var(--border-subtle);
+}
+.ic-upd p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.ic-upd-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: var(--fs-sm);
+  color: var(--text-primary);
+}
+.ic-upd-head svg {
+  flex: none;
+  color: var(--text-accent);
+}
+.ic-upd-size {
+  margin-inline-start: auto;
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.is-failed > .ic-upd-head svg,
+.is-ask > .ic-upd-head svg,
+.ic-upd .ic-upd-warn,
+.ic-upd.is-problem {
+  color: var(--status-danger);
+}
+.is-ask > .ic-upd-head svg {
+  color: var(--status-warn);
+}
+
+/* One segment per stage. Only a download whose size is known fills by its bytes; every other stage just shows that it is on. */
+.ic-upd-bar {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 4px;
+}
+.ic-upd-bar > span {
+  position: relative;
+  padding-top: 12px;
+}
+.ic-upd-bar > span::before,
+.ic-upd-bar i {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 6px;
+  border-radius: var(--radius-full);
+}
+.ic-upd-bar > span::before {
+  background: var(--border-default);
+}
+.ic-upd-bar i {
+  display: none;
+  background: var(--accent-block-deep);
+  transition: width var(--motion-normal) linear;
+}
+.ic-upd-bar .is-done i,
+.ic-upd-bar .is-now i {
+  display: block;
+}
+.ic-upd-bar .is-open i {
+  animation: ic-upd-pulse 1.4s ease-in-out infinite;
+}
+@keyframes ic-upd-pulse {
+  0%, 100% { opacity: 0.25; }
+  50% { opacity: 0.8; }
+}
+.ic-upd-bar small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-xs);
+}
+.ic-upd-bar .is-now small {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ic-upd-bar .is-open i { animation: none; opacity: 0.55; }
+  .ic-upd-bar i { transition: none; }
+}
+
+.ic-upd-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.ic-upd-reason,
+.ic-upd-more pre {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 220px;
+  overflow: auto;
+  border-radius: var(--radius-sm);
+  background: var(--surface-row);
+  color: var(--text-primary);
+  font-size: var(--fs-xs);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ic-upd-sent {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+.ic-upd-more summary {
+  cursor: pointer;
+}
+.ic-upd-more[open] > * + * {
+  margin-top: 8px;
+}
+.ic-upd-cmds {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ic-upd-cmd {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px 6px;
+}
+.ic-upd-cmd-label {
+  grid-column: 1 / -1;
+}
+.ic-upd-cmd code {
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-row);
+  color: var(--text-primary);
+  font-size: var(--fs-xs);
+  overflow-wrap: anywhere;
+}
+@media (max-width: 860px) {
+  .ic-upd {
+    padding-inline: var(--space-3);
+  }
+  .ic-upd-more summary {
+    padding-block: 11px;
   }
 }
 

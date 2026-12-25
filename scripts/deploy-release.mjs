@@ -8,20 +8,26 @@
 //   node scripts/deploy-release.mjs <commit> --init     build and back up, create `current`, restart nothing (first time)
 //   node scripts/deploy-release.mjs <commit>            build, back up, then hand over to scripts/deploy-watchdog.mjs, which
 //                                                       switches, restarts, watches GET /up and rolls back on failure
+//   node scripts/deploy-release.mjs --tag vX.Y.Z        the same for a public release, downloaded instead of taken from a
+//                                                       repo (#377, src/core/release-source.mjs)
+//
+// The kernel's own update (src/core/self-update.mjs) runs this script twice: --tag --build-only, then, once no task is
+// running, the commit that was built. A release that is already built needs neither a repo nor the network.
 //
 // Everything up to the hand-over leaves the running kernel alone: a failed build or backup ends the deployment there.
 // Exit code: 0 handed over (with --wait: deployed), 1 refused or failed and nothing changed, 2 usage,
 // with --wait also 3 rolled back, 4 rolled back but the previous release does not hold either.
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { constants, cpSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { constants, cpSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { DEFAULT_DATA_DIR, DEFAULT_PORT, KERNEL_HOME, isInsideStudioPlugins } from '../src/config.mjs'
 import { createBackup } from '../src/core/backup.mjs'
-import { RELEASE_META, readReleaseMeta } from '../src/release-meta.mjs'
+import { RELEASE_TAG, downloadArchive, gitTreeId, resolveRelease } from '../src/core/release-source.mjs'
+import { COMMIT_SHA, RELEASE_META, readReleaseMeta } from '../src/release-meta.mjs'
 import { EXIT_CODES, lockReleases, pointCurrent, readCurrent, stagingPath, writeReport } from './deploy-watchdog.mjs'
 import { checkWebDistFreshness } from './ensure-web-dist.mjs'
 import { DEFAULT_SERVICE_LABEL, buildSafeEnv } from './kernel-restart-delayed.mjs'
@@ -29,9 +35,13 @@ import { DEFAULT_SERVICE_LABEL, buildSafeEnv } from './kernel-restart-delayed.mj
 const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url))
 const WATCHDOG = fileURLToPath(new URL('./deploy-watchdog.mjs', import.meta.url))
 const HANDOVER_TIMEOUT_MS = 15_000
+const PROGRESS_INTERVAL_MS = 250
 
 export const USAGE = `用法：node scripts/deploy-release.mjs <提交或引用> [选项]
+      node scripts/deploy-release.mjs --tag <vX.Y.Z> [选项]
 
+  --tag <vX.Y.Z>          部署公开仓的正式版：下载标签的源码归档，核对内容，再安装前端依赖并构建
+  --build-only            只准备好发布目录，不备份、不切换、不重启
   --init                  首次启用：构建、备份并建立 current，不重启任何进程
   --wait                  等观察结束再返回。在任务卡或内核会话里不要用，重启会中断它
   --delay <秒>            交给观察进程后等多久再切换，默认 0
@@ -45,7 +55,8 @@ export const USAGE = `用法：node scripts/deploy-release.mjs <提交或引用>
   --label <名称>          LaunchAgent 名称，默认 ${DEFAULT_SERVICE_LABEL}
   --restart-command <命令> 不用 launchd 时的重启命令，由 /bin/sh 在最小环境变量下执行
   --err-log <文件>        内核标准错误日志，只与 --restart-command 一起用
-  --json                  输出 JSON`
+  --json                  输出 JSON
+  --progress              与 --json 一起用：每进入一步先输出一行 JSON`
 
 // ---- building a release --------------------------------------------------------------------------------------------
 
@@ -65,32 +76,62 @@ function assertInstalled(lockfile, modules) {
   if (off.length) throw new Error(`${modules} 与目标提交的 package-lock.json 不一致（${off.slice(0, 3).map(([path]) => path).join('、')}），请先在仓库执行 npm ci --prefix frontend`)
 }
 
+/** Unpacks the commit from the repo and copies the packages that are installed there. */
+function fillFromRepo({ repo, sha, staging, archive, modules }) {
+  // evidence/ is hundreds of megabytes of screenshots that nothing reads at run time.
+  run('git', ['-C', repo, 'archive', '--format=tar', '--output', archive, sha, '--', '.', ':(exclude)evidence'])
+  run('tar', ['-xf', archive, '-C', staging])
+  // A real copy, also when the repo is a worktree whose node_modules is a link: npm must never reach the repo's own.
+  const installed = realpathSync(join(repo, 'frontend', 'node_modules'))
+  assertInstalled(join(staging, 'frontend', 'package-lock.json'), installed)
+  rmSync(modules, { recursive: true, force: true })
+  cpSync(installed, modules, { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE })
+}
+
+/** Downloads a public release, checks that it is the commit, and installs its packages by its lockfile. */
+async function fillFromPublic({ source, staging, archive, step }) {
+  let reported = -Infinity
+  const startedAt = performance.now()
+  const { bytes, sha256 } = await downloadArchive(source.url, archive, {
+    onProgress(progress) {
+      const at = performance.now()
+      if (progress.received && progress.received !== progress.total && at - reported < PROGRESS_INTERVAL_MS) return
+      reported = at
+      step('download', { ...progress, elapsedMs: Math.round(at - startedAt) })
+    },
+  })
+  step('verify', { received: bytes })
+  run('tar', ['-xf', archive, '-C', staging, '--strip-components=1'])
+  const tree = gitTreeId(staging)
+  if (tree !== source.tree) throw new Error(`下载内容与标签 ${source.tag} 的提交不一致，已丢弃（目录树应为 ${source.tree}，实为 ${tree}）`)
+  const { version } = JSON.parse(readFileSync(join(staging, 'package.json'), 'utf8'))
+  if (`v${version}` !== source.tag) throw new Error(`标签 ${source.tag} 里的 package.json 写的是 ${version}，已拒绝`)
+  step('dependencies')
+  // The lockfile pins the hash of every package. None of them needs its install script for a build.
+  run('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: join(staging, 'frontend') })
+  return { ...source, archiveSha256: sha256, officialSha256: null }
+}
+
 /**
  * Builds `<releases>/<sha>` from the commit alone; uncommitted files of the repo never get in. It gets its final name
  * once complete, so an existing release is reused as it is. A failure leaves nothing behind.
  */
-export function prepareRelease({ repo, sha, releases }) {
+export async function prepareRelease({ repo, sha, releases, source, step = () => {} }) {
   const dir = join(releases, sha)
   if (readReleaseMeta(dir)?.commitSha === sha) return { dir, reused: true }
   const staging = stagingPath(releases, sha)
   const archive = `${staging}.tar`
   try {
     mkdirSync(staging)
-    // evidence/ is hundreds of megabytes of screenshots that nothing reads at run time.
-    run('git', ['-C', repo, 'archive', '--format=tar', '--output', archive, sha, '--', '.', ':(exclude)evidence'])
-    run('tar', ['-xf', archive, '-C', staging])
-    // A real copy, also when the repo is a worktree whose node_modules is a link: npm must never reach the repo's own.
     const modules = join(staging, 'frontend', 'node_modules')
-    const installed = realpathSync(join(repo, 'frontend', 'node_modules'))
-    assertInstalled(join(staging, 'frontend', 'package-lock.json'), installed)
-    rmSync(modules, { recursive: true, force: true })
-    cpSync(installed, modules, { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE })
+    const origin = source ? await fillFromPublic({ source, staging, archive, step }) : fillFromRepo({ repo, sha, staging, archive, modules })
     if (!lstatSync(modules).isDirectory()) throw new Error(`${modules} 不是真实目录`)
+    step('build')
     run('npm', ['run', 'build:web'], { cwd: staging })
     const web = checkWebDistFreshness({ repoRoot: staging })
     if (!web.fresh) throw new Error(`前端构建后 web/dist 仍不可用：${web.missing.join('、') || web.newerSources.slice(0, 3).join('、')}`)
     rmSync(modules, { recursive: true, force: true }) // only the build needs it
-    writeFileSync(join(staging, RELEASE_META), JSON.stringify({ commitSha: sha, builtAt: new Date().toISOString(), node: process.versions.node }, null, 2) + '\n')
+    writeFileSync(join(staging, RELEASE_META), JSON.stringify({ commitSha: sha, builtAt: new Date().toISOString(), node: process.versions.node, ...(origin && { source: origin }) }, null, 2) + '\n')
     renameSync(staging, dir)
     return { dir, reused: false }
   } finally {
@@ -120,13 +161,16 @@ function parse(argv) {
     args: argv, allowPositionals: true,
     options: {
       init: { type: 'boolean' }, wait: { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
-      delay: text, window: text, stable: text, keep: text, repo: text, releases: text, 'data-dir': text, port: text,
+      'build-only': { type: 'boolean' }, progress: { type: 'boolean' }, tag: text, delay: text, window: text, stable: text, keep: text, repo: text, releases: text, 'data-dir': text, port: text,
       label: text, 'restart-command': text, 'err-log': text,
     },
   })
   if (values.help) return { help: true }
   for (const [name, value] of Object.entries(values)) if (typeof value === 'string' && !value.trim()) throw new Error(`--${name} 的值是空的`)
-  if (positionals.length !== 1 || !positionals[0].trim()) throw new Error('需要且只能给出一个提交或引用')
+  if (values.tag ? positionals.length : positionals.length !== 1 || !positionals[0].trim()) throw new Error('需要且只能给出一个提交或引用，或者改用 --tag')
+  if (values.tag && !RELEASE_TAG.test(values.tag)) throw new Error('--tag 必须是 vX.Y.Z 形式的正式版标签')
+  if (values.tag && values.repo) throw new Error('--tag 从公开仓下载，不能与 --repo 同时使用')
+  if (values.progress && !values.json) throw new Error('--progress 要与 --json 一起用')
   const number = (name, fallback, min, max) => {
     const n = Number(values[name] ?? fallback)
     if (!Number.isInteger(n) || n < min || n > max) throw new Error(`--${name} 必须是 ${min} 到 ${max} 的整数`)
@@ -136,9 +180,12 @@ function parse(argv) {
   if (custom && values.label) throw new Error('--label 与 --restart-command 只能选一个')
   if (values['err-log'] && !custom) throw new Error('--err-log 只与 --restart-command 一起用，launchd 的日志路径会自动读取')
   if (values.init && (custom || values.wait || values.label)) throw new Error('--init 不重启进程，不能与 --wait、--label、--restart-command 同时使用')
-  if (!values.init && !custom && process.platform !== 'darwin') throw new Error('launchd 只在 macOS 可用，其他系统请给出 --restart-command')
+  const buildOnly = Boolean(values['build-only'])
+  if (buildOnly && (values.init || values.wait || custom || values.label)) throw new Error('--build-only 不切换也不重启，不能与 --init、--wait、--label、--restart-command 同时使用')
+  if (!values.init && !buildOnly && !custom && process.platform !== 'darwin') throw new Error('launchd 只在 macOS 可用，其他系统请给出 --restart-command')
   return {
-    ref: positionals[0], init: Boolean(values.init), wait: Boolean(values.wait), json: Boolean(values.json), custom,
+    ref: positionals[0], tag: values.tag, buildOnly, progress: Boolean(values.progress),
+    init: Boolean(values.init), wait: Boolean(values.wait), json: Boolean(values.json), custom,
     label: values.label ?? DEFAULT_SERVICE_LABEL, errLog: values['err-log'] ? resolve(values['err-log']) : '',
     repo: resolve(values.repo ?? REPO_ROOT), releases: resolve(values.releases ?? join(KERNEL_HOME, 'releases')),
     dataDir: resolve(values['data-dir'] ?? (process.env.INFINITE_CODE_DATA_DIR || DEFAULT_DATA_DIR)),
@@ -147,23 +194,28 @@ function parse(argv) {
   }
 }
 
-/** Everything before the switch. Returns the plan for the watchdog, or the release that --init made current. */
-async function prepare(o) {
+/** Everything before the switch. Returns the plan for the watchdog, or what --init or --build-only made. */
+async function prepare(o, step) {
   if (isInsideStudioPlugins(o.dataDir) || isInsideStudioPlugins(o.releases)) throw new Error('拒绝操作 Studio 插件目录')
-  const to = run('git', ['-C', o.repo, 'rev-parse', '--verify', `${o.ref}^{commit}`])
+  if (o.tag) step('resolve')
+  const source = o.tag ? await resolveRelease(o.tag) : null
+  const built = !source && COMMIT_SHA.test(o.ref) && readReleaseMeta(join(o.releases, o.ref))?.commitSha === o.ref
+  const to = source?.commit ?? (built ? o.ref : run('git', ['-C', o.repo, 'rev-parse', '--verify', `${o.ref}^{commit}`]))
   mkdirSync(o.releases, { recursive: true })
   const releases = realpathSync(o.releases)
   const lock = lockReleases(releases)
   try {
     const from = readCurrent(releases)
     if (o.init && from) throw new Error(`current 已指向 ${from}，--init 只用于首次启用`)
-    if (!o.init && !from) throw new Error('还没有 current，没有可以回滚的版本。首次启用请加 --init，步骤见 docs/local-launchd-ops.md 第 8 节')
+    if (!o.init && !o.buildOnly && !from) throw new Error('还没有 current，没有可以回滚的版本。首次启用请加 --init，步骤见 docs/local-launchd-ops.md 第 8 节')
     if (from === to) throw new Error(`${to} 已经是当前版本。只想重启请用 scripts/kernel-restart-delayed.mjs`)
     if (from && !readReleaseMeta(join(releases, from))) throw new Error(`当前版本的发布目录 ${from} 不完整，失败时无法回滚`)
-    const service = o.init ? null : o.custom
+    const service = o.init || o.buildOnly ? null : o.custom
       ? { restart: ['/bin/sh', '-c', o.custom], errLog: o.errLog }
       : launchdService({ label: o.label, releases: o.releases })
-    const release = prepareRelease({ repo: o.repo, sha: to, releases })
+    const release = await prepareRelease({ repo: o.repo, sha: to, releases, source, step })
+    if (o.buildOnly) return { status: 'built', ok: true, from, to, reused: release.reused, dir: release.dir, source: readReleaseMeta(release.dir).source ?? null }
+    step('backup')
     const backup = await createBackup({ dataDir: o.dataDir, kind: 'deploy' })
     if (o.init) pointCurrent(releases, to)
     const startedAt = new Date().toISOString()
@@ -234,9 +286,13 @@ if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.me
     process.exit(0)
   }
   const print = (value, text) => console.log(options.json ? JSON.stringify(value) : text)
+  // Written at once: the build that follows blocks this process.
+  const step = (name, detail) => { if (options.progress) writeSync(1, JSON.stringify({ step: name, ...detail }) + '\n') }
   try {
-    const plan = await prepare(options)
-    if (options.init) {
+    const plan = await prepare(options, step)
+    if (options.buildOnly) {
+      print(plan, `[deploy-release] 发布目录已准备好，没有切换：${plan.dir}`)
+    } else if (options.init) {
       print(plan, `[deploy-release] current 已指向 ${plan.to}，没有重启任何进程。部署前备份：${plan.backup}\n[deploy-release] 接着按 docs/local-launchd-ops.md 第 8 节切换 LaunchAgent`)
     } else {
       const file = join(plan.releases, 'reports', `${plan.id}.json`)

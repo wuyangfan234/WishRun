@@ -36,6 +36,7 @@ import {
 } from './model-options.mjs'
 import { isKnownSessionUpdate, mapSessionUpdate } from './map-update.mjs'
 import { releaseSession } from './session-cleanup.mjs'
+import { COMMAND_GRACE_MS, createTurnCommands } from './turn-commands.mjs'
 import { agentTurnLimits, createAgentTurnWatch, createCompactionWatch, isAgentBusyRejection, isTurnReply } from './agent-turns.mjs'
 import { createFollowingAcpAdapter } from './follow.mjs'
 // hermes-acp: drop the gateway's duplicated "💭 reasoning block + same reply" tail frame.
@@ -76,6 +77,9 @@ export const DEFAULT_TIMEOUTS = Object.freeze({
   reattachRetryMs: 1000,
 })
 const META_KEY = 'infinite-code'
+// #417 Engines whose idle sessions are closed: what session/close ends there, session/resume or session/load brings back
+// under the same id. claude-agent-acp runs each session in a process of its own, so closing one frees about 200 MB.
+const SESSION_CLOSE_ENGINES = new Set(['claude-acp'])
 // The stopReason values of the ACP session/prompt response (protocol schema).
 const ACP_STOP_REASONS = new Set(['end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled'])
 // Hermes slash commands its `hermes acp` process answers through `session.mutate`, admitting no gateway turn.
@@ -519,6 +523,7 @@ export function normalizeMcpServer(server, i = 0, lookup = {}) {
  *   permission?: 'allow'|'reject', mode?: string|null, clientFactory?: Function,
  *   prepareEnv?: () => Promise<{ env?: Record<string,string>, isolation?: object }>,
  *   mcpListed?: (o: { sessionId: string, since: number, waitMs: number, signal: AbortSignal }) => boolean|Promise<boolean>,
+ *   sessionCloseEngines?: string[],
  * }} opts
  */
 function createSingleAcpAdapter({
@@ -538,6 +543,8 @@ function createSingleAcpAdapter({
   mcpListed = null,
   reprobeCatalog = null,
   autoModeRetryDelayMs = AUTO_MODE_CLASSIFIER_RETRY_DELAY_MS,
+  commandGraceMs = COMMAND_GRACE_MS,
+  sessionCloseEngines = [], // #417 harness ids or engines the user adds to SESSION_CLOSE_ENGINES
 } = {}) {
   const m = resolveAcpManifest(manifest)
   const modeId = mode === undefined ? m.mode : (mode || null)
@@ -547,6 +554,7 @@ function createSingleAcpAdapter({
   const autoModeMetrics = createAutoModeClassifierMetrics()
   const retryWaiters = new Map() // kernelId -> Set<() => void> for abortable retry backoff
   const listWaits = new Set() // AbortControllers of the MCP self-checks in progress (waitListed)
+  const turnCommands = createTurnCommands({ harness: m.id, log, graceMs: commandGraceMs })
 
   function wakeRetryWaiters(kernelId = null) {
     if (kernelId !== null && kernelId !== undefined) {
@@ -599,6 +607,7 @@ function createSingleAcpAdapter({
   // compaction that goes on after its reply.
   const following = new Set()
   const epochs = new Map() // A cancel invalidates even operations still awaiting their first session lookup.
+  const parking = new Map() // #417 kernel sessionId -> its session/close on the wire; opening the session again waits for it
   const gateway = m.engine === 'hermes' || m.id === 'hermes-acp'
   const isDsh = m.id === 'dsh-acp' || m.engine === 'dsh'
   // #130 round 8: what proves a Hermes gateway turn ended. Hermes runs the turn in its gateway, and the answer to its
@@ -711,6 +720,17 @@ function createSingleAcpAdapter({
     return { ...picked, ...m.env, ...(env || {}), ...(prepared?.env || {}) }
   }
 
+  // What brings a session back later: here after its process is gone or it was closed (#417), or on another instance.
+  const sessionRecord = entry => ({
+    acpSessionId: entry.acpSessionId,
+    cwd: entry.cwd,
+    mcpServers: entry.mcpServers,
+    sessionRole: entry.sessionRole || 'chief',
+    prompting: entry.prompting > 0,
+    ...(entry.currentModelId ? { currentModelId: entry.currentModelId } : {}),
+    ...(entry.readOnly ? { readOnly: true } : {}), // the lock goes along
+  })
+
   // G13: the process is gone. Live ACP sessions died with it; remember their ids so the next createSession (or
   // prompt) can resume them, drop the client and clear agentInfo so detect() re-probes instead of reporting a dead
   // engine as installed.
@@ -730,15 +750,7 @@ function createSingleAcpAdapter({
     agentCapabilities = null
     for (const [sid, entry] of sessions) {
       entry.exitError = err
-      detached.set(sid, {
-        acpSessionId: entry.acpSessionId,
-        cwd: entry.cwd,
-        mcpServers: entry.mcpServers,
-        sessionRole: entry.sessionRole || 'chief',
-        prompting: entry.prompting > 0,
-        ...(entry.currentModelId ? { currentModelId: entry.currentModelId } : {}),
-        ...(entry.readOnly ? { readOnly: true } : {}),
-      })
+      detached.set(sid, sessionRecord(entry))
     }
     const n = sessions.size
     sessions.clear()
@@ -881,6 +893,8 @@ function createSingleAcpAdapter({
       redactPatterns: m.redact,
       log,
       frameLog,
+      // `hermes acp` starts the shared gateway, a daemon other Hermes clients use too, as a child of its own.
+      keepDetached: gateway,
       onExit: err => onClientExit(gen, err),
       onNotification(method, params) {
         if (method !== 'session/update' || gen !== generation) return
@@ -938,6 +952,9 @@ function createSingleAcpAdapter({
           sess.lastUpdateAt = Date.now()
         }
         stoppedWork(sess)?.observe(update)
+        if (sess?.reclaimed?.ended && !sess.prompting && (kind === 'agent_thought_chunk' || kind === 'agent_message_chunk' || kind === 'tool_call')) {
+          cancelOwnTurn(sess)
+        }
         if (sess?.compaction?.observe(update)) wakeRetryWaiters(kid)
         if (sess?.withheld) withhold(sess, acpSessionId, update)
         else takeUpdate(sess, kid, acpSessionId, update)
@@ -1087,6 +1104,10 @@ function createSingleAcpAdapter({
 
   const canResume = () => m.capabilities.resumeSession && agentCapabilities?.sessionCapabilities?.resume != null
   const canLoad = () => m.capabilities.loadSession && agentCapabilities?.loadSession === true
+  // #417 Both a known engine and what this process advertises. Hermes is never asked: its sessions live in a gateway shared
+  // with other clients, and its profile router has none of these methods.
+  const canPark = () => (SESSION_CLOSE_ENGINES.has(m.id) || sessionCloseEngines.some(name => name === m.id || name === m.engine))
+    && Boolean(agentCapabilities?.sessionCapabilities?.close) && (canResume() || canLoad())
 
   const sessionBusy = err => /busy/i.test(`${err?.message} ${JSON.stringify(err?.data ?? '')}`)
 
@@ -1128,7 +1149,7 @@ function createSingleAcpAdapter({
       try {
         const params = { sessionId: prev.acpSessionId, ...sessionParams }
         const result = await restoreRpc(method, params, prev.prompting)
-        log.info?.(`[acp] ${m.id}: ${method} restored session ${kernelId} after process restart`)
+        log.info?.(`[acp] ${m.id}: ${method} restored session ${kernelId} after ${prev.parked ? 'it was closed' : 'process restart'}`)
         return { method, result: result || {} }
       } catch (err) {
         if (err?.code === 'ACP_TIMEOUT') {
@@ -1400,10 +1421,10 @@ function createSingleAcpAdapter({
 
   // A normal cancel keeps the session reusable. Only retire irrevocably discarded IDs.
   async function retireAcpSession(id, probe = false, cancelled = false) {
-    if (!id || !client || byAcpId.has(id)) return
+    if (!id || !client || byAcpId.has(id)) return false
     const owner = client
     if (!cancelled) abandonAcpSession(id)
-    await releaseSession((method, params, options) => {
+    return releaseSession((method, params, options) => {
       if (client !== owner || byAcpId.has(id)) throw new Error('ACP session owner changed')
       return requestRpc(method, params, options)
     }, agentCapabilities?.sessionCapabilities, id, { probe, log })
@@ -1418,6 +1439,7 @@ function createSingleAcpAdapter({
 
   async function createSession({ sessionId, cwd: sessionCwd, mcpServers = [], sessionRole = '', modelConfig = null, readOnly = false }) {
     const kernelId = String(sessionId)
+    if (parking.has(kernelId)) await parking.get(kernelId)
     // A locally abandoned turn can still be running at the gateway. Keep the same
     // kernel session serial through the observation window, without blocking others.
     if (stops.size && await waitForCancellation(kernelId) === 'abandoned') throw new Error('上一回合尚未确认停止')
@@ -1443,6 +1465,7 @@ function createSingleAcpAdapter({
     // with the ACP id. The runtime does not read either.
     if (existing) {
       existing.sessionRole = role
+      existing.usedAt = Date.now()
       return {
         sessionId: kernelId,
         acpSessionId: existing.acpSessionId,
@@ -1465,6 +1488,7 @@ function createSingleAcpAdapter({
         })
       }
       const notes = []
+      const processesAtOpen = canPark() && client.descendants ? await turnCommands.baseline(client) : null
       let opened = null
       if (prev) {
         detached.delete(kernelId)
@@ -1554,6 +1578,9 @@ function createSingleAcpAdapter({
         toolCalls: new Map(), // Only this live ACP session owns its pending permission data.
         openedHow: opened.how,
         acpSessionId,
+        usedAt: Date.now(), // #417 opened, or the end of its last prompt
+        processesAtOpen, // #417 before it was opened, and before its first prompt: together they tell its commands apart
+        processesAtPrompt: undefined, // null = it was prompted, but they could not be read
       }
       if (gateway) reportCatalog(modelMeta.catalogModels || modelMeta.models, modelMeta.configOptions, entry.catalogOwner)
       if (early?.configOptions) applyConfigOptions(entry, early.configOptions, { publish: false })
@@ -1622,7 +1649,7 @@ function createSingleAcpAdapter({
       if (prev) {
         // #229: a session handed over from the instance of an earlier installation says which versions.
         const movedTo = typeof prev.handoverTo === 'function' ? String(prev.handoverTo() || '') : ''
-        const why = prev.handover ? `本机引擎已更新（${prev.handover}${movedTo ? ` → ${movedTo}` : ''}）` : 'harness restarted'
+        const why = prev.handover ? `本机引擎已更新（${prev.handover}${movedTo ? ` → ${movedTo}` : ''}）` : prev.parked ? '引擎会话此前已关闭以释放内存' : 'harness restarted'
         emitFor(acpSessionId, { type: 'status', phase: 'working', message: acpSessionId === prev.acpSessionId ? `${why}; session restored` : `${why}; previous session could not be restored, started a new one` })
       }
       for (const message of notes) emitFor(acpSessionId, { type: 'status', phase: 'working', message })
@@ -1630,6 +1657,7 @@ function createSingleAcpAdapter({
         sessionId: acpSessionId,
         acpSessionId,
         sessionOpened: opened.how,
+        ...(prev?.parked && opened.how === 'new' ? { contextLost: true } : {}),
         models: entry.models,
         currentModelId: entry.currentModelId,
         currentEffort: entry.currentEffort,
@@ -1791,6 +1819,31 @@ function createSingleAcpAdapter({
       .map(({ acpId, reason, since }) => ({ acpSessionId: acpId, reason: reason || 'cancel-unanswered', since }))
   }
 
+  // #414 What already runs below the engine when a turn begins is not the turn's. Read before its prompt goes out, and
+  // after the previous turn's commands are gone; the shared process must not be recycled meanwhile.
+  async function processesBeforeTurn(kernelId) {
+    const reading = {}
+    following.add(reading)
+    try {
+      await turnCommands.pending(kernelId)
+      return client?.descendants ? await turnCommands.baseline(client) : null
+    } finally {
+      following.delete(reading)
+    }
+  }
+
+  // Claude Code answers the end of a background command with a turn of its own, and ending that command with the stopped
+  // card is such an end. Nobody asked for this turn, and it could go on working in the worktree: it is cancelled as soon
+  // as it shows, once per second at most while its output runs out. The next prompt lifts this.
+  function cancelOwnTurn(entry) {
+    const { reclaimed } = entry
+    const now = Date.now()
+    if (now < (reclaimed.quietUntil || 0)) return
+    reclaimed.quietUntil = now + 1000
+    log.info?.('[acp] the engine went on by itself after its commands were ended; cancelling', { harness: m.id, acpSessionId: entry.acpSessionId })
+    abandonAcpSession(entry.acpSessionId)
+  }
+
   function releasePrompt(turn, outcome) {
     if (!prompts.delete(turn)) {
       // A transport without abandonPrompt can still settle its original promise later.
@@ -1865,6 +1918,7 @@ function createSingleAcpAdapter({
       return result
     } finally {
       entry.prompting--
+      entry.usedAt = Date.now()
       if (!entry.prompting) entry.toolCalls.clear()
       maybeFlushDeferredRestart()
     }
@@ -3008,10 +3062,23 @@ function createSingleAcpAdapter({
       const cancelled = cancellationGuard(sessionId)
       const entry = await ensureLiveSessionEntry(sessionId)
       if (cancelled(entry)) return { stopReason: 'cancelled', usage: null }
+      entry.reclaimed = null
       const body = String(text)
       // Normal turns have no timeout: ended by result or session/cancel (120 s budget is per MCP RPC, not per turn).
       // Explicit /compact or /compress slash commands run a full-context summarization turn bounded by `compactMs`.
       const isCompact = /^\/(?:compact|compress)(?:\s|$)/i.test(body.trim())
+      let processesBefore = null
+      // A compaction starts no commands; a client without a process of its own has nothing to read.
+      if (!isCompact && client?.descendants) {
+        processesBefore = await processesBeforeTurn(kernelId)
+        if (entry.exitError) throw entry.exitError
+        if (cancelled(entry)) {
+          observeIdleStops()
+          maybeFlushDeferredRestart()
+          return { stopReason: 'cancelled', usage: null }
+        }
+      }
+      if (!isCompact && entry.processesAtPrompt === undefined) entry.processesAtPrompt = processesBefore
       const reqOpts = isCompact ? { timeoutMs: m.timeouts.compactMs } : undefined
       let attemptBody = body
       let firstAttemptUsage = null
@@ -3022,6 +3089,7 @@ function createSingleAcpAdapter({
         const turnAutoMode = createAutoModeTurnTracker()
         entry.turnTail = turnTail
         entry.autoModeTurn = turnAutoMode
+        entry.processesBefore = processesBefore
         // New turn → new reasoning-tail segment (hermes-acp only).
         entry.reasoningTail = isHermesAcpManifest(m) ? newReasoningTailState() : null
         try {
@@ -3127,6 +3195,7 @@ function createSingleAcpAdapter({
         } finally {
           if (entry.turnTail === turnTail) entry.turnTail = null
           if (entry.autoModeTurn === turnAutoMode) entry.autoModeTurn = null
+          if (entry.processesBefore === processesBefore) entry.processesBefore = null
         }
       }
       if (!isCompact) setHealth('available', `一次 session/prompt 完成（${[agentInfo?.name || m.id, agentInfo?.version].filter(Boolean).join(' ')}）`, 'session/prompt')
@@ -3166,11 +3235,59 @@ function createSingleAcpAdapter({
       detached.delete(kernelId)
       sessions.delete(kernelId)
       if (byAcpId.get(entry.acpSessionId) === kernelId) byAcpId.delete(entry.acpSessionId)
-      if (!pending.some(stop => stop.acpId === entry.acpSessionId)) await retireAcpSession(entry.acpSessionId, probe)
+      // A parked session has nothing to cancel. Its close is repeated: the first one may have failed.
+      if (!pending.some(stop => stop.acpId === entry.acpSessionId)) await retireAcpSession(entry.acpSessionId, probe, Boolean(entry.parked))
       return true
     },
 
-    async cancel(sessionId, { graceMs = m.timeouts.cancelMs } = {}) {
+    /** #417 The session is open, and this engine can close it and restore it later. */
+    canPark: sessionId => sessions.has(String(sessionId)) && canPark(),
+    isParked: sessionId => Boolean(detached.get(String(sessionId))?.parked),
+
+    /**
+     * #417 Close a session nobody is using, so that its engine process ends, and keep the record that restores it: the
+     * next call finds it in `detached` and brings it back under the same id, as after a process restart. Resolves to
+     * whether it was given up. Otherwise nothing has changed: the engine is not known to restore what it closes, or
+     * there is a turn, a held stop, use within `idleMs`, a command still running (or no way to tell), or `busy()`: the
+     * caller's own reasons, among them any other call on this session that has not returned.
+     */
+    async parkSession(sessionId, { idleMs = 0, busy = () => false } = {}) {
+      const kernelId = String(sessionId)
+      const entry = sessions.get(kernelId)
+      const owner = client
+      const lastUse = () => Math.max(entry.usedAt, entry.lastUpdateAt || 0)
+      const seen = entry && lastUse() // a whole turn may pass while its processes are read, and what it started is not among them
+      const idle = () => sessions.get(kernelId) === entry && client === owner && !disposed && !draining && !retiring
+        && !entry.prompting && !stoppedWork(entry) && !sessionStops(kernelId).length
+        && lastUse() === seen && Date.now() - seen >= idleMs && !busy()
+      if (!entry || !canPark() || !idle()) return false
+      const where = { harness: m.id, sessionId: kernelId, acpSessionId: entry.acpSessionId }
+      await turnCommands.pending(kernelId)
+      // Without a prompt it has started nothing.
+      const left = entry.processesAtPrompt === undefined ? [] : await turnCommands.left(
+        { opened: entry.processesAtOpen, prompted: entry.processesAtPrompt },
+        { cwd: entry.cwd, shared: !SESSION_CLOSE_ENGINES.has(m.id) },
+      )
+      if (!left || left.length) {
+        const kept = left ? `commands still running: ${left.map(p => p.pid).join(', ')}` : 'its processes cannot be read'
+        if (entry.parkRefused !== kept) log.info?.(`[acp] idle session kept open: ${kept}`, where)
+        entry.parkRefused = kept
+        return false
+      }
+      if (!idle()) return false // looking took a moment
+      sessions.delete(kernelId)
+      if (byAcpId.get(entry.acpSessionId) === kernelId) byAcpId.delete(entry.acpSessionId)
+      detached.set(kernelId, { ...sessionRecord(entry), parked: true })
+      const closing = retireAcpSession(entry.acpSessionId, false, true).finally(() => parking.delete(kernelId))
+      parking.set(kernelId, closing)
+      if (await closing) log.info?.('[acp] idle session closed; its next message restores it', where)
+      else log.warn?.('[acp] idle session given up, but the engine did not confirm the close; its next message restores it', where)
+      return true
+    },
+
+    // `reclaim: { worktreePath }` (#414): the user stops the card for good, so the commands this turn started in that
+    // worktree end with it. Without it (a steer, a rework, the watchdog) the session goes on and they are left alone.
+    async cancel(sessionId, { graceMs = m.timeouts.cancelMs, reclaim = null } = {}) {
       epochs.delete(String(sessionId))
       wakeRetryWaiters(sessionId)
       const entry = sessions.get(String(sessionId))
@@ -3185,13 +3302,26 @@ function createSingleAcpAdapter({
         }
         return
       }
-      for (const turn of prompts) {
-        if (turn.entry === entry) armCancel(turn, Number.isSafeInteger(graceMs) && graceMs > 0 ? graceMs : m.timeouts.cancelMs)
+      const turns = [...prompts].filter(turn => turn.entry === entry)
+      for (const turn of turns) armCancel(turn, Number.isSafeInteger(graceMs) && graceMs > 0 ? graceMs : m.timeouts.cancelMs)
+      if (reclaim && entry.processesBefore) {
+        const kernelId = String(sessionId)
+        const owner = client
+        entry.reclaimed = entry.processesBefore
+        await turnCommands.stop(entry.processesBefore, { sessionId: kernelId, worktreePath: reclaim.worktreePath, stopped: waitForCancellation(kernelId) })
+        // The cancel is for the turn that was running, not for one begun while its processes were read.
+        if (client !== owner || [...prompts].some(turn => turn.entry === entry && !turns.includes(turn))) return
       }
       abandonAcpSession(entry.acpSessionId)
     },
 
-    waitForCancellation,
+    // #414 Also waits, within its own bound, for the stopped turn's commands: the caller may remove the worktree next.
+    async waitForCancellation(sessionId) {
+      const outcome = await waitForCancellation(sessionId)
+      const ending = turnCommands.pending(String(sessionId))
+      if (ending) await ending
+      return outcome
+    },
     acknowledgeStop,
     heldStops,
     // Hermes keeps turns in a gateway that outlives this process: its stops can be held unconfirmed.
@@ -3293,12 +3423,7 @@ function createSingleAcpAdapter({
         muted.delete(entry.acpSessionId)
         internalCaptures.delete(entry.acpSessionId)
         earlyState.delete(entry.acpSessionId)
-        out.push([sid, {
-          acpSessionId: entry.acpSessionId, cwd: entry.cwd, mcpServers: entry.mcpServers,
-          sessionRole: entry.sessionRole || 'chief', prompting: false,
-          ...(entry.currentModelId ? { currentModelId: entry.currentModelId } : {}),
-          ...(entry.readOnly ? { readOnly: true } : {}), // the #229 handover keeps the lock
-        }])
+        out.push([sid, sessionRecord(entry)])
       }
       for (const [sid, record] of detached) {
         if (kept(sid)) continue

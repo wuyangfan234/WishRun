@@ -27,7 +27,7 @@ export function mergeReplayWake(result) {
 }
 
 export function createMergeSettlement({
-  db, runtime, clock, emit, log, mergeWorktreeBranches, worktreesRoot, hygieneService,
+  db, runtime, clock, emit, log, mergeWorktreeBranches, worktreesRoot, cardOver,
   scheduleOutboxRetry, readDurableOutbox, withSettlementTransaction, stampSettlement, emitCollectedEvents,
   settleSupersededCardsForTodo, createAutoMergedSummaryCardSync,
 }) {
@@ -436,7 +436,7 @@ export function createMergeSettlement({
       }
       txResult.todo = finalTodo
       try {
-        hygieneService.scheduleCard(txResult.previousTodo || targetTodo, terminalKind === 'merge_completed' ? 'merged' : 'completed')
+        cardOver(txResult.previousTodo || targetTodo, terminalKind === 'merge_completed' ? 'merged' : 'completed')
       } catch {}
     }
 

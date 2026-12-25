@@ -3,7 +3,8 @@
 // Why hand-rolled: Hermes' initialize does NOT advertise `mcpCapabilities.http`, yet it accepts HTTP MCP servers.
 // A spec-strict client (including the official SDK) would refuse to send them. We also want the raw frames on
 // disk for evidence. See docs/archive/02-kernel-minimal.md §1.
-import { killTree, spawnCli } from '../harness/cli-process.mjs'
+import { spawnCli } from '../harness/cli-process.mjs'
+import { isOwnChild, listDescendants, terminateTree } from '../harness/process-tree.mjs'
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -19,7 +20,7 @@ export const ACP_PROTOCOL_VERSION = 1
  *   onNotification?: (method: string, params: any) => void,
  *   onRequest?: (method: string, params: any) => Promise<any>,
  *   onExit?: (err: Error) => void, inheritEnv?: boolean, redactPatterns?: Array<string|RegExp>,
- *   spawnAgent?: typeof spawnCli,
+ *   spawnAgent?: typeof spawnCli, keepDetached?: boolean,
  * }} opts
  */
 export function createAcpClient({
@@ -35,6 +36,7 @@ export function createAcpClient({
   inheritEnv = true, // false = the child gets `env` only (a manifest envAllowlist already picked from process.env)
   redactPatterns = [],
   spawnAgent = spawnCli, // tests hand in a child whose stdout they write themselves, chunk by chunk
+  keepDetached = false, // #414 a forced stop spares descendants in a process group of their own (Hermes' shared gateway)
 } = {}) {
   let child = null
   let nextId = 1
@@ -200,13 +202,11 @@ export function createAcpClient({
     }
     const stdinGraceMs = Math.max(1, Math.floor(graceMs * 0.7))
     const termGraceMs = Math.max(1, graceMs - stdinGraceMs)
-    if (isAlive() && !(await wait(stdinGraceMs))) {
-      // Did not exit on stdin EOF within grace: escalate to SIGTERM, then SIGKILL.
-      if (isAlive()) killTree(proc, 'SIGTERM', { group: false })
-      if (isAlive() && !(await wait(termGraceMs))) {
-        if (isAlive()) killTree(proc, 'SIGKILL', { group: false })
-        if (isAlive()) await wait(500)
-      }
+    // Did not exit on stdin EOF within grace: escalate to SIGTERM, then SIGKILL. #414: `proc` may be no more than a
+    // wrapper (`npm exec`, `sh -c`) around the real engine, so everything below it goes with it.
+    if (isAlive() && !(await wait(stdinGraceMs)) && isAlive()) {
+      const left = await terminateTree(proc, { graceMs: termGraceMs, keepDetached })
+      if (left.length) log.warn?.('[acp] processes of the agent outlived SIGKILL', { pid: proc.pid, left: left.map(p => p.pid) })
     }
     return !isAlive()
   }
@@ -235,6 +235,8 @@ export function createAcpClient({
       }
     },
     dispose,
+    /** #414 What runs below the agent process now ({ pid, start, … }); null when that cannot be told. */
+    async descendants(options) { return isOwnChild(child) && !closed ? listDescendants(child.pid, options) : null },
     get pid() { return child?.pid || null },
     get running() { return Boolean(child) && !closed },
   }

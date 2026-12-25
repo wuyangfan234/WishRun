@@ -996,6 +996,7 @@ export function createStandaloneServer({
         server.listen(port, host, () => {
           server.off('error', fail)
           core.orchestrator?.setNotificationOrigin?.(`http://127.0.0.1:${server.address().port}`)
+          core.selfUpdater?.setPort(server.address().port)
           ok(server.address())
         })
       })

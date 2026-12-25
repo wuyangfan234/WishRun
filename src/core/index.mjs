@@ -1,5 +1,7 @@
 // Entry point for infinite-code native multi-agent core engine.
+import { endCommandsWithCard } from './card-stop.mjs'
 import { createOrchestrator, MCP_SERVER_NAME } from './orchestrator.mjs'
+import { createSelfUpdater } from './self-update.mjs'
 import { createUpdateChecker } from './update-check.mjs'
 
 export { MCP_SERVER_NAME, createOrchestrator } from './orchestrator.mjs'
@@ -54,6 +56,8 @@ export function createCoreEngine({
   harnessAutoProbe = false,
   discoverHarnessFn = undefined,
   updateFetch = undefined,
+  // #377 Overrides for tests: the in-app update must never reach launchd or the real releases directory from there.
+  selfUpdate = {},
   hygiene = null,
   // #133 Host env/home for the shared Hermes profile selection (catalog, quota reads, error hints).
   discoveryEnv = undefined,
@@ -65,6 +69,8 @@ export function createCoreEngine({
   // Opt-in automatic compaction of Chief topics (createOrchestrator autoCompact); off unless the caller turns it on.
   autoCompact = false,
   autoCompactCooldownMs = undefined,
+  // #417 createOrchestrator acpIdleCloseMs; off unless the caller sets it, as main.mjs does.
+  acpIdleCloseMs = undefined,
 } = {}) {
   const orchestrator = createOrchestrator({
     dataDir,
@@ -107,10 +113,22 @@ export function createCoreEngine({
     ...(harnessUpdateTimeoutMs === undefined ? {} : { harnessUpdateTimeoutMs }),
     autoCompact,
     ...(autoCompactCooldownMs === undefined ? {} : { autoCompactCooldownMs }),
+    acpIdleCloseMs,
   })
+  endCommandsWithCard({ orchestrator, runtime })
 
   const updateChecker = createUpdateChecker({
     dataDir, getEnabled: () => orchestrator.db.getSettings().updateCheckEnabled, fetchImpl: updateFetch, now: clock,
+  })
+  // #377 The most recently active conversation with the Chief. A topic with an executor of its own is not one.
+  async function sendToChief(content) {
+    const [topic] = orchestrator.db.listTopics().filter(t => !t.executorAgentId).sort((a, b) => b.updatedAt - a.updatedAt)
+    if (!topic) throw Object.assign(new Error('没有可用的总管话题。请先复制诊断信息，新建话题后再发'), { status: 409, code: 'SELF_UPDATE_REFUSED' })
+    const { queued = false, queuePaused = false } = await orchestrator.sendTopicMessage({ topicId: topic.id, content })
+    return { topicId: topic.id, title: topic.title, queued, queuePaused }
+  }
+  const selfUpdater = createSelfUpdater({
+    dataDir: orchestrator.dataDir, getUpdate: updateChecker.getStatus, inFlight: orchestrator.inFlightWork, sendToChief, log, now: clock, ...selfUpdate,
   })
   return {
     mcpServerName: MCP_SERVER_NAME,
@@ -119,7 +137,11 @@ export function createCoreEngine({
     tools: orchestrator.tools,
     orchestrator,
     updateChecker,
+    selfUpdater,
     async dispatchRpc(name, ...args) {
+      // User only: no MCP tool leads here.
+      if (name === 'get-self-update') return selfUpdater.getStatus()
+      if (name === 'self-update-action') return selfUpdater.act(args[0])
       if (name !== 'save-settings') return orchestrator.dispatchRpc(name, ...args)
       const before = orchestrator.db.getSettings().updateCheckEnabled
       try {
@@ -141,6 +163,7 @@ export function createCoreEngine({
     beginShutdown: orchestrator.beginShutdown,
     dispose() {
       updateChecker.stop()
+      void selfUpdater.stop()
       return orchestrator.dispose()
     },
     // #52: settled report of the one-time startup reconciliation + queue drain (never rejects).

@@ -97,13 +97,13 @@ function makeRepo(root) {
 }
 
 // One kernel over `root`. A build turn writes one file named after the card (`page.css` stays `page.css`, else .txt);
-// a review turn approves unless ctl/review.changes exists.
-function boot(root, { coreOptions = {} } = {}) {
+// a review turn approves unless ctl/review.changes exists. `createAdapter()` brings an engine of the test's own instead.
+function boot(root, { coreOptions = {}, createAdapter = null } = {}) {
   const listeners = new Set()
   const cwds = new Map()
   const events = []
   let core = null
-  const adapter = {
+  const adapter = createAdapter?.() || {
     id: 'fake-k331',
     onUpdate(fn) { listeners.add(fn); return () => listeners.delete(fn) },
     async createSession({ sessionId, cwd }) { cwds.set(sessionId, cwd); return { sessionId, cwd } },
@@ -158,12 +158,12 @@ export async function clickMerge(env, todoId) {
   })
 }
 
-export async function setup(t, { autoMerge = true, coreOptions = {} } = {}) {
+export async function setup(t, { autoMerge = true, coreOptions = {}, createAdapter = null } = {}) {
   const { root, defer } = tempDir(t, 'ic-k331-')
   const { repo, ctl } = makeRepo(root)
   const env = { repo, ctl, worktreesRoot: join(root, 'data', 'worktrees') }
   const attach = kernel => Object.assign(env, kernel)
-  attach(boot(root, { coreOptions }))
+  attach(boot(root, { coreOptions, createAdapter }))
   defer(() => env.close())
   await env.core.startupRecovery
   const builder = env.db.saveAgent({ id: 'ag-k331-b', name: '主程', role: 'builder', harness: 'hermes-acp', provider: 'acme', model: 'a' })
@@ -218,7 +218,7 @@ export async function setup(t, { autoMerge = true, coreOptions = {} } = {}) {
     // Kill the kernel without a chance to settle, then start a new one on the same data directory.
     async restart(options = {}) {
       env.close()
-      attach(boot(root, { coreOptions: { ...coreOptions, drainOnStartup: true, ...options } }))
+      attach(boot(root, { coreOptions: { ...coreOptions, drainOnStartup: true, ...options }, createAdapter }))
     },
   })
 }

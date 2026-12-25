@@ -1797,6 +1797,9 @@ test('#233 gate parent SIGKILLed mid-run: child process group keeps card-prefixe
   assert.match(basename(gateTmp), /^ic-k233-gate-[A-Za-z0-9]{6}$/)
   assert.ok(Number.isInteger(gatePgid) && gatePgid > 0)
   await member.waitReady()
+  // The gate runner registers its temp root right after it has started the command. On a busy machine the command is up
+  // first, so its marker and ready file say nothing about the registration (same as the wrapper below, #396).
+  await waitUntil(() => readTempRegistry(tmp)[0]?.entry?.holders?.some(h => h.group), 'gate runner registered its temp root')
 
   // Simulate abrupt kernel death (SIGKILL) before gate-runner's finish() can run.
   parent.kill('SIGKILL')

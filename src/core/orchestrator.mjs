@@ -54,6 +54,7 @@ import {
 import { createWebhookNotifier } from './webhook-notify.mjs'
 import { DEFAULT_LOG_ROTATE_BYTES } from './log-retention.mjs'
 import { compactHygieneReport, createHygieneService } from './hygiene.mjs'
+import { createIdleSessions } from './idle-sessions.mjs'
 import {
   MAX_CHARTER_CHARS,
   MAX_CLONE_ROOT_CHARS,
@@ -157,7 +158,7 @@ import {
   listWorktreeSkills, collectSelfServeContext, createSkillLibrary,
   skillsChangedBetween,
 } from './skill-ledger.mjs'
-import { canTransition, isTerminalPhase, transitionPhase } from './state-machine.mjs'
+import { canTransition, isActivePhase, isTerminalPhase, transitionPhase } from './state-machine.mjs'
 import {
   isCodeKind,
   isDeployKind,
@@ -190,6 +191,7 @@ import { MERGE_PLACE_RE, createMergeQueue, leftQueueError } from './merge-queue.
 import { createMergeTrain, mergeTrainMax } from './merge-train.mjs'
 import { createMergeSettlement, mergedDetail, mergeReplayWake } from './merge-settlement.mjs'
 import { createBuildSettlement } from './build-settlement.mjs'
+import { AUTO_FRESH_KIND, autoFreshDecision } from './context-overflow.mjs'
 import { createReviewSettlement } from './review-settlement.mjs'
 import { createRuntimeEventHandlers, findRunBySession, liveTerminalEvent, withProviderTail } from './runtime-events.mjs'
 import { MAINTENANCE_KV, createAutonomyLoops, createDailyMaintenance } from './entry-loops.mjs'
@@ -314,6 +316,8 @@ export function createOrchestrator({
   // INFINITE_CODE_AUTO_COMPACT=1.
   autoCompact = false,
   autoCompactCooldownMs = AUTO_COMPACT_COOLDOWN_MS,
+  // #417 Engine sessions unused for this long are closed, and those of finished cards at once. 0 = neither (idle-sessions.mjs).
+  acpIdleCloseMs = 0,
 } = {}) {
   if (!dataDir) throw new Error('createOrchestrator: dataDir is required')
   const db = coreDb ?? openCoreDb({ dataDir, workspaceDir, defaultHarness, log })
@@ -988,6 +992,11 @@ export function createOrchestrator({
     || settlingBuildMeta.has(id)
     || inFlightMerges.has(id)
   )
+  // #377 What a restart would interrupt now. The kernel asks before it updates itself.
+  const inFlightWork = () => ({
+    cards: new Set([activeBuilds, reservingBuilds, settlingRuns, activeGates, activeReviews, reservingReviews, inFlightMerges].flatMap(group => [...group.keys()])).size,
+    topics: activeTopicRuns.size,
+  })
   const lastQuotaProbeAt = new Map() // agentId -> ms of the last automatic quota probe (#75)
   let lastAutoHealAt = 0
   let autoHealInFlight = false
@@ -3060,13 +3069,29 @@ export function createOrchestrator({
     }
   }
 
+  // #415 The caller did not say which session to use: after a context overflow the start gets a fresh one, once.
+  function autoFreshAfterOverflow(todo) {
+    const runs = db.listAppliedSettlements({ todoId: todo.id })
+    const errorCode = resolveTodoLastErrorDiagnosis(todo)?.code || ''
+    const decision = autoFreshDecision({ runs, errorCode, sessionId: todo.sessionId })
+    if (decision !== 'switch') return decision === 'pending'
+    db.withTransaction('context_overflow_auto_fresh', () => {
+      db.updateAppliedSettlementResult(runs[0].runId, { autoFresh: true })
+      db.appendTodoTimeline(todo.id, `检测到上次因上下文超限失败，本次重跑自动使用新会话${todo.worktreePath ? '（保留工作树）' : ''}`, { kind: AUTO_FRESH_KIND })
+    })
+    log?.info?.('[core] context overflow: this rerun opens a fresh session', {
+      todoId: todo.id, number: todo.number, errorCode, failedRunId: runs[0].runId, previousSessionId: todo.sessionId,
+    })
+    return true
+  }
+
   async function startBuild({
     todoId,
     agentId,
     configId = '',
     explicitConfig = false,
     withPlan = false,
-    fresh = false,
+    fresh, // left out = continue the card's session, except after a context overflow (#415)
     caller = 'user',
     humanApproved = false,
     extraPrompt = '',
@@ -3157,6 +3182,10 @@ export function createOrchestrator({
     // never into the prompt. Instructions waiting on a start row ride along with this start.
     if (auto && queuedRow?.status === 'held' && !restart) {
       throw Object.assign(new Error('上轮构建未正常完成，已保留原任务要求，等待明确重试'), { status: 409 })
+    }
+    if (fresh === undefined || fresh === null) {
+      fresh = autoFreshAfterOverflow(todo)
+      if (fresh) todo = db.getTodo(todo.id)
     }
     if (queuedRow && !queuedRow.resume) withPlan ||= queuedRow.withPlan
     if (retryOf) extraPrompt = retryInstructions(retryOf, queuedRow)
@@ -3320,9 +3349,8 @@ export function createOrchestrator({
       if (preparation.cancelled) return { cancelled: true, todo: db.getTodo(todo.id) }
       if (repoInfo.isGitRepo) {
         baseBranch = project.defaultBranch || repoInfo.defaultBranch || 'main'
-        const shortId = todo.id.slice(-4)
         branchName = branchName || `infinite-code/${project.id}-${todo.number}`
-        worktreePath = worktreePath || join(worktreesRoot, `${project.id}-${todo.number}-${shortId}`)
+        worktreePath = worktreePath || cardWorktreePath(project, todo)
         const wt = await ensureWorktree({
           repoPath: repoInfo.repoPath,
           worktreePath,
@@ -4006,6 +4034,20 @@ export function createOrchestrator({
     return true
   }
 
+  const cardWorktreePath = (project, todo) => join(worktreesRoot, `${project.id}-${todo.number}-${todo.id.slice(-4)}`)
+
+  // #417 A closed session is restored in its directory, and the merge has removed the card's worktree. A start makes it
+  // again at the same path and goes on in the same session. '' = nothing is missing.
+  function missingWorktree(todo, rt) {
+    const cwd = rt.isParked?.(todo.sessionId) ? rt.getSession?.(todo.sessionId)?.cwd : ''
+    return cwd && !existsSync(cwd) ? cwd : ''
+  }
+
+  function noteSessionReplaced(sessionId) {
+    const todo = db.getTodoBySessionId(sessionId)
+    if (todo) db.appendTodoTimeline(todo.id, '引擎会话关闭后未能恢复，已改用新的引擎会话继续；此前的对话不在它的上下文里')
+  }
+
   function canResumeBuild(todo, project, rt, buildConfig = null) {
     if (!isSessionAliveForResume(todo.sessionId, rt)) return false
     // Plan confirmations, queued instructions and rework can resume without passing through startBuild.
@@ -4015,12 +4057,19 @@ export function createOrchestrator({
     if (buildConfig && existing?.agent === 'hermes' && !sameSessionProfile(rt, todo.sessionId, 'hermes', buildConfig)) {
       return false
     }
+    const missing = missingWorktree(todo, rt)
+    if (missing && (missing !== cardWorktreePath(project, todo) || !isCodeKind(todo.kind) || isWorkspaceProject(project))) return false
     return project?.systemKey !== 'adhoc' || existing?.cwd === project.repoPath
   }
 
   async function launchOrFallbackResume({ todo, project, buildConfig, prompt, fallbackReason, previousPhase, sourceId }) {
     const rt = ensureRuntimeAvailable()
-    if (!canResumeBuild(todo, project, rt, buildConfig)) {
+    const resumable = canResumeBuild(todo, project, rt, buildConfig)
+    if (resumable && missingWorktree(todo, rt)) {
+      db.appendTodoTimeline(todo.id, `原工作树已清理，重建后在原会话中继续（${fallbackReason}）`)
+      return startBuild({ todoId: todo.id, extraPrompt: prompt, auto: true, fromQueue: sourceId !== undefined })
+    }
+    if (!resumable) {
       db.appendTodoTimeline(todo.id, `原会话已不可用，改用新会话执行（${fallbackReason}）`)
       return startBuild({ todoId: todo.id, fresh: true, extraPrompt: prompt, auto: true })
     }
@@ -7120,7 +7169,7 @@ export function createOrchestrator({
       actor: caller,
     })
     unlockDependentTodos(updated)
-    hygieneService.scheduleCard(todo, 'completed')
+    cardOver(todo, 'completed')
     settleSupersededCardsForTodo(updated.id, { kinds: ['delivery', 'plan', 'decision'], via: 'todo_completed', actor: caller })
     emit('core.todo.completed', { todo: updated })
     return { ok: true, todo: updated }
@@ -7143,7 +7192,7 @@ export function createOrchestrator({
       idempotencyKey: `${updated.id}:closed:${updated.updatedAt}`,
     })
     settleSupersededCardsForTodo(updated.id, { kinds: ['delivery', 'plan', 'decision'], via: 'todo_closed', actor: caller })
-    hygieneService.scheduleCard(todo, 'closed')
+    cardOver(todo, 'closed')
     return { ok: true, todo: updated }
   }
 
@@ -7290,6 +7339,7 @@ export function createOrchestrator({
     observeSessionActivity(type, data, sessionId)
     if (type === 'chat.model.applied' || type === 'model.applied') return recordModelApplied(data, sessionId)
     if (type === 'chat.usage.updated' || type === 'usage.updated') return recordUsageUpdated(data, sessionId, runId)
+    if (type === 'chat.session.replaced') return noteSessionReplaced(sessionId)
 
     const isCompleted = type === 'chat.run.completed' || type === 'run.completed'
     const isFailed = type === 'chat.run.failed' || type === 'run.failed'
@@ -8151,6 +8201,26 @@ export function createOrchestrator({
       return { preparing: preparingRuns.size > 0 || reservingBuilds.size > 0, activeTodoIds: ids, activeWorktrees: worktrees }
     },
   })
+
+  // #417 Beyond its turns, which the runtime knows: the session's card is waiting for a slot, in its gate, in review or
+  // on its way into the main branch.
+  function sessionInUse(sessionId) {
+    return db.listTodosBySessionId(sessionId).some(todo => isActivePhase(todo.phase) || isCardBusy(todo.id) || Boolean(mergeQueue.find(todo.id)))
+  }
+
+  const idleSessions = createIdleSessions({
+    runtime, timeoutMs: acpIdleCloseMs, log, inUse: sessionInUse,
+    isOver(sessionId) {
+      const cards = db.listTodosBySessionId(sessionId)
+      return cards.length > 0 && cards.every(todo => isTerminalPhase(todo.phase))
+    },
+  })
+
+  // The card is merged, completed or closed: what it leaves behind goes after the caller has returned.
+  function cardOver(todo, reason) {
+    hygieneService.scheduleCard(todo, reason)
+    idleSessions.cardOver(todo)
+  }
 
   // #59 daily maintenance and the #150 startup hygiene sweep (src/core/entry-loops.mjs). Created before the poll
   // timers that tick it; syncWorkJournal belongs to the merge settlement created later, so it is looked up per call.
@@ -9500,6 +9570,7 @@ export function createOrchestrator({
       watchdogTimer = null
     }
     cancelStartupHygiene()
+    idleSessions.stop()
     if (outboxRetryTimer) {
       clearTimeout(outboxRetryTimer)
       outboxRetryTimer = null
@@ -10127,7 +10198,7 @@ export function createOrchestrator({
     recordMergeStart, landBranches, settleMergedBranch, settleMergeFailure, settleNonGitCompletion,
     consumeMergeSettlementSync, unlockDependentTodos, syncWorkJournal,
   } = createMergeSettlement({
-    db, runtime, clock, emit, log, mergeWorktreeBranches, worktreesRoot, hygieneService,
+    db, runtime, clock, emit, log, mergeWorktreeBranches, worktreesRoot, cardOver,
     scheduleOutboxRetry, readDurableOutbox, withSettlementTransaction, stampSettlement, emitCollectedEvents,
     settleSupersededCardsForTodo, createAutoMergedSummaryCardSync,
   })
@@ -10158,7 +10229,7 @@ export function createOrchestrator({
     },
   })
   const {
-    getStateSnapshot, getTodoDetail, getTodoConversation, annotateTodosForListing,
+    getStateSnapshot, getTodoDetail, getTodoConversation, annotateTodosForListing, resolveTodoLastErrorDiagnosis,
     collectKnownModelWindows, enrichModelStateWithContext, queuePositionMap,
     liveActivityView, unconfirmedStopView, topicStopView, sanitizeQuotaProviderForUi,
   } = createStateViews({
@@ -10242,6 +10313,7 @@ export function createOrchestrator({
     inspectProjectRepo,
     importGithubProject,
     sendTopicMessage,
+    inFlightWork,
     stopTopicRun,
     resumeTopicQueue,
     clearTopicQueue,

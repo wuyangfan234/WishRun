@@ -271,7 +271,7 @@ test('拆分后的独立词条中英文完整，命名参数与预期一致', ()
     'card.closeCard': [], 'card.reviewerRole': [], 'harnessMatrix.login': [],
     'kbPager.entriesRange': ['from', 'to', 'total'], 'kbPager.labeledRange': ['from', 'label', 'to', 'total'],
     'kbPager.perPage': ['count'], 'knowledge.document': [], 'quota.failureCount': ['count'],
-    'quota.resumption': [], 'quota.window': [], 'run.callCount': ['count'], 'run.repeat': ['count'],
+    'quota.resumption': [], 'quota.window': [], 'run.callCount': ['count'],
     'diagnostics.last': ['count'], 'diagnostics.documentReferences': ['count'], 'sidebar.project2': ['count'],
     'settings.allTopics': [], 'storage.cards': [], 'storage.topics': [], 'usage.callCount': ['count'],
     'workbench.autoDisabled': [], 'workbench.autoEnabled': [], 'workbench.queueShortcut': [], 'workbench.sendShortcut': [],

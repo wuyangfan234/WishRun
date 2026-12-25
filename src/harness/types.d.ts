@@ -64,12 +64,27 @@ export interface HarnessAdapter {
    * after an agent restart they are re-sent with session/resume or session/load.
    * Returns the ACP session id for a new/restored session and the kernel id for a reused one (K4 shape).
    */
-  createSession(o: { sessionId: string; cwd: string; mcpServers: McpServerRef[] }): Promise<{ sessionId: string; models: HarnessModelInfo[] | unknown[]; currentModelId?: string; currentEffort?: string; contextWindow?: number }>
+  createSession(o: { sessionId: string; cwd: string; mcpServers: McpServerRef[] }): Promise<{ sessionId: string; models: HarnessModelInfo[] | unknown[]; currentModelId?: string; currentEffort?: string; contextWindow?: number; /** a parked session could not be restored; this is a new one */ contextLost?: true }>
   /** No timeout for normal turns; /compact or /compress uses manifest timeouts.compactMs. Rejects with ACP_EXIT if the process dies. */
   prompt(sessionId: string, text: string): Promise<PromptResult>
   /** Run an explicit context-compaction turn (/compact or /compress) bounded by manifest timeouts.compactMs. */
   compact?(sessionId: string, opts?: { instruction?: string }): Promise<PromptResult & { command: string }>
-  cancel(sessionId: string, opts?: { graceMs?: number }): Promise<void>
+  /**
+   * `reclaim`: the user ends the card, so the commands its turn started inside `worktreePath` end too, SIGTERM then
+   * SIGKILL. '' = the session has no worktree of its own: they are logged and kept. Left out on a steer.
+   */
+  cancel(sessionId: string, opts?: { graceMs?: number; reclaim?: { worktreePath: string } }): Promise<void>
+  /** The session is open, and this engine can close it and restore it later. Absent = the harness never closes one. */
+  canPark?(sessionId: string): boolean
+  /**
+   * Close a session unused for `idleMs`, so that its engine process ends; the next createSession, prompt or compact
+   * restores it under the same ACP id. Resolves to false, with nothing changed, while it is in use: a turn, an
+   * unconfirmed stop, a command still running or not known to have ended, or `busy()`. That one is asked right before
+   * the close and must be true while any other call on this session has not returned.
+   */
+  parkSession?(sessionId: string, opts?: { idleMs?: number; busy?: () => boolean }): Promise<boolean>
+  /** Closed by parkSession and not restored yet. */
+  isParked?(sessionId: string): boolean
   /** Bounded cancellation result. An abandoned request still owns its card and workspace. */
   waitForCancellation?(sessionId: string): Promise<'replied' | 'exited' | 'acknowledged' | 'abandoned'>
   /**

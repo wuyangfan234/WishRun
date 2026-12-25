@@ -9,8 +9,8 @@
 //   • stdout carries the protocol only, stderr is diagnostics;
 //   • stdin EOF ends Pi in order. On SIGTERM it first kills the shell commands it started. Those run in process groups
 //     of their own, so a bare SIGKILL of Pi would leave them behind: terminate() collects the descendants first.
-import { execFile } from 'node:child_process'
 import { killTree, spawnCli } from '../cli-process.mjs'
+import { listDescendants } from '../process-tree.mjs'
 import { createJsonLineReader } from '../stream-json/lines.mjs'
 import { redactText } from '../../shared/redact.mjs'
 
@@ -32,25 +32,6 @@ export const timeoutError = message => Object.assign(new Error(message), { code:
 export const exitError = (message, extra = {}) => Object.assign(new Error(message), { code: 'HARNESS_RPC_EXIT', ...extra })
 /** Pi answered with an error, or a turn ended in one. Wrapper code: the classifier reads Pi's own text first. */
 export const rpcError = (message, extra = {}) => Object.assign(new Error(message), { code: 'HARNESS_RPC_ERROR', ...extra })
-
-/** Every live descendant of `pid` (POSIX), read before the parent is killed and the links are lost. */
-function descendants(pid) {
-  if (!POSIX || !pid) return Promise.resolve([])
-  return new Promise(resolve => {
-    execFile('ps', ['-A', '-o', 'pid=,ppid='], { timeout: KILL_WAIT_MS, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
-      if (err) { resolve([]); return }
-      const children = new Map()
-      for (const line of stdout.split('\n')) {
-        const [child, parent] = line.trim().split(/\s+/).map(Number)
-        if (child && parent) children.set(parent, [...(children.get(parent) || []), child])
-      }
-      const found = []
-      const queue = [pid]
-      while (queue.length) for (const child of children.get(queue.shift()) || []) { found.push(child); queue.push(child) }
-      resolve(found)
-    })
-  })
-}
 
 /**
  * @param {{
@@ -157,11 +138,11 @@ export function createPiRpcProcess({
       if (ended) return true
       killTree(child, 'SIGTERM')
       if (await waitExit(graceMs)) return true
-      const left = await descendants(child.pid)
+      const left = await listDescendants(child.pid, { timeoutMs: KILL_WAIT_MS }) || []
       if (ended) return true
       log.warn?.(`[pi-rpc] ${id}: pid ${child.pid} ignored SIGTERM for ${graceMs} ms; killing it`, { descendants: left.length })
       killTree(child, 'SIGKILL')
-      for (const pid of left) { try { process.kill(pid, 'SIGKILL') } catch {} }
+      for (const { pid } of left) { try { process.kill(pid, 'SIGKILL') } catch {} }
       return waitExit(KILL_WAIT_MS)
     })()
     return terminating

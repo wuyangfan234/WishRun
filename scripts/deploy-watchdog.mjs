@@ -77,6 +77,18 @@ export function lockReleases(releases) {
 /** Staging paths carry the pid that owns them, so what a killed deployment left behind can be told from a live one. */
 export const stagingPath = (releases, sha) => join(releases, `${sha}.staging-${process.pid}-${randomBytes(3).toString('hex')}`)
 
+/** Removes staging directories and archives whose deployment is gone. Returns what could not be removed. */
+export async function removeOrphans(releases) {
+  const errors = []
+  for (const name of readdirSync(releases)) {
+    const pid = STAGING.exec(name)?.[1]
+    if (!pid || isProcessAlive(pid)) continue
+    const r = await safeRemove(join(releases, name), { root: releases })
+    if (!r.removed) errors.push(`${name}: ${r.error || r.reason}`)
+  }
+  return errors
+}
+
 /** Keeps `spare` and the newest others up to `keep` releases, removes the rest and orphaned staging directories. */
 export async function pruneReleases({ releases, keep, spare }) {
   const names = readdirSync(releases)
@@ -84,7 +96,7 @@ export async function pruneReleases({ releases, keep, spare }) {
   const byAge = names.filter(name => COMMIT_SHA.test(name)).sort((a, b) => builtAt(b) - builtAt(a))
   const kept = new Set(spare)
   for (const name of byAge) if (kept.size < keep) kept.add(name)
-  const doomed = names.filter(name => { const pid = STAGING.exec(name)?.[1]; return pid && !isProcessAlive(pid) })
+  const doomed = []
   const removed = []
   const errors = []
   for (const name of byAge.filter(name => !kept.has(name))) {
@@ -100,6 +112,7 @@ export async function pruneReleases({ releases, keep, spare }) {
     const r = await safeRemove(join(releases, name), { root: releases })
     if (!r.removed) errors.push(`${name}: ${r.error || r.reason}`)
   }
+  errors.push(...await removeOrphans(releases))
   return { kept: byAge.filter(name => kept.has(name)), removed, errors }
 }
 
@@ -185,7 +198,7 @@ export async function observe({ port, sha, errLog, logOffset, windowMs, stableMs
 
 // ---- databases after a rollback ------------------------------------------------------------------------------------
 
-const quote = value => `'${String(value).replaceAll("'", `'\\''`)}'`
+export const quote = value => `'${String(value).replaceAll("'", `'\\''`)}'`
 
 function userVersion(path) {
   const db = new DatabaseSync(path, { readOnly: true })
@@ -246,7 +259,11 @@ export async function runDeployment(file) {
       if (r.status !== 0 && !evenIfRestartFails) {
         return { failure: { reason: 'restart_failed', detail: `${restart.join(' ')}：${r.error?.message || r.stderr.trim() || `退出码 ${r.status}`}` } }
       }
-      return await observe({ port, sha, errLog, logOffset, windowMs, stableMs })
+      if (!evenIfRestartFails) save({ restartedAt: new Date().toISOString() })
+      const seen = await observe({ port, sha, errLog, logOffset, windowMs, stableMs })
+      // Where the log says why: what this version wrote, without what the previous one adds after the rollback.
+      if (seen.failure && errLog) seen.failure.errLogRange = [logOffset, sizeOf(errLog)]
+      return seen
     } catch (err) {
       return { failure: { reason: 'error', detail: String(err?.message || err) } }
     }

@@ -492,6 +492,17 @@ export function createFollowingAcpAdapter({ createInstance, resolveManifest, ins
       invalidate(sid)
       try { return await counted(inst, '', a => a.discardSession(sessionId, arg)) } finally { forget(sid, inst) }
     },
+    canPark: sessionId => ownerOf(sessionId).adapter.canPark(sessionId),
+    isParked: sessionId => ownerOf(sessionId).adapter.isParked(sessionId),
+    // #417 Counted as a call on the session: a handover, and a sweep of a superseded instance, wait until it is closed.
+    parkSession(sessionId, { idleMs, busy = () => false } = {}) {
+      const sid = String(sessionId)
+      const inst = ownerOf(sid)
+      let self = null
+      const calls = () => waiters.has(sid) || [...inst.running.get(sid) || []].some(call => call !== self)
+      self = counted(inst, sid, a => a.parkSession(sid, { idleMs, busy: () => calls() || busy() }))
+      return self
+    },
     // A turn is cancelled where it runs, also on a superseded instance.
     cancel(sessionId, arg) {
       const inst = ownerOf(sessionId)

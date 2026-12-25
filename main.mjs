@@ -31,6 +31,9 @@
 //   INFINITE_CODE_RELEASE_SHA    commit reported by GET /up when the kernel does not run from a built release
 //   INFINITE_CODE_AUTO_COMPACT   1 = opt-in automatic Chief topic compaction at contextWarnPercent (default off)
 //   INFINITE_CODE_MERGE_TRAIN_MAX   approved cards that share one full test run before the merge (default 4, 1 = one by one)
+//   INFINITE_CODE_ACP_IDLE_CLOSE_MS close engine sessions unused for this long, those of finished cards at once; their next
+//                                   message restores them (default 900000 = 15 minutes, 0 = never close one)
+//   INFINITE_CODE_ACP_IDLE_CLOSE_ENGINES   harness ids or engines to do this for besides claude-acp (comma-separated)
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 // #93: never process.exit() straight after writing CLI output — on a macOS pipe the tail is still queued in-process.
@@ -145,6 +148,7 @@ const [
   { createPulse },
   { systemTempRoots },
   { hygieneLayout },
+  { idleCloseMs },
   { createBackupService },
   { assertNoPendingRestore },
   { DatabaseFailure, classifyDatabaseError },
@@ -168,6 +172,7 @@ const [
   import('./src/shared/pulse.mjs'),
   import('./src/shared/temp-registry.mjs'),
   import('./src/core/hygiene.mjs'),
+  import('./src/core/idle-sessions.mjs'),
   import('./src/core/backup.mjs'),
   import('./src/core/restore-marker.mjs'),
   import('./src/core/database-failure.mjs'),
@@ -284,6 +289,9 @@ const bridge = createMcpBridge({
   serverName: MCP_SERVER_NAME,
 })
 
+// #417 Unverified engines are the user's own choice; what they advertise is still checked (adapter canPark).
+const sessionCloseEngines = String(process.env.INFINITE_CODE_ACP_IDLE_CLOSE_ENGINES || '').split(',').map(name => name.trim()).filter(Boolean)
+
 const adapters = noEngine
   ? null
   : createHarnessAdapters({
@@ -307,7 +315,7 @@ const adapters = noEngine
         }
         // #65: the manifest's protocol picks the adapter family (absent = acp).
         return createProtocolAdapterBuilder({
-          acp: manifest => createAcpAdapter({ manifest, ...common }),
+          acp: manifest => createAcpAdapter({ manifest, ...common, sessionCloseEngines }),
           'stream-json': manifest => createStreamJsonAdapter({
             manifest,
             cwd: common.cwd,
@@ -416,6 +424,7 @@ core = createCoreEngine({
   // Opt-in: compact a Chief topic in the background once a turn leaves it at or above contextWarnPercent.
   autoCompact: process.env.INFINITE_CODE_AUTO_COMPACT === '1',
   mergeTrainLimit: process.env.INFINITE_CODE_MERGE_TRAIN_MAX,
+  acpIdleCloseMs: idleCloseMs(process.env.INFINITE_CODE_ACP_IDLE_CLOSE_MS),
 })
 
 log.info(`[workbench] core ready: db=${core.db.dbPath} tools=${core.tools.size} dataDir=${dataDir} workspace=${workspace} node=${process.versions.node}`)

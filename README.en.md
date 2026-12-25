@@ -101,7 +101,9 @@ npm start
 
 Open `http://127.0.0.1:47100` in a browser. `web/dist/` is built on demand at startup.
 
-WishRun checks GitHub Releases after startup and every 24 hours thereafter. When a new version is available, click the sidebar notice to open the release page. Go to "Settings → General → Version updates" to check now or turn checks off. WishRun caches the result and never downloads updates or rewrites source files automatically. To update, run `git pull` in the source directory and restart WishRun.
+WishRun checks GitHub Releases after startup and every 24 hours thereafter. When a new version is available, the sidebar says so. Go to "Settings → General → Version updates" to check now or turn checks off. WishRun never starts an update by itself and never rewrites the source directory.
+
+When a macOS LaunchAgent starts the kernel from a release directory, click "Update to v…" to download, verify, build and restart. If the new version does not start, WishRun goes back to the previous one. See section 8 of the [operations guide](docs/local-launchd-ops.md). When you start WishRun from the source directory, run `git pull` and `npm ci --prefix frontend`, then restart it.
 
 To just try the UI, install the frontend dependencies and start with a temporary directory, so your existing tasks and topics stay untouched.
 
@@ -222,12 +224,13 @@ The workbench is a React 19 single-page app that receives kernel events over SSE
 
 ### Version history
 
-| Common tasks | 0.2.11 (2026-12-22) | 0.2.12 (2026-12-24) |
+| Common tasks | 0.2.12 (2026-12-24) | 0.2.13 (2026-12-25) |
 | --- | --- | --- |
-| Answer pending decisions | "Pending" opens an approval inbox first, and you open each item from there | "Pending" opens Wish Desk directly. Pick a card on the left and answer on the right. Handled cards can be paged through and archived |
-| Switch pages on a phone | Open the drawer from the top-left menu, then choose | Tap one of the five buttons at the bottom. The back key closes a topic chat |
-| View a web page an Agent made | Find the file and open it in a browser yourself | Preview it, switch versions or download a ZIP in "Artifacts" in the knowledge base |
-| Back up the databases | Stop the service and copy the files by hand | The kernel backs up every day, and scripts verify and restore the backups |
+| Update WishRun | Click the sidebar notice to open the Release page, then update by hand in a terminal | Click "Update to v…" to download, build and restart automatically. If the new version does not start, WishRun goes back to the previous one. Requires a macOS LaunchAgent that starts the kernel from a release directory |
+| Finish with a Claude session | The engine process stays open and keeps using memory | It closes as soon as the task ends, or after 15 minutes without use. Your next message picks up the same session |
+| Rerun a task that ran out of context | The Lead's rerun keeps the same session and tends to run out again | The Lead's rerun switches to a new session once, and keeps the worktree and branch |
+| Stop a running task | Dev servers, tests and other commands the Agent started may keep running in the background | Commands an ACP engine started in the task's worktree during that turn end with it |
+| Move the Lead to a new session | Long messages carried over keep only their beginning | They keep the beginning and the end, with a note on how much was left out in between |
 
 See [CHANGELOG.md](CHANGELOG.md) for the full list of changes.
 
@@ -278,6 +281,8 @@ The UI uses the [Moon palette](frontend/src/lib/theme.js) by default. The first 
 | `INFINITE_CODE_FOLLOW_LOCAL=0` | follow | Turn off [following the locally installed engine version](harnesses/README.md#本机版本跟随): npx manifest engines launch their pinned version, and a running engine process does not switch when the local install is updated. A rollback switch only; takes effect after a restart |
 | `INFINITE_CODE_AUTO_COMPACT=1` | off | When enabled, runs background automatic compaction after a settled Lead turn if the queue is empty and context reaches the warning threshold; off by default |
 | `INFINITE_CODE_MERGE_TRAIN_MAX` | `4` | How many queued cards of one repository may share a full test run and merge together, 16 at most. With 1, cards are tested and merged one at a time; takes effect after a restart |
+| `INFINITE_CODE_ACP_IDLE_CLOSE_MS` | `900000` | Milliseconds an engine session may sit unused before it is closed to free memory; the next message restores the same session. Sessions of finished tasks close right away. 0 turns both off. Applies to Claude ACP only by default, takes effect after a restart, see [known limitations](docs/known-limitations.md) (Chinese) |
+| `INFINITE_CODE_ACP_IDLE_CLOSE_ENGINES` | empty | Comma-separated Harness IDs or engine names whose idle ACP sessions are closed as well. The engine must advertise both closing and restoring sessions; does not apply to Hermes |
 
 ## Development and testing
 

@@ -201,6 +201,28 @@ Hermes 优先使用 `-p` 或 `--profile` 指定的 profile，其次使用直接�
 
 > 上层 `src/session-runtime.mjs` 与 `src/core/orchestrator.mjs` 目前不自动调度 `adapter.compact()`（自动压缩阈值留待上下文窗口感知卡接线）；适配器层已完整提供 `adapter.compact(sessionId, { instruction })` 与 `prompt('/compact' | '/compress')` 超时护栏，超限时抛 `ACP_TIMEOUT` 并按 `exitGraceMs` 清理挂死子进程。
 
+### 关闭与恢复会话（#417）
+
+任务结束或闲置 15 分钟后，WishRun 会关闭 `claude-acp` 的会话，下一条消息再恢复。开关和点名其他引擎的环境变量见 [README](../README.md)，机制见[架构说明](../docs/ARCHITECTURE.md)。点名后仍以引擎本次握手的宣告为准，缺少 `session/close` 或恢复能力就不关闭。
+
+下表是仓内握手记录里各引擎宣告的能力，只说明引擎声称支持。只有 `claude-acp` 用真实引擎和测试引擎验证过关闭与恢复，其余都没有验证。
+
+| 引擎 | 握手上报版本 | `session/close` | 恢复方式 | 闲置时关闭 |
+| --- | --- | --- | --- | --- |
+| `claude-acp` | 0.115.1 | 有 | `resume`、`load` | 默认开启 |
+| `codex-acp` | 2.13.0 | 有 | `resume`、`load` | 默认不关，可点名 |
+| `opencode-acp` | 1.19.6 | 有 | `resume`、`load` | 默认不关，可点名 |
+| `auggie-acp` | 1.2.3 | 有 | `resume`、`load` | 默认不关，可点名 |
+| `devin-acp` | 3000.17.16 | 有 | `load` | 默认不关，可点名 |
+| `dsh-acp` | 0.0.1 | 有 | `resume` | 默认不关，可点名 |
+| `hermes-acp` | 1.0.0 | 无 | `resume`、`load` | 不关，点名也无效 |
+| `qwen-acp` | 0.29.8 | 无 | `resume`、`load` | 不关，点名也无效 |
+| `cline-acp` | 3.0.76 | 无 | `load` | 不关，点名也无效 |
+| `kimi-acp`、`grok-acp`、`antigravity-cli` | 无记录 | 未知 | 未知 | 默认不关，点名后看握手 |
+| stream-json 族、`pi-rpc` | 不适用 | 不适用 | 不适用 | 不关，点名也无效 |
+
+记录来自 `evidence/k6/20261209-probe/`、`evidence/k58/raw-probe/`、`evidence/k58/kernel-probe/` 与 `evidence/k91/wire/`。
+
 ## 四、#58 ACP 族扩展：7 个新 harness（实测 2026-12-11，`evidence/k58/`）
 
 所有数字来自真实进程：`scripts/harness-acp-probe.mjs`（手写 JSON-RPC，HTTP + stdio 两个 whoami MCP）写 `evidence/k58/raw-probe/<id>/`，`evidence/k58/kernel-probe.mjs`（本目录的 harness.json → `createAcpAdapter` → 真 `createMcpBridge`）写 `evidence/k58/kernel-probe/<id>.json`，汇总由 `evidence/k58/build-probe-matrix.mjs` 生成 `probe-matrix.json`。临时安装一律 `npm --prefix ~/.hermes/cache/scratch/k58/...`，npx 缓存 `npm_config_cache` 指向同一 scratch，未动全局包。

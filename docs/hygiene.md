@@ -32,7 +32,7 @@ WishRun 运行和开发时会留下可再生产物：卡片工作树、测试与
 | SQLite 快照 | 迁移和部署前的人工 `.backup`、快照目录 | `<KERNEL_HOME>/backups` | 无 | 内核备份目录 + 文件头 `SQLite format 3` | 备份保留策略；`-wal`、`-shm`、`-journal` 与主文件同组处理 |
 | 双库备份组（#355） | `src/core/backup.mjs`（每日定时器、`scripts/backup-now.mjs`、原地恢复前的备份） | `<KERNEL_HOME>/backups/db-sets/<类别>-<UTC 时间>-<随机>`；数据目录不属于该 home 时在 `<数据目录>/backups/db-sets` | 备份成功后按类别修剪：每日、部署前、手动各 3 组，恢复前 2 组 | 组名 + `manifest.json` | 清扫不按年龄删，报告里计入 `managed`。原地恢复留下的 `raw-<UTC 时间>-<随机>` 同样计入 `managed`，只能手工删除 |
 | 双库备份的临时目录（#355） | 同上（`.tmp-<组名>`） | 同一备份目录 | 正常结束、失败、取消时自删；进程被杀会残留 | 固定命名 + 备份目录里的 `.backup.lock` | 锁的持有者还在运行就跳过（`backup-in-flight`），与目录年龄无关；持有者退出后，下次备份或清扫时删除。锁超过 2 小时视为进程号被复用 |
-| 发布目录（#361） | `scripts/deploy-release.mjs` | `<KERNEL_HOME>/releases/<提交号>`，每个约 20 MB；构建中为 `<提交号>.staging-<进程号>-<随机>` | 构建失败时自删；部署成功后只留 3 个，当前与上一版本必留，进程已退出的 staging 一并删除 | 目录名为提交号 + `.release-meta.json` | 清扫不碰。`reports/` 下每次部署一份约 2 KB 的报告，不清理 |
+| 发布目录（#361） | `scripts/deploy-release.mjs` | `<KERNEL_HOME>/releases/<提交号>`，每个约 20 MB；构建中为 `<提交号>.staging-<进程号>-<随机>`，下载包为同名 `.tar`（#377） | 构建失败时自删；部署成功后只留 3 个，当前与上一版本必留，进程已退出的 staging 一并删除 | 目录名为提交号 + `.release-meta.json` | 清扫不碰。`reports/` 下每次部署一份约 2 KB 的报告，不清理 |
 | 附件 | 上传 | `<dataDir>/attachments` | 保留清理只删过期且未引用的附件 | — | 不变，列为保护路径 |
 | 话题与临时卡工作区 | `<workspace>/adhoc/*` | 工作区 | 设计上保留，需人工清理 | 用户文件 | 不在本卡范围，列为保护路径 |
 | Agent 手工 scratch | 主程、审查、验证会话自行创建（`/tmp/ic-*`、`mktemp -t` 形状的 `ic-*.XXXXXXXX`、裸 `mktemp -d` 的 `tmp.*` 无前缀目录） | `/tmp`、系统临时目录 | 无（已禁止裸跑 `TMPDIR=$(mktemp -d) ...`，统一改用 `.agents/tools/run-with-temp` / `scripts/run-with-temp.mjs`） | 不经本仓代码创建；名字形状与上面 shell、Python 脚本的产物相同，无法区分，归属无法确认 | 只报告，见第 6 节 |

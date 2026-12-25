@@ -7,9 +7,9 @@ import { acquireDataDirLock } from '../lock.mjs'
 import { BRAND_NAME } from '../shared/brand.mjs'
 import { VERSION } from '../shared/version.mjs'
 
-const REPO = 'wuyangfan234/WishRun'
-const API = `https://api.github.com/repos/${REPO}`
-const RELEASES = `https://github.com/${REPO}/releases/`
+export const PUBLIC_REPO = 'wuyangfan234/WishRun'
+export const PUBLIC_API = `https://api.github.com/repos/${PUBLIC_REPO}`
+const RELEASES = `https://github.com/${PUBLIC_REPO}/releases/`
 const DAY = 24 * 60 * 60 * 1000
 const MIN_INTERVAL = 30_000
 const STABLE = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\+[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?$/
@@ -41,13 +41,13 @@ async function fetchLatest(fetchImpl, signal, canCheck) {
     method: 'GET', credentials: 'omit', redirect: 'error', signal,
     headers: { Accept: 'application/vnd.github+json', 'User-Agent': `${BRAND_NAME}/${VERSION}` },
   }
-  let response = await fetchImpl(API + '/releases/latest', options)
+  let response = await fetchImpl(PUBLIC_API + '/releases/latest', options)
   const tags = response.status === 404
   if (tags) {
     await response.body?.cancel()
     signal.throwIfAborted()
     if (!canCheck()) return releaseInfo()
-    response = await fetchImpl(API + '/tags?per_page=30', options)
+    response = await fetchImpl(PUBLIC_API + '/tags?per_page=30', options)
   }
   if (response.status !== 200) {
     await response.body?.cancel()

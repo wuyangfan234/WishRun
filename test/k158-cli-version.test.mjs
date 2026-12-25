@@ -92,7 +92,9 @@ test('#158 launch-only status: the binary\'s own version first, manifest fallbac
     assert.equal(await reread, false, 'same answer: nothing changed')
     assert.equal(runs(kimiBin), 3)
     refreshCliVersions()
-    assert.notEqual(requestCliVersion('cursor-cli', cursorBin), null, 'refresh of all harnesses')
+    const last = requestCliVersion('cursor-cli', cursorBin)
+    assert.notEqual(last, null, 'refresh of all harnesses')
+    await last // the CLI writes into `dir`, which is removed next
   } finally {
     clearCliVersionCache()
     removeTempRoot(dir)
@@ -191,7 +193,9 @@ test('#158 npx/uvx pins keep the manifest version; dsh run natively shows the na
     assert.equal(harnessVersionLabel(row(claude, read)), 'v2.1.0')
     // A manual refresh of the harness re-reads its companion too; an explicit variable is the user's own choice.
     refreshCliVersions('claude-acp')
-    assert.ok(requestCliVersion(companion.id, companion.path), 'refresh starts a new read of the companion')
+    const reread = requestCliVersion(companion.id, companion.path)
+    assert.ok(reread, 'refresh starts a new read of the companion')
+    await reread // the CLI writes into `dir`, which is removed at the end
     const other = fakeCli(join(dir, 'claude-other'), 'echo 2.2.0')
     const explicit = statusOf(claude, { INFINITE_CODE_CLAUDE_BIN: claudeBin, CLAUDE_CODE_EXECUTABLE: other }, bin)
     assert.deepEqual(explicit.follow.companion, { env: 'CLAUDE_CODE_EXECUTABLE', path: other, explicit: true, version: '' })

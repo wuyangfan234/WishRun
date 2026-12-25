@@ -64,18 +64,19 @@
 | `src/http.mjs` | 纯 HTTP 安全护栏（`isAllowedHost` / `isAllowedOrigin` / `isLanHostname` / `parseAllowedHosts` / `safeJoin` / `MIME` / `listLanUrls`） |
 | `src/server.mjs` | 独立 HTTP/SSE/FS 服务：`web/dist/` 静态托管、免登录的存活接口 `/up`（进程号、提交号，见 `src/release-meta.mjs`）、`/api/system/info`、`/api/fs/list`、`/api/messages` SSE、`/api/sessions/*` REST+SSE、`/api/documents/:id`（文档 Markdown 原文）、`/api/rpc/:name` |
 | `src/artifact-routes.mjs` | 可交互产物的预览、外壳页、列表与 ZIP 下载路由，以及 CSP（#359） |
-| `src/core/` | 原生多 Agent 编排后端：`index.mjs`、`orchestrator.mjs`、`db.mjs`、`state-machine.mjs`、`git-engine.mjs`、`gate-runner.mjs`、`failover.mjs`、`schedule-engine.mjs`、`quota-engine.mjs`、`diff-budget.mjs`、`prompts.mjs`、`mcp-tools.mjs` |
+| `src/core/` | 原生多 Agent 编排后端：`index.mjs`、`orchestrator.mjs`、`db.mjs`、`state-machine.mjs`、`git-engine.mjs`、`gate-runner.mjs`、`failover.mjs`、`schedule-engine.mjs`、`quota-engine.mjs`、`diff-budget.mjs`、`prompts.mjs`、`mcp-tools.mjs`，标记「用户要结束这张卡」的 `card-stop.mjs`（#414），以及关闭闲置引擎会话的 `idle-sessions.mjs`（#417） |
 | `src/session-runtime.mjs` | 每会话串行队列、SQLite 会话与消息持久化、多引擎路由（`HARNESS_NOT_INSTALLED`）、终态事件分发 |
 | `src/mcp-bridge.mjs` | 每会话 Streamable HTTP MCP 桥（默认 `serverName = 'infinite-code'`，G15 120s 预算，G18 协议协商与回环校验） |
 | `src/events.mjs` | 内存事件总线（精确名 / `前缀.*` / `*`） |
 | `src/shared/` | 公共基础模块：`errors.mjs`（E2 错误码登记表）、`limits.mjs`（G15 120s 常量）、`logger.mjs`（结构化日志）、`redact.mjs`（G17 凭据脱敏）、`version.mjs`（E3 版本单源）、`reply-length.mjs`（#73 总管回复字数上限与文档引用语法，前后端共用） |
-| `src/acp/client.mjs` | ACP stdio JSON-RPC 客户端（帧日志与 stderr 脱敏、进程退出回调） |
-| `src/harness/` | 三个适配器族：ACP（`acp/adapter.mjs`、`acp/map-update.mjs`）、stream-json（`stream-json/adapter.mjs`、`dialects.mjs`、`lines.mjs`，#65）与 pi-rpc（`pi-rpc/adapter.mjs`、`process.mjs`、`frames.mjs`，以及由 Pi 加载的 `extension.mjs`，#358）；`manifest.mjs`、`registry.mjs`（`protocolOf` / `createProtocolAdapterBuilder` 按 `protocol` 选族，缺省 `acp`）、`status.mjs`、`types.d.ts` |
+| `src/acp/client.mjs` | ACP stdio JSON-RPC 客户端（帧日志与 stderr 脱敏、进程退出回调、强制结束时收掉全部后代进程） |
+| `src/harness/` | 三个适配器族：ACP（`acp/adapter.mjs`、`acp/map-update.mjs`、`acp/turn-commands.mjs`）、stream-json（`stream-json/adapter.mjs`、`dialects.mjs`、`lines.mjs`，#65）与 pi-rpc（`pi-rpc/adapter.mjs`、`process.mjs`、`frames.mjs`，以及由 Pi 加载的 `extension.mjs`，#358）；`manifest.mjs`、`registry.mjs`（`protocolOf` / `createProtocolAdapterBuilder` 按 `protocol` 选族，缺省 `acp`）、`status.mjs`、`process-tree.mjs`（进程表、后代枚举、逐个 PID 结束，#414）、`types.d.ts` |
 | `src/adapters/` | `hermes-acp.mjs`（Hermes ACP 薄封装：默认继承当前 profile，支持 Agent 级非空 `profile` 独立进程隔离） |
 | `harnesses/<id>/harness.json` | 已注册 harness 清单（12 个 ACP 族 + 4 个 stream-json 族 + 1 个 pi-rpc，共 17 个，详见 `harnesses/README.md`） |
 | `frontend/` | React 19 工作台前端源码与 esbuild 构建脚本 |
 | `web/` | 品牌图标 `web/logo.svg`（入库）与构建产物 `web/dist/{index.html,app.js,app.css}`（不入库，启动前自动构建） |
 | `scripts/deploy-release.mjs`、`scripts/deploy-watchdog.mjs` | 把指定提交构建成独立发布目录并备份双库；独立进程切换 `current`、观察 `/up`，失败时回滚（#361，见[运维文档](local-launchd-ops.md)第 8 节） |
+| `src/core/update-check.mjs`、`src/core/self-update.mjs`、`src/core/release-source.mjs` | 检查新版本（#108）；应用内更新的状态机，两次调用上面的部署脚本，重启后从 `self-update.json` 和部署报告恢复状态；从公开仓取得并核对正式版（#377，见[运维文档](local-launchd-ops.md) 8.5） |
 | `scripts/ensure-web-dist.mjs` | `web/dist/` 新鲜度判定（mtime）与按需同步构建；`main.mjs` 监听前与 `npm test` 的 `pretest` 共用 |
 | `scripts/run-tests.mjs`、`scripts/test-profile.mjs` | `npm test` 运行器（同仓库全量串行、三轨并行、共享 Chromium 属主、渲染锁清扫；`--suite all/unit/integration/render/smoke`）与 `npm run test:profile` 逐文件耗时画像（top-N 表 + JSON，默认写系统临时目录，#317）。分轨、选测和缓存见[测试分轨与选测](#测试分轨与选测367) |
 | `scripts/test-tiers.mjs`、`scripts/test-tracks.mjs`、`scripts/test-areas.mjs` | 三轨声明的解析与静态检查、冒烟清单；一次运行怎样分成几轨；子系统与枢纽登记表 |
@@ -663,6 +664,17 @@ Agent 用 `publish_artifact` 把工作目录里的静态网页目录发布为产
 - **按会话路由**：`createSessionRuntime` 按 `sessions.agent` 路由到对应适配器；未注册引擎抛 `HARNESS_NOT_INSTALLED` 并按终态只发一次口径落库。
 - **stream-json 族（#65）**：一回合一个 CLI 进程，逐行 JSON 经方言映射成同一套 HarnessEvent；无会话恢复，续跑=新进程+上文摘要（能力矩阵 `checkpoint="restart"`、`interject=false`）；`--version` 为握手，`initializeMs`/`idleMs` 超时与取消均杀进程组（SIGTERM→SIGKILL）；错误码 `HARNESS_STREAM_ERROR`（包裹型）/`HARNESS_STREAM_TIMEOUT` 走共享 failure-classifier；每会话 MCP 只经清单 `streamJson.mcpArgs` 注入，没有注入方式的清单开会话即以 `HARNESS_MCP_UNSUPPORTED` 拒绝。`session-runtime.mjs` 未改：它只依赖 `createSession/prompt/cancel/onUpdate`。
 - **pi-rpc 族（#358）**：每个会话一个 `pi --mode rpc` 进程，stdin/stdout 逐行 JSON。`pi --version` 低于 1.4.0 抛 `HARNESS_VERSION_UNSUPPORTED`，首个 `get_state` 的应答作为握手。Pi 会话 id 由内核会话 id 派生，进程退出或空闲关闭后用同一个 id 接着原会话。回合只以 `agent_settled` 结束。Pi 执行工具前不询问任何人，由随启动参数加载的 `extension.mjs` 逐次向内核请示，经 `evaluatePermissionPolicy` 判定，扩展没有就绪就不开会话。取消先发 `abort`，`cancelMs` 内没停就结束进程和它启动的命令。错误码 `HARNESS_RPC_EXIT`、`HARNESS_RPC_ERROR`（包裹型）和 `HARNESS_RPC_TIMEOUT`。
+- **停止时清理命令（#414）**：`session/cancel` 只结束回合，不结束回合启动的命令。用户停止或删除卡片、删除项目时，[`card-stop.mjs`](../src/core/card-stop.mjs) 先用 `runtime.endCard` 标记卡片，`stop()` 再把卡的工作树经 `cancel(sessionId, { reclaim })` 交给适配器。纠偏、返工和看门狗的停止不带 `reclaim`，命令保留。
+  - **结束哪些进程**：[`turn-commands.mjs`](../src/harness/acp/turn-commands.mjs) 在发出 prompt 前记下引擎的全部后代（PID 加启动时间）。停止时只选同时满足三条的进程：不在这份基线里，是引擎的后代，工作目录在本卡工作树内。查不到工作目录的只记日志。没有独立工作树的会话一律只记日志。
+  - **顺序**：先读一次进程表，再发 `session/cancel`，等停止有了结果才发 SIGTERM，2 秒后对身份未变的进程发 SIGKILL。`waitForCancellation` 会等清理结束，之后才可能删除工作树。
+  - **引擎自己续跑**：后台命令结束后，Claude Code 会自己开一个回合。清理触发的这种回合会立即取消，直到会话收到下一条消息。
+- **强制结束 ACP 引擎（#414）**：`dispose()` 先关 stdin，超时才升级为信号。[`process-tree.mjs`](../src/harness/process-tree.mjs) 的 `terminateTree` 先列出全部后代，再对引擎和每个后代逐个发 SIGTERM，仍在运行的发 SIGKILL。ACP 引擎与内核同在一个进程组，所以从不按进程组发信号。Hermes 的共享网关自成一组，予以保留。
+- **关闭用完的引擎会话（#417）**：`claude-agent-acp` 为每个会话单开一个进程，会话不关，进程就一直占着约 200–300 MB 内存。[`idle-sessions.mjs`](../src/core/idle-sessions.mjs) 决定何时关闭，适配器的 `parkSession` 决定能不能关。
+  - **何时关闭**：卡片合入、完成或关闭后，立即关闭它的构建和审查会话。当时关不了的，每次扫描再试。其他会话（含总管话题）闲置满 `INFINITE_CODE_ACP_IDLE_CLOSE_MS`（默认 15 分钟）后关闭，每分钟扫描一次。设为 0 时两种都不做，也不建计时器。
+  - **哪些引擎**：要同时满足两条。清单 ID 在适配器的白名单里（默认只有 `claude-acp`），或由 `INFINITE_CODE_ACP_IDLE_CLOSE_ENGINES` 点名。引擎本次握手宣告了 `session/close`，并且能用 `session/resume` 或 `session/load` 恢复。Hermes、stream-json 和 Pi 的适配器没有 `parkSession`，点名也不会关闭。
+  - **什么时候不关**：会话上有未返回的调用或未确认的停止；回合启动的命令还在运行，或读不到进程表；卡片在排队、构建、门禁、审查或合入中。读进程表需要时间，读完会再核对一次，期间会话被用过就不关。
+  - **怎样恢复**：关闭时把 ACP 会话 ID、目录、MCP 配置、模型和只读锁记入 `detached`，再发 `session/close`。下一条消息走引擎重启后的同一条恢复路径，会话 ID 不变。关闭还没返回时到来的消息，等它结束再恢复。卡片工作树已随合入清理的，先在原路径重建，再回到原会话。
+  - **恢复失败**：按已有的回退改用新会话，运行时发出 `chat.session.replaced`，卡片时间线写明此前的对话不在新会话里。
 - **MCP 自检**：通用 ACP 适配器在开会话后校验引擎确实调用了该会话 MCP 桥的 `tools/list`，缺失时重启重试一次，仍缺失则抛 `HARNESS_MCP_NOT_LISTED` 拒绝盲跑。等待由桥的事件唤醒（`bridge.whenToolsListed`，#347），不轮询：引擎取到工具表即继续，到 `mcpListedMs` 仍没取到才算缺失。会话被移除或适配器关停时等待立即结束，既不重启共享进程，也不记为引擎故障。
 - **引擎检测与快照分离（#347）**：查找本机 CLI 要做上千次同步文件系统调用，`get-state` 因此只读上次的检测结果（`src/harness/install-detections.mjs`），会话健康、模型目录和更新状态仍取实时值。内核启动时检测一次，之后由快照触发（结果超过 5 秒时）或随 20 秒监视轮询在后台复查，有变化就推送 `core.harnesses.updated`。手动刷新、探测、更新和诊断照旧当场检测。从未检测过的引擎显示未知且未安装，不会显示为可用。
 

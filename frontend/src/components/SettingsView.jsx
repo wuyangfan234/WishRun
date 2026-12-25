@@ -71,6 +71,7 @@ import {
   unlockAudio,
 } from '../lib/notifications.js'
 import { useConfirm } from './ConfirmDialog.jsx'
+import SelfUpdatePanel from './SelfUpdatePanel.jsx'
 import DiagnosticsView from './DiagnosticsView.jsx'
 import { QUOTA_VIEW_ID, quotaOverviewText, summarizeQuotaOverview } from '../lib/quota-view.js'
 import DirectoryPickerModal from './DirectoryPickerModal.jsx'
@@ -1405,6 +1406,8 @@ function QuotaSummaryRow({ onOpen }) {
 export default function SettingsView({
   state,
   updates,
+  selfUpdate,
+  focus = null,
   themePref,
   activeTab: controlledTab,
   onChangeTab,
@@ -1415,6 +1418,7 @@ export default function SettingsView({
   onAddProject,
   onEditProject,
   onNavigate,
+  onOpenTopic,
   onOpenOnboarding,
   notify,
   auth = null,
@@ -1466,6 +1470,9 @@ export default function SettingsView({
     onDirtyChange?.(hasDirty)
   }, [hasDirty, onDirtyChange])
   useEffect(() => () => { onDirtyChange?.(false) }, [onDirtyChange])
+  useEffect(() => {
+    if (focus) document.querySelector(`[data-testid="${focus.id}"]`)?.scrollIntoView({ block: 'center' })
+  }, [focus])
 
   const [retentionInfo, setRetentionInfo] = useState(null)
   const [saving, setSaving] = useState(false)
@@ -1752,8 +1759,8 @@ export default function SettingsView({
   const prevPrimaryLabel = (SETTINGS_TABS.find(t => t.id === lastPrimaryTab) || SETTINGS_TABS[0]).label
   const hostsDefaultOpen = hostsNeedRestart || Boolean(String(drafts.allowedHosts || '').trim()) || !isLoopbackHost()
   const updateSection = (
-    <UpdateSection updates={updates} version={state.version} saving={savingKey === 'updateCheckEnabled'}
-      onChange={value => saveNow({ updateCheckEnabled: value })} />
+    <UpdateSection updates={updates} selfUpdate={selfUpdate} version={state.version} saving={savingKey === 'updateCheckEnabled'}
+      onOpenTopic={onOpenTopic} notify={notify} onChange={value => saveNow({ updateCheckEnabled: value })} />
   )
 
   const tabTrackRef = useRef({ tab: activeTab, switched: false })
@@ -2308,7 +2315,7 @@ function DailyDocumentRetention({ report }) {
   )
 }
 
-function UpdateSection({ updates, version, saving, onChange }) {
+function UpdateSection({ updates, selfUpdate, version, saving, onChange, onOpenTopic, notify }) {
   const { status, enabled, checking, refresh } = updates
   const available = enabled && status?.updateAvailable === true
   const label = !enabled ? translate('updates.disabled')
@@ -2347,7 +2354,7 @@ function UpdateSection({ updates, version, saving, onChange }) {
           </a>
         )}
       </Row>
-      {available && <Row title={translate('updates.instructions', { brand: WORKBENCH_NAME })} />}
+      <SelfUpdatePanel self={selfUpdate} instructions={translate('updates.instructions', { brand: WORKBENCH_NAME })} onOpenTopic={onOpenTopic} notify={notify} />
       <Row title={automatic} desc={translate('updates.description')}>
         <Switch checked={enabled} disabled={saving} onChange={onChange} label={automatic} testId="switch-update-check" />
       </Row>

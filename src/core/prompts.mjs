@@ -12,7 +12,7 @@ import {
   formatToolIndex,
   unshadowedGlobalSkills,
 } from './skill-ledger.mjs'
-import { isCodeKind, isDeployKind, isNoCodeKind, isOpsKind, isTextDeliverableKind } from './text-deliverable.mjs'
+import { isCodeKind, isDeployKind, isNoCodeKind, isOpsKind, isTextDeliverableKind, normalizeTodoKind } from './text-deliverable.mjs'
 import { normalizeChiefReplyMaxChars } from '../shared/reply-length.mjs'
 import { formatTopicCode } from '../shared/topic-code.mjs'
 import { buildDocumentDeltaNotice, buildDocumentIndex } from './document-index.mjs'
@@ -595,7 +595,28 @@ export function buildChiefInstructions({
   return parts.join('\n')
 }
 
-/** The last few topic messages, each on one row. A clipped row says so and gives the original length. */
+// #416 A message usually ends with its conclusion or the question put to the user, so a clipped one keeps both ends.
+const carryPackGapNote = (omitted, total) => `…（中间省略 ${omitted} 字，原文 ${total} 字，可用工具查原文）…`
+const graphemes = new Intl.Segmenter('und', { granularity: 'grapheme' })
+
+/**
+ * The first 1/3 and last 2/3 of a message longer than `maxChars`, at most `maxChars` in total with the note between them.
+ * Cuts move inwards to a character boundary, so no surrogate pair, joined emoji or combining mark is split.
+ */
+function clipCarryPackMessage(text, maxChars) {
+  const total = text.length
+  // The omitted count never has more digits than the total, so this reserve always covers the final note.
+  const room = maxChars - carryPackGapNote(total, total).length
+  const headRoom = Math.floor(room / 3)
+  const tailFrom = total - (room - headRoom)
+  const characters = graphemes.segment(text)
+  const headEnd = characters.containing(headRoom).index
+  const atTail = characters.containing(tailFrom)
+  const tailStart = atTail.index === tailFrom ? tailFrom : atTail.index + atTail.segment.length
+  return `${text.slice(0, headEnd)}${carryPackGapNote(tailStart - headEnd, total)}${text.slice(tailStart)}`
+}
+
+/** The last few topic messages, each on one row. A clipped row says how much was left out and the original length. */
 function carryPackMessageRows(messages) {
   const recent = messages.slice(-CARRY_PACK_MESSAGE_LIMIT)
   const earlier = messages.length - recent.length
@@ -604,7 +625,7 @@ function carryPackMessageRows(messages) {
     const full = String(m.content || '')
     if (full.length <= CARRY_PACK_MESSAGE_CHARS) return `- [${m.role}]: ${full}`
     clipped += 1
-    return `- [${m.role}]: ${clampText(full, CARRY_PACK_MESSAGE_CHARS)}（已截断，原文 ${full.length} 字）`
+    return `- [${m.role}]: ${clipCarryPackMessage(full, CARRY_PACK_MESSAGE_CHARS)}`
   })
   if (!earlier && !clipped) return rows
   // The caller may pass only a recent window of the topic, so `earlier` is a floor, not the topic total.
@@ -718,6 +739,63 @@ function workerTestRule(project) {
   ].join('\n')
 }
 
+function cardTempPrefix(todo) {
+  const number = Number(todo?.number)
+  return Number.isInteger(number) && number > 0 ? `ic-k${number}-` : 'ic-k<N>-'
+}
+
+// #405 The kernel's sweep reclaims only registered leftovers, later and by age, so each card checks the machine before
+// heavy work and removes what it produced before the turn ends. Ownership bounds every cleanup: a match by name alone
+// would also hit the resident kernel, the card's own session, the gates and the cards running in parallel.
+const HYGIENE_OWNERSHIP_RULE = '归属核对：系统临时区由所有卡共用，名字相符或刚出现都不能证明属于本卡。已登记的目录查 `infinite-code-temp-registry-<uid>/*.json`：一条记录可有多个持有者（`holders`，`group: true` 指整个进程组），任一存活就不能删；全部退出后，`worktree` 或 `todoId` 指向本卡的可以删，`worktree` 已不存在的视为无主。`worktree` 也可能是测试夹具路径，夹具还在时先确认由本轮测试创建。未登记的目录要确认由本轮创建且没有进程在用。只删目录，不手动删改登记文件，内核清扫会注销已消失的目录。其他卡或平台测试门禁正在用的目录绝不删。'
+const HYGIENE_REDLINE_RULE = '红线：只清理已核实 PID 或进程组的进程，以及确认归属且没有存活进程使用的路径。严禁 `pkill -f node`、`killall node`、`killall Chromium`、`rm -rf /tmp/*` 等不分归属的命令，它们会误伤常驻 WishRun 内核、本卡会话、平台测试门禁和其他并行卡。不执行 `purge` 等系统级清理，不动其他来源的缓存。归属拿不准就不删，在汇报里说明。'
+
+/**
+ * The resource hygiene rules of one card. `role: 'review'` gives the short read-only version; question and content
+ * cards get one closing line; every other card (and any planning turn) gets the full checklist.
+ */
+export function buildResourceHygieneRules({ todo = null, role = 'worker', workspace = false, withPlan = false } = {}) {
+  const kind = todo?.kind
+  const gitTree = !workspace && (withPlan || !isNoCodeKind(kind))
+  const place = gitTree ? '工作树' : '工作目录'
+  const prefix = cardTempPrefix(todo)
+  const healthCheck = `跑前健康检查：跑测试（尤其是真渲染、多轮、压测、变异测试）、启动本地服务或内核、打开多个浏览器窗口之前，先看系统负载和可用内存（macOS 用 \`uptime\`、\`vm_stat\`，Linux 用 \`uptime\`、\`free -m\`）。再用 \`ps -axo pid,ppid,pgid,etime,rss,command\` 按本卡${place}路径和 \`${prefix}\` 查残留进程，并查看系统临时区（\`$TMPDIR\`，macOS 另有 \`getconf DARWIN_USER_TEMP_DIR\`）里遗留的测试目录，记下现有条目供收尾对比。`
+  const numbered = items => items.map((item, idx) => `  ${idx + 1}. ${item}`)
+
+  if (role === 'review') {
+    return [
+      '- 资源卫生纪律（审查中自行跑测试、变异验证、浏览器或本地服务时适用，不改变只读要求）：',
+      ...numbered([
+        `${healthCheck}负载过高或内存严重不足时先等待或降低并发，仍不行就在审查意见里说明。`,
+        `跑后清理：会改文件的变异验证只在临时副本里做。结束前停掉自己启动的进程，关闭自己打开的浏览器窗口，删除自己产生的临时目录（含 \`com.google.chrome.for.testing.*\`、\`*url_fetcher_*\` 等浏览器残留）、测试副本和输出文件。${place}里原有的文件不改不删，执行者遗留的垃圾只在审查意见里指出。`,
+        HYGIENE_OWNERSHIP_RULE,
+        HYGIENE_REDLINE_RULE,
+      ]),
+    ].join('\n')
+  }
+
+  if (!withPlan && ['question', 'content'].includes(normalizeTodoKind(kind))) {
+    return `- 资源卫生纪律（每轮结束前）：停掉本卡启动的进程，关闭自己打开的浏览器窗口，删除本卡产生的临时目录、克隆仓库、下载、日志和草稿，误写到项目目录、桌面或家目录的也要删，只保留交付物。${HYGIENE_REDLINE_RULE}`
+  }
+
+  return [
+    '- 资源卫生纪律（硬性，每轮都适用）：高资源任务前先确认系统健康，每轮结束前把本卡产生的垃圾全部带走，不留给平台定期清扫。',
+    ...numbered([
+      healthCheck,
+      '跑前清残留：可疑进程先核对 PID、PPID、启动时间和命令行里的路径或卡号，确认是本卡留下的，或所属会话已结束且无人使用，才能清理。查到的也可能是本卡正在运行的会话进程，不能停。PPID 为 1 不代表无主，常驻内核也是如此。先发 SIGTERM，稍等仍未退出再发 SIGKILL，整组进程都确认过才对进程组发信号。无主的测试临时目录一并清掉，避免 profile 锁、端口或路径冲突。',
+      '系统吃紧时：负载持续过高或内存严重不足，且占用来自平台测试门禁或其他并行卡时，不要硬挤并发压测。先等待或降低并发，仍不行就在汇报里如实说明，不能因此跳过必需的测试。',
+      '收尾清进程和浏览器：停掉本卡启动的后台进程及其后代（测试运行器、dev server、临时内核、守护循环），关闭自己打开的浏览器窗口和实例，释放内存。使用共享 Chromium 时只关自己的 page / context，不强杀共享主进程，也不绕过 `IC_RENDER_SLOTS` 并发槽位。任务要求常驻的服务保留。',
+      `收尾清系统临时区：对比跑前清单，清掉本卡留下的全部临时目录。除 \`${prefix}*\` 外，还包括 \`com.google.chrome.for.testing.*\`、\`ic-test-tracks-*\`、\`*url_fetcher_*\`、Playwright 等工具的 \`user-data-dir\` profile、手写 \`mktemp\` 或固定名目录、变异测试和压测的临时副本。`,
+      gitTree
+        ? '收尾清工作树：用 `git status --short --untracked-files=all` 自查（加 `--ignored` 可看到被忽略的文件），删除本卡产生的临时脚本、调试日志、测试输出、草稿截图或录屏、`.tmp`、对照用的克隆仓库、临时 `node_modules` 和缓存。仓库原有文件、交付文件、要保留的 `evidence/` 证据和平台预置的依赖软链（如 `node_modules`、`.venv`）不动。'
+        : '收尾清工作目录：删除本卡产生的临时脚本、调试日志、测试输出、草稿截图或录屏、`.tmp`、对照用的克隆仓库、临时 `node_modules` 和缓存。目录里原有的文件和交付文件不动，分不清是不是本卡产生的就保留。',
+      '外溢文件：临时产物不要写到项目主仓、其他卡的目录、桌面、家目录或用户缓存目录。误写的文件、工具下载缓存和日志收尾时一并删除，用户原有的文件和缓存不动。',
+      HYGIENE_OWNERSHIP_RULE,
+      HYGIENE_REDLINE_RULE,
+    ]),
+  ].join('\n')
+}
+
 export function buildWorkerPrompt({
   todo,
   project,
@@ -814,7 +892,7 @@ export function buildWorkerPrompt({
       ? '- 执行时在卡号目录中产出文件，交付时说明核验结果。'
       : '- 执行时在项目目录中产出文件，交付时说明核验结果。')
   } else {
-    const cardPrefix = Number.isInteger(Number(todo?.number)) && Number(todo.number) > 0 ? `ic-k${Number(todo.number)}-` : 'ic-k<N>-'
+    const cardPrefix = cardTempPrefix(todo)
     const baseBranchLabel = baseDrift?.baseBranch || todo.baseBranch || project?.defaultBranch || 'main'
     const diffBaseRef = String(baseDrift?.diffBaseSha || todo.baseSha || '').slice(0, 12) || baseBranchLabel
     lines.push(
@@ -825,6 +903,7 @@ export function buildWorkerPrompt({
     )
   }
   lines.push(
+    buildResourceHygieneRules({ todo, workspace, withPlan }),
     '- 严禁在本任务卡内再自主创建或委派子 Agent（如 delegate_task / spawn_agent / Task / Agent 等嵌套代理工具），所有分析、编码与核验必须在本会话内独立完成；若范围过大需拆卡，请先收口当前部分或调用 `ask_user` 建议总管拆卡。',
     cardDecisionRule(todo),
     buildWorkerVisualEvidenceRule(todo, { project, workspace }),
@@ -880,6 +959,7 @@ export function buildFollowUpPrompt({ todo, project, trigger = 'changes_requeste
     ? `请根据反馈在 ${directory} 中修改交付文件，逐项核验并说明结果。`
     : '请基于以上反馈修复问题、运行相关定向测试验证，并提交最新变更。')
   if (!workspace && !isNoCodeKind(todo?.kind)) lines.push(workerTestRule(project))
+  lines.push(buildResourceHygieneRules({ todo, workspace }))
   lines.push('', cardDecisionRule(todo))
   lines.push(buildWorkerVisualEvidenceRule(todo, { project, workspace }))
   lines.push(`- 长任务返工阶段切换时可低频调用 \`update_todo_progress\` 更新本卡一句话进展（仅写当前阶段与进度，上限 ${MAX_TODO_PROGRESS_CHARS} 字，勿含凭据、勿每步刷写）。${AGENT_TODOS_HINT}。`)
@@ -1032,6 +1112,7 @@ export function buildReviewPrompt({
   lines.push(
     '',
     cardDecisionRule(todo),
+    buildResourceHygieneRules({ todo, role: 'review', workspace }),
     '',
     '## 审查输出规范',
     workspace

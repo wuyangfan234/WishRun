@@ -1,7 +1,7 @@
 // @tier integration @area runtime todos
 // #55 Run log: build/review session text + tool calls are persisted into buildChat (role 'run', capped by
 // clampBuildChat), streamed as incremental RUN_LOG_EVENT frames, replayable after a restart, and aggregated into
-// the loop-watch summary the drawer's 「运行」 tab shows.
+// the rows and summary the drawer's 「运行」 tab shows.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, rmSync } from 'node:fs'
@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { MAX_CHAT_ENTRIES, MAX_RUN_LOG_ENTRIES, clampBuildChat } from '../src/core/diff-budget.mjs'
 import {
-  DEFAULT_LOOP_THRESHOLD, RUN_LOG_EVENT, aggregateRunLog, formatElapsed, mergeRunLog, splitToolTitle, summarizeToolInput, summarizeToolOutput, toolSignature,
+  RUN_LOG_EVENT, aggregateRunLog, formatElapsed, mergeRunLog, splitToolTitle, summarizeToolInput, summarizeToolOutput, toolSignature,
 } from '../src/shared/run-log.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 import { waitUntil } from './helpers/deterministic.mjs'
@@ -140,12 +140,10 @@ test('#55 run tap: real session frames → buildChat rows + incremental SSE, ter
     const finalIdx = chat.findIndex(e => e.role === 'assistant')
     assert.ok(finalIdx > chat.findIndex(e => e.seq === 12), 'the settled reply lands after the run rows')
 
-    const agg = aggregateRunLog(chat, { threshold: DEFAULT_LOOP_THRESHOLD })
+    const agg = aggregateRunLog(chat)
     const bash = agg.rows.filter(r => r.kind === 'tool' && r.name === 'bash')
-    assert.deepEqual(bash.map(r => r.repeat), [1, 2, 3, 4, 5, 6, 7, 8])
+    assert.deepEqual(bash.map(r => r.seq), [2, 3, 4, 5, 6, 7, 8, 9], 'every repeated call keeps its own row')
     assert.equal(agg.latest.toolCalls, 9)
-    assert.equal(agg.latest.loop, true)
-    assert.deepEqual(agg.latest.repeatPeak && [agg.latest.repeatPeak.name, agg.latest.repeatPeak.count], ['bash', 8])
     assert.equal(agg.rows.find(r => r.name === 'read_file').status, 'done', 'result row folded into its tool row')
 
     // Restart: rows are in SQLite, seq continues from the persisted maximum.
@@ -164,7 +162,7 @@ test('#55 run tap: real session frames → buildChat rows + incremental SSE, ter
       await ctx.engine.handleRuntimeEvent({ type: 'chat.run.completed', data: { session_id: t2.sessionId, run_id: run2 } })
       const after = runRows(ctx.engine.db.getTodo(t.id))
       assert.equal(after.at(-1).seq, 13, 'seq survives the restart')
-      assert.equal(aggregateRunLog(ctx.engine.db.getTodo(t.id).buildChat).latest.toolCalls, 1, 'repeat counts are per run')
+      assert.equal(aggregateRunLog(ctx.engine.db.getTodo(t.id).buildChat).latest.toolCalls, 1, 'the summary covers the latest run only')
     }
   } finally {
     ctx.close()
@@ -183,19 +181,17 @@ test('#55 run tap ignores sessions that are not a build/review (Chief topics)', 
   }
 })
 
-test('#55 aggregateRunLog: waiting tool, elapsed, threshold, old cards, merge dedupe', () => {
+test('#55 aggregateRunLog: waiting tool, elapsed, old cards, merge dedupe', () => {
   const at = 1_000_000
   const rows = [
     { role: 'run', type: 'text', seq: 1, runId: 'r1', at, text: 'hi', chars: 2 },
     ...Array.from({ length: 5 }, (_, i) => ({ role: 'run', type: 'tool', seq: i + 2, runId: 'r1', at: at + i * 1000, callId: `c${i}`, name: 'bash', args: 'ls', sig: 'bash#1', status: 'done', ms: 10 })),
     { role: 'run', type: 'tool', seq: 7, runId: 'r1', at: at + 9000, callId: 'w', name: 'bash', args: 'sleep 60', sig: 'bash#2', status: 'running' },
   ]
-  const a = aggregateRunLog(rows, { threshold: 6, now: at + 754_000, running: true })
-  assert.equal(a.latest.loop, false, '5 < 6')
+  const a = aggregateRunLog(rows, { now: at + 754_000, running: true })
   assert.equal(a.latest.waiting.name, 'bash')
   assert.equal(a.latest.waiting.args, 'sleep 60')
   assert.equal(formatElapsed(a.latest.elapsedMs), '12m34s')
-  assert.equal(aggregateRunLog(rows, { threshold: 5 }).latest.loop, true, 'threshold is configurable')
   const old = aggregateRunLog([{ role: 'assistant', text: '旧回复' }])
   assert.equal(old.hasRunLog, false, 'cards from before #55 report no run log (UI shows the explanatory empty state)')
   assert.equal(old.rows.length, 1)
@@ -209,4 +205,16 @@ test('#55 aggregateRunLog: waiting tool, elapsed, threshold, old cards, merge de
   assert.deepEqual(splitToolTitle('read_file', { path: 'a.mjs' }), { name: 'read_file', args: 'a.mjs' })
   assert.equal(summarizeToolOutput({ text: 'terminal result\n- **output:** 5 data.csv\n- **exit_code:** 0' }), '5 data.csv · exit 0')
   assert.notEqual(toolSignature('terminal: wc -l data.csv', null), toolSignature('terminal: wc -l other.csv', null), 'split never merges different commands')
+})
+
+test('#404 aggregateRunLog：同一命令连续调用 15 次，每行与只调用一次的命令字段一致，摘要也不含重复统计', () => {
+  const call = (seq, name, args) => ({ role: 'run', type: 'tool', seq, runId: 'r1', src: 'build', at: 1000 * seq, callId: `c${seq}`, name, args, sig: `${name}#1`, status: 'done', ms: 10, out: 'ok' })
+  const { rows, latest } = aggregateRunLog([...Array.from({ length: 15 }, (_, i) => call(i + 1, 'Terminal', '{}')), call(16, 'Read', 'a.mjs')])
+  assert.equal(rows.length, 16)
+  const once = rows.at(-1)
+  for (const row of rows.slice(0, 15)) {
+    assert.deepEqual(row, { ...once, seq: row.seq, at: 1000 * row.seq, callId: `c${row.seq}`, name: 'Terminal', args: '{}' })
+  }
+  assert.deepEqual(once, { kind: 'tool', seq: 16, at: 16000, runId: 'r1', src: 'build', callId: 'c16', name: 'Read', args: 'a.mjs', status: 'done', ms: 10, out: 'ok' })
+  assert.deepEqual(latest, { runId: 'r1', src: 'build', startedAt: 1000, elapsedMs: 15000, toolCalls: 16, waiting: null })
 })

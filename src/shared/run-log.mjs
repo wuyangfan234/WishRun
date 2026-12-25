@@ -1,6 +1,6 @@
 // #55 Run log: the build/review session's assistant text and tool calls, persisted into the todo's buildChat
 // (rows with role 'run') and streamed to the drawer's 「运行」 tab. Pure ESM, shared by the kernel (writing the
-// rows) and the web UI (aggregating them), so both sides agree on the tool signature used for loop detection.
+// rows) and the web UI (aggregating them).
 //
 // Row shapes (all carry { role: 'run', type, src: 'build'|'review', runId, seq, at }):
 //   text   { text, chars }                          assistant text between two tool calls (clipped, chars = original length)
@@ -11,7 +11,6 @@
 
 export const RUN_LOG_ROLE = 'run'
 export const RUN_LOG_EVENT = 'core.todo.runlog.appended'
-export const DEFAULT_LOOP_THRESHOLD = 6
 export const RUN_TEXT_MAX_CHARS = 2000
 export const RUN_ARG_MAX_CHARS = 160
 export const RUN_OUT_MAX_CHARS = 240
@@ -66,7 +65,7 @@ export function summarizeToolInput(input) {
 
 /**
  * Display name + argument line of a tool call. ACP engines (hermes) title a call "terminal: wc -l data.csv" and
- * may send no rawInput: split the title so the row reads「terminal · wc -l data.csv」. The loop signature keeps
+ * may send no rawInput: split the title so the row reads「terminal · wc -l data.csv」. The stored signature keeps
  * using the full title + input (toolSignature), so splitting never merges two different calls.
  */
 export function splitToolTitle(title, input) {
@@ -126,16 +125,11 @@ export function mergeRunLog(base, incoming) {
   })
 }
 
-/**
- * Rows for the 「运行」 tab + the loop-watch summary of the latest run.
- * Repeat counts are per run: the N-th call with the same signature inside one run is 「重复第 N 次」.
- */
-export function aggregateRunLog(chat, { threshold = DEFAULT_LOOP_THRESHOLD, now = Date.now(), running = false } = {}) {
-  const limit = Math.max(2, Number(threshold) || DEFAULT_LOOP_THRESHOLD)
+/** Rows for the 「运行」 tab + the summary (elapsed, waiting tool, call count) of the latest run. */
+export function aggregateRunLog(chat, { now = Date.now(), running = false } = {}) {
   const list = Array.isArray(chat) ? chat.filter(e => e && typeof e === 'object') : []
   const rows = []
   const toolByKey = new Map()
-  const counts = new Map() // runId -> Map(sig -> count)
   let firstSeq = 0
   for (const e of list) {
     if (!isRunLogEntry(e)) {
@@ -160,16 +154,11 @@ export function aggregateRunLog(chat, { threshold = DEFAULT_LOOP_THRESHOLD, now 
     if (e.type === 'text') {
       rows.push({ kind: 'text', seq, at: Number(e.at || 0), runId, src: e.src || 'build', text: String(e.text || ''), chars: Number(e.chars || 0) })
     } else if (e.type === 'tool') {
-      const sig = String(e.sig || toolSignature(e.name, null))
-      if (!counts.has(runId)) counts.set(runId, new Map())
-      const perRun = counts.get(runId)
-      const repeat = (perRun.get(sig) || 0) + 1
-      perRun.set(sig, repeat)
       const row = {
         kind: 'tool', seq, at: Number(e.at || 0), runId, src: e.src || 'build', callId: String(e.callId || ''),
-        name: String(e.name || 'tool'), args: String(e.args || ''), sig, status: String(e.status || 'running'),
+        name: String(e.name || 'tool'), args: String(e.args || ''), status: String(e.status || 'running'),
         ms: Number.isFinite(Number(e.ms)) && e.ms !== undefined && e.ms !== null ? Number(e.ms) : null,
-        out: String(e.out || ''), repeat,
+        out: String(e.out || ''),
       }
       rows.push(row)
       if (row.callId) toolByKey.set(`${runId}|${row.callId}`, row)
@@ -183,10 +172,6 @@ export function aggregateRunLog(chat, { threshold = DEFAULT_LOOP_THRESHOLD, now 
     }
   }
 
-  for (const r of rows) {
-    if (r.kind === 'tool') r.total = counts.get(r.runId)?.get(r.sig) || 1
-  }
-
   // Latest run = the runId of the last run-log row.
   const runRows = rows.filter(r => r.kind === 'tool' || r.kind === 'text')
   const latestRunId = runRows.length ? runRows[runRows.length - 1].runId : ''
@@ -195,16 +180,10 @@ export function aggregateRunLog(chat, { threshold = DEFAULT_LOOP_THRESHOLD, now 
   const startedAt = latest.length ? latest[0].at : 0
   const lastAt = latest.length ? latest[latest.length - 1].at : 0
   const waiting = [...latestTools].reverse().find(r => r.status === 'running') || null
-  let top = null
-  for (const r of latestTools) {
-    if (!top || r.repeat > top.repeat) top = r
-  }
-  const repeatPeak = top ? { name: top.name, args: top.args, sig: top.sig, count: top.repeat } : null
   return {
     rows,
     hasRunLog: runRows.length > 0,
     truncated: firstSeq > 1 ? firstSeq - 1 : 0,
-    threshold: limit,
     latest: {
       runId: latestRunId,
       src: latest.length ? latest[latest.length - 1].src : '',
@@ -212,8 +191,6 @@ export function aggregateRunLog(chat, { threshold = DEFAULT_LOOP_THRESHOLD, now 
       elapsedMs: startedAt ? Math.max(0, (running ? now : lastAt) - startedAt) : 0,
       toolCalls: latestTools.length,
       waiting: waiting ? { name: waiting.name, args: waiting.args, since: waiting.at } : null,
-      repeatPeak,
-      loop: Boolean(repeatPeak && repeatPeak.count >= limit),
     },
   }
 }

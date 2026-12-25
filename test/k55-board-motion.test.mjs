@@ -73,7 +73,7 @@ test('#55 CSS: effects are token-only, compositor-only loops, reduced-motion fal
   assert.ok(at > 0 && at < css.indexOf('#81 Mobile touch targets'))
   const block = css.slice(at, css.indexOf('#81 Mobile touch targets'))
   assert.doesNotMatch(block, /#[0-9a-fA-F]{3,8}\b|\brgba?\s*\(/)
-  for (const sel of ['.ic-card-beam', '.ic-card-orb', '.ic-confetti-canvas', '.ic-runlog-row', '.ic-runlog-alert', '.ic-todo-card.is-celebrated']) {
+  for (const sel of ['.ic-card-beam', '.ic-card-orb', '.ic-confetti-canvas', '.ic-runlog-row', '.ic-todo-card.is-celebrated']) {
     assert.ok(block.includes(sel), sel)
   }
   const keyframes = [...block.matchAll(/@keyframes [\w-]+ \{([\s\S]*?)\n\}/g)].map(m => m[1])

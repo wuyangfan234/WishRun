@@ -9,14 +9,19 @@ export function probeDirectory(workspace) {
 
 // Only a throwaway probe owns its history. Ordinary retirement releases resources
 // without deleting history. Agents like Hermes advertise neither operation.
+// Resolves to whether the session is released: false when the agent has no way to, or refused.
 export async function releaseSession(request, caps, sessionId, { probe = false, log = console } = {}) {
-  if (!sessionId) return
+  if (!sessionId) return false
+  let released = Boolean(caps?.close)
   for (const action of ['close', 'delete']) {
     if (!caps?.[action] || (action === 'delete' && !probe)) continue
     try {
       await request(`session/${action}`, { sessionId }, { timeoutMs: 2000 })
     } catch (err) {
-      if (err?.code !== -32002) log.warn?.(`[acp] session/${action} failed`, { code: err?.code })
+      if (err?.code === -32002) continue
+      released = false
+      log.warn?.(`[acp] session/${action} failed`, { code: err?.code })
     }
   }
+  return released
 }

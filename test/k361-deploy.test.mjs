@@ -1,145 +1,26 @@
 // @tier integration @area ops
-// #361 scripts/deploy-release.mjs and scripts/deploy-watchdog.mjs as real processes. Everything is made up and private:
-// a small Git repo whose commits hold a fake kernel, a releases directory, two databases, a port, and a supervisor in
-// this process that keeps the kernel alive as launchd does. SIGUSR2 to it stands for `launchctl kickstart -k`.
+// #361 scripts/deploy-release.mjs and scripts/deploy-watchdog.mjs as real processes. Everything is made up and private,
+// see test/helpers/release-sandbox.mjs.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import {
-  closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync,
-  symlinkSync, writeFileSync,
-} from 'node:fs'
+import { existsSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { launchdService, describe } from '../scripts/deploy-release.mjs'
 import { databaseAdvice, observe, pointCurrent, probe, pruneReleases } from '../scripts/deploy-watchdog.mjs'
-import { BACKUP_DATABASES } from '../src/core/backup.mjs'
 import { waitUntil } from './helpers/deterministic.mjs'
-import { cleanKernelEnv } from './helpers/spawn-env.mjs'
+import { put, releaseSandbox } from './helpers/release-sandbox.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
 
-const DEPLOY = fileURLToPath(new URL('../scripts/deploy-release.mjs', import.meta.url))
-const FAKE_KERNEL = fileURLToPath(new URL('./fixtures/fake-release-kernel.mjs', import.meta.url))
 const PLIST = new URL('../docs/launchd/ai.infinite-code.kernel.plist', import.meta.url)
 const posixTest = (name, fn) => test(name, { skip: process.platform === 'win32' && 'POSIX only' }, fn)
 
-async function freePort() {
-  const server = createServer().listen(0, '127.0.0.1')
-  await once(server, 'listening')
-  const { port } = server.address()
-  server.close()
-  await once(server, 'close')
-  return port
-}
-
-function put(root, files) {
-  for (const [path, content] of Object.entries(files)) {
-    mkdirSync(join(root, path, '..'), { recursive: true })
-    writeFileSync(join(root, path), content)
-  }
-}
-
-async function setup(t) {
-  const { root, defer } = tempDir(t, 'ic-k361-')
-  const [repo, home, dataDir, installed] = ['repo', 'home', 'data', 'installed'].map(name => join(root, name))
-  const releases = join(home, 'releases')
-  const errLog = join(root, 'kernel.err.log')
-  const port = await freePort()
-  for (const dir of [repo, home, dataDir]) mkdirSync(dir)
-
-  // As in a worktree: the installed packages are elsewhere and frontend/node_modules is a link to them.
-  put(installed, {
-    '.package-lock.json': JSON.stringify({ packages: { 'node_modules/dep': { version: '1.0.0' } } }),
-    'dep/index.js': 'installed',
-  })
-  put(repo, {
-    '.gitignore': '/frontend/node_modules\n/web/dist/\n',
-    'package.json': JSON.stringify({ name: 'fake', scripts: { 'build:web': 'node frontend/build.mjs' } }),
-    'frontend/package-lock.json': JSON.stringify({ packages: { '': {}, 'node_modules/dep': { version: '1.0.0' }, 'node_modules/other-os': { version: '1.0.0', optional: true } } }),
-    // Says what it found, then does what `npm ci` would do to the packages.
-    'frontend/build.mjs': `import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-const at = path => new URL(path, import.meta.url)
-const seen = { link: lstatSync(at('./node_modules')).isSymbolicLink(), dep: readFileSync(at('./node_modules/dep/index.js'), 'utf8') }
-rmSync(at('./node_modules/dep'), { recursive: true })
-mkdirSync(at('../web/dist/'), { recursive: true })
-for (const name of ['index.html', 'app.js', 'app.css']) writeFileSync(at('../web/dist/' + name), JSON.stringify(seen))
-`,
-    'evidence/shot.png': 'large',
-  })
-  copyFileSync(FAKE_KERNEL, join(repo, 'main.mjs'))
-  symlinkSync(installed, join(repo, 'frontend', 'node_modules'))
-  const git = (...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { encoding: 'utf8' }).trim()
-  git('init', '-q')
-  const commit = (mode, files = {}) => {
-    put(repo, { 'mode.txt': mode, 'serial.txt': String(Math.random()), ...files })
-    git('add', '-A')
-    git('commit', '-qm', mode)
-    return git('rev-parse', 'HEAD')
-  }
-
-  const db = (name, fn) => { const d = new DatabaseSync(join(dataDir, name)); try { return fn(d) } finally { d.close() } }
-  for (const name of BACKUP_DATABASES) db(name, d => d.exec('PRAGMA journal_mode = WAL; CREATE TABLE written (mode TEXT)'))
-  const written = () => db('infinite-code.sqlite', d => d.prepare('SELECT DISTINCT mode FROM written ORDER BY mode').all().map(r => r.mode))
-
-  // ---- the supervisor
-  let child = null
-  let running = false
-  function start() {
-    running = true
-    const fd = openSync(errLog, 'a')
-    child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', join(releases, 'current', 'main.mjs')], {
-      stdio: ['ignore', 'ignore', fd], env: { PATH: process.env.PATH, FAKE_PORT: String(port), FAKE_DATA_DIR: dataDir },
-    })
-    closeSync(fd)
-    child.once('exit', () => { child = null; if (running) setTimeout(() => { if (running && !child) start() }, 50) })
-  }
-  async function stop() {
-    running = false
-    if (!child) return
-    const exited = once(child, 'exit')
-    child.kill('SIGKILL')
-    await exited
-  }
-  const kick = () => child?.kill('SIGKILL')
-  process.on('SIGUSR2', kick)
-  defer(async () => { process.off('SIGUSR2', kick); await stop() })
-
-  const env = cleanKernelEnv({ HOME: home, INFINITE_CODE_HOME: home, npm_config_update_notifier: 'false' })
-  async function deploy(...args) {
-    const p = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', DEPLOY, '--json', '--repo', repo, '--data-dir', dataDir, '--port', String(port), ...args], {
-      env, stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    let out = ''
-    let err = ''
-    p.stdout.on('data', c => { out += c })
-    p.stderr.on('data', c => { err += c })
-    const [code] = await once(p, 'close')
-    assert.ok(out, err)
-    return { code, ...JSON.parse(out) }
-  }
-  const change = (sha, { window = 60, wait = true } = {}) => deploy(
-    sha, '--restart-command', `/bin/kill -USR2 ${process.pid}`, '--err-log', errLog, '--window', String(window), '--stable', '1', ...(wait ? ['--wait'] : []),
-  )
-  const up = sha => waitUntil(async () => { const r = await probe(port); return r.sha === sha && r }, { timeoutMs: 30_000, label: `/up of ${sha}` })
-  /** The first release, running under the supervisor. */
-  async function live() {
-    const sha = commit('ok')
-    const r = await deploy(sha, '--init')
-    assert.deepEqual([r.code, r.status, readlinkSync(join(releases, 'current'))], [0, 'initialized', sha], JSON.stringify(r))
-    start()
-    return { sha, ...await up(sha) }
-  }
-  const current = () => readlinkSync(join(releases, 'current'))
-  const leftovers = () => readdirSync(releases).filter(name => /staging|\.current-|\.lock$/.test(name))
-  return { root, repo, installed, releases, dataDir, port, errLog, git, commit, db, written, start, stop, deploy, change, live, up, current, leftovers }
-}
-
 posixTest('#361 正常发布：发布目录只来自指定提交，发起进程退出后仍完成切换与观察', async t => {
-  const k = await setup(t)
+  const k = await releaseSandbox(t, 'ic-k361-')
   const old = await k.live()
   const next = k.commit('ok', { 'src/a b.txt': 'committed' })
   // The working tree moves on, uncommitted. None of it may get into the release.
@@ -176,7 +57,7 @@ posixTest('#361 正常发布：发布目录只来自指定提交，发起进程�
 })
 
 posixTest('#361 新版一直不应答：超时后切回上一版本并恢复应答', async t => {
-  const k = await setup(t)
+  const k = await releaseSandbox(t, 'ic-k361-')
   const old = await k.live()
   const bad = k.commit('silent')
   const r = await k.change(bad, { window: 10 })
@@ -188,7 +69,7 @@ posixTest('#361 新版一直不应答：超时后切回上一版本并恢复应�
 })
 
 posixTest('#361 新版应答后随即崩溃：识别进程退出或变化并回滚', async t => {
-  const k = await setup(t)
+  const k = await releaseSandbox(t, 'ic-k361-')
   const old = await k.live()
   const r = await k.change(k.commit('crash'))
   assert.deepEqual([r.code, r.status, r.running?.sha, k.current()], [3, 'rolled_back', old.sha, old.sha], JSON.stringify(r))
@@ -196,7 +77,7 @@ posixTest('#361 新版应答后随即崩溃：识别进程退出或变化并回�
 })
 
 posixTest('#361 迁移失败：只回滚代码，新写入的数据保留，并给出人工恢复命令', async t => {
-  const k = await setup(t)
+  const k = await releaseSandbox(t, 'ic-k361-')
   const old = await k.live()
   const r = await k.change(k.commit('migration'))
   assert.deepEqual([r.code, r.status, r.failure.reason, r.failure.database.code, k.current()], [3, 'rolled_back', 'database', 'DB_MIGRATION_FAILED', old.sha], JSON.stringify(r))
@@ -207,7 +88,7 @@ posixTest('#361 迁移失败：只回滚代码，新写入的数据保留，并�
 })
 
 posixTest('#361 不可逆迁移：不自动恢复数据库，标红提示，人工命令可用', async t => {
-  const k = await setup(t)
+  const k = await releaseSandbox(t, 'ic-k361-')
   const old = await k.live()
   const r = await k.change(k.commit('irreversible'))
   assert.deepEqual([r.code, r.status, r.rollbackFailure?.database.code, k.current()], [4, 'rollback_failed', 'DB_SCHEMA_NEWER', old.sha], JSON.stringify(r))
@@ -223,7 +104,7 @@ posixTest('#361 不可逆迁移：不自动恢复数据库，标红提示，人�
 })
 
 posixTest('#361 备份或构建失败：不切换 current，不动运行中的进程，不留半成品', async t => {
-  const k = await setup(t)
+  const k = await releaseSandbox(t, 'ic-k361-')
   const old = await k.live()
   const untouched = async what => {
     assert.equal(k.current(), old.sha, what)
@@ -255,7 +136,7 @@ posixTest('#361 备份或构建失败：不切换 current，不动运行中的�
 })
 
 posixTest('#361 重启命令失败：指针切回，仍在运行的旧进程不受影响', async t => {
-  const k = await setup(t)
+  const k = await releaseSandbox(t, 'ic-k361-')
   const old = await k.live()
   const r = await k.deploy(k.commit('ok'), '--restart-command', 'echo no such service >&2; exit 113', '--window', '60', '--stable', '1', '--wait')
   assert.deepEqual([r.code, r.status, r.failure.reason, r.running?.pid, k.current()], [3, 'rolled_back', 'restart_failed', old.pid, old.sha], JSON.stringify(r))
