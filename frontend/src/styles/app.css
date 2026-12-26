@@ -196,16 +196,6 @@ code, pre, .ic-mono {
   flex: none;
 }
 
-/* Card 146 Desktop keeps language / sign-out / theme inline: both wrappers add no box. Phones fold them into a tray. */
-.ic-topbar-tools-wrap,
-.ic-topbar-tools {
-  display: contents;
-}
-
-.ic-topbar-right .ic-btn.ic-topbar-more {
-  display: none;
-}
-
 .ic-topbar-context .ic-badge.ic-mono {
   border: 0;
   background: var(--surface-row);
@@ -2209,6 +2199,12 @@ code, pre, .ic-mono {
 
 .ic-msg.user .ic-msg-bubble .ic-table th {
   background: var(--accent-inset);
+}
+
+/* The accent wash is made for the page surfaces. On the accent fill, the hover step is visible and keeps the text legible. */
+.ic-msg.user .ic-msg-bubble .ic-md-mark {
+  background-color: var(--accent-block-hover);
+  color: inherit;
 }
 
 .ic-msg.user .ic-msg-bubble .ic-table td,
@@ -5753,6 +5749,21 @@ code, pre, .ic-mono {
   white-space: nowrap;
 }
 
+/* k430 Highlighted phrase: a soft background and nothing else, so weight and line height stay as they are. */
+.ic-md-mark {
+  padding: 0 0.2em;
+  border-radius: 3px;
+  background-color: var(--mark-bg);
+  color: var(--mark-fg);
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+/* Accent text on an accent wash is hard to read: a link in here keeps its underline and takes the ink of the text. */
+.ic-md-mark a {
+  color: inherit;
+}
+
 .ic-md-link {
   display: inline-flex;
   align-items: center;
@@ -7823,7 +7834,7 @@ code, pre, .ic-mono {
   .ic-workbench,
   .ic-workbench.is-split {
     grid-template-columns: 1fr;
-    grid-template-rows: auto minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
     overflow: hidden;
   }
 
@@ -7845,7 +7856,7 @@ code, pre, .ic-mono {
 
   .ic-workbench:not([data-phone-panel="chat"]) > .ic-chat-pane,
   .ic-workbench:not([data-phone-panel="board"]) > .ic-board-pane,
-  .ic-workbench:not([data-phone-panel="home"]) > .ic-phone-home {
+  .ic-workbench:not([data-phone-panel="topics"]) > .ic-phone-home {
     display: none;
   }
 
@@ -7900,7 +7911,6 @@ code, pre, .ic-mono {
 
   .ic-chat-pane .ic-composer {
     min-height: 0;
-    padding-bottom: max(var(--space-3), env(safe-area-inset-bottom));
   }
 
   .ic-chat-pane .ic-chat-messages-wrap {
@@ -9325,10 +9335,6 @@ button.ic-drawer-dependency-chip:hover {
 }
 
 @media (max-width: 860px) {
-  .ic-btn.ic-topbar-shortcuts {
-    display: none;
-  }
-
   .ic-kb-filters {
     width: 100%;
   }
@@ -15138,50 +15144,11 @@ html:lang(en) .ic-board-pane > .ic-subtabs .ic-tab-btn {
     width: 40px;
     flex: none;
   }
-  /* Card 146 One row only: wrapping left a lone icon on a second line and centred the logo between the two lines.
-     Group order: approval inbox | search | "More" (settings, language, sign-out, theme in a tray). */
+  /* One row only: approval inbox while something waits | search | new topic. The rest is in 更多. */
   .ic-topbar-right {
     gap: 0;
     flex-wrap: nowrap;
     justify-content: flex-end;
-  }
-  .ic-topbar-tools-wrap {
-    position: relative;
-    display: inline-flex;
-    flex: none;
-  }
-  .ic-topbar-right .ic-btn.ic-topbar-more {
-    display: inline-flex;
-  }
-  .ic-topbar-tools {
-    display: none;
-  }
-  .ic-topbar-tools.is-open,
-  .ic-topbar-tools.is-closing {
-    display: flex;
-    position: absolute;
-    top: calc(100% + 14px);
-    right: 0;
-    z-index: 60;
-    gap: 4px;
-    padding: 4px;
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-md);
-    background: var(--surface-raised);
-    box-shadow: var(--shadow-modal);
-    transform-origin: top right;
-  }
-  .ic-topbar-tools.is-open .ic-btn.icon,
-  .ic-topbar-tools.is-closing .ic-btn.icon {
-    width: 42px;
-    height: 42px;
-  }
-  .ic-topbar-tools.is-open {
-    animation: ic-pop-enter 170ms var(--ease-enter) both;
-  }
-  .ic-topbar-tools.is-closing {
-    pointer-events: none;
-    animation: ic-pop-exit 125ms var(--ease-exit) both;
   }
   /* The pending pill's hit area reaches 4px past each side; keep it off the neighbouring search target. */
   .ic-topbar-right .ic-inbox-wrap:has(> .ic-inbox-pill) {
@@ -17302,8 +17269,8 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   .ic-combobox-menu.is-closing,
   .ic-field-hint-pop,
   .ic-field-hint-pop.is-closing,
-  .ic-topbar-tools.is-open,
-  .ic-topbar-tools.is-closing,
+  .ic-more-scrim,
+  .ic-more-sheet,
   .ic-backdrop,
   .ic-backdrop.is-closing,
   .ic-drawer-backdrop,
@@ -17348,6 +17315,7 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   .ic-topbar-brand svg,
   .ic-progress-ring-seg,
   .ic-section-head-caret,
+  .ic-toasts,
   .ic-adv-nav::before,
   .ic-adv-nav::after,
   .ic-adv-nav-link,
@@ -17490,6 +17458,19 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
     /* Leave the tabs on the left and the refresh/close buttons on the right accessible. */
     right: max(120px, calc(50vw - 460px));
     max-width: min(380px, calc(100vw - 640px));
+  }
+}
+
+/* k428 The phone desk fills the screen, so its top bar (one row, 63px) lies where a phone shows its toasts: sit right below. */
+@media (max-width: 860px) {
+  .ic-toasts {
+    transition: top var(--motion-normal) var(--ease-standard);
+  }
+
+  .ic-toasts[data-desk-open] {
+    top: max(calc(63px + var(--space-2)), env(safe-area-inset-top));
+    /* Clear of the close button from the first frame. Only the way back up is animated. */
+    transition: none;
   }
 }
 
@@ -20476,9 +20457,9 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
 }
 
 /* ==========================================================================
- * Card 372: phone shell (<= 860px): grey canvas, page head, bottom tab bar, rounded cards.
- * The topic chat is a detail screen without page head and tab bar; its header carries the back button and the #81
- * block below fits it to the keyboard. None of these elements is rendered on the desktop.
+ * Card 372: phone shell (<= 860px): grey canvas, page head, bottom tab bar on every page (card 423), rounded cards.
+ * The topic chat is a detail screen: its own header with the back button replaces the page head, the tab bar stays
+ * under the composer, and the #81 block below fits all of it to the keyboard. None of this is rendered on the desktop.
  * ========================================================================== */
 @media (max-width: 860px) {
   .ic-shell {
@@ -20557,12 +20538,12 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
     flex: none;
   }
 
-  /* The three actions are plain icons; the desk carries the same badge as its tab. */
+  /* The actions are plain icons. On the board the desk button keeps its words: it is where that tab's number leads. */
   .ic-topbar .ic-search-pill {
     background: transparent;
   }
 
-  .ic-inbox-pill {
+  .ic-inbox-pill:not(.is-labelled) {
     justify-content: center;
     width: 40px;
     height: 40px;
@@ -20572,16 +20553,23 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
     color: var(--text-secondary);
   }
 
-  .ic-inbox-pill > svg {
+  .ic-inbox-pill:not(.is-labelled) > svg {
     width: 17px;
     height: 17px;
   }
 
-  .ic-inbox-pill-text {
+  .ic-topbar-right .ic-topbar-new {
+    border-color: transparent;
+    background: none;
+    box-shadow: none;
+    color: var(--text-accent);
+  }
+
+  .ic-inbox-pill:not(.is-labelled) .ic-inbox-pill-text {
     display: none;
   }
 
-  .ic-inbox-pill-count {
+  .ic-inbox-pill:not(.is-labelled) .ic-inbox-pill-count {
     position: absolute;
     left: 21px;
     top: 3px;
@@ -20668,7 +20656,7 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
     color: var(--text-on-accent);
   }
 
-  /* --- Workbench root: topics | board, then the summary and the topic list --- */
+  /* --- Topics --- */
   .ic-quota-strip {
     border: 0;
     background: transparent;
@@ -20678,76 +20666,111 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
     background: transparent;
   }
 
-  .ic-phone-panels {
-    display: grid;
-    grid-auto-flow: column;
-    grid-auto-columns: minmax(0, 1fr);
-    margin: 2px var(--phone-gutter) 6px;
-    padding: 2px;
-    border-radius: var(--radius-lg);
-    background: var(--surface-control);
-  }
-
-  .ic-phone-panels button {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    min-height: 40px;
-    border: 1px solid transparent;
-    border-radius: var(--radius-md);
-    background: transparent;
-    font: 600 14px/1 var(--font-sans);
-    color: var(--text-secondary);
-    cursor: pointer;
-  }
-
-  .ic-phone-panels button[aria-pressed="true"] {
-    border-color: var(--border-default);
-    background: var(--surface-raised);
-    color: var(--text-heading);
-    box-shadow: var(--shadow-control);
-  }
-
-  .ic-phone-panels .ic-mono {
-    font-size: 11.5px;
-    font-weight: 500;
-    color: var(--text-secondary);
-  }
-
   .ic-phone-home {
     min-height: 0;
     overflow-y: auto;
     padding: 0 var(--phone-gutter) var(--space-6);
   }
 
-  .ic-phone-sec {
+  /* 16px type: smaller fields make iOS zoom the page on focus. */
+  .ic-phone-filter {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    display: flex;
+    gap: var(--space-2);
+    padding: 2px 0 10px;
+    background: var(--surface-canvas);
+    font: 400 16px/1.4 var(--font-sans);
+    color: var(--text-primary);
+  }
+
+  .ic-phone-filter-text,
+  .ic-phone-filter-project {
+    position: relative;
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: var(--space-3);
     min-height: 40px;
-    padding: 0 4px;
-    font-size: 13px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-lg);
+    background: var(--surface-control);
+  }
+
+  .ic-phone-filter-text {
+    flex: 1 1 0;
+    min-width: 0;
+    gap: 6px;
+    padding-left: 11px;
+  }
+
+  .ic-phone-filter-project {
+    flex: 0 1 auto;
+    max-width: 42%;
+  }
+
+  .ic-phone-filter :is(.ic-phone-filter-text, .ic-phone-filter-project):focus-within {
+    border-color: var(--accent-border);
+    background: var(--surface-raised);
+  }
+
+  .ic-phone-filter svg {
+    flex: none;
     color: var(--text-secondary);
   }
 
-  .ic-phone-card + .ic-phone-sec {
-    margin-top: var(--space-3);
+  .ic-phone-filter-project > svg {
+    position: absolute;
+    right: 10px;
+    pointer-events: none;
   }
 
-  .ic-phone-sec h2 {
+  .ic-phone-filter :is(input, select) {
+    min-width: 0;
+    min-height: 40px;
     margin: 0;
-    font: 600 13px/1.4 var(--font-sans);
+    padding: 0;
+    border: 0;
+    outline: 0;
+    background: none;
+    font: inherit;
+    color: inherit;
   }
 
-  .ic-phone-sec-note {
-    font-size: 12px;
+  .ic-phone-filter input {
+    flex: 1;
   }
 
-  .ic-phone-sec-act,
+  .ic-phone-filter input::placeholder {
+    color: var(--text-secondary);
+  }
+
+  .ic-phone-filter select {
+    width: 100%;
+    padding: 0 28px 0 12px;
+    border-radius: inherit;
+    appearance: none;
+    text-overflow: ellipsis;
+    cursor: pointer;
+  }
+
+  .ic-phone-filter button {
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    border: 0;
+    background: none;
+  }
+
+  .ic-phone-filter-note {
+    margin: -4px 4px 8px;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+
   .ic-phone-more {
-    display: inline-flex;
+    display: flex;
     align-items: center;
     justify-content: center;
     gap: 4px;
@@ -20772,48 +20795,15 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
     background: var(--surface-raised);
   }
 
+  .ic-phone-empty .ic-phone-more {
+    margin-top: 0;
+  }
+
   .ic-phone-empty {
     padding: var(--space-6);
     text-align: center;
     font-size: 13px;
     color: var(--text-secondary);
-  }
-
-  .ic-phone-stats {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    padding: 14px 0;
-  }
-
-  .ic-phone-stat {
-    display: grid;
-    gap: 4px;
-    min-height: 44px;
-    padding: 0 var(--space-4);
-    border: 0;
-    border-left: 1px solid var(--border-subtle);
-    background: none;
-    text-align: left;
-    font: 500 12px/1.3 var(--font-sans);
-    color: var(--text-secondary);
-    cursor: pointer;
-  }
-
-  .ic-phone-stat:first-child {
-    border-left: 0;
-  }
-
-  .ic-phone-stat strong {
-    font-size: 24px;
-    line-height: 1.1;
-    font-weight: 700;
-    letter-spacing: -0.02em;
-    font-variant-numeric: tabular-nums;
-    color: var(--text-heading);
-  }
-
-  .ic-phone-stat.is-warn strong {
-    color: var(--status-warn);
   }
 
   .ic-phone-row {
@@ -20831,8 +20821,7 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
     cursor: pointer;
   }
 
-  .ic-phone-row:active,
-  .ic-phone-stat:active {
+  .ic-phone-row:active {
     background: var(--surface-row);
   }
 
@@ -21001,6 +20990,48 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
     min-height: 40px;
   }
 
+  /* What each Agent is doing, at the end of its card. */
+  .ic-agent-status {
+    flex: none;
+    margin-left: auto;
+    padding: 3px 9px;
+    border-radius: var(--radius-full);
+    font: 600 12px/1.4 var(--font-sans);
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .ic-agent-status.is-idle {
+    padding-inline: 0;
+    font-weight: 500;
+  }
+
+  .ic-agent-status.is-running {
+    background: var(--accent-soft);
+    color: var(--text-accent);
+  }
+
+  .ic-agent-status.is-cooling {
+    background: var(--status-warn-bg);
+    color: var(--status-warn);
+  }
+
+  .ic-agent-status.is-fault {
+    background: var(--status-danger-bg);
+    color: var(--status-danger);
+  }
+
+  .ic-agent-status + .ic-agent-tile-arrow {
+    margin-left: 0;
+  }
+
+  /* The chief's badges need the whole width beside the avatar, so its status sits on the engine line below them. */
+  .ic-agent-tile-foot {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
   /* Quota: the monitors card dissolves into a group label, each source is a card of its own. */
   .ic-quota-page-head {
     flex-wrap: nowrap;
@@ -21118,10 +21149,6 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   }
 
   /* --- Chat detail --- */
-  .ic-workbench[data-phone-panel="chat"] {
-    grid-template-rows: minmax(0, 1fr);
-  }
-
   .ic-shell:has(.ic-workbench[data-phone-panel="chat"]) {
     padding-top: env(safe-area-inset-top, 0px);
     background: var(--surface-base);
@@ -21134,6 +21161,156 @@ html:lang(en) .ic-board-pane.is-compact > .ic-subtabs > .ic-tab-group .ic-tab-bt
   .ic-chat-chief-avatar {
     display: none;
   }
+
+  /* The keyboard covers the home indicator, so the bar sits right on top of it. */
+  .ic-shell[data-keyboard] .ic-tabbar {
+    padding-bottom: 0;
+  }
+
+  /* --- 更多 --- */
+  .ic-more-layer {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+  }
+
+  .ic-more-scrim {
+    position: absolute;
+    inset: 0;
+    background: var(--scrim);
+    animation: ic-scrim-enter var(--motion-enter) var(--ease-enter) both;
+  }
+
+  .ic-more-sheet {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    display: grid;
+    gap: var(--space-3);
+    max-width: 560px;
+    max-height: calc(100% - env(safe-area-inset-top, 0px) - 12px);
+    margin-inline: auto;
+    padding: 6px var(--phone-gutter) max(var(--space-4), env(safe-area-inset-bottom, 0px));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    border-radius: var(--radius-card) var(--radius-card) 0 0;
+    background: var(--surface-canvas);
+    box-shadow: var(--shadow-modal);
+    outline: 0;
+    animation: ic-more-enter var(--motion-sheet) var(--ease-drawer) both;
+  }
+
+  .ic-more-layer.is-closing {
+    pointer-events: none;
+  }
+
+  .ic-more-layer.is-closing .ic-more-scrim {
+    animation: ic-scrim-exit var(--motion-sheet-exit) var(--ease-exit) both;
+  }
+
+  .ic-more-layer.is-closing .ic-more-sheet {
+    animation: ic-more-exit var(--motion-sheet-exit) var(--ease-exit) both;
+  }
+
+  .ic-more-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-right: -10px;
+  }
+
+  .ic-more-head h2 {
+    margin: 0;
+    font: 700 18px/1.3 var(--font-sans);
+    color: var(--text-heading);
+  }
+
+  .ic-more-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: var(--space-3) var(--space-1);
+  }
+
+  .ic-more-tile {
+    display: grid;
+    justify-items: center;
+    align-content: start;
+    gap: 6px;
+    min-height: 76px;
+    padding: 0 2px;
+    border: 0;
+    background: none;
+    font: 500 12px/1.3 var(--font-sans);
+    color: var(--text-primary);
+    text-align: center;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .ic-more-tile-icon {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 52px;
+    height: 52px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-card);
+    background: var(--surface-raised);
+    color: var(--text-heading);
+  }
+
+  .ic-more-tile[data-current] .ic-more-tile-icon {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--text-accent);
+  }
+
+  .ic-more-tile:active .ic-more-tile-icon,
+  button.ic-more-row:active {
+    background: var(--surface-row);
+  }
+
+  .ic-more-list {
+    overflow: hidden;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-card);
+    background: var(--surface-raised);
+  }
+
+  .ic-more-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    width: 100%;
+    min-height: 48px;
+    padding: 3px 14px;
+    border: 0;
+    border-top: 1px solid var(--border-subtle);
+    background: none;
+    font: 500 15px/1.4 var(--font-sans);
+    color: var(--text-primary);
+    text-align: left;
+  }
+
+  .ic-more-row:first-child {
+    border-top: 0;
+  }
+
+  button.ic-more-row {
+    cursor: pointer;
+  }
+}
+
+@keyframes ic-more-enter {
+  from { transform: translateY(100%); }
+}
+
+@keyframes ic-more-exit {
+  to { transform: translateY(100%); }
 }
 
 /* Landscape phones: head and tab bar each shrink to one line. */
@@ -21353,7 +21530,7 @@ button.ic-sb-update {
   }
 
   .ic-chat-pane .ic-composer {
-    padding: 6px 10px max(6px, env(safe-area-inset-bottom, 0px));
+    padding: 6px 10px;
     gap: 4px;
   }
 
@@ -21633,7 +21810,8 @@ button.ic-sb-update {
   }
 
   @container chat-shell (max-height: 400px) {
-    .ic-chat-pane:has(.ic-composer-textarea:focus, .ic-composer-actions:focus-within, .ic-composer-box.is-expanded) .ic-chat-header {
+    .ic-chat-pane:has(.ic-composer-textarea:focus, .ic-composer-actions:focus-within, .ic-composer-box.is-expanded) .ic-chat-header,
+    .ic-body:has(.ic-composer-textarea:focus, .ic-composer-actions:focus-within, .ic-composer-box.is-expanded) ~ .ic-tabbar {
       display: none;
     }
   }

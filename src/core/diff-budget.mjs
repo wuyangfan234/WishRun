@@ -88,6 +88,8 @@ export function byteLen(value) {
 }
 
 export function clampText(value, maxChars) {
+  // A string that already fits is returned as is. A limit that is not a finite number still yields '' below.
+  if (typeof value === 'string' && Number.isFinite(maxChars) && value.length <= maxChars) return value
   const text = String(value ?? '')
   if (!Number.isFinite(maxChars) || maxChars <= 0) return ''
   if (text.length <= maxChars) return text
@@ -236,10 +238,14 @@ export function clampTags(tags) {
 /** #364 A stored plan as the views may show it: only `content` and `status`, entries that are neither are left out. */
 export function clampAgentTodos(todos) {
   if (!Array.isArray(todos)) return []
-  return todos
-    .map(item => ({ content: clampText(String(item?.content ?? '').trim(), MAX_AGENT_TODO_CHARS), status: item?.status }))
-    .filter(item => item.content && AGENT_TODO_STATUSES.includes(item.status))
-    .slice(0, MAX_AGENT_TODOS)
+  const out = []
+  for (const item of todos) {
+    const content = clampText(String(item?.content ?? '').trim(), MAX_AGENT_TODO_CHARS)
+    if (!content || !AGENT_TODO_STATUSES.includes(item.status)) continue
+    out.push({ content, status: item.status })
+    if (out.length === MAX_AGENT_TODOS) break
+  }
+  return out
 }
 
 export function clampOptions(options, maxLabelChars = MAX_QUESTION_TEXT_CHARS) {

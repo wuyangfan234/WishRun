@@ -20,7 +20,10 @@ import { createHarnessRegistry } from '../src/harness/registry.mjs'
 import { createSessionRuntime } from '../src/session-runtime.mjs'
 import { createCoreEngine, registerNativeMcpTools } from '../src/core/index.mjs'
 import { waitUntil } from './helpers/deterministic.mjs'
+import { dropCliOverrides } from './helpers/spawn-env.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
+
+dropCliOverrides()
 
 const CLAUDE = JSON.parse(fs.readFileSync(new URL('../harnesses/claude-acp/harness.json', import.meta.url), 'utf8'))
 const META = CLAUDE._meta['infinite-code']

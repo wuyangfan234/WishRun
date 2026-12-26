@@ -187,6 +187,7 @@ launchctl print "gui/$(id -u)/ai.infinite-code.kernel" | grep maxfiles
 
 - **运行日志独立成表**：卡片 `buildChat` 里 `role: "run"` 的运行日志行存进 `todo_run_log` 表（一行一条，按卡内追加顺序编号），`todos.build_chat_json` 只留对话行。读出来的 `buildChat`（内容、顺序、对话 24 条 / 运行日志 240 条两类上限）与之前相同；运行日志冲刷只往新表追加，不再重写整张卡片行，卡片的 `updated_at` 也不再因冲刷而变化。
 - **持久性档位**：核心库连接使用 `PRAGMA synchronous = NORMAL`（`src/core/db.mjs` 的 `CORE_DB_SYNCHRONOUS`，用户已拍板）。WAL 模式下，进程崩溃或被杀不丢已提交的数据，库文件不会损坏；整机断电或操作系统崩溃时，最后几次尚未落盘的提交可能丢失，库回到稍早的一致状态（每个事务要么全有要么全无）。
+- **WAL 体积**：两个库的连接都设 `PRAGMA journal_size_limit` 为 64 MiB（#441，`src/shared/limits.mjs` 的 `WAL_SIZE_LIMIT_BYTES`）。有长时间打开的读事务时 `-wal` 仍会增长，读事务结束后的下一轮写入会把文件截回 64 MiB 以内。
 
 ### 5.2 升级：启动时自动迁移
 

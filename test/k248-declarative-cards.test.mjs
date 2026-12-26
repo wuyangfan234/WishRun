@@ -437,7 +437,10 @@ test('#248-3 ask_user 向后兼容 + 多题/取舍/推荐不预选/行内手写�
     },
   }, 2)
   assert.equal(askV1.isError, false, askV1.text)
-  const cardV1 = askV1.parsed.card
+  // #442 ask_user answers with a receipt of the card, get_card returns all of it.
+  const { card: cardV1 } = (await mcpCall(worker2Url, 'get_card', { card_id: askV1.parsed.card.id }, 21)).parsed
+  assert.deepEqual([askV1.parsed.card.lifecycleId, askV1.parsed.card.offerId, askV1.parsed.card.revision], [cardV1.lifecycleId, cardV1.offerId, 1])
+  assert.deepEqual(askV1.parsed.card.evidence, { count: 2, labels: ['示意图', '架构调研'] })
   assert.equal(cardV1.revision, 1)
   assert.equal(cardV1.status, 'open')
   assert.equal(cardV1.questions.length, 2)
@@ -675,8 +678,8 @@ test('#248-4 角色权限边界（fail-closed）：总管/主程/审查官/话�
   await bridge.listen(0)
 
   // Tool registry & ACP reviewer read-only allowlist invariants.
-  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 52)
-  assert.equal(engine.tools.size, 52)
+  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 53)
+  assert.equal(engine.tools.size, 53)
   for (const readTool of ['list_cards', 'get_card', 'get_delivery_snapshot']) {
     assert.equal(engine.tools.get(readTool)?.readOnly, true)
     assert.equal(REVIEWER_KERNEL_MCP_READ_TOOLS.includes(readTool), true)

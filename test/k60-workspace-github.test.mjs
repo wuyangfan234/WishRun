@@ -427,7 +427,7 @@ test('#60 RPC + MCP parity: list-github-repos is a dispatchRpc case; import_gith
     const res = await ctx.engine.dispatchRpc('list-github-repos', { query: 'x' })
     assert.equal(res.ok, false)
     assert.equal(res.code, 'GH_NOT_INSTALLED')
-    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 52)
+    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 53)
     const tool = ctx.engine.tools.get('import_github_project')
     assert.deepEqual(tool.inputSchema.properties.mode.enum, ['local', 'clone', 'workspace'])
     assert.deepEqual(tool.inputSchema.required, ['mode'])

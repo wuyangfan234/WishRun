@@ -27,6 +27,10 @@ const TRACE_TOOL_PATH = fileURLToPath(new URL('../../.agents/tools/render-lock-t
 // How long a slot may take to hold its Chromium. A Chromium that never answers is given the same 25s by launchChromium,
 // so its own error comes too late: what the wait found on the spot has to tell the reason (#391).
 const READY_MS = 25_000
+// Where one slot goes wrong on purpose its budget is short, but the other one still has to start a real Chromium, and that
+// takes as long as the machine is busy. The report waits this long for it (#436). It has to stay below the 25s after
+// which the launch that goes wrong gives up by itself.
+const HEALTHY_MS = 20_000
 // A file that keeps its slot for the probe must outlast the wait for the others, or two slots are never held at once.
 const HOLD_MS = 60_000
 
@@ -135,11 +139,13 @@ export function launchesOf(root) {
   return launches.map(line => `launch pid ${line}; now ${now(parseInt(line, 10))}`.replaceAll(`${root}/`, ''))
 }
 
+const describeBrowsers = claims => Promise.all(claims.filter(({ browserPid }) => browserPid).map(describeChromium))
+const healthy = line => line.includes('127.0.0.1 is Chromium')
+
 /** What every slot, Chromium, launch of a stand-in and run is at. */
 async function describeSlots({ runs, tmp, gates }) {
   const claims = claimsIn(tmp)
-  const browsers = await Promise.all(claims.filter(({ browserPid }) => browserPid).map(describeChromium))
-  const healthy = line => line.includes('127.0.0.1 is Chromium')
+  const browsers = await describeBrowsers(claims)
   // What is wrong comes first: a gate keeps only the beginning of a message.
   const lines = [
     ...Object.entries(gates).filter(([, gate]) => !gate.isReady()).map(([name]) => `${name} is not ready`),
@@ -157,20 +163,29 @@ async function describeSlots({ runs, tmp, gates }) {
 }
 
 /** Wait for `until`, by default for every gate to be ready. A file that failed first or a run that is over cannot get
- *  there any more, so that ends the wait at once. Either way the error says what every slot, Chromium and run was at. */
-async function waitForSlots({ runs, tmp, gates, label, timeoutMs = READY_MS, until = () => Object.values(gates).every(gate => gate.isReady()) }) {
+ *  there any more, so that ends the wait at once. Either way the error says what every slot, Chromium and run was at.
+ *  `shows` is how the line of a Chromium that goes wrong on purpose looks. When `timeoutMs` is over before it does, or
+ *  before another slot is ready, the error waits for both, up to HEALTHY_MS in all. */
+async function waitForSlots({ runs, tmp, gates, label, timeoutMs = READY_MS, shows, until = () => Object.values(gates).every(gate => gate.isReady()) }) {
   const failure = gate => { try { return readFileSync(`${gate.readyPath}.failed`, 'utf8') } catch { return '' } }
   const over = message => Object.assign(new Error(message), { fatal: true })
+  const wait = (done, options) => waitUntil(async () => {
+    if (await done()) return true
+    for (const [name, gate] of Object.entries(gates)) if (failure(gate)) throw over(`${name} failed while waiting for ${label}: ${failure(gate)}`)
+    // With several runs, one that is done with all its files ends well while the others go on.
+    const lost = runs.find(run => run.ended() && (run.proc.exitCode !== 0 || runs.every(other => other.ended())))
+    if (lost) throw over(`the run pid ${lost.proc.pid} ended (code=${lost.proc.exitCode} signal=${lost.proc.signalCode}) while waiting for ${label}`)
+    return false
+  }, { label, ...options })
+  const reportable = async () => {
+    if (!Object.values(gates).some(gate => gate.isReady())) return false
+    const browsers = await describeBrowsers(claimsIn(tmp))
+    return browsers.some(healthy) && browsers.some(line => shows.test(line))
+  }
   try {
-    await waitUntil(() => {
-      if (until()) return true
-      for (const [name, gate] of Object.entries(gates)) if (failure(gate)) throw over(`${name} failed while waiting for ${label}: ${failure(gate)}`)
-      // With several runs, one that is done with all its files ends well while the others go on.
-      const lost = runs.find(run => run.ended() && (run.proc.exitCode !== 0 || runs.every(other => other.ended())))
-      if (lost) throw over(`the run pid ${lost.proc.pid} ended (code=${lost.proc.exitCode} signal=${lost.proc.signalCode}) while waiting for ${label}`)
-      return false
-    }, { timeoutMs, label })
+    await wait(until, { timeoutMs })
   } catch (err) {
+    if (shows && !err.fatal) await wait(reportable, { timeoutMs: HEALTHY_MS - timeoutMs, intervalMs: 100 }).catch(() => {})
     throw new Error(`${err.message}\n${await describeSlots({ runs, tmp, gates })}`)
   }
 }
@@ -633,7 +648,7 @@ renderTest('recover-2', { timeout: 60_000 }, () => orSay(${JSON.stringify(recove
  *  tears down BOTH brokers and BOTH Chromium process groups within gate-runner's 1500ms grace window.
  *  `env(root)` adds to the environment of the run. Files it needs go into the probe's directory. With a stand-in for
  *  Chromium in it, a slot has to fail: the probe never returns then, and says what it found when both got ready. */
-export async function runMultiSlotSigtermProbe(t, { env = () => ({}), readyMs = READY_MS } = {}) {
+export async function runMultiSlotSigtermProbe(t, { env = () => ({}), readyMs = READY_MS, shows } = {}) {
   const binary = findChromium()
   if (!binary || process.platform === 'win32') return { skipped: true }
   t.after(await reserveProbeQuota(2, { label: t.name, signal: t.signal }))
@@ -661,7 +676,7 @@ export async function runMultiSlotSigtermProbe(t, { env = () => ({}), readyMs = 
   runs.push(runner)
 
   const gates = { 'slot 0': g0, 'slot 1': g1 }
-  await waitForSlots({ runs: [runner], tmp, gates, label: 'both slots to hold Chromium', timeoutMs: readyMs })
+  await waitForSlots({ runs: [runner], tmp, gates, label: 'both slots to hold Chromium', timeoutMs: readyMs, shows })
   if (extraEnv.INFINITE_CODE_CHROMIUM) {
     throw new Error(`both slots hold Chromium, but one of its launches should have gone wrong\n${await describeSlots({ runs, tmp, gates })}`)
   }

@@ -171,8 +171,9 @@ test('#154 buildDocumentIndex: 相关性排序、含 plan/artifact/report/note�
   // Summary per entry never exceeds DOC_INDEX_SUMMARY_CHARS
   const oneHuge = buildDocumentIndex([{ id: 'doc-huge', projectId: 'proj-a', kind: 'report', title: '长文档', content: 'A'.repeat(50000), updatedAt: now }], { projectId: 'proj-a', env: {} })
   const dataLine = oneHuge.text.split('\n').find(l => l.includes('doc-huge'))
-  const summaryPart = dataLine.split('| 长文档: ')[1] || ''
-  assert.ok(summaryPart.length <= DOC_INDEX_SUMMARY_CHARS, `summary ${summaryPart.length} must be <= ${DOC_INDEX_SUMMARY_CHARS}`)
+  const summaryPart = /\| \d{4}-\d\d-\d\d \d\d:\d\d: (.*)$/.exec(dataLine)[1]
+  assert.match(summaryPart, /^A+…$/)
+  assert.equal(summaryPart.length, DOC_INDEX_SUMMARY_CHARS)
 
   // Cutoff-aware delta sync
   const prevKnown = buildKnownDocumentMap([many[0], many[1]])
@@ -300,7 +301,7 @@ test('#154 提示词与编排注入：总管冷/热增量/自回声抑制/拒答
 
 test('#154 MCP list_documents / get_document 权限隔离（真 MCP 桥 + ACP 审查员只读白名单）', async t => {
   const { db, engine, runtime, tools } = makeHarness(t, 'ic-k154-mcp-')
-  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 52)
+  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 53)
   assert.equal(tools.get('list_documents')?.readOnly, true)
   assert.equal(tools.get('get_document')?.readOnly, true)
   assert.ok(REVIEWER_KERNEL_MCP_READ_TOOLS.includes('list_documents'))

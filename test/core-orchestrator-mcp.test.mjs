@@ -80,7 +80,7 @@ async function mcpPost(url, method, params = {}, id = 1) {
   return res.json()
 }
 
-test('core integration: 52 native MCP tools over createMcpBridge + serial topics + full worktree build->gate->review->merge + failover + schedules', async () => {
+test('core integration: 53 native MCP tools over createMcpBridge + serial topics + full worktree build->gate->review->merge + failover + schedules', async () => {
   const rootDir = makeTempRoot('ic-core-e2e-')
   const dataDir = join(rootDir, 'data')
   const repoDir = await initTempGitRepo(rootDir)
@@ -144,7 +144,7 @@ test('core integration: 52 native MCP tools over createMcpBridge + serial topics
     })
 
     assert.equal(engine.mcpServerName, 'infinite-code')
-    assert.equal(engine.tools.size, 52)
+    assert.equal(engine.tools.size, 53)
     assert.deepEqual([...engine.tools.keys()], [...NATIVE_MCP_TOOL_NAMES])
 
     // 1. Wire up real createMcpBridge and invoke native tools over HTTP JSON-RPC
@@ -174,7 +174,7 @@ test('core integration: 52 native MCP tools over createMcpBridge + serial topics
     assert.equal(initRes.result.serverInfo.name, 'infinite-code')
 
     const listRes = await mcpPost(mcpUrl, 'tools/list', {}, 2)
-    assert.equal(listRes.result.tools.length, 52)
+    assert.equal(listRes.result.tools.length, 53)
 
     const sysCfgRes = await mcpPost(mcpUrl, 'tools/call', { name: 'get_system_config', arguments: {} }, 3)
     assert.equal(sysCfgRes.result.isError, false)
@@ -341,7 +341,7 @@ test('core integration: 52 native MCP tools over createMcpBridge + serial topics
     // 8. Diagnostics, state, usage, search, and RPC_NOT_FOUND
     const diag = await engine.dispatchRpc('get-diagnostics')
     assert.equal(diag.brand, 'WishRun')
-    assert.equal(diag.mcpToolsCount, 52)
+    assert.equal(diag.mcpToolsCount, 53)
     const usage = await engine.dispatchRpc('get-token-usage')
     assert.ok(usage.totalTokens > 0)
     const search = await engine.dispatchRpc('search-workspace', { query: '核心特性', projectId: project.id })

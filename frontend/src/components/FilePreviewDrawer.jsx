@@ -24,6 +24,8 @@ import {
 } from 'lucide-react'
 import { copyText, formatFileSize } from '../lib/api.js'
 import { usePresence, useRetainedValue } from '../lib/motion.js'
+import { LAYER } from '../lib/phone-nav.js'
+import useBackLayer from './useBackLayer.js'
 import { parseDelimitedPreview } from '../../../src/shared/local-file-kinds.mjs'
 
 function KindIcon({ kind, size = 16 }) {
@@ -174,6 +176,7 @@ export default function FilePreviewDrawer({ target, onClose, notify, renderMarkd
   const { mounted, closing, onAnimationEnd } = usePresence(isOpen, 170, 'ic-drawer-exit')
   const shownCurrent = useRetainedValue(current, isOpen)
   const shownState = useRetainedValue(state, isOpen)
+  useBackLayer(isOpen, LAYER.dialog, () => onClose?.())
 
   useEffect(() => {
     if (!isOpen) return undefined

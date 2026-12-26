@@ -105,17 +105,26 @@ def check_workbench_layout(page):
     if not grid.evaluate("el => el.clientWidth > 0 && el.scrollWidth === el.clientWidth"):
         raise AssertionError("Four open lanes must fit the default laptop split")
 
+    # Phone layout: the topic created above stays open, and its chat keeps the bottom tabs.
     page.set_viewport_size({"width": 320, "height": 640})
-    expect(page.get_by_test_id("phone-chat")).to_be_visible()
+    expect(page.get_by_test_id("chat-back")).to_be_visible()
+    expect(page.get_by_test_id("mobile-tabbar")).to_be_in_viewport(ratio=1)
     expect(page.get_by_test_id("brand-hero-illustration")).to_be_in_viewport(ratio=1)
-    page.get_by_test_id("approval-inbox-btn").click()
+    # No decision waits on a fresh instance, so a phone shows no approval-inbox-btn. The Wish Desk is in the More sheet.
+    page.get_by_test_id("mobile-tab-more").click()
+    page.get_by_test_id("more-deck").click()
     expect(page.get_by_test_id("card-deck-stage")).to_be_in_viewport(ratio=1)
     page.get_by_test_id("deck-close-btn").click()
     expect(page.get_by_test_id("card-deck-stage")).to_have_count(0)
-    page.get_by_test_id("phone-board").click()
+    page.get_by_test_id("mobile-tab-board").click()
     page.get_by_test_id("btn-board-filter").click()
     expect(page.get_by_test_id("board-filter-pop")).to_be_in_viewport(ratio=1)
     page.keyboard.press("Escape")
+    expect(page.get_by_test_id("board-filter-pop")).to_have_count(0)
+    # The topics tab returns to the same chat, and the chat's back button to the topic list.
+    page.get_by_test_id("mobile-tab-topics").click()
+    page.get_by_test_id("chat-back").click()
+    expect(page.get_by_test_id("mobile-home")).to_be_visible()
     page.set_viewport_size({"width": 1440, "height": 900})
 
 

@@ -188,8 +188,8 @@ renderTest('#74 Chromium 真渲染：检测行、已添加卡片与立即探测�
       await run(`localStorage.setItem('infinite-code:locale','${locale}')`)
       await page.send('Page.reload')
       await wait(`!!document.querySelector('[data-ic-ready="true"]')`)
-      if (width === 390) await run("document.querySelector('.ic-mobile-menu-btn').click()")
-      const nav = `document.querySelector('.ic-rail-btn[aria-label="${locale === 'zh' ? '额度与用量' : 'Quota & usage'}"]')`
+      const nav = width === 390 ? el('mobile-tab-quota') // #423 the phone has a tab for this page
+        : `document.querySelector('.ic-rail-btn[aria-label="${locale === 'zh' ? '额度与用量' : 'Quota & usage'}"]')`
       await wait(`!!${nav}`)
       await run(`${nav}.click()`)
       await wait(`!!(${el('quota-add-first')} || ${el('quota-add-provider')})`)

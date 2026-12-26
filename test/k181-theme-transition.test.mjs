@@ -931,24 +931,22 @@ renderTest('k181 real Chromium: slowed feathered theme transition (light<->dark,
     // 7. Mobile 390x844 View Transitions: light -> dark & dark -> light
     await send('Emulation.setTouchEmulationEnabled', { enabled: true })
     await size(390, 844, true)
-    await wait("innerWidth === 390 && Boolean(document.querySelector('[data-testid=topbar-more]'))", 'mobile 390 ready')
+    await wait("innerWidth === 390 && Boolean(document.querySelector('[data-testid=mobile-tab-more]'))", 'mobile 390 ready')
     await waitCssSettled(evaluate, '.ic-topbar', { label: 'mobile 390 topbar settled' })
 
-    await evaluate("document.querySelector('[data-testid=topbar-more]').click()")
-    await wait("Boolean(document.querySelector('[data-testid=topbar-tools].is-open'))", 'mobile tray open')
-    await waitCssSettled(evaluate, '[data-testid=topbar-tools]', { label: 'mobile tray enter settled 1' })
+    // #423 The switch sits in 「更多」, which stays open while the theme changes.
+    await evaluate("document.querySelector('[data-testid=mobile-tab-more]').click()")
+    await wait("Boolean(document.querySelector('[data-testid=more-sheet]'))", 'mobile sheet open')
+    await waitCssSettled(evaluate, '[data-testid=more-sheet]', { label: 'mobile sheet settled' })
     report.checks.mobileLightToDark = await captureViewTransitionSequence({
       prefix: '04-mobile-light-to-dark',
-      triggerExpr: "document.querySelector('[data-testid=topbar-theme]').click()",
+      triggerExpr: "document.querySelector('[data-testid=more-theme]').click()",
       expectedTo: 'dark',
     })
 
-    await evaluate("document.querySelector('[data-testid=topbar-more]').click()")
-    await wait("Boolean(document.querySelector('[data-testid=topbar-tools].is-open'))", 'mobile tray open 2')
-    await waitCssSettled(evaluate, '[data-testid=topbar-tools]', { label: 'mobile tray enter settled 2' })
     report.checks.mobileDarkToLight = await captureViewTransitionSequence({
       prefix: '05-mobile-dark-to-light',
-      triggerExpr: "document.querySelector('[data-testid=topbar-theme]').click()",
+      triggerExpr: "document.querySelector('[data-testid=more-theme]').click()",
       expectedTo: 'light',
     })
 

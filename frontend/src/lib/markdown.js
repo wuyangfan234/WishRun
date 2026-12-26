@@ -394,9 +394,10 @@ function readBalancedDestination(text, openParenIdx) {
  * | { type: 'bold', value, children }
  * | { type: 'italic', value, children }
  * | { type: 'strike', value, children }
+ * | { type: 'mark', value, children }
  * | { type: 'link', label, href, title }
  * | { type: 'image', alt, src, title }
- * Bold / italic / strike keep `value` (raw inner text) and add `children`: the inner text parsed again (code /
+ * Bold / italic / strike / mark keep `value` (raw inner text) and add `children`: the inner text parsed again (code /
  * links / nested emphasis). Depth is capped at INLINE_MAX_DEPTH; at the cap the inner text stays one plain text
  * token, so hostile input cannot recurse unboundedly. Closing ** / ~~ / * are searched outside backtick code
  * spans (a delimiter inside `code` never closes the emphasis).
@@ -427,6 +428,41 @@ function indexOutsideCode(text, delim, from) {
   return -1
 }
 
+function endOfEquals(text, i) {
+  while (text[i] === '=') i++
+  return i
+}
+
+/**
+ * #430 Highlight `==text==`: both delimiters are exactly two "=", hug the text and sit on one line. The renderer is
+ * shared by specs, logs and documents, so a "==" glued to ASCII text on both sides (`rc==0`, `x=="a"`, `?t=ab==&u=1`)
+ * is a comparison or a URL query, never a delimiter.
+ */
+function opensMark(text, start, end) {
+  const next = text[end] || ''
+  return end - start === 2 && /\S/.test(next) && !(/\w/.test(text[start - 1] || '') && /[!-~]/.test(next))
+}
+
+/** Index of the "==" that closes a highlight before `lineEnd`, or -1. Code spans, links and images are stepped over. */
+function findMarkClose(text, from, lineEnd) {
+  for (let j = from; j < lineEnd; j++) {
+    if (text[j] === '`') {
+      const closeTick = text.indexOf('`', j + 1)
+      if (closeTick > j + 1) j = closeTick
+    } else if (text[j] === '[') {
+      const closeBracket = text.indexOf(']', j + 1)
+      const dest = closeBracket !== -1 && readBalancedDestination(text, closeBracket + 1)
+      if (dest) j = dest.endIdx - 1
+    } else if (text[j] === '=') {
+      const end = endOfEquals(text, j)
+      const prev = text[j - 1]
+      if (end - j === 2 && /\S/.test(prev) && !(/\w/.test(text[end] || '') && /[!-~]/.test(prev))) return j
+      j = end - 1
+    }
+  }
+  return -1
+}
+
 function emphasisChildren(inner, depth) {
   return depth < INLINE_MAX_DEPTH ? parseInlineTokens(inner, depth + 1) : [{ type: 'text', value: inner }]
 }
@@ -437,6 +473,8 @@ export function parseInlineTokens(source, depth = 0) {
   const tokens = []
   let i = 0
   let plainStart = 0
+  let lineEnd = -1
+  let noMarkBefore = 0
 
   const flushPlain = upTo => {
     if (upTo > plainStart) {
@@ -515,6 +553,29 @@ export function parseInlineTokens(source, depth = 0) {
         plainStart = i
         continue
       }
+    }
+
+    // Highlight: ==text==
+    if (ch === '=') {
+      const open = endOfEquals(text, i)
+      if (i >= noMarkBefore && opensMark(text, i, open)) {
+        if (lineEnd < open) {
+          const newline = text.indexOf('\n', open)
+          lineEnd = newline === -1 ? text.length : newline
+        }
+        const closeMark = findMarkClose(text, open, lineEnd)
+        if (closeMark !== -1) {
+          flushPlain(i)
+          const value = text.slice(open, closeMark)
+          tokens.push({ type: 'mark', value, children: emphasisChildren(value, depth) })
+          i = closeMark + 2
+          plainStart = i
+          continue
+        }
+        noMarkBefore = lineEnd // nothing closes on this line, so a row of stray "==" is scanned once
+      }
+      i = open
+      continue
     }
 
     // Italic: *text* (single asterisk, not followed by space)
@@ -691,9 +752,9 @@ function renderInlineToHtml(text, opts = {}) {
 }
 
 // Emphasis renders its parsed children (every leaf still escapeHtml'd).
-function renderEmphasisHtml(tag, tok, opts) {
+function renderEmphasisHtml(tag, tok, opts, attrs = '') {
   const inner = Array.isArray(tok.children) ? renderInlineTokensToHtml(tok.children, opts) : escapeHtml(tok.value)
-  return `<${tag}>${inner}</${tag}>`
+  return `<${tag}${attrs}>${inner}</${tag}>`
 }
 
 function renderInlineTokensToHtml(tokens, opts = {}) {
@@ -703,6 +764,7 @@ function renderInlineTokensToHtml(tokens, opts = {}) {
     if (tok.type === 'bold') return renderEmphasisHtml('strong', tok, opts)
     if (tok.type === 'italic') return renderEmphasisHtml('em', tok, opts)
     if (tok.type === 'strike') return renderEmphasisHtml('del', tok, opts)
+    if (tok.type === 'mark') return renderEmphasisHtml('mark', tok, opts, ' class="ic-md-mark"')
     if (tok.type === 'link') {
       const target = resolveLinkTarget(tok.href, opts)
       if (target.kind === 'local-file' || target.kind === 'attachment') {

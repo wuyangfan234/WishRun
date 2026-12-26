@@ -112,7 +112,7 @@ renderTest('#280 详情抽屉 · 分叉与等待、中英亮暗、窄屏、双�
     await send('Emulation.setDeviceMetricsOverride', { width, height: desktop ? 900 : 844, deviceScaleFactor: 1, mobile: !desktop })
     await send('Page.navigate', { url: `http://127.0.0.1:${port}/?theme=${theme}&lang=${lang}&welcome=0` })
     await wait(`document.documentElement.dataset.theme === '${theme}' && document.documentElement.lang.startsWith('${lang}') && innerWidth === ${width} && q('[data-flip-id="map"]')`)
-    await evaluate(`q('[data-testid="phone-board"]')?.click()`)
+    await evaluate(`q('[data-testid="mobile-tab-board"]')?.click()`)
     await waitCssSettled(evaluate, '[data-flip-id="map"]')
     await evaluate(`q('[data-flip-id="map"]').click()`)
     await drawer(2)

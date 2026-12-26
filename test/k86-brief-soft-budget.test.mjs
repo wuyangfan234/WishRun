@@ -178,7 +178,7 @@ test('#86 diff-budget: BRIEF_SOFT_LIMITS exported & frozen, clampBrief 2000/2001
   )
 })
 
-test('#86 MCP update_topic_brief over real createMcpBridge: returns oversized hints without rejecting or mutating content; tool count stays 52', async () => {
+test('#86 MCP update_topic_brief over real createMcpBridge: returns oversized hints without rejecting or mutating content; tool count stays 53', async () => {
   const root = makeTempRoot('ic-k86-mcp-')
   const runtime = createFakeRuntime()
   const engine = createCoreEngine({
@@ -197,15 +197,15 @@ test('#86 MCP update_topic_brief over real createMcpBridge: returns oversized hi
   })
 
   try {
-    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 52)
-    assert.equal(engine.tools.size, 52)
+    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 53)
+    assert.equal(engine.tools.size, 53)
 
     await bridge.listen(0)
     const token = bridge.issueToken({ sessionId: 'chief-k86', userId: 1, profile: 'default' })
     const url = bridge.urlFor(token)
 
     const listRes = await mcpPost(url, 'tools/list', {}, 1)
-    assert.equal(listRes.result.tools.length, 52)
+    assert.equal(listRes.result.tools.length, 53)
     const toolMeta = listRes.result.tools.find(t => t.name === 'update_topic_brief')
     assert.ok(toolMeta, 'update_topic_brief is registered')
     assert.match(toolMeta.description, /goal ≤200.*progress ≤400.*next ≤100/)
@@ -319,6 +319,8 @@ test('#86 prompts: Chief and Worker prompts carry the brief-length discipline ru
   const replyHeadingIdx = chiefText.indexOf(REPLY_DISCIPLINE_HEADING)
   assert.ok(chiefRulesIdx >= 0 && chiefBriefIdx > chiefRulesIdx && replyHeadingIdx > chiefBriefIdx, 'Chief rule sits inside 执行准则 before 回复长度纪律')
   assert.match(chiefText, /话题简报要短.*goal ≤200 字.*progress ≤400 字.*next ≤100 字.*save_document/)
+  // #437: the limits say how long, this says when.
+  assert.match(BRIEF_DISCIPLINE_RULE, /仅在目标、阶段、关键进展或待拍板项发生实质变化时更新，例行汇报或无变化不更新/)
 
   // #139: update_topic_brief is Chief-only, so worker prompts carry WORKER_BRIEF_RULE instead of the brief rule.
   for (const kind of ['code', 'research', 'content', 'deploy', 'ops']) {

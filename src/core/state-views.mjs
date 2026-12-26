@@ -227,7 +227,7 @@ export function createStateViews({
       blockedBy: db.getUnmetDependencies(todo),
       reworkLimit: db.getSettings().maxAutoReworks ?? REWORK_STREAK_THRESHOLD,
       workJournal: db.listWorkJournal({ todoId: todo.id, limit: 8 }),
-      journalPending: db.listPendingWorkJournal(todo.id).length > 0,
+      journalPending: db.countPendingWorkJournal(todo.id) > 0,
       projectMode: project?.mode || 'repo',
       stopUnconfirmed: unconfirmedStopView(todo),
       ...(baseDrift ? { baseDrift } : {}),

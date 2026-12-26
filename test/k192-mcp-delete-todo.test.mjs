@@ -1,6 +1,6 @@
 // @tier integration @area todos merge
 // #192 新增总管删卡 MCP 工具 delete_todo（复用 deleteTodoSafely 安全链路）：
-//   1. 工具注册（52）、schema、description、ACP 审查官只读护栏拒绝与参数校验
+//   1. 工具注册（53）、schema、description、ACP 审查官只读护栏拒绝与参数校验
 //   2. 权限 fail-closed（真 MCP 桥 + 直接调用）：worker / 审查官 / 话题执行者 / 已退役 / 未绑卡非总管 / 未知 / 缺身份全拒，总管放行
 //   3. done 卡级联清理（关联表、文档/已审记忆/用量/完工流水 detach、孤立/共享附件）、外部工作树跳过与路径不泄露
 //   4. 运行中/排队卡停止 + 内核工作树与分支安全清理（已合入删分支、未合入留分支）+ 并发队列解锁 + 下游 dependsOn 清理与自动解锁
@@ -33,6 +33,7 @@ const TODO_TABLES = {
   work_journal_pending: 'todo_id',
   artifacts: 'todo_id',
   artifact_versions: 'todo_id',
+  external_waits: 'todo_id',
 }
 
 function countRows(db, todoId) {
@@ -142,15 +143,15 @@ async function mcpPost(url, method, params = {}, id = 1) {
   return res.json()
 }
 
-test('#192 delete_todo 工具注册（52）、schema/description、ACP 审查官拒绝与参数校验', async () => {
+test('#192 delete_todo 工具注册（53）、schema/description、ACP 审查官拒绝与参数校验', async () => {
   const root = makeTempRoot('ic-k192-reg-')
   let engine = null
   let bridge = null
   try {
     engine = createCoreEngine({ dataDir: join(root, 'data'), workspaceDir: join(root, 'ws'), adapters: new Map(), log: quiet })
-    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 52)
+    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 53)
     assert.ok(NATIVE_MCP_TOOL_NAMES.includes('delete_todo'))
-    assert.equal(engine.tools.size, 52)
+    assert.equal(engine.tools.size, 53)
     assert.deepEqual([...engine.tools.keys()], [...NATIVE_MCP_TOOL_NAMES])
 
     const tool = engine.tools.get('delete_todo')
@@ -192,7 +193,7 @@ test('#192 delete_todo 工具注册（52）、schema/description、ACP 审查官
     await bridge.listen(0)
     const url = bridge.urlFor(bridge.issueToken({ sessionId: 'chief-k192-reg' }))
     const listed = (await mcpPost(url, 'tools/list', {}, 1)).result.tools
-    assert.equal(listed.length, 52)
+    assert.equal(listed.length, 53)
     const meta = listed.find(t => t.name === 'delete_todo')
     assert.ok(meta)
     assert.equal(meta.annotations?.readOnlyHint, undefined)

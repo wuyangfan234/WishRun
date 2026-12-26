@@ -446,8 +446,8 @@ renderTest('k172 真渲染：手机竖屏 390/360 多凭据单行横向滑动、
         }
         await waitFor(() => evaluate(`document.documentElement.lang.startsWith(${JSON.stringify(locale)}) && document.documentElement.dataset.theme === ${JSON.stringify(theme)} && document.querySelector('[data-ic-ready="true"]') !== null`), `locale/theme ${tag}`)
         if (mobile) {
-          await waitFor(() => evaluate(`!!document.querySelector('[data-testid="phone-board"]')`), `phone-board ${tag}`)
-          await evaluate(`document.querySelector('[data-testid="phone-board"]').click(); true`)
+          await waitFor(() => evaluate(`!!document.querySelector('[data-testid="mobile-tab-board"]')`), `mobile-tab-board ${tag}`)
+          await evaluate(`document.querySelector('[data-testid="mobile-tab-board"]').click(); true`)
           await waitFor(() => evaluate(`document.querySelector('.ic-workbench')?.getAttribute('data-phone-panel') === 'board'`), `board panel ${tag}`)
         }
         await waitFor(() => evaluate(`document.querySelectorAll('[data-testid="workbench-quota-strip"] .ic-quota-chip').length === ${expectedChips}`), `chips ${tag}`)

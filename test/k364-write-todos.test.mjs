@@ -102,11 +102,11 @@ test('#364 清单校验：三态、单个进行中、长度与项数，不合格
   assert.equal(agentTodosProgressLine([]), '')
 })
 
-test('#364 工具注册与返回：MCP 桥上可见，回读 state.todos 与计数，文本尾部附提醒', async t => {
+test('#364 工具注册与返回：MCP 桥上可见，文本只回一份清单与计数并附提醒，data 仍带 state.todos', async t => {
   const k = boot(t)
   const project = k.db.createProject({ name: '注册' })
   const card = k.building({ projectId: project.id })
-  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 52)
+  assert.equal(NATIVE_MCP_TOOL_NAMES.length, 53)
   assert.deepEqual([...k.tools.keys()], [...NATIVE_MCP_TOOL_NAMES])
 
   const bridge = createMcpBridge({ tools: k.tools, makeRun: identity => ({ identity }), log: quiet })
@@ -130,10 +130,10 @@ test('#364 工具注册与返回：MCP 桥上可见，回读 state.todos 与计�
   const res = await call({ todos: PLAN, todo_id: '' })
   assert.equal(res.isError, false, res.content[0].text)
   const [body, reminder] = res.content[0].text.split('\n\n')
-  assert.deepEqual(JSON.parse(body), {
-    ok: true, todos: PLAN, state: { todos: PLAN }, summary: { pending: 1, inProgress: 1, completed: 1, total: 3 },
-  })
+  const summary = { pending: 1, inProgress: 1, completed: 1, total: 3 }
+  assert.deepEqual(JSON.parse(body), { ok: true, todoId: card.id, todos: PLAN, progress: '接入分片下载', summary })
   assert.ok(reminder.startsWith(REMINDER))
+  assert.deepEqual((await k.write(card.sid, PLAN)).data, { ok: true, todos: PLAN, state: { todos: PLAN }, summary })
   const bad = await call({ todos: [item('甲', 'failed')] })
   assert.equal(bad.isError, true)
   assert.match(bad.content[0].text, /status 无效/)
@@ -292,7 +292,13 @@ test('#364 提示词段落：固定指导在前，清单在后且含原始状态
   const project = { id: 'p', name: 'p', testCommand: 'npm test' }
   for (const withPlan of [false, true]) assert.ok(buildWorkerPrompt({ todo, project, withPlan }).includes(block))
   assert.ok(buildWorkerPrompt({ todo: { ...todo, agentTodos: undefined }, project }).includes(guide))
-  for (const text of [WORKER_BRIEF_RULE, buildFollowUpPrompt({ todo, project })]) assert.match(text, /多步骤任务建议用 `write_todos` 维护结构化待办清单/)
+  // #437 Other rules only point to the section, which alone says how the tool is used.
+  for (const text of [WORKER_BRIEF_RULE, buildFollowUpPrompt({ todo, project })]) {
+    assert.match(text, /多步骤任务用 `write_todos` 维护计划，用法见「任务待办清单」/)
+    assert.doesNotMatch(text, /in_progress|最新清单/)
+  }
+  const bare = buildWorkerPrompt({ todo: { ...todo, agentTodos: [] }, project })
+  for (const words of ['每次都传完整的最新清单', '最多 1 项 `in_progress`']) assert.equal(bare.split(words).length - 1, 1, words)
   assert.equal(buildReviewPrompt({ todo, project, headSha: 'abc' }).includes('write_todos'), false)
 })
 

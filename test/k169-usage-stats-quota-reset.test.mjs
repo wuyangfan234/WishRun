@@ -631,8 +631,10 @@ renderTest('#169 real render: DB-matched token usage dashboard, relative reset c
           true
         `)
         await page.send('Page.navigate', { url: `${base}/?welcome=0&k169=${width}-${locale}-${theme}-2` })
-        await waitFor(() => page.evaluate(`document.querySelector('[data-testid="quota-strip-open"]') !== null`), 'strip ready')
-        await page.evaluate(`document.querySelector('[data-testid="quota-strip-open"]').click(), true`)
+        // The desktop opens the page from the quota strip, a phone from its own tab (#423).
+        const entry = mobile ? 'mobile-tab-quota' : 'quota-strip-open'
+        await waitFor(() => page.evaluate(`document.querySelector('[data-testid="${entry}"]') !== null`), entry + ' ready')
+        await page.evaluate(`document.querySelector('[data-testid="${entry}"]').click(), true`)
         await waitFor(() => page.evaluate(`
           !!document.querySelector('[data-testid="quota-view"]')
           && !!document.querySelector('[data-testid="quota-provider-reset-qp-kimi"]')

@@ -69,8 +69,14 @@ export const allowedSharedKeys = {
   // 缺少话题标题时的单项占位
   'app.untitledTopic': ['App.jsx', 'components/MobileHome.jsx', 'lib/command-palette.js', 'lib/topic-scope.js'],
   // 缺少任务标题时的单项占位
-  // 许愿台按钮与手机概览卡显示同一个待拍板数（#372）
-  'approvalInbox.pending': ['App.jsx', 'components/MobileHome.jsx'],
+  // 桌面顶栏与手机「更多」里是同一组动作：搜索、退出、切换主题（#423）
+  'app.searchWorkspace': ['App.jsx', 'components/MobileMoreSheet.jsx'],
+  'app.signOut2': ['App.jsx', 'components/MobileMoreSheet.jsx'],
+  'app.useDarkTheme': ['App.jsx', 'components/MobileMoreSheet.jsx'],
+  'app.useLightTheme': ['App.jsx', 'components/MobileMoreSheet.jsx'],
+  // 顶栏许愿台按钮、手机话题角标与「更多」里的许愿台显示同一个待拍板数（#423）
+  'approvalInbox.decisionsNeeded': ['App.jsx', 'components/MobileMoreSheet.jsx'],
+  'approvalInbox.pending': ['App.jsx', 'components/MobileMoreSheet.jsx'],
   // 岗位快选与内置主程岗位为同一职能
   'avatar.fullStackDeveloper': ['lib/agent-avatar.js', 'lib/i18n/kernel.js'],
   // 岗位快选与内置审查岗位为同一职能
@@ -79,9 +85,9 @@ export const allowedSharedKeys = {
   'board.approvalRequired': ['components/KanbanBoard.jsx', 'components/TodoDetailDrawer.jsx'],
   // 待答复在看板和待办收件箱均是状态
   // 按钮、命令和弹窗均指创建一张任务卡
-  'board.newCard': ['components/CreateTodoModal.jsx', 'components/KanbanBoard.jsx', 'components/Sidebar.jsx', 'components/WorkbenchView.jsx', 'lib/command-palette.js'],
-  // 看板范围与手机概览的统计范围都是全部项目（#372）
-  'board.scope.all': ['components/MobileHome.jsx', 'components/WorkbenchView.jsx'],
+  'board.newCard': ['components/CreateTodoModal.jsx', 'components/KanbanBoard.jsx', 'components/MobileMoreSheet.jsx', 'components/Sidebar.jsx', 'components/WorkbenchView.jsx', 'lib/command-palette.js'],
+  // 看板范围、手机看板页头与手机话题筛选的「全部项目」（#423）
+  'board.scope.all': ['App.jsx', 'components/MobileHome.jsx', 'components/WorkbenchView.jsx'],
   // 没有归属项目时的空值，包括统计维度
   'board.noProject': ['components/KanbanBoard.jsx', 'components/Sidebar.jsx', 'components/TokenUsageDashboard.jsx'],
   // 任务和对话使用同一推理等级格式
@@ -144,7 +150,7 @@ export const allowedSharedKeys = {
   // 看板和知识库都清除当前筛选条件
   'common.clearFilters': ['components/DocsMemoriesView.jsx', 'components/KanbanBoard.jsx'],
   // 仅用于关闭弹窗或浮层，排除开关状态及关闭任务
-  'common.close': ['components/CommandPalette.jsx', 'components/ConfirmDialog.jsx', 'components/CreateTodoModal.jsx', 'components/DirectoryPickerModal.jsx', 'components/DocsMemoriesView.jsx', 'components/ModelPicker.jsx', 'components/ProjectModal.jsx', 'components/QuotaView.jsx', 'components/WorkbenchView.jsx'],
+  'common.close': ['components/CommandPalette.jsx', 'components/ConfirmDialog.jsx', 'components/CreateTodoModal.jsx', 'components/DirectoryPickerModal.jsx', 'components/DocsMemoriesView.jsx', 'components/MobileMoreSheet.jsx', 'components/ModelPicker.jsx', 'components/ProjectModal.jsx', 'components/QuotaView.jsx', 'components/WorkbenchView.jsx'],
   // 折叠详情、编辑区或展开文字的动作
   'common.collapse': ['components/ChatStream.jsx', 'components/RunLogPanel.jsx', 'components/SettingsView.jsx', 'components/WorkbenchView.jsx'],
   // 删除操作的最终确认标题或按钮
@@ -277,6 +283,9 @@ export const allowedSharedKeys = {
   'nav.agents': ['App.jsx', 'components/AgentsView.jsx'],
   // 主导航与知识库页标题对应
   'nav.knowledge': ['App.jsx', 'components/DocsMemoriesView.jsx'],
+  // 底栏「更多」与它打开的面板标题；两处带角标的无障碍名称同一写法（#423）
+  'mobile.more': ['App.jsx', 'components/MobileMoreSheet.jsx'],
+  'mobile.tabWithBadge': ['components/MobileMoreSheet.jsx', 'components/MobileTabBar.jsx'],
   // 导航、设置入口和额度页标题对应
   'nav.quota': ['App.jsx', 'components/QuotaView.jsx', 'components/SettingsView.jsx'],
   // 顶栏和额度条使用相同短名
@@ -288,7 +297,7 @@ export const allowedSharedKeys = {
   // 构建阶段实时状态
   'phase.building': ['App.jsx', 'components/TodoDetailDrawer.jsx', 'lib/api.js', 'lib/todo-delete.js'],
   // 阶段与引导步骤均已完成
-  'phase.completed': ['components/MobileHome.jsx', 'components/OnboardingModal.jsx', 'lib/api.js'],
+  'phase.completed': ['components/OnboardingModal.jsx', 'lib/api.js'],
   // 待用户确认的阶段或审查状态
   'phase.confirm': ['components/KanbanBoard.jsx', 'lib/api.js'],
   // 任务合入进行态
@@ -376,16 +385,15 @@ export const allowedSharedKeys = {
   // 没有选中项目时的范围提示
   'sidebar.noProjectSelected': ['components/Sidebar.jsx', 'components/WorkbenchView.jsx'],
   // 归属项目缺失时的状态或分组
-  'sidebar.unassigned': ['components/Sidebar.jsx', 'components/TokenUsageDashboard.jsx', 'lib/topic-scope.js'],
+  'sidebar.unassigned': ['components/MobileHome.jsx', 'components/Sidebar.jsx', 'components/TokenUsageDashboard.jsx', 'lib/topic-scope.js'],
   // 删除指定话题的操作入口
   'topic.delete': ['App.jsx', 'components/Sidebar.jsx'],
   // 手机话题首页与侧栏是同一份话题列表：标题、计数、分页、空态、行内状态逐项相同（#372）
   'sidebar.activeCards': ['components/MobileHome.jsx', 'components/Sidebar.jsx'],
   'sidebar.leadSessionRunning': ['components/MobileHome.jsx', 'components/Sidebar.jsx'],
   'sidebar.leadTopics': ['components/MobileHome.jsx', 'components/Sidebar.jsx'],
-  'sidebar.leadTopics2': ['components/MobileHome.jsx', 'components/Sidebar.jsx'],
   'sidebar.loadMore': ['components/MobileHome.jsx', 'components/Sidebar.jsx'],
-  'sidebar.newTopic': ['components/MobileHome.jsx', 'components/Sidebar.jsx'],
+  'sidebar.newTopic': ['App.jsx', 'components/MobileMoreSheet.jsx', 'components/Sidebar.jsx'],
   'sidebar.noTopics': ['components/MobileHome.jsx', 'components/Sidebar.jsx'],
   'sidebar.pending': ['components/MobileHome.jsx', 'components/Sidebar.jsx'],
   'sidebar.pinned2': ['components/MobileHome.jsx', 'components/Sidebar.jsx'],

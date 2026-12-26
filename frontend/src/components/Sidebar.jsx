@@ -25,6 +25,8 @@ import {
 } from 'lucide-react'
 import { OrbitAgentsIcon, OrbitBoardIcon, OrbitPinIcon, OrbitPlusIcon, OrbitScheduleIcon, OrbitTopicIcon } from './Icons.jsx'
 import { usePresence } from '../lib/motion.js'
+import { LAYER } from '../lib/phone-nav.js'
+import useBackLayer from './useBackLayer.js'
 import { copyText } from '../lib/api.js'
 import { railFlyoutPosition, readSidebarProjectsCollapsed, writeSidebarProjectsCollapsed } from '../lib/sidebar.js'
 import { foldTopicErrorsIntoAttention, getTopicErrorState, showsTopicErrorMark, topicCode, topicErrorDetail, topicShareText } from '../lib/topic-locator.js'
@@ -40,7 +42,7 @@ import {
   topicOwnership,
   topicStatsTitle,
 } from '../lib/topic-scope.js'
-import { isTopicUnread, latestTopicReply, newerReply, topicAttentionCounts } from '../lib/topic-unread.js'
+import { topicAttentionCounts, unreadTopicIds } from '../lib/topic-unread.js'
 
 const UPDATE_ICONS = { offer: ArrowUpCircle, busy: RefreshCw, done: RefreshCw, failed: AlertTriangle }
 
@@ -67,6 +69,7 @@ export default function Sidebar({
   rail,
   isMobile,
   mobileOpen,
+  projectsFirst = false,
   confirmDeleteTopicId,
   onToggleRail,
   onCloseMobile,
@@ -153,8 +156,13 @@ export default function Sidebar({
   }
 
   useEffect(() => {
-    if (!mobileOpen || !isMobile) setProjectsOpen(false)
-  }, [mobileOpen, isMobile])
+    setProjectsOpen(Boolean(mobileOpen && isMobile && projectsFirst))
+  }, [mobileOpen, isMobile, projectsFirst])
+  useBackLayer(isMobile && (newMenu || ctxMenu || assignMenu), LAYER.sheet, () => {
+    setNewMenu(null)
+    setCtxMenu(null)
+    setAssignMenu(null)
+  })
 
   useEffect(() => {
     if (!assignMenu) return () => {}
@@ -351,14 +359,9 @@ export default function Sidebar({
   const waitingTopics = liveTopics.filter(waitingOf).length
   // Unread replies (looking at the topic clears them) are separate from pending decisions (answering clears them).
   // A running topic keeps its pulse dot and never counts as unread.
-  const unreadIds = useMemo(() => {
-    const ids = new Set()
-    for (const tp of liveTopics) {
-      const reply = newerReply(topicReplies?.[tp.id], latestTopicReply(tp))
-      if (isTopicUnread(tp, readCursors, { running: isTopicRunning(tp, statsByTopic.get(tp.id)), reply })) ids.add(tp.id)
-    }
-    return ids
-  }, [liveTopics, readCursors, topicReplies, statsByTopic])
+  const unreadIds = useMemo(() => unreadTopicIds(liveTopics, {
+    cursors: readCursors, replies: topicReplies, runningOf: tp => isTopicRunning(tp, statsByTopic.get(tp.id)),
+  }), [liveTopics, readCursors, topicReplies, statsByTopic])
   const unreadOf = tp => unreadIds.has(tp.id)
   const attended = tp => unreadOf(tp) || waitingOf(tp)
   // Match the row's red mark, including the running state of its cards.

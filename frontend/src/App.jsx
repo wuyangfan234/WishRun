@@ -3,7 +3,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createQuotaAutoRefresh, mergeQuotaRows } from './lib/quota-auto-refresh.js'
 import {
   ChevronLeft,
-  Ellipsis,
   FolderPlus,
   Keyboard,
   LogOut,
@@ -16,6 +15,8 @@ import {
   OrbitAgentsIcon,
   OrbitBoardIcon,
   OrbitKnowledgeIcon,
+  OrbitMoreIcon,
+  OrbitPlusIcon,
   OrbitQuotaIcon,
   OrbitScheduleIcon,
   OrbitSearchIcon,
@@ -40,9 +41,11 @@ import {
   TODO_PAGE_STEP,
   TOPIC_PAGE_STEP,
   buildStateView,
+  listedTopics,
   mergeTopicWindows,
   nextActiveTopicId,
   readShowArchived,
+  topicTotals,
   writeShowArchived,
 } from './lib/state-view.js'
 import { boardProjectIdFor, readBoardScope, writeBoardScope } from './lib/board-view.js'
@@ -69,8 +72,8 @@ import { withTopicParam } from './lib/topic-locator.js'
 import { installGlobalImeGuard } from './lib/ime.js'
 import { applyPalette, readStoredPalette } from './lib/theme.js'
 import { runThemeTransition } from './lib/theme-transition.js'
-import { usePresence } from './lib/motion.js'
-import { countLabel, createPhoneChatHistory, initialPhonePanel } from './lib/phone-nav.js'
+import { isReducedMotion } from './lib/motion.js'
+import { LAYER, PHONE_TABS, countLabel, createPhoneHistory, initialPhoneState, phoneLayers, phoneTabOf, tapPhoneTab } from './lib/phone-nav.js'
 import ProjectAvatar from './components/ProjectAvatar.jsx'
 import {
   createAchievementCrossTabSync,
@@ -83,7 +86,7 @@ import {
 import AchievementCelebration from './components/AchievementCelebration.jsx'
 import WelcomeTransition from './components/WelcomeTransition.jsx'
 
-import { assignTopicPayload, readTopicScope, writeTopicScope } from './lib/topic-scope.js'
+import { assignTopicPayload, isTopicRunning, readTopicScope, topicStats, writeTopicScope } from './lib/topic-scope.js'
 import {
   TOPIC_READ_CURSORS_KEY,
   latestTopicReply,
@@ -94,6 +97,7 @@ import {
   rememberTopicReplies,
   seedTopicReadCursors,
   shouldMarkTopicRead,
+  unreadTopicIds,
   writeTopicReadCursors,
 } from './lib/topic-unread.js'
 import { newTopicPayload, shouldFollowTopicProject } from './lib/topic-ownership.js'
@@ -114,6 +118,7 @@ import DocsMemoriesView from './components/DocsMemoriesView.jsx'
 import LanguageSwitch from './components/LanguageSwitch.jsx'
 import LoginView from './components/LoginView.jsx'
 import MobileHome from './components/MobileHome.jsx'
+import MobileMoreSheet from './components/MobileMoreSheet.jsx'
 import MobilePageHead from './components/MobilePageHead.jsx'
 import MobileTabBar from './components/MobileTabBar.jsx'
 import OnboardingModal from './components/OnboardingModal.jsx'
@@ -131,6 +136,7 @@ import PaneResizeHandle from './components/PaneResizeHandle.jsx'
 import Sidebar from './components/Sidebar.jsx'
 import TodoDetailDrawer from './components/TodoDetailDrawer.jsx'
 import WorkbenchView from './components/WorkbenchView.jsx'
+import useBackLayer from './components/useBackLayer.js'
 
 const PRIMARY_NAV = [
   { id: 'workbench', get label() { return translate('nav.workbench') }, get shortLabel() { return translate('nav.workbench') }, icon: OrbitBoardIcon },
@@ -144,6 +150,18 @@ const PRIMARY_NAV = [
 const SETTINGS_NAV = { id: 'settings', get label() { return translate('nav.settings') }, get shortLabel() { return translate('nav.settings') }, icon: OrbitSettingsIcon }
 
 const ALL_NAV = [...PRIMARY_NAV, SETTINGS_NAV]
+
+// #423 The phone's own bottom tabs (<= 860px). What is used all day is one tap away; the desktop sidebar keeps
+// PRIMARY_NAV. `label` is also the page title.
+const MOBILE_PRIMARY_TABS = Object.freeze({
+  topics: { icon: OrbitTopicIcon, get label() { return translate('mobile.topics') } },
+  board: { icon: OrbitBoardIcon, get label() { return translate('mobile.board') } },
+  agents: { icon: OrbitAgentsIcon, get label() { return translate('nav.agents') }, get shortLabel() { return translate('mobile.agentsShort') } },
+  quota: { icon: OrbitQuotaIcon, get label() { return translate('nav.quota') }, get shortLabel() { return translate('nav.quotaShort') } },
+  more: { icon: OrbitMoreIcon, get label() { return translate('mobile.more') } },
+})
+// The pages without a tab of their own: 更多 and the foot of the navigation drawer list them.
+const MOBILE_MORE_PAGES = ALL_NAV.filter(item => item.id !== 'workbench' && phoneTabOf({ view: item.id }) === 'more')
 
 const MOBILE_QUERY = '(max-width: 860px)'
 
@@ -316,18 +334,27 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [sidebarRail, setSidebarRail] = useState(() => readSidebarRail())
   const isMobile = useIsMobile()
-  // #372 What a phone shows of the workbench: 'home' (topic list) and 'board' are root screens with the page head and
-  // the tab bar; 'chat' is a detail screen with a back button instead of both. It lives here because the view panel
-  // remounts on every view switch. Desktop shows chat and board side by side and never reads it.
-  const [phonePanel, setPhonePanel] = useState(() => initialPhonePanel())
-  const phoneRootRef = useRef({ view: 'workbench', panel: 'home' })
-  const openChat = useCallback(() => {
+  // #372 / #423 Where the phone is inside the workbench: { panel, chat }, see lib/phone-nav.js. It lives here because
+  // the view panel remounts on every view switch. Desktop shows chat and board side by side and never reads it.
+  const [phone, setPhone] = useState(() => initialPhoneState())
+  const [moreOpen, setMoreOpen] = useState(false)
+  const [drawerProjects, setDrawerProjects] = useState(false) // the drawer opens with its project list unfolded
+  const topicListRef = useRef({}) // filter and scroll position of the phone's topic list, kept across tabs
+  const isMobileRef = useRef(isMobile)
+  isMobileRef.current = isMobile
+  // Phones: leaving a page with unsaved edits asks first, whatever leads away from it. leaveFor is defined below.
+  const leaveForRef = useRef(null)
+  const leavePhonePage = useCallback(go => (isMobileRef.current ? leaveForRef.current('workbench', go) : go()), [])
+  const openChat = useCallback(topicId => leavePhonePage(() => {
     setView('workbench')
-    setPhonePanel('chat')
-  }, [])
-  const closePhoneChat = useCallback(() => {
-    setView(phoneRootRef.current.view)
-    setPhonePanel(phoneRootRef.current.panel)
+    setActiveTopicId(topicId)
+    setPhone({ panel: 'topics', chat: topicId })
+  }), [leavePhonePage])
+  const closePhoneChat = useCallback(() => setPhone(prev => ({ ...prev, chat: '' })), [])
+  // A card lies over whatever page is open. Desktop shows it next to the workbench.
+  const openTodo = useCallback(id => {
+    if (!isMobileRef.current) setView('workbench')
+    setSelectedTodoId(id)
   }, [])
   // Dragged sidebar width: the expanded desktop sidebar only (not the 68px rail, not the phone drawer). It lives
   // here, outside the keyed view panel, so switching views never resets it; the browser re-clamps it to the window
@@ -338,11 +365,6 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   const sidebarResizable = !isMobile && !sidebarRail
   const sidebarWidth = sidebarResizable && sidebarWidthPref != null ? clampSidebarWidth(sidebarWidthPref) : null
   const [manualGuideOpen, setManualGuideOpen] = useState(false)
-  // #146 Phone top bar: language / theme / sign-out live in one tray behind 「更多」 so the bar stays one row.
-  const [topbarToolsOpen, setTopbarToolsOpen] = useState(false)
-  const topbarToolsPresence = usePresence(isMobile && topbarToolsOpen, 125, 'ic-pop-exit')
-  const topbarToolsClosing = isMobile && topbarToolsPresence.closing
-  const topbarToolsRef = useRef(null)
   const [cmdOpen, setCmdOpen] = useState(false)
   const [deckOpen, setDeckOpen] = useState(() => Boolean(new URLSearchParams(window.location.search).get('card')))
   const [deckFocusCardId, setDeckFocusCardId] = useState(() => new URLSearchParams(window.location.search).get('card') || '')
@@ -570,14 +592,9 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
         return
       }
     }
-    if (ev?.todoId) {
-      setView('workbench')
-      setSelectedTodoId(ev.todoId)
-    } else if (ev?.topicId) {
-      openChat()
-      setActiveTopicId(ev.topicId)
-    }
-  }, [openDeck, refreshDeckCards, openChat])
+    if (ev?.todoId) openTodo(ev.todoId)
+    else if (ev?.topicId) openChat(ev.topicId)
+  }, [openDeck, refreshDeckCards, openTodo, openChat])
   useEffect(() => installAudioUnlock(document), [])
 
   const latestSnapshotAt = useRef(0)
@@ -786,47 +803,45 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     [topics, activeTopicId],
   )
 
-  // #372 Without any topic there is no chat to show, so the phone stays on its root screen.
-  const shownPhonePanel = phonePanel === 'chat' && state && !activeTopic ? phoneRootRef.current.panel : phonePanel
-  const phoneChat = isMobile && view === 'workbench' && shownPhonePanel === 'chat'
-  // Where the back button leads: the root screen the chat was opened from.
-  if (!phoneChat) phoneRootRef.current = { view, panel: phonePanel === 'chat' ? phoneRootRef.current.panel : phonePanel }
-
-  // The open topic is gone (deleted, archived, a stale link): the phone returns to its list, not to another chat.
-  const lastTopicIdRef = useRef(activeTopicId)
+  // A phone shows a chat only while its own topic is the active one. When that topic goes away (deleted, archived, a
+  // stale link) the topic list is there at once, never the chat of the topic that was selected instead.
+  const phoneChat = isMobile && view === 'workbench' && phone.panel === 'topics'
+    && Boolean(phone.chat) && (!state || activeTopic?.id === phone.chat)
+  const seenTopicRef = useRef({ id: '', archived: false })
   useEffect(() => {
-    const prev = lastTopicIdRef.current
-    lastTopicIdRef.current = activeTopicId
-    if (prev && prev !== activeTopicId && !topics.some(t => t.id === prev)) setPhonePanel(phoneRootRef.current.panel)
-  }, [activeTopicId, topics])
+    const prev = seenTopicRef.current
+    const next = { id: activeTopic?.id || '', archived: Boolean(activeTopic?.archived) }
+    seenTopicRef.current = next
+    const justArchived = prev.id === next.id && next.archived && !prev.archived
+    if (state && phone.chat && (activeTopicId !== phone.chat || justArchived)) closePhoneChat()
+  }, [state, activeTopicId, activeTopic?.id, activeTopic?.archived, phone.chat, closePhoneChat])
 
-  // The chat owns a history entry, so the browser / Android back key does what the back button does.
-  // Runs before the ?topic= sync below: that one then writes to the chat's entry, never to the list's.
-  const phonePopRef = useRef(null)
-  phonePopRef.current = topicId => {
-    if (!isMobile) return false
-    if (topicId) {
-      setActiveTopicId(topicId)
-      openChat()
-      return false
-    }
-    // Something open above the chat takes the key first, and the chat keeps its entry.
-    const covered = phoneChat && Boolean(sidebarOpen || selectedTodoId || deckOpen)
-    if (deckOpen) setDeckOpen(false)
-    else if (selectedTodoId) setSelectedTodoId('')
-    setSidebarOpen(false)
-    if (!covered) closePhoneChat()
-    return covered
+  // #423 What the back key closes on a phone, from the top down. The other dialogs and previews register themselves.
+  const closeSidebar = () => setSidebarOpen(false)
+  const openDrawer = (withProjects = false) => {
+    setDrawerProjects(withProjects)
+    setSidebarOpen(true)
   }
-  const phoneHistoryRef = useRef(null)
   useEffect(() => {
-    phoneHistoryRef.current = createPhoneChatHistory({ window, onPop: id => phonePopRef.current(id) })
+    if (!isMobile) setMoreOpen(false)
+  }, [isMobile])
+  useBackLayer(phoneChat, LAYER.detail, closePhoneChat)
+  useBackLayer(isMobile && sidebarOpen, LAYER.sheet, closeSidebar)
+  useBackLayer(selectedTodoId, LAYER.card, () => setSelectedTodoId(''))
+  useBackLayer(cmdOpen, LAYER.dialog, () => setCmdOpen(false))
+  useBackLayer(shortcutsOpen, LAYER.dialog, () => setShortcutsOpen(false))
+  useBackLayer(manualGuideOpen, LAYER.dialog, () => setManualGuideOpen(false))
+  const phoneHistoryRef = useRef(null)
+  const forwardRef = useRef(null)
+  forwardRef.current = topicId => { if (topics.some(t => t.id === topicId)) openChat(topicId) }
+  useEffect(() => {
+    phoneHistoryRef.current = createPhoneHistory({ window, layers: phoneLayers, onForward: id => forwardRef.current(id) })
     return phoneHistoryRef.current.dispose
   }, [])
   const stateReady = Boolean(state)
   useEffect(() => {
-    if (stateReady) phoneHistoryRef.current.sync({ phone: isMobile, open: phoneChat, topicId: activeTopic?.id })
-  }, [stateReady, isMobile, phoneChat, activeTopic?.id])
+    phoneHistoryRef.current.update({ phone: isMobile && stateReady, topicId: phoneChat ? phone.chat : '' })
+  }, [stateReady, isMobile, phoneChat, phone.chat])
 
   // Unread replies in the sidebar. Read cursors stay in this browser (localStorage). The first snapshot seeds a
   // baseline (everything current counts as read); after that only the workbench in a visible page marks its open
@@ -863,6 +878,16 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     const next = markTopicRead(topicReadCursors, activeTopic.id, reply)
     if (next !== topicReadCursors) setTopicReadCursors(writeTopicReadCursors(next))
   }, [topicReadCursors, activeTopic, topicReplies, view, pageHidden, isMobile, phoneChat])
+  // The dots of the phone's topic rows, and their number on the 话题 tab. The chat on screen is being read: a reply
+  // there never flashes the badge.
+  const readingTopicId = phoneChat ? phone.chat : ''
+  const phoneUnreadTopics = useMemo(() => {
+    if (!isMobile) return null
+    const stats = topicStats(todos, state?.todoCounts?.byTopic)
+    return unreadTopicIds(listedTopics(topics).filter(tp => tp.id !== readingTopicId), {
+      cursors: topicReadCursors, replies: topicReplies, runningOf: tp => isTopicRunning(tp, stats.get(tp.id)),
+    })
+  }, [isMobile, topics, todos, state?.todoCounts, topicReadCursors, topicReplies, readingTopicId])
 
   // #80 Ownership is written through the existing update-topic RPC (projectId '' = unassigned).
   const handleAssignTopic = useCallback(async (topic, projectId) => {
@@ -920,12 +945,12 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   // Address bar follows the active topic (?topic=<id>) through replaceState: no history entry, every other parameter
   // (?todo= …) and the hash kept, and the view is never touched. A reload lands on the same topic through the
   // ?topic= initial value of activeTopicId. Opened without ?topic=, the topic the kernel picked by default leaves the
-  // address as given; syncing starts once the user switches to another topic. A phone names a topic only while its
-  // chat is on screen, so a reload of the topic list stays on the list.
+  // address as given; syncing starts once the user switches to another topic. On a phone createPhoneHistory writes the
+  // address instead: it names a topic only while its chat is on screen, so a reload of the topic list stays there.
   const urlTopicId = activeTopic?.id || ''
   const urlDefaultTopicRef = useRef(null)
   useEffect(() => {
-    if (!urlTopicId || (isMobile && !phoneChat)) return
+    if (!urlTopicId || isMobile) return
     const hasParam = new URLSearchParams(window.location.search).has('topic')
     if (!hasParam) {
       if (urlDefaultTopicRef.current === null) urlDefaultTopicRef.current = urlTopicId
@@ -935,44 +960,44 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     const cur = `${window.location.pathname}${window.location.search}${window.location.hash}`
     if (!next || next === cur) return
     try { window.history.replaceState(window.history.state, '', next) } catch {}
-  }, [urlTopicId, isMobile, phoneChat])
+  }, [urlTopicId, isMobile])
 
   // #80 Card → topic jump: select the topic without touching the active project (the board stays put).
   // #349 Reads the topics through a ref: a new message must not hand the memoized board a new callback.
   const topicsRef = useRef(topics)
   topicsRef.current = topics
+  const activeTopicIdRef = useRef('')
+  activeTopicIdRef.current = activeTopic?.id || ''
   const handleJumpToTopic = useCallback(topicId => {
     if (!topicId || !topicsRef.current.some(t => t.id === topicId)) return
-    setActiveTopicId(topicId)
-    openChat()
+    openChat(topicId)
   }, [openChat])
-  const openTopic = tp => {
-    setActiveTopicId(tp.id)
+  const openTopic = tp => leavePhonePage(() => {
     if (tp.projectId) setActiveProjectId(tp.projectId)
-    openChat()
-  }
-  // The selected project filters the board, so a phone goes there to show it.
-  const openProjectBoard = id => {
+    openChat(tp.id)
+  })
+  // The selected project filters the board, so a phone goes there and shows that project's cards.
+  const openProjectBoard = id => leavePhonePage(() => {
     setActiveProjectId(id)
+    if (isMobile) setBoardScope('project')
     setView('workbench')
-    setPhonePanel('board')
-  }
+    setPhone(prev => ({ ...prev, panel: 'board' }))
+  })
   const openCreateTodo = useCallback(() => setCreateTodoOpen(true), [])
   const loadMoreTopics = useCallback(() => setTopicLimit(n => n + TOPIC_PAGE_STEP), [])
   const loadMoreTodos = useCallback(() => setTodoLimit(n => n + TODO_PAGE_STEP), [])
 
-  const handleCreateTopic = async () => {
+  const handleCreateTopic = () => leavePhonePage(async () => {
     try {
       // A new topic starts independent, whatever project is selected; the lead triages it on the first turn.
       const res = await rpc('create-topic', { ...newTopicPayload() })
       if (res.state) applySnapshot(res.state)
-      if (res.topic?.id) setActiveTopicId(res.topic.id)
-      openChat()
+      if (res.topic?.id) openChat(res.topic.id)
       notify(translate('app.topicCreated'), 'success')
     } catch (err) {
       notify(String(err?.message || err), 'error')
     }
-  }
+  })
 
   const handleDeleteTopic = async (e, topicId) => {
     e.stopPropagation()
@@ -994,9 +1019,9 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     }
   }
 
-  const handleNavigate = async (targetView, opts = {}) => {
-    const resolvedView = targetView === 'diagnostics' ? 'settings' : targetView
-    if (viewDirtyRef.current && resolvedView !== view) {
+  // Runs `go` now, or after 「discard」 when the current page has unsaved edits and `targetView` is another page.
+  const leaveFor = async (targetView, go) => {
+    if (viewDirtyRef.current && targetView !== view) {
       const ok = await confirm({
         title: translate('app.unsavedChanges'),
         message: translate('app.leavingThisPageWillDiscardYour'),
@@ -1006,9 +1031,14 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
       if (!ok) return
       viewDirtyRef.current = false
     }
+    await go()
+  }
+  leaveForRef.current = leaveFor
+
+  const handleNavigate = (targetView, opts = {}) => leaveFor(targetView === 'diagnostics' ? 'settings' : targetView, () => {
     setSelectedTodoId('')
-    // A tab or a navigation row always leads to a root screen, never back into a chat.
-    setPhonePanel(phoneRootRef.current.panel)
+    // On a phone 「workbench」 is the topic list, unless a tab names the page. Other pages keep the open chat for later.
+    if (targetView === 'workbench') setPhone(prev => (opts.panel ? { ...prev, panel: opts.panel } : { panel: 'topics', chat: '' }))
     if (targetView === 'diagnostics') {
       setView('settings')
       setSettingsTab('diagnostics')
@@ -1025,6 +1055,19 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     }
     setSettingsFocus(opts.focus ? { id: opts.focus } : null)
     setSidebarOpen(false)
+  })
+
+  // #423 A tap on a bottom tab, see tapPhoneTab. On the current tab the top layer can only be its detail screen.
+  const handlePhoneTab = tab => {
+    const to = tapPhoneTab({ view: activeView, panel: phone.panel }, tab)
+    if (to.sheet) setMoreOpen(true)
+    else if (!to.root) void handleNavigate(to.view, { panel: to.panel })
+    else if (phoneLayers.count()) phoneLayers.closeTop()
+    else {
+      for (const el of bodyRef.current.querySelectorAll('.ic-phone-home, .ic-board-pane, .ic-page-scroll')) {
+        el.scrollTo({ top: 0, behavior: isReducedMotion() ? 'auto' : 'smooth' })
+      }
+    }
   }
 
   // #377 One click starts the update; the settings show how it goes, and ask when tasks are running.
@@ -1039,9 +1082,11 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
 
   const handleReferenceCardToChat = useCallback(card => {
     if (!card?.id) return
-    openChat()
-    setIncomingCardRef({ card, seq: Date.now() })
-  }, [openChat])
+    leavePhonePage(() => {
+      openChat(activeTopicIdRef.current)
+      setIncomingCardRef({ card, seq: Date.now() })
+    })
+  }, [leavePhonePage, openChat])
 
   const quotaInterval = state?.settings?.quotaAutoRefreshMin
   useEffect(() => createQuotaAutoRefresh({
@@ -1119,25 +1164,6 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   const showGuideCard = autoShowOnboarding || manualGuideOpen
   const openOnboardingGuide = useCallback(() => setManualGuideOpen(true), [])
 
-  useEffect(() => {
-    if (!isMobile) setTopbarToolsOpen(false)
-  }, [isMobile])
-  useEffect(() => {
-    if (!topbarToolsOpen) return undefined
-    const onDown = e => { if (!topbarToolsRef.current?.contains(e.target)) setTopbarToolsOpen(false) }
-    const onKey = e => {
-      if (e.key !== 'Escape') return
-      setTopbarToolsOpen(false)
-      topbarToolsRef.current?.querySelector('.ic-topbar-more')?.focus()
-    }
-    document.addEventListener('pointerdown', onDown)
-    document.addEventListener('keydown', onKey)
-    return () => {
-      document.removeEventListener('pointerdown', onDown)
-      document.removeEventListener('keydown', onKey)
-    }
-  }, [topbarToolsOpen])
-
   const activeView = ['workbench', 'agents', 'schedules', 'knowledge', QUOTA_VIEW_ID].includes(view) ? view : 'settings'
   const initialViewRef = useRef(activeView)
   const hasSwitchedViewRef = useRef(false)
@@ -1159,12 +1185,14 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     )
   }
 
-  // #350 One click to the Wish Desk. The number is the desk's own pending count.
+  const phoneTab = phoneTabOf({ view: activeView, panel: phone.panel })
+  // #350 One click to the Wish Desk. The number is the desk's own pending count. The 看板 tab carries the same number,
+  // so on that page the button says in words what it is for.
   const inboxButton = (
     <div className="ic-inbox-wrap">
       <button
         type="button"
-        className={pendingCardCount > 0 ? 'ic-inbox-pill has-items' : 'ic-btn icon ic-inbox-idle'}
+        className={pendingCardCount > 0 ? `ic-inbox-pill has-items${phoneTab === 'board' ? ' is-labelled' : ''}` : 'ic-btn icon ic-inbox-idle'}
         onClick={() => openDeck('')}
         aria-label={pendingCardCount > 0 ? translate('approvalInbox.decisionsNeeded', { count: pendingCardCount }) : translate('approvalInbox.noDecisionsPending')}
         title={translate('approvalInbox.openDeckTitle')}
@@ -1180,8 +1208,6 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
       </button>
     </div>
   )
-  const activeBuildCount = state?.activeBuilds?.length || 0
-  const activeReviewCount = state?.activeReviews?.length || 0
 
   return (
     <div className="ic-shell" data-ic-ready={state ? 'true' : 'booting'}>
@@ -1190,12 +1216,14 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
         <div className="ic-topbar-left">
           {isMobile ? (
             <MobilePageHead
-              title={(ALL_NAV.find(n => n.id === activeView) || SETTINGS_NAV).label}
-              context={activeProject ? (activeProject.displayName || activeProject.name) : translate('app.projectsWorkspace')}
+              title={(phoneTab === 'more' ? ALL_NAV.find(n => n.id === activeView) : MOBILE_PRIMARY_TABS[phoneTab]).label}
+              context={phoneTab === 'topics' ? translate('mobile.topicCount', { count: topicTotals(state).live })
+                : phoneTab === 'board' && boardScope === 'all' ? translate('board.scope.all')
+                  : activeProject ? (activeProject.displayName || activeProject.name) : translate('app.projectsWorkspace')}
               sseStatus={sseStatus}
               sseLabel={sseStatusLabel(sseStatus)}
               navOpen={sidebarOpen}
-              onToggleNav={() => setSidebarOpen(v => !v)}
+              onToggleNav={() => (sidebarOpen ? closeSidebar() : openDrawer())}
             />
           ) : <>
           <div className="ic-topbar-brand">
@@ -1241,7 +1269,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
         </div>
 
         <div className="ic-topbar-right">
-          {/* On phones both counts are the badge of the Agent tab. */}
+          {/* A phone shows running work on the team's and the board's cards, not as a number to deal with. */}
           {!isMobile && state?.activeBuilds?.length > 0 && (
             <span className="ic-badge accent" role="status"
               title={`${translate('phase.building')} ${state.activeBuilds.length}`}
@@ -1257,7 +1285,8 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
             </span>
           )}
 
-          {inboxButton}
+          {/* A phone keeps the desk in 更多 and shows it here only while something waits. */}
+          {(!isMobile || pendingCardCount > 0) && inboxButton}
 
           <button
             type="button"
@@ -1272,80 +1301,50 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
             <span className="ic-kbd ic-search-pill-kbd">⌘K</span>
           </button>
 
-          <button
-            type="button"
-            className="ic-btn icon ic-topbar-shortcuts"
-            onClick={() => setShortcutsOpen(true)}
-            aria-label={translate('app.keyboardShortcuts')}
-            title={translate('app.keyboardShortcuts2')}
-            data-testid="topbar-shortcuts-trigger"
-          >
-            <Keyboard size={16} strokeWidth={1.6} />
-          </button>
-
-          {/* #146 Desktop: both wrappers are display:contents, so these stay inline buttons. Phone (<=860px): they
-              fold into one tray behind 「更多」 and the bar keeps a single row whatever badges / inbox / sign-out show. */}
-          <div className="ic-topbar-tools-wrap" ref={topbarToolsRef}>
+          {/* Phones: shortcuts need a keyboard; language, theme and sign-out are in 更多. */}
+          {isMobile ? phoneTab === 'topics' && (
+            <button type="button" className="ic-btn icon ic-topbar-new" onClick={handleCreateTopic}
+              aria-label={translate('sidebar.newTopic')} title={translate('sidebar.newTopic')} data-testid="mobile-new-topic">
+              <OrbitPlusIcon size={17} strokeWidth={2} />
+            </button>
+          ) : <>
             <button
               type="button"
-              className="ic-btn icon ic-topbar-more"
-              onClick={() => setTopbarToolsOpen(v => !v)}
-              aria-expanded={topbarToolsOpen}
-              aria-controls="ic-topbar-tools"
-              aria-label={translate('app.moreTopbarActions')}
-              title={translate('app.moreTopbarActions')}
-              data-testid="topbar-more"
+              className="ic-btn icon ic-topbar-shortcuts"
+              onClick={() => setShortcutsOpen(true)}
+              aria-label={translate('app.keyboardShortcuts')}
+              title={translate('app.keyboardShortcuts2')}
+              data-testid="topbar-shortcuts-trigger"
             >
-              <Ellipsis size={16} strokeWidth={1.6} />
+              <Keyboard size={16} strokeWidth={1.6} />
             </button>
-            <div
-              id="ic-topbar-tools"
-              className={`ic-topbar-tools${topbarToolsOpen ? ' is-open' : ''}${topbarToolsClosing ? ' is-closing' : ''}`}
-              data-testid="topbar-tools"
-              data-presence={topbarToolsOpen ? 'open' : (topbarToolsClosing ? 'closing' : 'closed')}
-              inert={topbarToolsClosing ? true : undefined}
-              onAnimationEnd={topbarToolsPresence.onAnimationEnd}
-              onClick={e => { if (e.target.closest?.('button')) setTopbarToolsOpen(false) }}
-            >
-              {isMobile && (
-                <button
-                  type="button"
-                  className="ic-btn icon"
-                  onClick={() => handleNavigate('settings')}
-                  aria-label={SETTINGS_NAV.label}
-                  title={SETTINGS_NAV.label}
-                  data-testid="topbar-settings"
-                >
-                  <OrbitSettingsIcon size={16} strokeWidth={1.65} />
-                </button>
-              )}
-              <LanguageSwitch compact />
 
-              {auth?.enabled && auth?.authenticated && (
-                <button
-                  type="button"
-                  className="ic-btn icon"
-                  onClick={onLogout}
-                  aria-label={translate('app.signOut')}
-                  title={translate('app.signOut2', { username: auth.username })}
-                  data-testid="topbar-logout"
-                >
-                  <LogOut size={16} strokeWidth={1.6} />
-                </button>
-              )}
+            <LanguageSwitch compact />
 
+            {auth?.enabled && auth?.authenticated && (
               <button
                 type="button"
-                className="ic-btn icon ic-theme-toggle-btn"
-                onClick={e => handleThemeChange(resolvedTheme === 'dark' ? 'light' : 'dark', e)}
-                aria-label={translate('app.switchTheme')}
-                title={resolvedTheme === 'dark' ? translate('app.useLightTheme') : translate('app.useDarkTheme')}
-                data-testid="topbar-theme"
+                className="ic-btn icon"
+                onClick={onLogout}
+                aria-label={translate('app.signOut')}
+                title={translate('app.signOut2', { username: auth.username })}
+                data-testid="topbar-logout"
               >
-                {resolvedTheme === 'dark' ? <LampSunIcon size={16} strokeWidth={1.65} /> : <LampMoonIcon size={16} strokeWidth={1.65} />}
+                <LogOut size={16} strokeWidth={1.6} />
               </button>
-            </div>
-          </div>
+            )}
+
+            <button
+              type="button"
+              className="ic-btn icon ic-theme-toggle-btn"
+              onClick={e => handleThemeChange(resolvedTheme === 'dark' ? 'light' : 'dark', e)}
+              aria-label={translate('app.switchTheme')}
+              title={resolvedTheme === 'dark' ? translate('app.useLightTheme') : translate('app.useDarkTheme')}
+              data-testid="topbar-theme"
+            >
+              {resolvedTheme === 'dark' ? <LampSunIcon size={16} strokeWidth={1.65} /> : <LampMoonIcon size={16} strokeWidth={1.65} />}
+            </button>
+          </>}
         </div>
       </header>}
 
@@ -1356,14 +1355,14 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
         style={sidebarWidth != null ? { '--sidebar-w': sidebarWidthCss(sidebarWidth) } : undefined}
       >
         {sidebarOpen && (
-          <div className="ic-mobile-scrim" onClick={() => setSidebarOpen(false)} aria-hidden="true" />
+          <div className="ic-mobile-scrim" onClick={closeSidebar} aria-hidden="true" />
         )}
 
         {/* #38 Unified sidebar: 252px column / 68px icon rail (desktop), off-canvas drawer (mobile) */}
         <Sidebar
           update={sidebarUpdate(selfUpdate, release)}
           onUpdate={handleUpdate}
-          navItems={PRIMARY_NAV}
+          navItems={isMobile ? MOBILE_MORE_PAGES.filter(item => item !== SETTINGS_NAV) : PRIMARY_NAV}
           settingsItem={SETTINGS_NAV}
           view={view}
           projects={projects}
@@ -1388,8 +1387,9 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
           rail={sidebarRail}
           isMobile={isMobile}
           mobileOpen={sidebarOpen}
+          projectsFirst={drawerProjects}
           onToggleRail={toggleSidebarRail}
-          onCloseMobile={() => setSidebarOpen(false)}
+          onCloseMobile={closeSidebar}
           onNavigate={id => handleNavigate(id)}
           onSelectProject={id => {
             openProjectBoard(id)
@@ -1475,12 +1475,13 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
                       onResume={handleResumeQuotaPause}
                       onOpenQuota={() => handleNavigate(QUOTA_VIEW_ID)}
                     />
-                    <QuotaStrip
+                    {/* The topic list keeps its first screen for topics; a phone has a tab for quotas. */}
+                    {!(isMobile && phoneTab === 'topics' && !phoneChat) && <QuotaStrip
                       providers={state?.quotaProviders || []}
                       refreshing={refreshingQuotas}
                       onOpenQuota={() => handleNavigate(QUOTA_VIEW_ID)}
                       onRefreshAll={handleRefreshQuotas}
-                    />
+                    />}
                     {isEmptyWorkbench ? (
                       <div className="ic-canvas-empty">
                         <div className="ic-canvas-empty-inner">
@@ -1528,7 +1529,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
                         catalogRevision={catalogRevision}
                         incomingCardRef={incomingCardRef}
                         onConsumeIncomingCard={() => setIncomingCardRef(null)}
-                        onSelectTodo={setSelectedTodoId}
+                        onSelectTodo={openTodo}
                         onSelectTopic={handleJumpToTopic}
                         onOpenCreateTodo={openCreateTodo}
                         onCreateTopic={handleCreateTopic}
@@ -1539,8 +1540,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
                         onAssignTopic={handleAssignTopic}
                         deckCards={deckCards}
                         onOpenDeck={openDeck}
-                        phonePanel={shownPhonePanel}
-                        onPhonePanel={setPhonePanel}
+                        phonePanel={phoneChat ? 'chat' : phone.panel}
                         phoneHome={isMobile && (
                           <MobileHome
                             projects={projects}
@@ -1548,18 +1548,11 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
                             todos={todos}
                             topicPage={state?.page?.topics || null}
                             todoCounts={state?.todoCounts || null}
-                            pendingCount={pendingCardCount}
                             pendingByTopic={pendingCardsByTopic}
-                            readCursors={topicReadCursors}
-                            topicReplies={topicReplies}
+                            unreadTopics={phoneUnreadTopics}
+                            shown={phoneTab === 'topics' && !phoneChat}
+                            memory={topicListRef.current}
                             onSelectTopic={openTopic}
-                            onCreateTopic={handleCreateTopic}
-                            onOpenBoard={() => {
-                              // The counts cover every project; the board has to show the same cards.
-                              setBoardScope('all')
-                              setPhonePanel('board')
-                            }}
-                            onOpenDeck={() => openDeck('')}
                             onLoadMoreTopics={loadMoreTopics}
                           />
                         )}
@@ -1573,7 +1566,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
                           <>
                             {pendingCardCount > 0 && inboxButton}
                             <button type="button" className="ic-btn icon ghost ic-mobile-menu-btn"
-                              onClick={() => setSidebarOpen(v => !v)} aria-expanded={sidebarOpen}
+                              onClick={() => (sidebarOpen ? closeSidebar() : openDrawer())} aria-expanded={sidebarOpen}
                               aria-label={sidebarOpen ? translate('app.closeNavigation') : translate('app.openNavigation')}>
                               <Menu size={18} strokeWidth={1.7} />
                             </button>
@@ -1583,7 +1576,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
                     )}
                   </div>
                 ) : view === 'agents' ? (
-                  <AgentsView state={state} catalogRevision={catalogRevision} onStateUpdated={applySnapshot} onDirtyChange={handleViewDirtyChange} notify={notify} />
+                  <AgentsView state={state} phone={isMobile} catalogRevision={catalogRevision} onStateUpdated={applySnapshot} onDirtyChange={handleViewDirtyChange} notify={notify} />
                 ) : view === 'schedules' ? (
                   <SchedulesView state={state} notify={notify} />
                 ) : view === 'knowledge' ? (
@@ -1637,15 +1630,37 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
         </main>
       </div>
 
-      {isMobile && !phoneChat && (
+      {/* In the flow under every page, the chat included: no page is a dead end, and nothing can lie under the bar. */}
+      {isMobile && (
         <MobileTabBar
-          items={PRIMARY_NAV}
-          view={view}
-          onNavigate={handleNavigate}
+          items={PHONE_TABS.map(id => ({ id, ...MOBILE_PRIMARY_TABS[id] }))}
+          current={phoneTab}
+          sheetOpen={moreOpen}
+          onSelect={handlePhoneTab}
           badges={{
-            workbench: { count: pendingCardCount, tone: 'warn', title: translate('approvalInbox.decisionsNeeded', { count: pendingCardCount }) },
-            agents: { count: activeBuildCount + activeReviewCount, tone: 'accent', title: translate('mobile.badgeActivity', { builds: activeBuildCount, reviews: activeReviewCount }) },
+            // New replies are read on 话题, decisions are made from 看板 (its page head opens the Wish Desk).
+            topics: { count: phoneUnreadTopics.size, tone: 'accent', title: translate('mobile.badgeUnread', { count: phoneUnreadTopics.size }) },
+            board: { count: pendingCardCount, tone: 'warn', title: translate('approvalInbox.decisionsNeeded', { count: pendingCardCount }) },
           }}
+        />
+      )}
+      {isMobile && (
+        <MobileMoreSheet
+          open={moreOpen}
+          onClose={() => setMoreOpen(false)}
+          pages={MOBILE_MORE_PAGES}
+          view={activeView}
+          pendingCount={pendingCardCount}
+          onNavigate={id => handleNavigate(id)}
+          onOpenProjects={() => openDrawer(true)}
+          onOpenDeck={() => openDeck('')}
+          onOpenSearch={() => setCmdOpen(true)}
+          onCreateTopic={handleCreateTopic}
+          onCreateTodo={openCreateTodo}
+          dark={resolvedTheme === 'dark'}
+          onToggleTheme={e => handleThemeChange(resolvedTheme === 'dark' ? 'light' : 'dark', e)}
+          username={auth?.enabled && auth?.authenticated ? auth.username : ''}
+          onLogout={onLogout}
         />
       )}
 
@@ -1712,14 +1727,8 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
         resolvedTheme={resolvedTheme}
         palette={palette}
         onClose={() => setCmdOpen(false)}
-        onSelectTodo={id => {
-          setView('workbench')
-          setSelectedTodoId(id)
-        }}
-        onSelectTopic={id => {
-          openChat()
-          setActiveTopicId(id)
-        }}
+        onSelectTodo={openTodo}
+        onSelectTopic={openChat}
         onSelectProject={openProjectBoard}
         onCreateTopic={handleCreateTopic}
         onOpenDeck={() => openDeck('')}
@@ -1744,10 +1753,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
         state={state}
         onCardsRefresh={refreshDeckCards}
         onStateUpdated={applySnapshot}
-        onSelectTodo={id => {
-          setView('workbench')
-          setSelectedTodoId(id)
-        }}
+        onSelectTodo={openTodo}
         onSelectTopic={handleJumpToTopic}
         onClose={() => {
           setDeckOpen(false)

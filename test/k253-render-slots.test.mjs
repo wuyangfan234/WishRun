@@ -472,18 +472,22 @@ const server = require('http').createServer((q, r) => { r.statusCode = 404; r.en
   writeFileSync(taken + '.tmp', String(port))
   renameSync(taken + '.tmp', taken)
 })`
-for (const [fault, fails, readyMs, reason] of [
+const noPort = 'for arg in "$@"; do shift; case "$arg" in --remote-debugging-port=*) ;; *) set -- "$@" "$arg";; esac; done'
+// `shows` is the line of the Chromium that goes wrong. The healthy one may need longer than `readyMs` on a busy machine.
+for (const [fault, fails, readyMs, reason, shows] of [
   ['its Chromium exits', () => "echo 'no usable display' >&2; exit 7", undefined,
     /^slot [01] failed while waiting for both slots to hold Chromium: Error: Chromium exited before DevTools came up \(code=7 signal=null\)\n.*\nno usable display/],
-  ['its Chromium never opens a DevTools port', () => `for arg in "$@"; do shift; case "$arg" in --remote-debugging-port=*) ;; *) set -- "$@" "$arg";; esac; done`, 4000,
-    /^timed out after 4000ms .*\nslot [01] is not ready\n.*\.host: Chromium pid \d+ runs, but has not reported a DevTools port\n[^]*\nslot [01] is ready: \{/],
+  ['its Chromium never opens a DevTools port', () => noPort, 4000,
+    /^timed out after 4000ms .*\nslot [01] is not ready\n.*\.host: Chromium pid \d+ runs, but has not reported a DevTools port\n[^]*\nslot [01] is ready: \{/,
+    /has not reported a DevTools port/],
   // Chromium binds a free port itself now, so nothing real does this any more: the profile names the port of a stranger.
   ['another process has its DevTools port', root => `for arg in "$@"; do case "$arg" in --user-data-dir=*) profile="\${arg#*=}";; esac; done
 mkdir -p "$profile"
 '${process.execPath}' -e "${squat}" "$profile/DevToolsActivePort" '${root}/taken' </dev/null >/dev/null 2>&1 &
 until [ -f '${root}/taken' ]; do sleep 0.05; done
 for arg in "$@"; do shift; case "$arg" in --remote-debugging-port=*) arg="--remote-debugging-port=$(cat '${root}/taken')";; esac; set -- "$@" "$arg"; done`, 4000,
-    /^timed out after 4000ms .*\nslot [01] is not ready\n.*\.host: Chromium pid \d+ runs, DevTools port \d+: 127\.0\.0\.1 is something else \(HTTP 404\), \[::1\] (?:is Chromium|does not answer).*\n[^]*\nslot [01] is ready: \{/],
+    /^timed out after 4000ms .*\nslot [01] is not ready\n.*\.host: Chromium pid \d+ runs, DevTools port \d+: 127\.0\.0\.1 is something else \(HTTP 404\), \[::1\] (?:is Chromium|does not answer).*\n[^]*\nslot [01] is ready: \{/,
+    /127\.0\.0\.1 is something else/],
 ]) {
   test(`#391 a slot that cannot get ready because ${fault} is reported with that reason`, {
     skip: (!binary && 'Chromium unavailable') || (process.platform === 'win32' && 'POSIX shell'),
@@ -492,9 +496,20 @@ for arg in "$@"; do shift; case "$arg" in --remote-debugging-port=*) arg="--remo
     // The first launch is the real one, the second goes wrong. The stand-in writes into the probe's own directory, which
     // stays until all its processes have ended (#397).
     const env = root => ({ INFINITE_CODE_CHROMIUM: standInChromium(root, { binary, fails: fails(root) }) })
-    await assert.rejects(runMultiSlotSigtermProbe(t, { env, readyMs }), { message: reason })
+    await assert.rejects(runMultiSlotSigtermProbe(t, { env, readyMs, shows }), { message: reason })
   })
 }
+
+test('#436 a healthy slot that needs longer than the budget of the one that goes wrong is still reported as ready', {
+  skip: (!binary && 'Chromium unavailable') || (process.platform === 'win32' && 'POSIX shell'),
+  timeout: PROBE_QUOTA_WAIT_MS + 90_000,
+}, async t => {
+  // No Chromium is up within 1ms, however fast the machine.
+  const env = root => ({ INFINITE_CODE_CHROMIUM: standInChromium(root, { binary, fails: noPort }) })
+  await assert.rejects(runMultiSlotSigtermProbe(t, { env, readyMs: 1, shows: /has not reported a DevTools port/ }), {
+    message: /^timed out after 1ms .*\nslot [01] is not ready\n.*\.host: Chromium pid \d+ runs, but has not reported a DevTools port\n[^]*\nslot [01] is ready: \{/,
+  })
+})
 
 test('#401 of two launches at the same moment only one is the real Chromium, and each is on record', {
   skip: process.platform === 'win32' && 'POSIX shell',

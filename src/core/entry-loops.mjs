@@ -20,7 +20,7 @@ export function createAutonomyLoops({
   topicStopPending, topicCompacting, hasPendingTopicOutbox, settleTopicModelSelection,
   sendTopicMessage, wakeCarrier, cancelQueuedWakeCopy, wakeManagingTopic,
   gateOwnerFor, readTodoBaseDrift, isSessionUnsettled, startBuild, runIndependentReview, drainTodoQueue,
-  pickAgentByRole, syncQuotaPause, quotaPauseForTodo, confirmInterruptedStops,
+  pickAgentByRole, syncQuotaPause, quotaPauseForTodo, confirmInterruptedStops, isReviewHeld,
 }) {
   // ── #64 autonomy loops ──────────────────────────────────────────────────────────────────────────────────────
   // Six bounded loops that keep a chain moving without a person: the wake ledger (resend a wake that did not land),
@@ -204,7 +204,12 @@ export function createAutonomyLoops({
   // Resend pass. A pending row older than wakeResendMs (≥ the 120 s handle: no call that could still be delivering
   // it is alive) is sent again with the same key while the Chief is idle; attempts reaching wakeMaxAttempts → dropped
   // with one timeline line. A card that left the wake's phase settles it; a topic switched off AUTO drops it.
+  let topicsRepaired = false
   async function tickWakeLedger(now, a) {
+    if (!topicsRepaired) { // #431 once per process: a finished card gets no further wake that would repair it
+      topicsRepaired = true
+      db.repairTodoTopics()
+    }
     let resent = 0
     let settled = 0
     let dropped = 0
@@ -219,7 +224,8 @@ export function createAutonomyLoops({
       const isTopicWake = !String(row.todoId || '').trim()
       const todo = isTopicWake ? null : db.getTodo(row.todoId)
       const topic = db.getTopic(row.topicId)
-      if ((!isTopicWake && !todo) || !topic || !topic.autopilot || topic.archived) {
+      const topicLost = Boolean(todo && !topic) // #431
+      if (!topicLost && ((!isTopicWake && !todo) || !topic || !topic.autopilot || topic.archived)) {
         db.updateWakeLog(row.id, { status: 'dropped' }, { from: 'pending' })
         dropped += 1
         continue
@@ -227,6 +233,12 @@ export function createAutonomyLoops({
       if (todo && row.phase && todo.phase !== row.phase) {
         db.updateWakeLog(row.id, { status: 'settled' }, { from: 'pending' })
         settled += 1
+        continue
+      }
+      if (topicLost) { // a row of its own for the topic that takes over; without one the card gets a timeline line
+        db.updateWakeLog(row.id, { status: 'dropped' }, { from: 'pending' })
+        if (await wakeManagingTopic(todo, row.trigger, row.summary, { wakeKey: row.wakeKey, wokenTopicId: row.topicId })) resent += 1
+        else dropped += 1
         continue
       }
       // Pause resend countdown cleanly while Chief is quota-paused or user paused the topic queue.
@@ -310,6 +322,7 @@ export function createAutonomyLoops({
           if (!isGateFail || t.quotaBlockedAt || restartInterruption(t)) continue
         }
         if (t.question && !t.question.answeredAt) continue // waiting for the user's answer, not for the Chief
+        if (isReviewHeld(t.id)) continue // #426 its review starts by itself once the host has memory again
         if (activeBuilds.has(t.id) || activeReviews.has(t.id) || inFlightMerges.has(t.id) || settlingRuns.has(t.id)) continue
         const since = cardActivityAt(t)
         if (now - since < a.gateResweepMs) continue
@@ -631,9 +644,12 @@ export function createAutonomyLoops({
 const MAINTENANCE_EVERY_MS = 24 * 60 * 60 * 1000
 export const MAINTENANCE_KV = 'maintenance.daily'
 const HYGIENE_STARTUP_MIN_GAP_MS = 60 * 60 * 1000
+// #439 How long the settled past of a run is kept. The kernel side goes first and well before its receipt.
+const KERNEL_RETENTION_MS = 14 * 24 * 60 * 60 * 1000
+const RECEIPT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
 
 export function createDailyMaintenance({
-  db, clock, wallClock, setTimeout, clearTimeout, emit, log, isStopping, hygiene, hygieneService, activeTopicRuns,
+  db, runtime, clock, wallClock, setTimeout, clearTimeout, emit, log, isStopping, hygiene, hygieneService, activeTopicRuns,
   syncWorkJournal,
 }) {
   let maintenanceInFlight = false
@@ -706,6 +722,45 @@ export function createDailyMaintenance({
     return { enabled: Boolean(s.topicAutoArchive), days, dryRun, candidates: candidates.length, archived }
   }
 
+  // #439 kernel.sqlite had no retention at all. Three steps, ORDER MATTERS:
+  //   1. runInputsCleared   prompts that the session's messages hold as well     (kernel.sqlite)
+  //   2. outboxDeleted      settlement_outbox rows applied long ago              (kernel.sqlite)
+  //   3. receiptsDeleted    applied_settlements of runs step 2 has let go        (infinite-code.sqlite)
+  // INVARIANT: a receipt never goes before its outbox row, or a restore check reports the run as a lost result. So step 3
+  // runs only after both kernel steps succeeded, and only with the list of rows they left. Any failure on that side, the
+  // reading of the list included, leaves every receipt alone until the next pass. Nothing here awaits: no turn can settle
+  // between the steps.
+  function runKernelRetention(now) {
+    if (typeof runtime?.pruneAppliedOutbox !== 'function') return { skipped: 'no-runtime' }
+    const report = {}
+    const errors = {}
+    const step = (name, run) => {
+      try {
+        report[name] = run()
+      } catch (err) {
+        errors[name] = String(err?.message || err).slice(0, 200)
+      }
+    }
+    step('runInputsCleared', () => runtime.clearOldRunInputs({ olderThanMs: KERNEL_RETENTION_MS, now }))
+    step('outboxDeleted', () => runtime.pruneAppliedOutbox({ olderThanMs: KERNEL_RETENTION_MS, now }))
+    let kernelOutboxRunIds = null // the run ids themselves; an empty list is a success, null means it was not read
+    if (Object.keys(errors).length === 0) {
+      step('outboxKept', () => {
+        const ids = runtime.listOutboxRunIds()
+        kernelOutboxRunIds = ids
+        return ids.length
+      })
+    }
+    if (Object.keys(errors).length === 0 && Array.isArray(kernelOutboxRunIds)) {
+      step('receiptsDeleted', () => db.pruneAppliedSettlements({ olderThanMs: RECEIPT_RETENTION_MS, now, kernelOutboxRunIds }))
+    } else {
+      report.receiptsSkipped = 'kernel-side-failed'
+    }
+    if (Object.keys(errors).length) report.errors = errors
+    log?.[report.errors ? 'warn' : 'info']?.('[core] kernel retention', report)
+    return report
+  }
+
   async function tickMaintenance(now = clock()) {
     if (isStopping() || maintenanceInFlight) return { ran: false }
     const last = db.getKv(MAINTENANCE_KV, null)
@@ -744,6 +799,8 @@ export function createDailyMaintenance({
       // #150: another sweep (manual / startup) was still running, so the daily one did not happen. Recording the day as
       // done would throttle it for 24 h: leave the record alone, the next poll runs maintenance again.
       if (swept?.reason === 'in-flight') return { ran: false, reason: 'hygiene-in-flight', at: now }
+      // #439: after the check above, so a pass that is going to be repeated does not prune twice.
+      const kernelRetention = runKernelRetention(now)
       // #142: lightweight read-only memory governance stats (never mutates memories or wakes the lead).
       let memoryGovernance
       try {
@@ -760,6 +817,7 @@ export function createDailyMaintenance({
         hygiene: swept?.ran
           ? { reason: swept.reason, dryRun: swept.dryRun, totals: swept.totals, ms: swept.ms }
           : { error: swept?.error || swept?.reason || 'not-run' },
+        kernelRetention,
         memoryGovernance,
       }
       db.setKv(MAINTENANCE_KV, report)

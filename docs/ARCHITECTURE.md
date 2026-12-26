@@ -64,7 +64,7 @@
 | `src/http.mjs` | 纯 HTTP 安全护栏（`isAllowedHost` / `isAllowedOrigin` / `isLanHostname` / `parseAllowedHosts` / `safeJoin` / `MIME` / `listLanUrls`） |
 | `src/server.mjs` | 独立 HTTP/SSE/FS 服务：`web/dist/` 静态托管、免登录的存活接口 `/up`（进程号、提交号，见 `src/release-meta.mjs`）、`/api/system/info`、`/api/fs/list`、`/api/messages` SSE、`/api/sessions/*` REST+SSE、`/api/documents/:id`（文档 Markdown 原文）、`/api/rpc/:name` |
 | `src/artifact-routes.mjs` | 可交互产物的预览、外壳页、列表与 ZIP 下载路由，以及 CSP（#359） |
-| `src/core/` | 原生多 Agent 编排后端：`index.mjs`、`orchestrator.mjs`、`db.mjs`、`state-machine.mjs`、`git-engine.mjs`、`gate-runner.mjs`、`failover.mjs`、`schedule-engine.mjs`、`quota-engine.mjs`、`diff-budget.mjs`、`prompts.mjs`、`mcp-tools.mjs`，标记「用户要结束这张卡」的 `card-stop.mjs`（#414），以及关闭闲置引擎会话的 `idle-sessions.mjs`（#417） |
+| `src/core/` | 原生多 Agent 编排后端：`index.mjs`、`orchestrator.mjs`、`db.mjs`、`state-machine.mjs`、`git-engine.mjs`、`gate-runner.mjs`、`failover.mjs`、`schedule-engine.mjs`、`quota-engine.mjs`、`diff-budget.mjs`、`prompts.mjs`、`mcp-tools.mjs`，标记「用户要结束这张卡」的 `card-stop.mjs`（#414），关闭闲置引擎会话的 `idle-sessions.mjs`（#417），以及判断主机内存压力的 `host-pressure.mjs`（#426） |
 | `src/session-runtime.mjs` | 每会话串行队列、SQLite 会话与消息持久化、多引擎路由（`HARNESS_NOT_INSTALLED`）、终态事件分发 |
 | `src/mcp-bridge.mjs` | 每会话 Streamable HTTP MCP 桥（默认 `serverName = 'infinite-code'`，G15 120s 预算，G18 协议协商与回环校验） |
 | `src/events.mjs` | 内存事件总线（精确名 / `前缀.*` / `*`） |
@@ -174,7 +174,14 @@
   - 该模块经由各结算工厂回放，所以在 `createRuntimeEventHandlers` 之后创建。`runStartupRecovery` 仍在注册 MCP 工具之后执行一次。系统视图通过 `() => getBootRecoveryReport()` 读取报告。
 - [`entry-loops.mjs`](../src/core/entry-loops.mjs) 放轮询定时器驱动的两类周期工作。两个工厂相互独立，各自持有状态，在编排器里分别创建：
   - `createAutonomyLoops` 负责 #64 的六个自主循环：唤醒账本补发、关口重扫、停滞重扫、自愈重开、重启续跑和句柄结束后的续发。它持有 kv_state 中的循环设置、循环统计和三张待办表，并把它们交给系统视图读取，所以要在轮询定时器和系统视图之前创建。每次 tick 都先核对上一进程留下的未确认停止。这一步属于启动恢复模块，而该模块创建得更晚，所以注入的是 `(now, a) => confirmInterruptedStops(now, a)`，在 tick 执行时才查找。
-  - `createDailyMaintenance` 负责 #59 每日维护、保留状态读取和 #150 启动卫生清扫。每日维护依次补同步工作流水，自动归档话题，执行保留清理、卫生清扫和记忆治理统计。它每 24 小时最多运行一次，结果写入 `maintenance.daily`，耗时取自注入的 `wallClock`。卫生服务要根据运行表计算活跃卡片，所以仍由编排器装配后注入。启动清扫的一次性定时器通过注入的 `setTimeout` 排定并 `unref`，`beginShutdown` 调用 `cancelStartupHygiene()`，经注入的 `clearTimeout` 取消。它在轮询定时器之前创建。`syncWorkJournal` 属于更晚创建的合入结算，每次调用时再查找。
+  - `createDailyMaintenance` 负责 #59 每日维护、保留状态读取和 #150 启动卫生清扫。每日维护依次补同步工作流水，自动归档话题，执行保留清理、卫生清扫、内核库保留清理（#439，见下）和记忆治理统计。它每 24 小时最多运行一次，结果写入 `maintenance.daily`，耗时取自注入的 `wallClock`。卫生服务要根据运行表计算活跃卡片，所以仍由编排器装配后注入。启动清扫的一次性定时器通过注入的 `setTimeout` 排定并 `unref`，`beginShutdown` 调用 `cancelStartupHygiene()`，经注入的 `clearTimeout` 取消。它在轮询定时器之前创建。`syncWorkJournal` 属于更晚创建的合入结算，每次调用时再查找。
+  - 内核库保留清理（#439）分三步，顺序不能换，行数写入 `maintenance.daily` 的 `kernelRetention`：
+    1. 清空结束超过 14 天的 `runs.input`，前提是该会话的 `messages` 里有正文完全相同的用户消息。没开跑就取消的运行没有这条消息，原文保留。
+    2. 删除已结算超过 14 天的 `settlement_outbox` 行。每个会话最近一次运行的行一直保留：用户对空闲话题点「停止」时会回到这次运行，找不到结算行就会新写一条未结算的。
+    3. 删除超过 30 天的 `applied_settlements` 回执。内核库还有对应结算行的、话题当前运行的、所属卡片未归档或未结束的都保留。
+    - 回执不能先于结算行删除，否则恢复检查会把它报成丢失的结果。所以前两步任一步失败，或读不到内核库剩余的结算行，第三步整步跳过，留到下次维护。每步每次最多处理 5 批、每批 2000 行。
+    - 已知边界：备份先拷内核库、后拷编排库。如果这次清理正好落在两次快照之间，并且同一次删掉了某个运行的结算行和回执，这组备份的恢复检查会把它报成孤儿。回复不会丢，恢复后的下一次维护会清掉这一行。
+    - 可用[内核库保留清理测试](../test/k439-kernel-retention.test.mjs)复核。
 
 编排器注入的定时器都写成 `(...a) => setTimeout(...a)` 这样的转调，每次调用时才查找全局函数，与拆分前内联代码的时机相同。测试在引擎创建之后再用 `t.mock.timers` 接管全局定时器，仍能驱动启动清扫。
 
@@ -210,6 +217,7 @@
 | [`card-views.mjs`](../src/core/card-views.mjs)、[`card-writers.mjs`](../src/core/card-writers.mjs) | 声明式卡片的证据、交付快照、读取、创建与修订 | #299 |
 | [`state-views.mjs`](../src/core/state-views.mjs)、[`system-views.mjs`](../src/core/system-views.mjs) | 看板快照、任务详情、系统配置与诊断等只读视图 | #301 |
 | [`topic-queue.mjs`](../src/core/topic-queue.mjs)、[`schedule-service.mjs`](../src/core/schedule-service.mjs) | 话题待发队列、唤醒账本辅助、定时调度 | #302 |
+| [`external-waits.mjs`](../src/core/external-waits.mjs) | 等待指定提交的 GitHub CI，结束后唤醒话题一次 | #429 |
 | [`outbox-helpers.mjs`](../src/core/outbox-helpers.mjs)、[`merge-settlement.mjs`](../src/core/merge-settlement.mjs) | outbox 归属、串行与冲突记录，合入结算 | #303 |
 | [`build-settlement.mjs`](../src/core/build-settlement.mjs)、[`review-settlement.mjs`](../src/core/review-settlement.mjs)、[`runtime-events.mjs`](../src/core/runtime-events.mjs) | 构建与审查结算，运行时事件的分类、记录与方案评审结算 | #304 |
 | [`startup-recovery.mjs`](../src/core/startup-recovery.mjs)、[`entry-loops.mjs`](../src/core/entry-loops.mjs) | 启动对账与孤儿恢复；轮询驱动的自主循环、每日维护与启动卫生清扫 | #305 |
@@ -418,9 +426,9 @@
 - 每次请求超时 5 秒，失败后分别等待 1、2、4 秒重试。手动测试仅使用已保存的地址发送一次，忽略事件开关、间隔和静默。更换通道配置或关闭通道会取消旧队列。重启后保留去重记录，未完成的内存队列标为已取消。
 - `settings.notifications_json` 存储可用的通道凭据，请保护本机数据库及备份。专用用户 RPC 为 `get-notifications`、`save-notifications` 和 `test-notification`。通过 `GET /api/notifications` 也可读取掩码配置（SendKey 回显为 `SCT****`）、只读标记 `legacyWebhookConfigured` 与最近 20 项投递元数据。保存时保留原掩码可沿用凭据，更换飞书地址须重新填写签名密钥。通道配置不进入看板快照、MCP、事件流或投递日志。
 
-## 原生 MCP 工具（52 个）
+## 原生 MCP 工具（53 个）
 
-`src/core/mcp-tools.mjs` 的 `NATIVE_MCP_TOOL_NAMES` 是唯一清单，工具数由 `test/core-orchestrator-mcp.test.mjs`（`tools/list` 长度）与 `test/k73-reply-length.test.mjs` 等断言为 52。
+`src/core/mcp-tools.mjs` 的 `NATIVE_MCP_TOOL_NAMES` 是唯一清单，工具数由 `test/core-orchestrator-mcp.test.mjs`（`tools/list` 长度）与 `test/k73-reply-length.test.mjs` 等断言为 53。
 
 | 分组 | 工具 |
 | --- | --- |
@@ -429,10 +437,12 @@
 | 话题 | `rename_topic` `update_topic_brief` `set_topic_project` `get_topic_messages` |
 | 系统 | `get_system_config` `configure_chief` |
 | 记忆 | `list_memories` `get_memory` `manage_memory` `propose_memory` `curate_memories` |
-| 定时 | `list_schedules` `create_schedule` `update_schedule` `delete_schedule` |
+| 定时与外部等待（#429） | `list_schedules` `create_schedule` `update_schedule` `delete_schedule` `wait_for_external` |
 | 文档（#73、#154） | `save_document` `list_documents` `get_document` |
 | 声明式卡片（#248） | `list_cards` `get_card` `create_card` `get_delivery_snapshot` |
 | 可交互产物（#359） | `publish_artifact` `list_artifacts` `read_artifact` |
+
+写工具发给模型的 `content` 是精简回执（#442）。卡片写工具保留标识、阶段、门禁与审查结论、`deliverable.text` 前 2000 字、timeline 末 8 条和同级字段，省略量写在 `omitted`，目标是每次不超过 8000 字符。`ask_user` 只回卡号、首题与选项，`rename_topic`、`update_topic_brief`、`set_topic_project` 的话题只回 `id`、`title`、`projectId`、`brief`、`running`。全文用 `get_todo_detail` 或 `get_card` 读取。工具在进程内返回的 `data` 和 RPC 仍是完整对象。错误文本超过 4000 字符时保留首尾并注明省略量。
 
 `list_todos` 按更新时间倒序返回任务卡摘要，含依赖、阻塞、排队与执行者进展信息。每页默认 50 张，`limit` 可设为 1–100。若 `hasMore` 为真，沿用筛选条件，把 `nextCursor` 作为下一次的 `cursor`。单卡详情和对话分别用 `get_todo_detail` 和 `get_todo_conversation` 读取。列表不携带整批对话和差异，避免大项目触发 Hermes 的 10 MiB HTTP 响应上限。依赖信息过多时，每页可能少于 `limit` 张，是否还有下一页以 `hasMore` 为准。
 
@@ -446,6 +456,18 @@
 - **每轮提醒**：`buildAgentTodosPromptBlock` 把固定的使用说明和当前清单拼进每一轮构建提示词。首轮、自动重试和重启续跑经 `buildWorkerPrompt`，补充指令、返工、答复和排队续跑经 `launchOrFallbackResume`。结算记录里的 `instructions` 不含这一段，重启后按当时的清单重新生成。审查会话不注入。
 
 声明式决策/交付卡片协议（#248，OPT-1 切片 1）持久化在 `cards` 与仅追加的 `card_observations` 表（纯声明式 JSON Schema，严禁 HTML/JS/CSS/iframe、预选选项或调用方伪造 `facts`），每张卡持有不可变 `lifecycle_id` 与随每次修订轮换的 `offer_id`，支持 `decision | delivery | plan | note` 四类及 `open | put_aside | resolved | declined` 四态。`ask_user` 向后兼容扩展 `questions[]`（多题、选项 `pro`/`con` 取舍、`recommended`/`default` 仅标记不预选、每题行内手写兜底）、`evidence[]` 与可选 7 维 `risk` 自评并保持 `todo.question`/`topic.waiting` 契约不变。拍板/暂搁/重开/拒绝仅通过工作台用户 RPC（`resolve-card` / `acknowledge-cards` / `put-aside-card` / `reopen-card` / `decline-card`）执行且强制校验 `offerId` 防陈旧误点（陈旧返回 409 `CARD_STALE_OFFER`）；`get-delivery-snapshot` / `get_delivery_snapshot` 为 `review`（UI 确认/手动合入）、部署红线与完成卡提供来自内核真实记录的宿主权威事实快照。
+
+### 等待外部条件（#429）
+
+`wait_for_external` 把等待登记到 `external_waits` 表，由 [`external-waits.mjs`](../src/core/external-waits.mjs) 在内核里检查，期间不占用会话。条件只有一种：指定完整 SHA 的 GitHub CI，经本机 `gh` 登录读取。不支持任意网址和 shell 命令。只有话题的总管会话能调用，也只能看到和取消本话题的等待。
+
+- **状态**：`armed → matched | failed | expired | cancelled`，只走一次，更新语句以 `state = 'armed'` 为条件。`reason` 区分 CI 未通过（`ci_failed`）和连续查询出错（`query_failed`）。
+- **判定**：只认 `head_sha` 与登记的 SHA 完全相同的检查和工作流运行。全部结束后才下结论。没有任何检查，或全部是跳过，都继续等到截止时间。同一工作流有多次运行时以最新一次为准。除检查外还读工作流运行，因为带 `needs` 的任务在前置任务结束前没有检查记录，只看检查会提前判通过。
+- **节拍**：不另设定时器，由 `schedulePollMs` 的轮询驱动。间隔按已等时长取 30、60、120、300 秒，最多提前 20%。同一提交被多个话题等待时共用一次请求，每次轮询最多查 10 个提交。
+- **错误**：403、429 和限流文案只退避，期间暂停全部检查，从 60 秒翻倍到 15 分钟。5xx、超时和断网同样只退避。未登录、仓库或提交不存在等错误连续 5 次判 `failed`，读到一次结果即清零。
+- **上限**：每话题 20 条、全局 200 条进行中的等待。同一话题对同一提交 24 小时内最多登记 12 次，用来拦住重复登记的循环。同话题同 `dedupeKey` 只保留最新一条。截止时间最长 24 小时，默认 60 分钟，内核不续期。
+- **唤醒**：消息只写状态、SHA、失败项和链接，不触发推送、合入或部署。确定没有送达时隔 1 分钟和 5 分钟重试，共 3 次。发送途中内核中断则标为 `unknown`，自己不再发，是否补发由唤醒账本决定。话题未开 AUTO 时只留系统消息。总管额度暂停时最多保留 24 小时。超过截止时间 1 小时才发现的超时只改库，不通知。
+- **回滚**：只新增一张表，`PRAGMA user_version` 不变。旧版本不读这张表，可直接回退，未完成的等待在再次升级后按截止时间处理。结束 30 天的记录在登记新等待时清理。
 
 ### 拍板只在许愿台（#346）
 
@@ -614,6 +636,8 @@ const report = await core.dispatchRpc('get-injection-diagnostics', {
 
 - **提示词**：`src/core/prompts.mjs` `buildChiefInstructions()` 在「执行准则」之后固定输出「回复长度纪律」一节（`buildReplyDisciplineSection`），上限取设置 `chiefReplyMaxChars`（默认 1200，范围 400–10000，可在「设置 → 高级与诊断 → 运行阈值与安全阀」调整）；同一会话的后续每轮在用户输入后追加一行 `[回复纪律]` 提醒（`buildReplyDisciplineReminder`），防止长会话或压缩后丢失。
 - **会话可视块（#334）**：设置 `chiefVisualBlocksEnabled`（默认开启，「设置 → 常规 → 对话默认」）打开时，首轮提示词在「回复长度纪律」之后加入 `CHIEF_VISUAL_BLOCK_RULES`，说明 `bar`、`line`、`steps` 三种 `wishrun-visual` 代码块的用法，多方案对比只用 Markdown 表格。规则正文由测试用 SHA-256 锁定，改字须重新实测。规则计入 `computeChiefInstructionsKey`，切换开关后现存会话在下一轮收到规则更新：开启时补发全文，关闭时说明停用。关闭时首轮提示词不含任何可视块内容。主程与审查官的提示词不受影响，MCP 不提供修改这个开关的入口。
+- **重点高亮（#430）**：`==短语==` 渲染成 `<mark class="ic-md-mark">`，`RichContent` 与 HTML 字符串输出共用 `parseInlineTokens`。两端必须恰好是两个 `=`、紧贴文字、在同一行，内部可含粗体、代码和链接。行内代码、代码块、链接与图片地址，以及 `rc==0`、`?t=ab==&u=1` 这类两侧都贴着英文字符的写法不解析。底色 `--mark-bg` 取各配色自己的 `--accent-border` 半透明叠加，随主题色变化（晴蓝的边框色很饱和，单独降低浓度）；文字和其中的链接都用正文墨色。用户气泡是强调色实底，改用 `--accent-block-hover`。使用规则 `CHIEF_HIGHLIGHT_RULES` 只给总管（每条回复 0～3 处、单处 ≤20 字），写进首轮提示词、`computeChiefInstructionsKey` 和热更新通知，不随可视块开关变化，正文因此不能提到可视块。回复通知的摘要会去掉高亮符号。
+- **规则热更新按分区补发（#440）**：`chiefRuleSections` 把通知正文分成 9 个分区：`context`（身份、回复字数、AUTO、绑定项目或项目映射与归属分诊）、`visualBlocks`、`highlight`、`dispatch`、`completion`、`visualDecision`、`agents`、`soul`、`charter`。签名 `computeChiefInstructionsKey` 形如 `parts:<规则版本>:<分区>=<哈希>,…`，沿用 `topics.instructions_key` 列。哈希取自通知实际显示的文本，算之前按 id 排序并去掉话题 id，所以职责第 72 字之后的改动、列表顺序和话题编号都不触发补发。现存会话只收到哈希变化的分区，头部写明未列出的分区继续有效；灵魂或章程被清空时明说作废。旧格式签名和其他规则版本的签名收到一次全文。改规则正文不必提高 `CHIEF_RULES_VERSION`，哈希会自己变；删除分区或改变分区含义时才要提高。首轮提示词里「当前话题」一行排在 Agent 名单之后，已归属项目的话题之间能共用更长的缓存前缀。
 - **`save_document`** 只要求 `title` 和 `content`（Markdown，正文上限 200000 字符，超限拒绝）。总管和任务卡会话新建文档默认 `kind=report`，传 `document_id` 更新时保留原类型。可选 `tags` 存入 `meta.tags`。显式传入的 `project_id`、`topic_id` 优先，省略时按 `todo_id` 指定的卡片确定归属。未传 `todo_id` 时，更新沿用原文档归属，新建沿用调用会话归属。
 - **引用语法**：`reference` 是普通 Markdown 链接 `[标题](/api/documents/<id> "N 字")`，源码可读、复制到外部不失真；`GET /api/documents/<id>` 返回 `text/markdown` 原文（`?download=1` 带下载头，不存在返回 404 `DOCUMENT_NOT_FOUND`）。前端 `RichContent` 把指向该路径的链接渲染成文档卡片（标题 + 字数 + 打开），点开为抽屉预览，可复制正文与下载 `.md`。
 - **度量**：每条总管回复落库时写 `topic_messages.meta = { charCount, proseChars, visualBlocks, replyLimit, overLength, docRefs }`（软提醒，不截断、不拦截）。`charCount` 是全文字数，`proseChars` 是去掉可视块后的正文字数，是否超限只看正文；`get_topic_messages` 返回的 `meta` 同样带这几项。`get-diagnostics.chiefReplies` 汇总近 50 条（超限次数、引用文档条数、最长/平均正文字数），在会话气泡操作栏与「诊断与额度」页可见。
@@ -625,6 +649,12 @@ const report = await core.dispatchRpc('get-injection-diagnostics', {
 - **只读文档读取工具**：新增只读 MCP 工具 `list_documents`（仅返回摘要与元数据）和 `get_document`（按 ID 返回全文），同时加入 `REVIEWER_KERNEL_MCP_READ_TOOLS`。鉴权沿用 #140 原则：`readOnly` 不放宽读取范围；总管可读全部，任务卡构建/审查会话仅可读本卡所属项目与本卡关联文档，执行会话仅可读本话题产物，已退役/未绑定/未识别会话 fail-closed 返回空或统一 `Document not found: <id>`（与不存在 ID 返回相同错误，防止跨项目探测）。
 - **显式检索（#293）**　MCP 的 `list_documents`、`list_memories` 与只读 RPC 的 `list-documents`、`list-memories`、`search-workspace`（仅文档和记忆部分）共用 [检索逻辑](../src/core/knowledge-search.mjs)。传入非空 `query` 可混查中文、标识符、路径、ID 和 `#卡号`。先按结构化条件和调用者权限收窄，再分别为文档和记忆计分、统计总数并分页。默认 `ranking=lexical`，也可用 `bm25` 或以 `literal` 恢复原子串查询。前两种模式保留原字段，另附命中片段 `snippet`、匹配字段 `matchedFields` 和来源 `source`。空查询沿用原行为。详见[查询契约和离线对照](recall-baseline.md#显式混合检索293)。
 - **每日维护文档保留清理**：`db.runRetentionCleanup` 在归档过期完成卡之后、回收过期附件之前，清理 `kind IN ('report', 'artifact', 'plan')` 且 `updated_at < cutoff`（默认按 `settings.retentionDays` = 30 天）且不受保护的过期文档，结果（`documentsDeleted`、`documentsBytesFreed`、`documentsSkipped`、`documentsSkippedReasons`）写入 `maintenance.daily` 并通过 `get-retention-status`（含 `documentCount`）与设置页展示。以下过期文档强制跳过保留：人工在知识库手写的 `kind=note` 文档（`manual_note`）；`meta.pinned === true`（`pinned`）；关联未归档或未完成任务卡（`active_todo`）；关联置顶、运行中、有未答复决策/排队/启用定时任务/未完成卡或保留窗口内有活动的话题（`active_topic`）；以及被活跃/未归档任务卡、生效记忆、保留窗口内消息、受保护话题消息/简报或未过期/直接受保护文档按文档 ID 精确引用的文档（`referenced`）。闲置归档话题中的过期历史自引用不阻止清理；删卡解绑（`todo_id=''`）或已删话题的过期自动产物文档可被正常回收；清理从不删除或归档 `memories`。
+- **附件孤儿文件清理（#441）**：上传先写文件、后写数据库行，删除则相反，中途崩溃会留下没有行的文件。`db.runRetentionCleanup` 在回收过期附件之后删除这类文件，数量记入 `orphanAttachmentFilesRemoved`，每次最多 200 个。以下条件须全部满足，否则保留：
+  - 位于 `attachments/<YYYY-MM>/`，文件名是写入时生成的 `att-<12 位十六进制>.<扩展名>` 或其 `.tmp`；
+  - 是普通文件。符号链接一律不跟随，附件目录本身是软链时整个跳过；
+  - 修改时间早于 30 天前。`retentionDays` 更长时按更长的算；
+  - `attachments` 表没有这个编号，全库文本列也没有提到它；
+  - `attachments` 表不是空的。空表可能是丢库后新建的库，恢复备份后还用得到这些文件。库里一旦有了新附件，这项保护就不再生效，所以丢库后请先恢复备份再继续使用。
 
 ### 可交互产物（#359）
 
@@ -675,6 +705,13 @@ Agent 用 `publish_artifact` 把工作目录里的静态网页目录发布为产
   - **什么时候不关**：会话上有未返回的调用或未确认的停止；回合启动的命令还在运行，或读不到进程表；卡片在排队、构建、门禁、审查或合入中。读进程表需要时间，读完会再核对一次，期间会话被用过就不关。
   - **怎样恢复**：关闭时把 ACP 会话 ID、目录、MCP 配置、模型和只读锁记入 `detached`，再发 `session/close`。下一条消息走引擎重启后的同一条恢复路径，会话 ID 不变。关闭还没返回时到来的消息，等它结束再恢复。卡片工作树已随合入清理的，先在原路径重建，再回到原会话。
   - **恢复失败**：按已有的回退改用新会话，运行时发出 `chat.session.replaced`，卡片时间线写明此前的对话不在新会话里。
+- **主机内存紧张时（#426）**：[`host-pressure.mjs`](../src/core/host-pressure.mjs) 读取 macOS 的 `kern.memorystatus_vm_pressure_level`，不需要特权。1 为正常，2 为警告，4 为临界。其他系统、超时（1 秒）、读取失败或未知取值都算 `unknown`，一律放行。
+  - **回收和暂缓分开**：警告和临界都会提前关闭闲置会话，走上一条的同一路径，只把闲置时限缩到 1 分钟（原时限更短时不变，原时限为 0 时仍不关闭）。只有临界才暂缓新工作，而且要相隔 3 秒连续读到两次。之后读到任何其他结果就立即放行。
+  - **暂缓什么**：新构建、续跑、独立审查，以及送审前和合入前的测试门禁。正在运行的一律不停。总管和话题的回合、方案评审不在此列。
+  - **等在哪里**：构建留在 `todo_queue` 原来的位置。门禁在自己的步骤里等，超时从真正开始时算，取消任务会结束等待。审查没有队列，记在 `kv_state.memory_held_reviews`，重启后仍会送审。卡片在等待期间被发回修改的，旧的送审作废。
+  - **怎样显示**：卡片进展写「等待内存恢复」，恢复后还原。不算失败，不累计失败次数，等待期间不反复写时间线。
+  - **何时读取**：派发前读一次，3 秒内共用同一次读数，另外随 15 秒一次的轮询读取。续跑只看最近一次读数，所以压力变化最多约 18 秒后才对它生效。
+  - **关闭**：`INFINITE_CODE_HOST_PRESSURE_GUARD=0`，重启后生效。`--rpc` 单次调用不启用。
 - **MCP 自检**：通用 ACP 适配器在开会话后校验引擎确实调用了该会话 MCP 桥的 `tools/list`，缺失时重启重试一次，仍缺失则抛 `HARNESS_MCP_NOT_LISTED` 拒绝盲跑。等待由桥的事件唤醒（`bridge.whenToolsListed`，#347），不轮询：引擎取到工具表即继续，到 `mcpListedMs` 仍没取到才算缺失。会话被移除或适配器关停时等待立即结束，既不重启共享进程，也不记为引擎故障。
 - **引擎检测与快照分离（#347）**：查找本机 CLI 要做上千次同步文件系统调用，`get-state` 因此只读上次的检测结果（`src/harness/install-detections.mjs`），会话健康、模型目录和更新状态仍取实时值。内核启动时检测一次，之后由快照触发（结果超过 5 秒时）或随 20 秒监视轮询在后台复查，有变化就推送 `core.harnesses.updated`。手动刷新、探测、更新和诊断照旧当场检测。从未检测过的引擎显示未知且未安装，不会显示为可用。
 

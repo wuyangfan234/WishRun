@@ -144,6 +144,7 @@ test('#293 SQLite and MCP scoped response is identical with or without forbidden
   assert.doesNotMatch(hit.snippet, /~~~|\n|\u202e/)
   assert.deepEqual(hit.matchedFields.sort(), ['content', 'title'])
   assert.deepEqual(hit.source, { type: 'document', id: hit.id, field: 'content', todoId: card.id })
+  assert.deepEqual([mems.data.memories.length, mems.data.total, mems.data.hasMore], [1, 7, true])
   assert.deepEqual(mems.data.memories[0].source, { type: 'memory', id: 'mem-focus', field: 'content', todoId: card.id })
   assert.equal(mems.data.memories[0].content, 'retry_ms 默认三次。')
   assert.equal(docRpc.documents[0].snippet, hit.snippet)
@@ -153,7 +154,7 @@ test('#293 SQLite and MCP scoped response is identical with or without forbidden
   assert.equal(workspace.memories[0].id, 'mem-focus')
   for (const query of ['doc-hidden', 'mem-hidden', '隐藏片段', '审查专用']) {
     assert.deepEqual((await call('list_documents', { ...opts, query })).data, { documents: [], total: 0, truncated: false })
-    assert.deepEqual((await call('list_memories', { ...opts, query })).data, { memories: [] })
+    assert.deepEqual((await call('list_memories', { ...opts, query })).data, { memories: [], total: 0, returned: 0, hasMore: false, nextOffset: null })
   }
   assert.equal((await call('list_documents', { ...opts, project_id: south })).data.total, 0)
   assert.deepEqual((await call('list_memories', { ...opts, scope_id: south })).data.memories, [])
@@ -230,7 +231,8 @@ test('#293 isolated query replay compares identical inputs and excludes held-out
 
 test('#293 default is backed by the frozen holdout and cannot pass on lower MRR or rejection', async () => {
   const report = await compareQueries({ details: true })
-  assert.equal(report.snapshot, 'a1b10aaf8c26c883f4513b5609a69c2541ddd04a5509ae464a73ef2b1c9cca6a')
+  // The digest covers the default budgets too. #438 narrowed the document index, corpus and questions are unchanged.
+  assert.equal(report.snapshot, 'baf5ee077e13aec26900c3f6f256fce5a507c8022d4ef416f958273a2f3e50f6')
   assert.equal(new Set(report.results.map(q => q.id)).size, 100)
   assert.equal(report.holdout.original.literal.hit5.n, 6)
   assert.deepEqual(report.holdout.combined.literal.hit5, { n: 11, d: 20, value: 0.55 })

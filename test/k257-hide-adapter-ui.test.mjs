@@ -31,6 +31,7 @@ import {
   rpc as httpRpc,
   stop,
 } from './helpers/real-render.mjs'
+import { cleanKernelEnv } from './helpers/spawn-env.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -238,14 +239,13 @@ renderTest('k257 real render: primary Settings engine list & HarnessMatrix hide 
     ], {
       cwd: ROOT,
       stdio: 'ignore',
-      env: {
-        ...process.env,
+      env: cleanKernelEnv({
         PATH: fakePath,
         HOME: home,
         USERPROFILE: home,
         HERMES_HOME: join(root, 'hermes'),
         INFINITE_CODE_SKIP_WEB_BUILD: '1',
-      },
+      }),
     })
 
     await waitUntil(async () => (await fetchBounded(`${base}/api/system/info`)).ok, { timeoutMs: 15_000, label: 'kernel ready', signal })

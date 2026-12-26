@@ -2,7 +2,7 @@
 // Stores all workbench state in `<dataDir>/infinite-code.sqlite`.
 import { DatabaseSync } from 'node:sqlite'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { logDirStats } from './log-retention.mjs'
 import { join, resolve, sep } from 'node:path'
 import {
@@ -14,8 +14,8 @@ import {
 import { buildReplyLengthMeta, countReplyChars, DEFAULT_CHIEF_REPLY_MAX_CHARS, normalizeChiefReplyMaxChars } from '../shared/reply-length.mjs'
 import { parseTopicNumberQuery } from '../shared/topic-code.mjs'
 import { redactText } from '../shared/redact.mjs'
-import { iterateRows } from '../shared/sqlite-rows.mjs'
-import { DEFAULT_TEST_GATE_TIMEOUT_SEC, clampTestGateTimeoutSec } from '../shared/limits.mjs'
+import { iterateRows, runInBatches } from '../shared/sqlite-rows.mjs'
+import { DEFAULT_TEST_GATE_TIMEOUT_SEC, WAL_SIZE_LIMIT_BYTES, clampTestGateTimeoutSec } from '../shared/limits.mjs'
 import {
   MAX_BRIEF_TEXT_CHARS,
   MAX_CHARTER_CHARS,
@@ -88,7 +88,8 @@ import {
 import { TODO_PHASES } from './state-machine.mjs'
 import { assertNoPendingRestore } from './restore-marker.mjs'
 import { openSupportedDatabase } from './database-failure.mjs'
-import { removeAttachment } from '../attachments.mjs'
+import { BACKUP_DATABASES } from './backup.mjs'
+import { listUnknownAttachmentFiles, removeAttachment } from '../attachments.mjs'
 import { PROJECT_AVATAR_FILE_RE, buildProjectAvatarUrl, unlinkProjectAvatarFile } from '../project-avatars.mjs'
 import { MAX_ALLOWED_HOSTS, MAX_ALLOWED_HOSTS_CHARS, normalizeAllowedHostsInput } from '../http.mjs'
 import { applyMemoryBudget, budgetNoticeEntry, estimateIndexChars, memoryContentLimit, resolveMemoryBudget } from '../shared/memory-budget.mjs' // #62
@@ -315,6 +316,7 @@ export const CORE_DB_SYNCHRONOUS = 'NORMAL'
 function initSchema(db) {
   db.exec(`
     PRAGMA journal_mode = WAL;
+    PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};
     PRAGMA synchronous = ${CORE_DB_SYNCHRONOUS};
     PRAGMA foreign_keys = ON;
     PRAGMA busy_timeout = 5000;
@@ -933,6 +935,37 @@ function initSchema(db) {
   ensureColumn(db, 'todos', 'agent_todos_json', 'TEXT')
   ensureTopicNumbers(db)
   db.exec(ARTIFACT_SCHEMA_SQL) // #359
+  // #429 Waits for something outside the kernel (external-waits.mjs). A version without this table never reads it, so
+  // going back needs no backup and user_version stays.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS external_waits (
+      id TEXT PRIMARY KEY,
+      topic_id TEXT NOT NULL,
+      todo_id TEXT NOT NULL DEFAULT '',
+      kind TEXT NOT NULL,
+      params_json TEXT NOT NULL,
+      dedupe_key TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '',
+      state TEXT NOT NULL DEFAULT 'armed' CHECK (state IN ('armed', 'matched', 'failed', 'expired', 'cancelled')),
+      reason TEXT NOT NULL DEFAULT '',
+      error_streak INTEGER NOT NULL DEFAULT 0,
+      retry_streak INTEGER NOT NULL DEFAULT 0,
+      next_check_at INTEGER NOT NULL,
+      deadline_at INTEGER NOT NULL,
+      last_detail_json TEXT NOT NULL DEFAULT '{}',
+      wake_state TEXT NOT NULL DEFAULT '',
+      wake_attempts INTEGER NOT NULL DEFAULT 0,
+      wake_started_at INTEGER NOT NULL DEFAULT 0,
+      wake_id TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      resolved_at INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_external_waits_armed_key ON external_waits(topic_id, dedupe_key) WHERE state = 'armed';
+    CREATE INDEX IF NOT EXISTS idx_external_waits_state ON external_waits(state, next_check_at);
+    CREATE INDEX IF NOT EXISTS idx_external_waits_wake ON external_waits(next_check_at) WHERE wake_state = 'pending';
+    CREATE INDEX IF NOT EXISTS idx_external_waits_topic ON external_waits(topic_id, created_at);
+  `)
 }
 
 export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'hermes-acp', log = null, connection } = {}) {
@@ -1676,6 +1709,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     schedule_runs: 'schedule_id IN (SELECT id FROM schedules WHERE project_id = ?)',
     wake_log: 'todo_id IN (SELECT id FROM todos WHERE project_id = ?) OR topic_id IN (SELECT id FROM topics WHERE project_id = ?)',
     topic_archive_log: 'topic_id IN (SELECT id FROM topics WHERE project_id = ?)',
+    external_waits: 'topic_id IN (SELECT id FROM topics WHERE project_id = ?)',
     card_observations: 'card_id IN (SELECT id FROM cards WHERE project_id = ? OR todo_id IN (SELECT id FROM todos WHERE project_id = ?) OR topic_id IN (SELECT id FROM topics WHERE project_id = ?))',
     cards: 'project_id = ? OR todo_id IN (SELECT id FROM todos WHERE project_id = ?) OR topic_id IN (SELECT id FROM topics WHERE project_id = ?)',
     applied_settlements: 'topic_id IN (SELECT id FROM topics WHERE project_id = ?) OR todo_id IN (SELECT id FROM todos WHERE project_id = ?)',
@@ -2828,13 +2862,22 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     })
   }
 
+  // #441 A row that does not hold an entry is skipped and stays in the table, so it cannot hold up the others.
+  // countPendingWorkJournal still counts it.
   function listPendingWorkJournal(todoId = '') {
-    const rows = todoId
-      ? db.prepare('SELECT * FROM work_journal_pending WHERE todo_id = ?').all(todoId)
-      : db.prepare('SELECT * FROM work_journal_pending').all()
-    return rows.map(row => ({
-      ...JSON.parse(row.entry_json), todoId: row.todo_id, idempotencyKey: row.idempotency_key,
-    }))
+    const entries = []
+    const damaged = []
+    for (const row of iterateRows(db.prepare("SELECT * FROM work_journal_pending WHERE ? IN ('', todo_id)"), todoId)) {
+      const entry = safeParseJson(row.entry_json, null)
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) { damaged.push(row.idempotency_key); continue }
+      entries.push({ ...entry, todoId: row.todo_id, idempotencyKey: row.idempotency_key })
+    }
+    if (damaged.length) log?.warn?.(`[core] 跳过 ${damaged.length} 条损坏待补流水，首个 id=${damaged[0]}`)
+    return entries
+  }
+
+  function countPendingWorkJournal(todoId = '') {
+    return Number(db.prepare("SELECT COUNT(*) AS n FROM work_journal_pending WHERE ? IN ('', todo_id)").get(todoId).n)
   }
 
   function acknowledgeWorkJournal(key) {
@@ -3186,6 +3229,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       db.prepare('DELETE FROM todo_watches WHERE topic_id = ?').run(tid)
       db.prepare('DELETE FROM wake_log WHERE topic_id = ?').run(tid)
       db.prepare('DELETE FROM topic_archive_log WHERE topic_id = ?').run(tid)
+      db.prepare('DELETE FROM external_waits WHERE topic_id = ?').run(tid)
       db.prepare("DELETE FROM card_observations WHERE card_id IN (SELECT id FROM cards WHERE topic_id = ? AND todo_id = '')").run(tid)
       db.prepare("DELETE FROM cards WHERE topic_id = ? AND todo_id = ''").run(tid)
       db.prepare('DELETE FROM applied_settlements WHERE topic_id = ?').run(tid)
@@ -3377,6 +3421,12 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     if (!includeArchived) clauses.push('archived = 0')
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
     return withRunLogs(db.prepare(`SELECT * FROM todos ${where} ORDER BY updated_at DESC, created_at DESC`).all(...params).map(mapTodo))
+  }
+
+  // #445 Build and review session of every card of a project, archived ones included, without reading the whole rows.
+  function listSessionIdsByProject(projectId) {
+    return db.prepare('SELECT session_id, review_session_id FROM todos WHERE project_id = ?').all(String(projectId || ''))
+      .map(row => ({ sessionId: row.session_id || '', reviewSessionId: row.review_session_id || '' }))
   }
 
   // #347 Cards the quota limit stopped, in listTodos order, from the narrow columns only: diagnostics must not load every
@@ -3696,7 +3746,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       spec,
       normalizeTodoKind(input.kind, 'code'),
       phase,
-      String(input.topicId || ''),
+      knownTopicId(input.topicId, '', id),
       String(input.agentId || ''),
       String(input.reviewerAgentId || ''),
       String(input.activeConfigId || ''),
@@ -3735,6 +3785,31 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     const cur = getTodo(id)
     if (!cur) throw new Error(`Todo not found: ${id}`)
     return writeTodo(cur, patch)
+  }
+
+  // #431 todos.topic_id only takes the id of a topic: with anything else (a project id) no wake of the card arrives.
+  // Any other value leaves `current` as it is, an empty one too, since nothing in the kernel clears the field.
+  function knownTopicId(value, current, todoId) {
+    const id = String(value || '').trim()
+    if (id && db.prepare('SELECT 1 FROM topics WHERE id = ?').get(id)) return id
+    if (id) log?.warn?.('[core] ignored a card topic id that names no topic', { todoId, topicId: id })
+    return current
+  }
+
+  // #431 Cards written before that check: the topic_id names no topic, but the card's watch does. The watch is what
+  // the wakes follow, so the card takes its topic. `todoId` limits it to one card. Returns the cards it changed.
+  function repairTodoTopics(todoId = '') {
+    const rows = db.prepare(`
+      SELECT d.id, d.topic_id AS wrong, w.topic_id AS topic FROM todo_watches w
+      JOIN todos d ON d.id = w.todo_id JOIN topics t ON t.id = w.topic_id AND t.archived = 0
+      WHERE (? = '' OR w.todo_id = ?) AND d.topic_id <> '' AND NOT EXISTS (SELECT 1 FROM topics x WHERE x.id = d.topic_id)
+    `).all(String(todoId), String(todoId))
+    return rows.map(row => updateTodo(row.id, {
+      topicId: row.topic,
+      timeline: [...getTodo(row.id).timeline, {
+        at: nowMs(), kind: 'autonomy.topic.repaired', event: `卡片话题归属已自动校正：${row.wrong} 不是有效话题，已改为 ${row.topic}`,
+      }],
+    }))
   }
 
   const serializeAgentTodos = todos => {
@@ -3810,7 +3885,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       spec: nextSpec,
       kind: patch.kind !== undefined ? normalizeTodoKind(patch.kind, cur.kind) : cur.kind,
       phase: nextPhase,
-      topicId: patch.topicId !== undefined ? String(patch.topicId || '') : cur.topicId,
+      topicId: patch.topicId !== undefined ? knownTopicId(patch.topicId, cur.topicId, cur.id) : cur.topicId,
       agentId: patch.agentId !== undefined ? String(patch.agentId || '') : cur.agentId,
       reviewerAgentId: patch.reviewerAgentId !== undefined ? String(patch.reviewerAgentId || '') : cur.reviewerAgentId,
       activeConfigId: patch.activeConfigId !== undefined ? String(patch.activeConfigId || '') : cur.activeConfigId,
@@ -3968,6 +4043,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     work_journal_pending: { col: 'todo_id', detachWhere: '1 = 1' },
     artifacts: { col: 'todo_id', detachWhere: '1 = 1' },
     artifact_versions: { col: 'todo_id', detachWhere: '1 = 1' },
+    external_waits: { col: 'todo_id', detachWhere: '1 = 1' }, // belongs to its topic, the card is a label
   })
   const TODO_CASCADE_TABLES = Object.freeze(Object.keys(TODO_CASCADE_SQL))
 
@@ -5294,6 +5370,40 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return { documentsDeleted, documentsBytesFreed, documentsSkipped, documentsSkippedReasons: skippedReasons }
   }
 
+  // #441 Attachment files that no row owns. An upload writes the file before its row, a removal deletes the row before the
+  // file, so a crash in between leaves the file behind. Deleted only when nothing in the database mentions the id either.
+  // At most ORPHAN_FILES_PER_RUN per run, the next one takes the rest. Reports a count, never names: the report is stored
+  // in the database, and an id in it would count as a mention.
+  const ORPHAN_FILE_MIN_AGE_MS = 30 * 24 * 60 * 60 * 1000
+  const ORPHAN_FILES_PER_RUN = 200
+  function removeOrphanAttachmentFiles({ olderThan }) {
+    const knownIds = new Set()
+    for (const row of iterateRows(db.prepare('SELECT id FROM attachments'))) knownIds.add(row.id)
+    // No row at all looks like a database that was lost and started anew. A restored backup would still need the files.
+    if (!knownIds.size) return 0
+    const files = listUnknownAttachmentFiles({ dataDir, knownIds, olderThan })
+    let removed = 0
+    let failed = 0
+    let firstError = ''
+    // Files that are kept do not use up the limit, or they would block the ones after them on every run.
+    for (let i = 0; i < files.length && removed < ORPHAN_FILES_PER_RUN; i += ORPHAN_FILES_PER_RUN) {
+      const batch = files.slice(i, i + ORPHAN_FILES_PER_RUN)
+      const mentioned = referencedAttachmentIds(batch.map(file => file.id))
+      for (const { id, path } of batch) {
+        if (mentioned.has(id) || removed >= ORPHAN_FILES_PER_RUN) continue
+        try {
+          unlinkSync(path)
+          removed += 1
+        } catch (err) {
+          failed += 1
+          firstError ||= String(err?.code || err)
+        }
+      }
+    }
+    if (failed) log?.warn?.('[core] orphan attachment files not removed', { failed, error: firstError })
+    return removed
+  }
+
   // Retention cleanup
   function runRetentionCleanup({ retentionDays = getSettings().retentionDays, now = nowMs() } = {}) {
     const cutoff = now - Math.max(1, Number(retentionDays || 30)) * 24 * 60 * 60 * 1000
@@ -5331,6 +5441,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
         // Leave row intact if disk deletion fails
       }
     }
+    const orphanAttachmentFilesRemoved = removeOrphanAttachmentFiles({ olderThan: Math.min(cutoff, now - ORPHAN_FILE_MIN_AGE_MS) })
 
     return {
       cutoff,
@@ -5343,14 +5454,38 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       documentsSkipped,
       documentsSkippedReasons,
       attachmentsDeleted,
+      orphanAttachmentFilesRemoved,
     }
   }
 
+  // #439 Receipts of runs settled long ago. A receipt stays while anything can still ask for it:
+  //   - kernel.sqlite has the outbox row of its run. A row without a receipt counts as a lost result
+  //     (backup-restore.mjs settlementReport), so the caller prunes that side first and names every row it still has.
+  //     Not knowing them is an error, never an empty list;
+  //   - its run is the active one of a topic;
+  //   - its card is not archived and over: the card's receipts tell whether a rerun needs a fresh session (#415).
+  //     A card that no longer exists proves nothing, its receipts stay too.
+  function pruneAppliedSettlements({ olderThanMs, now = nowMs(), kernelOutboxRunIds, batchLimit } = {}) {
+    if (!Array.isArray(kernelOutboxRunIds)) throw new TypeError('pruneAppliedSettlements: kernelOutboxRunIds must be an array')
+    return runInBatches(db.prepare(`
+      DELETE FROM applied_settlements WHERE rowid IN (
+        SELECT rowid FROM applied_settlements
+        WHERE applied_at < ?
+          AND run_id NOT IN (SELECT value FROM json_each(?))
+          AND run_id NOT IN (SELECT active_run_id FROM topics WHERE active_run_id <> '')
+          AND (todo_id = '' OR todo_id IN (SELECT id FROM todos WHERE archived = 1 AND phase IN ('done', 'closed')))
+        LIMIT ?)
+    `), [now - olderThanMs, JSON.stringify(kernelOutboxRunIds)], batchLimit)
+  }
+
   // #59 capacity view: rows + on-disk bytes (dbstat, table + its indexes) per table, the large JSON columns of
-  // todos, the database / WAL file sizes and the attachment directory. Read-only.
+  // todos, the database / WAL file sizes (#441: of kernel.sqlite too, without opening it) and the attachment directory.
+  // Read-only.
   const STORAGE_TABLES = Object.freeze([
     'todos', 'topic_messages', 'topics', 'documents', 'memories', 'attachments', 'wake_log', 'usage_records',
     'topic_queue', 'todo_queue', 'schedules', 'schedule_runs', 'memory_tokens', 'quota_pauses', 'topic_archive_log',
+    'applied_settlements', 'cards', 'card_observations', 'work_journal', 'work_journal_pending', // #441
+    'external_waits',
   ])
   // #347 Sizes mean reading the whole file: dbstat visits every page, the text lengths every row. The cost grows with the
   // database, so a caller that can live with older sizes says how old (`sizesMaxAgeMs`); 0, the default, measures now.
@@ -5413,10 +5548,12 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       }
     }
     walk(join(dataDir, 'attachments'))
+    const kernelDbPath = join(dataDir, BACKUP_DATABASES[0])
     return {
       at: nowMs(),
       dbFileBytes: fileSize(dbPath),
       walFileBytes: fileSize(`${dbPath}-wal`),
+      kernel: { dbFileBytes: fileSize(kernelDbPath), walFileBytes: fileSize(`${kernelDbPath}-wal`) },
       tables,
       todoColumns: {
         diffsBytes: Number(col.diffs || 0), buildChatBytes: Number(col.chat || 0), timelineBytes: Number(col.timeline || 0),
@@ -6519,6 +6656,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     promoteTopicQueueItem,
     clearTopicQueue,
     listTodos,
+    listSessionIdsByProject,
     listChiefTodos,
     listQuotaBlockedTodos,
     listTopicCarryTodos,
@@ -6528,6 +6666,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     listTodosBySessionId,
     createTodo,
     updateTodo,
+    repairTodoTopics,
     setTodoProgress,
     appendTodoTimeline,
     appendTodoChat,
@@ -6605,6 +6744,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     isAttachmentReferenced,
     referencedAttachmentIds,
     runRetentionCleanup,
+    pruneAppliedSettlements,
     storageStats,
     trimStorage,
     listTodoRunStates,
@@ -6621,6 +6761,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     appendWorkJournal,
     finishTodoWithPendingJournal,
     listPendingWorkJournal,
+    countPendingWorkJournal,
     acknowledgeWorkJournal,
     listWorkJournal,
     searchWorkspace,

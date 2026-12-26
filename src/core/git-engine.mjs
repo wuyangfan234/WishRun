@@ -40,6 +40,8 @@ const COMMIT_SHA_RE = /^[0-9a-fA-F]{4,64}$/
 const FULL_OID_RE = /^[0-9a-fA-F]{40,64}$/
 const MAX_DRIFT_CONFLICT_FILES = 20
 const MAX_FIRST_PARENT_SCAN = 2000
+const DRIFT_CACHE_TTL_MS = 3000
+const DRIFT_CACHE_MAX = 200
 
 export function extraBinDirs(home = homedir()) {
   const dirs = process.platform === 'win32' ? [join(home, '.local', 'bin')] : [
@@ -87,6 +89,7 @@ export function gitExec(args, { cwd, env = buildAugmentedEnv(), timeoutMs = 60_0
         wrapped.stdout = String(stdout || '')
         wrapped.stderr = String(stderr || '')
         wrapped.exitStatus = typeof err.code === 'number' ? err.code : 1
+        wrapped.exitCode = err.code // not a number when Git was killed or never started
         rejectPromise(wrapped)
         return
       }
@@ -99,11 +102,14 @@ export function gitExec(args, { cwd, env = buildAugmentedEnv(), timeoutMs = 60_0
   })
 }
 
+// `opts.faults` collects the commands that gave no answer: killed, never started, or a fatal error. Exit 1 is an answer
+// ("no merge base", "not an ancestor").
 async function gitTry(args, opts) {
   try {
     const res = await gitExec(args, opts)
     return { ok: true, ...res }
   } catch (err) {
+    if (err.exitCode !== 1) opts?.faults?.push(args[0])
     return { ok: false, stdout: err.stdout || '', stderr: err.stderr || err.message, error: err }
   }
 }
@@ -438,11 +444,12 @@ function isEphemeralCachePath(relEntry) {
 
 export async function readWorktreeState(worktreePath, baseBranch = 'main', { repoPath = '', depsFrom = '' } = {}) {
   const wt = resolveOptionalPath(worktreePath)
-  if (!wt || !existsSync(wt)) return { exists: false, clean: false, headSha: '', branch: '', dirtyFiles: [], commitsAhead: 0 }
-  const headRes = await gitTry(['rev-parse', 'HEAD'], { cwd: wt })
-  const branchRes = await gitTry(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: wt })
-  const statusRes = await gitTry(['status', '--porcelain'], { cwd: wt })
-  const aheadRes = await gitTry(['rev-list', '--count', `${baseBranch}..HEAD`], { cwd: wt })
+  if (!wt || !existsSync(wt)) return { exists: false, clean: false, headSha: '', dirtyFiles: [], commitsAhead: 0 }
+  const [headRes, statusRes, aheadRes] = await Promise.all([
+    gitTry(['rev-parse', 'HEAD'], { cwd: wt }),
+    gitTry(['status', '--porcelain'], { cwd: wt }),
+    gitTry(['rev-list', '--count', `${baseBranch}..HEAD`], { cwd: wt }),
+  ])
   const dirtyFiles = []
   if (statusRes.ok) {
     for (const line of statusRes.stdout.split('\n')) {
@@ -457,7 +464,6 @@ export async function readWorktreeState(worktreePath, baseBranch = 'main', { rep
   return {
     exists: true,
     headSha: headRes.ok ? headRes.stdout.trim() : '',
-    branch: branchRes.ok ? branchRes.stdout.trim() : '',
     clean: statusRes.ok && dirtyFiles.length === 0,
     dirtyFiles,
     commitsAhead: aheadRes.ok ? Number(aheadRes.stdout.trim() || 0) : 0,
@@ -570,25 +576,25 @@ async function resolveCommitSha(cwd, ref) {
   return FULL_OID_RE.test(sha) ? sha : ''
 }
 
-async function resolveMergeBase(cwd, shaA, shaB) {
+async function resolveMergeBase(cwd, shaA, shaB, faults) {
   if (!shaA || !shaB) return ''
   if (shaA === shaB) return shaA
-  const res = await gitTry(['merge-base', shaA, shaB], { cwd, timeoutMs: 15_000 })
+  const res = await gitTry(['merge-base', shaA, shaB], { cwd, timeoutMs: 15_000, faults })
   const sha = res.ok ? res.stdout.trim() : ''
   return FULL_OID_RE.test(sha) ? sha : ''
 }
 
-async function isCommitAncestor(cwd, ancestorSha, descendantSha) {
+async function isCommitAncestor(cwd, ancestorSha, descendantSha, faults) {
   if (!ancestorSha || !descendantSha) return false
   if (ancestorSha === descendantSha) return true
-  const res = await gitTry(['merge-base', '--is-ancestor', ancestorSha, descendantSha], { cwd, timeoutMs: 15_000 })
+  const res = await gitTry(['merge-base', '--is-ancestor', ancestorSha, descendantSha], { cwd, timeoutMs: 15_000, faults })
   return res.ok
 }
 
-async function countCommitDivergence(cwd, leftSha, rightSha) {
+async function countCommitDivergence(cwd, leftSha, rightSha, faults) {
   if (!leftSha || !rightSha) return { left: 0, right: 0, ok: false }
   if (leftSha === rightSha) return { left: 0, right: 0, ok: true }
-  const res = await gitTry(['rev-list', '--left-right', '--count', `${leftSha}...${rightSha}`], { cwd, timeoutMs: 15_000 })
+  const res = await gitTry(['rev-list', '--left-right', '--count', `${leftSha}...${rightSha}`], { cwd, timeoutMs: 15_000, faults })
   if (!res.ok) return { left: 0, right: 0, ok: false }
   const parts = res.stdout.trim().split(/\s+/)
   const left = Number(parts[0])
@@ -597,12 +603,12 @@ async function countCommitDivergence(cwd, leftSha, rightSha) {
   return { left, right, ok: true }
 }
 
-async function isOnFirstParentChain(cwd, tipSha, targetSha, behindCount) {
+async function isOnFirstParentChain(cwd, tipSha, targetSha, behindCount, faults) {
   if (!tipSha || !targetSha) return false
   if (tipSha === targetSha) return true
   const count = Math.max(1, Number(behindCount) || 1)
   if (count > MAX_FIRST_PARENT_SCAN) return true
-  const res = await gitTry(['rev-list', '--first-parent', '-n', String(count + 1), tipSha], { cwd, timeoutMs: 15_000 })
+  const res = await gitTry(['rev-list', '--first-parent', '-n', String(count + 1), tipSha], { cwd, timeoutMs: 15_000, faults })
   if (!res.ok) return true
   for (const line of res.stdout.split('\n')) {
     if (line.trim() === targetSha) return true
@@ -784,10 +790,34 @@ export function compactBaseBranchDrift(drift) {
 }
 
 /**
+ * Keeps the result of one key for `ttlMs`, at most `max` keys (the oldest goes first). The promise itself is kept, so
+ * concurrent callers of a key share one computation. A result that rejects, or that `keep` refuses, is dropped at once.
+ */
+export function createShortLivedCache({ ttlMs, max, keep = () => true, now = () => Date.now() }) {
+  const entries = new Map()
+  return (key, compute) => {
+    const hit = entries.get(key)
+    if (hit && now() - hit.at < ttlMs) return hit.promise
+    const entry = { at: now(), promise: compute() }
+    entries.delete(key) // a renewed key is the newest again
+    entries.set(key, entry)
+    if (entries.size > max) entries.delete(entries.keys().next().value)
+    const drop = () => { if (entries.get(key) === entry) entries.delete(key) }
+    entry.promise.then(value => { if (!keep(value)) drop() }, drop)
+    return entry.promise
+  }
+}
+
+const cachedBaseDrift = createShortLivedCache({ ttlMs: DRIFT_CACHE_TTL_MS, max: DRIFT_CACHE_MAX, keep: ({ complete }) => complete })
+
+/**
  * Inspect how a card worktree relates to its base branch and recorded baseSha (strictly non-mutating:
  * never merges, rebases, resets, or pushes). Computes ahead/behind commit counts, chooses a diff base
  * (`recordedBaseSha` or `mergeBaseSha`) that never turns commits on `baseBranch` into fake deletions,
  * and runs a non-destructive `git merge-tree --write-tree` conflict pre-check when the branches diverge.
+ *
+ * #444 HEAD, the base tip and the recorded base are resolved on every call. Only what follows from those commits is
+ * cached, so a new commit on either side is seen at once.
  */
 export async function inspectBaseBranchDrift({
   repoPath = '',
@@ -823,13 +853,31 @@ export async function inspectBaseBranchDrift({
   }
   if (!wt || !existsSync(wt)) return unavailable
 
-  const headSha = await resolveCommitSha(wt, 'HEAD')
+  const cleanBaseSha = COMMIT_SHA_RE.test(String(baseSha || '').trim()) ? String(baseSha).trim() : ''
+  const [headSha, baseTipSha, recordedBaseSha] = await Promise.all([
+    resolveCommitSha(wt, 'HEAD'),
+    resolveCommitSha(wt, base).then(sha => sha || (root ? resolveCommitSha(root, base) : '')),
+    resolveCommitSha(wt, cleanBaseSha),
+  ])
   if (!headSha) return unavailable
 
-  const baseTipSha = await resolveCommitSha(wt, base) || (root ? await resolveCommitSha(root, base) : '')
-  const cleanBaseSha = COMMIT_SHA_RE.test(String(baseSha || '').trim()) ? String(baseSha).trim() : ''
-  const recordedBaseSha = cleanBaseSha ? await resolveCommitSha(wt, cleanBaseSha) : ''
-  const mergeBaseSha = baseTipSha ? await resolveMergeBase(wt, baseTipSha, headSha) : ''
+  const key = [root || wt, baseTipSha, recordedBaseSha, headSha, base, checkConflict].join('\0')
+  const { drift } = await cachedBaseDrift(key, () => (
+    computeBaseDrift({ wt, base, baseTipSha, recordedBaseSha, headSha, checkConflict, unavailable })
+  ))
+  return { ...drift, conflictFiles: [...drift.conflictFiles] } // callers never share an object with the cache
+}
+
+// `complete` is false when a Git command gave no answer: the drift then holds fallback values and must not be reused.
+async function computeBaseDrift({ wt, base, baseTipSha, recordedBaseSha, headSha, checkConflict, unavailable }) {
+  const faults = []
+  const [mergeBaseSha, recordedIsAncestorOfHead, headVsBase, recVsBase] = await Promise.all([
+    resolveMergeBase(wt, baseTipSha, headSha, faults),
+    isCommitAncestor(wt, recordedBaseSha, headSha, faults),
+    countCommitDivergence(wt, baseTipSha, headSha, faults),
+    countCommitDivergence(wt, recordedBaseSha, baseTipSha, faults),
+  ])
+  const recordedIsAncestorOfMergeBase = await isCommitAncestor(wt, recordedBaseSha, mergeBaseSha, faults)
 
   // Pick the safest diff base commit:
   // - When the branch has not synced newer baseBranch (recordedBaseSha === mergeBaseSha), both agree.
@@ -840,14 +888,6 @@ export async function inspectBaseBranchDrift({
   // - When recordedBaseSha is absent (legacy cards), use mergeBaseSha (three-dot diff base) instead of baseTipSha.
   let diffBaseSha = ''
   let diffBaseSource = 'fallback'
-  let recordedIsAncestorOfMergeBase = false
-  let recordedIsAncestorOfHead = false
-  if (recordedBaseSha) {
-    recordedIsAncestorOfHead = await isCommitAncestor(wt, recordedBaseSha, headSha)
-    if (mergeBaseSha) {
-      recordedIsAncestorOfMergeBase = await isCommitAncestor(wt, recordedBaseSha, mergeBaseSha)
-    }
-  }
   if (recordedBaseSha && mergeBaseSha) {
     if (recordedBaseSha === mergeBaseSha) {
       diffBaseSha = mergeBaseSha
@@ -883,27 +923,23 @@ export async function inspectBaseBranchDrift({
       diffBaseSource,
       status: recordedBaseSha && recordedBaseSha !== headSha ? 'ahead' : 'up_to_date',
     }
-    return { ...partial, summary: formatBaseBranchDriftSummary(partial) }
+    return { drift: { ...partial, summary: formatBaseBranchDriftSummary(partial) }, complete: !faults.length }
   }
 
-  const headVsBase = await countCommitDivergence(wt, baseTipSha, headSha)
   const behind = headVsBase.ok ? headVsBase.left : 0
   const ahead = headVsBase.ok ? headVsBase.right : 0
 
   let baseAdvanced = behind
   let baseRewound = 0
-  if (recordedBaseSha) {
-    const recVsBase = await countCommitDivergence(wt, recordedBaseSha, baseTipSha)
-    if (recVsBase.ok) {
-      baseRewound = recVsBase.left
-      baseAdvanced = recVsBase.right
-    }
+  if (recVsBase.ok) {
+    baseRewound = recVsBase.left
+    baseAdvanced = recVsBase.right
   }
 
   let alreadyMerged = false
   if (ahead === 0 && mergeBaseSha === headSha) {
     if (headSha !== baseTipSha) {
-      const onFirstParent = await isOnFirstParentChain(wt, baseTipSha, headSha, behind)
+      const onFirstParent = await isOnFirstParentChain(wt, baseTipSha, headSha, behind, faults)
       if (!onFirstParent) alreadyMerged = true
     } else if (recordedBaseSha && headSha !== recordedBaseSha && recordedIsAncestorOfHead) {
       alreadyMerged = true
@@ -930,12 +966,14 @@ export async function inspectBaseBranchDrift({
   let mergeable = null
   let conflictFiles = []
   let conflictCount = 0
+  let conflictKnown = true
   if (status === 'diverged') {
     if (checkConflict) {
       const check = await checkMergeTreeConflict(wt, baseTipSha, headSha)
       mergeable = check.mergeable
       conflictFiles = check.conflictFiles
       conflictCount = check.conflictCount
+      conflictKnown = mergeable !== null
     }
   } else if (status === 'up_to_date' || status === 'ahead' || status === 'synced' || status === 'merged') {
     mergeable = true
@@ -967,7 +1005,7 @@ export async function inspectBaseBranchDrift({
   }
   result.notice = formatBaseBranchDriftNotice(result)
   result.summary = formatBaseBranchDriftSummary(result)
-  return result
+  return { drift: result, complete: !faults.length && conflictKnown }
 }
 
 export async function captureWorktreeSnapshot({ repoPath = '', worktreePath, baseBranch = 'main', baseSha = '' }) {
@@ -981,10 +1019,12 @@ export async function captureWorktreeSnapshot({ repoPath = '', worktreePath, bas
 
   // Committed + unstaged tracked diff relative to the resolved diff base (baseSha / merge-base),
   // never the moved tip of baseBranch, so concurrent commits on main never appear as fake deletions.
-  const nameStatusRes = await gitTry(['diff', '--name-status', ref], { cwd: wt })
-  const numstatRes = await gitTry(['diff', '--numstat', ref], { cwd: wt })
-  const patchRes = await gitTry(['diff', '--unified=3', ref], { cwd: wt })
-  const untrackedRes = await gitTry(['ls-files', '--others', '--exclude-standard'], { cwd: wt })
+  const [nameStatusRes, numstatRes, patchRes, untrackedRes] = await Promise.all([
+    gitTry(['diff', '--name-status', ref], { cwd: wt }),
+    gitTry(['diff', '--numstat', ref], { cwd: wt }),
+    gitTry(['diff', '--unified=3', ref], { cwd: wt }),
+    gitTry(['ls-files', '--others', '--exclude-standard'], { cwd: wt }),
+  ])
 
   const statMap = parseNumstat(numstatRes.stdout)
   const hunkMap = splitDiffByFile(patchRes.stdout)

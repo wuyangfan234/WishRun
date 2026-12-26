@@ -47,7 +47,7 @@ const REQUIRED = [
   'illust-leaf', 'illust-deep', 'illust-cream', 'illust-ink', 'illust-tint',
   'scrim', 'focus-ring',
 ].sort()
-const OPTIONAL = new Set(['brand-ink'])
+const OPTIONAL = new Set(['brand-ink', 'mark-bg'])
 const required = decls => Object.keys(decls).filter(k => !OPTIONAL.has(k)).sort()
 
 const TOKENS = read('frontend/src/styles/tokens.css')

@@ -211,6 +211,18 @@ export function OrbitPlusIcon(props) {
   )
 }
 
+/** More pages and actions: three tiles and one orb. */
+export function OrbitMoreIcon(props) {
+  return (
+    <IconBase name="more" {...props}>
+      <rect x="3.2" y="3.2" width="5.4" height="5.4" rx="1.5" />
+      <rect x="11.4" y="3.2" width="5.4" height="5.4" rx="1.5" />
+      <rect x="3.2" y="11.4" width="5.4" height="5.4" rx="1.5" />
+      <circle cx="14.1" cy="14.1" r="2.7" />
+    </IconBase>
+  )
+}
+
 /** Palette swatches: three overlapping orbital colour arcs. */
 export function OrbitPaletteIcon(props) {
   return (
@@ -265,6 +277,7 @@ export const BRAND_ICON_REGISTRY = Object.freeze({
   review: OrbitReviewIcon,
   pin: OrbitPinIcon,
   plus: OrbitPlusIcon,
+  more: OrbitMoreIcon,
   palette: OrbitPaletteIcon,
   inbox: OrbitInboxIcon,
   trophy: OrbitTrophyIcon,

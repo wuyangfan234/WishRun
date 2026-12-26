@@ -313,8 +313,8 @@ async function checkQuotaDetection(t, page, { root, base, core, quotaDetection }
     await run(`localStorage.setItem('infinite-code:theme','${theme}'); localStorage.setItem('infinite-code:locale','${locale}')`)
     await page.send('Page.reload')
     await wait(`document.querySelector('[data-ic-ready="true"]') && document.documentElement.dataset.theme === '${theme}'`)
-    if (width === 390) await run("document.querySelector('.ic-mobile-menu-btn').click()")
-    const nav = `document.querySelector('.ic-rail-btn[aria-label="${locale === 'zh' ? '额度与用量' : 'Quota & usage'}"]')`
+    const nav = width === 390 ? el('mobile-tab-quota') // #423 the phone has a tab for this page
+      : `document.querySelector('.ic-rail-btn[aria-label="${locale === 'zh' ? '额度与用量' : 'Quota & usage'}"]')`
     await wait(`!!${nav}`)
     await run(`${nav}.click()`)
     await wait(`!!${el('quota-add-first')}`)

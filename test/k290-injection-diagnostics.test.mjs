@@ -116,7 +116,7 @@ test('#290 real budgets, ranked omissions, body and summary clipping, exact UTF-
   db.db.exec('UPDATE documents SET updated_at = 1, created_at = 1; UPDATE memories SET updated_at = 1')
   const first = await diagnose('worker', { memoryId: 'mem-top', documentId: 'doc-0' })
   assert.deepEqual(first.memory.budget, { maxItems: 40, maxChars: 4000 })
-  assert.deepEqual(first.documents.budget, { maxItems: 20, maxChars: 3000 })
+  assert.deepEqual(first.documents.budget, { maxItems: 14, maxChars: 2000 })
   assert.equal(first.memory.target.rank, 1)
   assert.deepEqual(first.memory.target.truncations, ['body_budget'])
   assert.deepEqual(first.documents.target.truncations, ['summary_limit'])

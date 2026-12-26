@@ -31,6 +31,8 @@ import {
 } from 'lucide-react'
 import { LampMoonIcon, LampSunIcon, OrbitKnowledgeIcon, OrbitPaletteIcon } from './Icons.jsx'
 import { usePresence } from '../lib/motion.js'
+import { LAYER } from '../lib/phone-nav.js'
+import useBackLayer from './useBackLayer.js'
 import { copyTextSafe, formatShanghaiTime, logoutAllSessions, resetProjectAvatar, rpc, saveAuthSettings, uploadProjectAvatar } from '../lib/api.js'
 import { authDraftFrom, buildAuthPatch, hasAuthDraftChanges } from '../lib/auth-settings.js'
 import { formatHarnessLabel } from '../lib/agent-avatar.js'
@@ -1673,6 +1675,7 @@ export default function SettingsView({
     window.requestAnimationFrame(scrollToTarget)
   }, [thresholdsOpen, matrixOpen, revealAdvNavItem, measureAdvJump])
 
+  useBackLayer(isAdvanced, LAYER.detail, exitAdvanced)
   useEffect(() => {
     if (!isAdvanced) return undefined
     const onKey = e => {

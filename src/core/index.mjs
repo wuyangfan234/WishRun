@@ -71,6 +71,9 @@ export function createCoreEngine({
   autoCompactCooldownMs = undefined,
   // #417 createOrchestrator acpIdleCloseMs; off unless the caller sets it, as main.mjs does.
   acpIdleCloseMs = undefined,
+  // #426 createOrchestrator readHostPressure; off unless the caller passes one, as main.mjs does.
+  readHostPressure = null,
+  hostPressureConfirmMs = undefined,
 } = {}) {
   const orchestrator = createOrchestrator({
     dataDir,
@@ -114,6 +117,8 @@ export function createCoreEngine({
     autoCompact,
     ...(autoCompactCooldownMs === undefined ? {} : { autoCompactCooldownMs }),
     acpIdleCloseMs,
+    readHostPressure,
+    hostPressureConfirmMs,
   })
   endCommandsWithCard({ orchestrator, runtime })
 

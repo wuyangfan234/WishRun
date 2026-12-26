@@ -59,6 +59,18 @@ const topic = (id, messages, extra = {}) => ({
 })
 const cursorsOf = topics => ({ v: 1, floor: 0, topics })
 
+test('unreadTopicIds: the rows and every number that counts them use one set', () => {
+  const topic = (id, at, extra = {}) => ({ id, messages: at ? [{ id: 'm-' + id, role: 'assistant', createdAt: at }] : [], ...extra })
+  const cursors = { v: 1, floor: 100, topics: { read: { id: 'm-read', at: 200 } } }
+  const topics = [topic('new', 200), topic('read', 200), topic('old', 50), topic('busy', 200), topic('gone', 200, { archived: true }), topic('hidden', 0), topic('empty', 0)]
+  // `hidden`: a notice covers the reply in the snapshot, the page still remembers it.
+  const replies = { hidden: { id: 'm-hidden', at: 300 } }
+  const ids = unread.unreadTopicIds(topics, { cursors, replies, runningOf: tp => tp.id === 'busy' })
+  assert.deepEqual([...ids], ['new', 'hidden'])
+  assert.equal(unread.unreadTopicIds(topics, { cursors: null }).size, 0, 'nothing is unread before the baseline')
+  assert.equal(unread.unreadTopicIds(null).size, 0)
+})
+
 test('first run: an empty store seeds every live topic as read; later pages and archived topics never light up', () => {
   assert.equal(unread.TOPIC_READ_CURSORS_KEY, 'infinite-code:topic-read-cursors')
   const st = memStore()
@@ -256,6 +268,9 @@ test('wiring: App owns the read state, the sidebar draws dot / filter / rail (wi
   has(app, /document\.addEventListener\('visibilitychange', onVisibility\)/)
   has(app, /window\.addEventListener\('storage', onStorage\)/)
   has(app, /readCursors=\{topicReadCursors\}\n\s*topicReplies=\{topicReplies\}/)
+  // #423 The phone's topic rows and the number on its 话题 tab read one set.
+  has(app, /unreadTopics=\{phoneUnreadTopics\}/)
+  has(app, /topics: \{ count: phoneUnreadTopics\.size,/)
   // The workbench panel remounts on every view switch (key={activeView}): it must not mark anything read.
   has(app, /key=\{activeView\}/)
   for (const file of ['frontend/src/components/WorkbenchView.jsx', 'frontend/src/components/Sidebar.jsx']) {
@@ -263,7 +278,7 @@ test('wiring: App owns the read state, the sidebar draws dot / filter / rail (wi
   }
 
   const sb = read('frontend/src/components/Sidebar.jsx')
-  has(sb, /import \{ isTopicUnread, latestTopicReply, newerReply, topicAttentionCounts \} from '\.\.\/lib\/topic-unread\.js'/)
+  has(sb, /import \{ topicAttentionCounts, unreadTopicIds \} from '\.\.\/lib\/topic-unread\.js'/)
   // Running pulse dot > #210 fault red mark > PR #30 unread dot share the 10px slot without colliding.
   has(sb, /\{running && <span className="ic-pulse-dot" aria-hidden="true" data-testid=\{`topic-running-\$\{tp\.id\}`\} \/>\}\n\s*\{errMark && <span className="ic-topic-err-mark"[^>]+data-testid=\{`topic-error-\$\{tp\.id\}`\} \/>\}\n\s*\{!errMark && unread && <span className="ic-unread-dot" aria-hidden="true" data-testid=\{`topic-unread-\$\{tp\.id\}`\} \/>\}/)
   has(sb, /\$\{unread \? 'is-unread' : ''\}/)

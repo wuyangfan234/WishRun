@@ -5,6 +5,8 @@ import { OrbitPlusIcon } from './Icons.jsx'
 import { rpc } from '../lib/api.js'
 import { imeGuardProps } from '../lib/ime.js'
 import { usePresence } from '../lib/motion.js'
+import { LAYER } from '../lib/phone-nav.js'
+import useBackLayer from './useBackLayer.js'
 import useDialogFocus from './useDialogFocus.js'
 
 export default function CreateTodoModal({
@@ -35,6 +37,7 @@ export default function CreateTodoModal({
   const dialogRef = useRef(null)
   const escapeRef = useRef(null)
   useDialogFocus(dialogRef, { open, onEscape: () => escapeRef.current?.() })
+  useBackLayer(open, LAYER.dialog, () => escapeRef.current?.())
 
   // Reset form strictly on `open: false -> true` transition; SSE updates to projects/agents while open
   // must NEVER wipe user input.

@@ -34,6 +34,8 @@
 //   INFINITE_CODE_ACP_IDLE_CLOSE_MS close engine sessions unused for this long, those of finished cards at once; their next
 //                                   message restores them (default 900000 = 15 minutes, 0 = never close one)
 //   INFINITE_CODE_ACP_IDLE_CLOSE_ENGINES   harness ids or engines to do this for besides claude-acp (comma-separated)
+//   INFINITE_CODE_HOST_PRESSURE_GUARD  0 = ignore the memory pressure of the host (default: when macOS is short of memory,
+//                                   idle engine sessions close earlier; at a critical level new builds, reviews and test gates wait)
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 // #93: never process.exit() straight after writing CLI output — on a macOS pipe the tail is still queued in-process.
@@ -149,6 +151,7 @@ const [
   { systemTempRoots },
   { hygieneLayout },
   { idleCloseMs },
+  { hostPressureGuardEnabled, readHostPressure },
   { createBackupService },
   { assertNoPendingRestore },
   { DatabaseFailure, classifyDatabaseError },
@@ -173,6 +176,7 @@ const [
   import('./src/shared/temp-registry.mjs'),
   import('./src/core/hygiene.mjs'),
   import('./src/core/idle-sessions.mjs'),
+  import('./src/core/host-pressure.mjs'),
   import('./src/core/backup.mjs'),
   import('./src/core/restore-marker.mjs'),
   import('./src/core/database-failure.mjs'),
@@ -425,6 +429,8 @@ core = createCoreEngine({
   autoCompact: process.env.INFINITE_CODE_AUTO_COMPACT === '1',
   mergeTrainLimit: process.env.INFINITE_CODE_MERGE_TRAIN_MAX,
   acpIdleCloseMs: idleCloseMs(process.env.INFINITE_CODE_ACP_IDLE_CLOSE_MS),
+  // A one-shot --rpc process has no poll timer that would let waiting work go on.
+  readHostPressure: !isRpcMode && hostPressureGuardEnabled(process.env.INFINITE_CODE_HOST_PRESSURE_GUARD) ? readHostPressure : null,
 })
 
 log.info(`[workbench] core ready: db=${core.db.dbPath} tools=${core.tools.size} dataDir=${dataDir} workspace=${workspace} node=${process.versions.node}`)

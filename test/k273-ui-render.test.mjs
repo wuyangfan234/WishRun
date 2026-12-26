@@ -206,8 +206,8 @@ renderTest('#273 调度、看板、提示条、行内代码与仓库差异 · Ch
     if (mobile) {
       // #372 A phone opens ?topic= on the chat; the board is one step back.
       await click('[data-testid="chat-back"]')
-      await wait(`!!q('[data-testid="phone-board"]')`)
-      await click('[data-testid="phone-board"]')
+      await wait(`!!q('[data-testid="mobile-tab-board"]')`)
+      await click('[data-testid="mobile-tab-board"]')
     }
     await waitCssSettled(evaluate, '.ic-kanban-grid', { extraExpr: `document.querySelectorAll('.ic-todo-card[data-flip-id]').length === ${phases.length}` })
     scene.board = await evaluate(`${JSON.stringify(phases)}.map(id => {

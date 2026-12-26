@@ -15,7 +15,7 @@ const repo = fileURLToPath(new URL('../', import.meta.url))
 const binary = findChromium()
 const evidence = process.env.IC_TOPBAR_EVIDENCE === '1' && evidenceOut('mobile-topbar')
 
-test('#40 / #372 顶栏的活动徽标只属于桌面：手机计入底栏 Agent 角标，不再有任何断点折叠文字', () => {
+test('#40 / #372 顶栏的活动徽标只属于桌面：手机不显示为数字角标，不再有任何断点折叠文字', () => {
   const css = readFileSync(join(repo, 'frontend/src/styles/app.css'), 'utf8')
   const media = [...css.matchAll(/@media\s*\(max-width:\s*(\d+)px\)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/g)]
   const collapse = /\.ic-activity-label\s*\{[^}]*display:\s*none/
@@ -46,7 +46,7 @@ async function measure() {
   // On a desktop-to-phone resize the sidebar slides offscreen across the top bar.
   await Promise.allSettled(document.querySelector('.ic-sidebar').getAnimations().map(a => a.finished))
   const bar = document.querySelector('.ic-topbar')
-  // Phones name the page instead of the product, and carry both counts on the Agent tab (#372).
+  // Phones name the page instead of the product. Running work is no number there: a tap could settle nothing (#423).
   const brand = bar.querySelector('.ic-topbar-brand, .ic-phone-head')
   const tab = document.querySelector('[data-testid=mobile-tab-agents]')
   const brandRight = brand.getBoundingClientRect().right
@@ -65,7 +65,7 @@ async function measure() {
   const overflow = [bar, group, ...elements].some(el => el.scrollWidth > el.clientWidth)
   return { width: innerWidth, locale: document.documentElement.lang.split('-')[0], brandRight, rightLeft,
     logoWidth: brand.querySelector('svg').getBoundingClientRect().width, overlap: brandRight > rightLeft, overflow, badges,
-    tab: tab && { count: tab.querySelector('.ic-tabbar-badge')?.textContent || '', aria: tab.getAttribute('aria-label'),
+    tab: tab && { badges: document.querySelectorAll('.ic-tabbar-badge').length, aria: tab.getAttribute('aria-label'),
       overflow: document.documentElement.scrollWidth > innerWidth } }
 }
 
@@ -90,11 +90,15 @@ renderTest('#40 中英文顶栏保留完整语义，单、双徽标及两位数�
       fixture: 'main.mjs --no-engine，浏览器端仅为 get-state 的 activeBuilds / activeReviews 提供布局测试数据。边界单位为 CSS px。', checks: [] }
     const phones = [320, 390, 430, 586, 768]
     for (const [builds, reviews] of [[2, 1], [12, 12], [12, 0], [0, 12]]) {
+      await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 844, deviceScaleFactor: 2, mobile: false })
       await send('Page.navigate', { url: kernel.base + '/?theme=light&counts=' + builds + ',' + reviews })
       await waitFor(() => evaluate(`location.search.endsWith('counts=${builds},${reviews}') &&
-        !!document.querySelector('.ic-shell[data-ic-ready="true"] :is(.ic-activity-label, .ic-tabbar-badge)')`), 'activity badges')
+        !!document.querySelector('.ic-shell[data-ic-ready="true"] .ic-activity-label')`), 'activity badges')
       for (const [locale, messages] of Object.entries({ zh, en })) {
         if (!await evaluate(`document.documentElement.lang.startsWith('${locale}')`)) {
+          // The switch is in the top bar on the desktop, in 「更多」 on a phone (#423).
+          await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 844, deviceScaleFactor: 2, mobile: false })
+          await waitFor(() => evaluate("!!document.querySelector('.ic-locale-toggle')"), 'desktop bar')
           await evaluate("document.querySelector('.ic-locale-toggle').click()")
         }
         for (const width of [...phones, 860, 861, 1280]) {
@@ -105,10 +109,8 @@ renderTest('#40 中英文顶栏保留完整语义，单、双徽标及两位数�
           assert.equal(row.width, width, where)
           assert.equal(row.locale, locale, where)
           assert.ok(row.logoWidth > 0 && !row.overlap && !row.overflow, where)
-          const activity = messages['mobile.badgeActivity'].replace('{builds}', builds).replace('{reviews}', reviews)
           assert.deepEqual(row.tab, mobile ? {
-            count: String(builds + reviews), overflow: false,
-            aria: messages['mobile.tabWithBadge'].replace('{label}', messages['nav.agents']).replace('{badge}', activity),
+            badges: 0, overflow: false, aria: messages['nav.agents'],
           } : null, where)
           const expected = mobile ? [] : [['phase.building', builds], ['phase.reviewing', reviews]].filter(([, n]) => n)
           assert.equal(row.badges.length, expected.length, where)

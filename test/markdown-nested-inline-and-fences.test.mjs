@@ -80,6 +80,78 @@ test('RichContent renders inline code inside bold / strike as <code> and marks s
   assert.doesNotMatch(out.replace(/<code[^>]*>[^<]*<\/code>/g, ''), /`/)
 })
 
+// ---------- #430 highlight ==text== ----------
+const marks = text => markdown.parseInlineTokens(text).filter(t => t.type === 'mark').map(t => t.value)
+const plainOf = text => markdown.parseInlineTokens(text).map(t => t.value).join('')
+
+test('#430 ==text== is a highlight, glued to Chinese text too, and parses the emphasis, code and links inside', () => {
+  assert.deepEqual(markdown.parseInlineTokens('请==确认 A 选项==后再继续'), [
+    { type: 'text', value: '请' },
+    { type: 'mark', value: '确认 A 选项', children: [{ type: 'text', value: '确认 A 选项' }] },
+    { type: 'text', value: '后再继续' },
+  ])
+  for (const [text, want] of [
+    ['==选 A==、==选 B==', ['选 A', '选 B']],
+    ['选A==今晚部署==，v2==明天==', ['今晚部署', '明天']],
+    ['(==Ship it==), then "==wait=="', ['Ship it', 'wait']],
+    ['==a === b==', ['a === b']],
+  ]) assert.deepEqual(marks(text), want, text)
+
+  const html = markdown.renderMarkdownToSafeHtml('**==待你拍板==** ==选 **A** 跑 `a==b` 看 [说明](https://example.com/?t=ab==)== 完')
+  assert.match(html, /<strong><mark class="ic-md-mark">待你拍板<\/mark><\/strong>/)
+  assert.match(html, /<mark class="ic-md-mark">选 <strong>A<\/strong> 跑 <code>a==b<\/code> 看 <a href="https:\/\/example\.com\/\?t=ab=="[^>]*>说明<\/a><\/mark> 完/)
+
+  const blocks = markdown.renderMarkdownToSafeHtml('## ==标题==\n\n- ==列表==\n\n> ==引用==\n\n| ==表头== |\n|---|\n| ==单元格== |')
+  assert.equal(blocks.split('<mark class="ic-md-mark">').length - 1, 5)
+})
+
+test('#430 code, URLs, comparisons, unclosed, empty and multi-line "==" stay exactly as written', () => {
+  for (const text of [
+    '====', '== ==', '===标题===', '===a==', '==a===', '======', '==未闭合', '未闭合==', '单个 == 号', '== 两侧留空 ==', '==a ==', '== a==',
+    '==第一行\n第二行==', 'if a == b and c == d', 'a==b && c==d', 'rc==0，x==1', 'x=="a" || y=="b"', '"a"==x && "b"==y', 'f()==1 && g()==2',
+    'a!==b && c!==d', 'https://example.com/?t=ab==&u=cd==&v=1',
+  ]) {
+    assert.deepEqual(marks(text), [], JSON.stringify(text))
+    assert.equal(plainOf(text), text, JSON.stringify(text))
+  }
+  assert.deepEqual(markdown.parseInlineTokens('`==x==`'), [{ type: 'code', value: '==x==' }])
+  assert.deepEqual(markdown.parseInlineTokens('==a `==` b').map(t => [t.type, t.value]), [['text', '==a '], ['code', '=='], ['text', ' b']], 'code does not close it')
+  assert.equal(markdown.renderMarkdownToSafeHtml('```\n==x==\n```'), '<pre><code data-lang="">==x==</code></pre>')
+
+  // An open "==" never reaches into the address of a link or an image.
+  const tokens = markdown.parseInlineTokens('==看 [文档](https://example.com/?t=ab==) 与 ![图](https://example.com/a.png?k=cd==) 后')
+  assert.deepEqual(tokens.filter(t => t.type !== 'text').map(t => [t.type, t.href || t.src]), [['link', 'https://example.com/?t=ab=='], ['image', 'https://example.com/a.png?k=cd==']])
+
+  // Nested highlights are not supported: plain text, one <mark>, nothing lost.
+  assert.equal(markdown.renderMarkdownToSafeHtml('==a ==b== c=='), '<p><mark class="ic-md-mark">a ==b</mark> c==</p>')
+})
+
+test('#430 a highlight stays escaped, bounded in depth and linear on hostile lines', () => {
+  const xss = markdown.renderMarkdownToSafeHtml('==<img src=x onerror=alert(1)><script>alert(1)</script> [x](javascript:alert(1))==')
+  assert.match(xss, /<mark class="ic-md-mark">&lt;img src=x onerror=alert\(1\)&gt;&lt;script&gt;/)
+  assert.doesNotMatch(xss, /<img|<script|href="javascript/i)
+
+  let depth = 0
+  for (let tok = markdown.parseInlineTokens('==**~~*=='.repeat(200) + '==*~~**=='.repeat(200))[0]; tok?.children; tok = tok.children.find(c => c.children)) depth++
+  assert.ok(depth <= markdown.INLINE_MAX_DEPTH + 1, `recursion depth is capped (${depth})`)
+
+  const t0 = Date.now()
+  for (const text of ['==a '.repeat(50_000), '='.repeat(200_000), '==a== '.repeat(30_000)]) markdown.parseInlineTokens(text)
+  assert.ok(Date.now() - t0 < 2000, 'no quadratic scan')
+})
+
+test('#430 RichContent renders the highlight as <mark class="ic-md-mark"> with React children only', { skip: !canSsr && 'frontend/node_modules not installed' }, async () => {
+  const { out } = await ssr(`
+    import { renderToStaticMarkup } from 'react-dom/server'
+    import RichContent from ${JSON.stringify(join(root, 'frontend/src/components/RichContent.jsx'))}
+    export const out = renderToStaticMarkup(<RichContent content={'请==确认 **A** 选项==后再继续，\`==x==\`，==<img src=x onerror=alert(1)>=='} />)
+  `)
+  assert.match(out, /请<mark class="ic-md-mark">确认 <strong>A<\/strong> 选项<\/mark>后再继续/)
+  assert.match(out, /<code class="ic-md-inline-code is-short">==x==<\/code>/)
+  assert.match(out, /<mark class="ic-md-mark">&lt;img src=x onerror=alert\(1\)&gt;<\/mark>/)
+  assert.doesNotMatch(rich.replace(/\/\*[\s\S]*?\*\/|\/\/.*/g, ''), /innerHTML/i)
+})
+
 // ---------- inline code line breaking ----------
 test('inline code: clone decoration in chat bubbles only, short spans never break, width counts wide characters double', () => {
   assert.equal(markdown.isShortInlineCode('17:15–17:45'), true)

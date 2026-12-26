@@ -151,7 +151,7 @@ test('#291 real budgets, title and URL preservation, known IDs, actual deletion 
   for (const id of ['doc-current', 'doc-route', 'doc-import', 'doc-detail']) {
     assert.equal(compact.previews.get(id), baseline.previews.get(id))
   }
-  assert.deepEqual(verifyDelta(baseline, compact, budget), { before: 16, after: 20, removed: 0 })
+  assert.deepEqual(verifyDelta(baseline, compact, budget), { before: 11, after: 14, removed: 0 })
   const missing = { ...compact, documents: compact.documents.filter(d => d.id !== 'doc-sample') }
   assert.throws(() => verifyDelta(baseline, missing, budget), /lost or changed/)
   const capped = compareIndexes(documents, { ...scope, budget: { maxItems: 5 } })
@@ -184,16 +184,18 @@ test('#291 end-to-end replay is read-only, deterministic and independent of host
   assert.ok(!train.holdout && train.results.every(q => q.split === 'train'))
   assert.deepEqual(train.train, expected.train)
   assert.deepEqual(expected.checks, {
-    comparisons: 366, deniedGets: 154, recoveredLinks: 18, leaks: { id: 0, title: 0, summary: 0, count: 0 },
+    comparisons: 366, deniedGets: 154, recoveredLinks: 12, leaks: { id: 0, title: 0, summary: 0, count: 0 },
   })
   assert.equal(expected.holdout.questions, 12)
   assert.equal(expected.all.search.hit5.n, 37)
   assert.equal(expected.all.search.recall5.n, 39)
   assert.equal(expected.all.search.mrr.value, 0.8)
   assert.deepEqual(expected.all.rejection, { n: 7, d: 10, value: 0.7 })
-  assert.equal(expected.all.baseline.entryAny.n, 32)
-  assert.equal(expected.all.compact.entryAny.n, 36)
-  assert.deepEqual(ids(expected.regressions).sort(), ['code02', 'zh05', 'zh07', 'zh17'])
+  // #438: 14 entries / 2000 characters. The first five entries answer as many questions as before.
+  assert.deepEqual(['baseline', 'compact'].map(key => expected.all[key].hit5.n), [14, 14])
+  assert.equal(expected.all.baseline.entryAny.n, 28)
+  assert.equal(expected.all.compact.entryAny.n, 28)
+  assert.deepEqual(ids(expected.regressions).sort(), ['code02', 'zh05', 'zh07'])
   const long = expected.results.find(q => q.id === 'zh06')
   assert.deepEqual([long.search.rank, long.search.answerRank, long.search.getRank], [2, 0, 2])
 })

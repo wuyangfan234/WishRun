@@ -4,6 +4,8 @@ import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { Check, ChevronDown, ChevronLeft, ChevronRight, Clock, ListFilter, Loader2, MessageSquare, Plus, Wrench, X } from 'lucide-react'
 import { OrbitSearchIcon, OrbitThinkingIcon } from './Icons.jsx'
 import { usePresence } from '../lib/motion.js'
+import { LAYER } from '../lib/phone-nav.js'
+import useBackLayer from './useBackLayer.js'
 import { AgentAvatar } from './AgentAvatar.jsx'
 import ProjectAvatar from './ProjectAvatar.jsx'
 import ProjectGithubBadge from './ProjectGithubBadge.jsx'
@@ -283,6 +285,7 @@ export function ProgressRing({ done = 0, total = 0, counts = null, size = 16 }) 
 export function BoardFilterButton({ filters, onChange, todos, agents, compact = false }) {
   const [open, setOpen] = useState(false)
   const { mounted, closing, onAnimationEnd } = usePresence(open, 130, 'ic-pop-exit')
+  useBackLayer(open, LAYER.sheet, () => setOpen(false))
   const wrapRef = useRef(null)
   const searchRef = useRef(null)
   const chips = activeFilterChips(filters, { todos, agents })

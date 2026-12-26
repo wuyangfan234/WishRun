@@ -5,6 +5,8 @@ import { Folder, FolderGit2, FolderOpen, GitBranch, Github, Lock, RefreshCw, X }
 import { OrbitPlusIcon } from './Icons.jsx'
 import { PROJECT_ACCENTS, resetProjectAvatar, rpc, uploadProjectAvatar } from '../lib/api.js'
 import { usePresence } from '../lib/motion.js'
+import { LAYER } from '../lib/phone-nav.js'
+import useBackLayer from './useBackLayer.js'
 import useDialogFocus from './useDialogFocus.js'
 import DirectoryPickerModal from './DirectoryPickerModal.jsx'
 import ProjectAvatarPicker from './ProjectAvatarPicker.jsx'
@@ -85,6 +87,7 @@ export default function ProjectModal({
   // directory picker registers on the same stack, so Tab there stays in the picker.
   const dialogRef = useRef(null)
   useDialogFocus(dialogRef, { open })
+  useBackLayer(open, LAYER.dialog, () => dismissRef.current())
   dismissRef.current = () => {
     if (saving) return
     if (!isDirty) {

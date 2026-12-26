@@ -1,11 +1,12 @@
 // @tier integration @area todos
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { resolveBinary } from '../src/core/git-engine.mjs'
 import { createCoreEngine } from '../src/core/index.mjs'
 import { registerNativeMcpTools } from '../src/core/mcp-tools.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
@@ -679,14 +680,29 @@ test('Review round-2 regressions: reservingBuilds post-stop drain never starves 
       stopCalledDuringSettle = true
       return origRtStop(...args)
     }
+    // Hold readReviewBinding open: a `git` ahead on PATH parks `git status --porcelain` of this worktree at the gate and
+    // hands everything else to the real git. requestChanges reads the base drift, which never runs `git status`.
+    const bindingGate = createFileGate(dataDir, 'review-binding')
+    const shimDir = join(dataDir, 'git-shim')
+    mkdirSync(shimDir)
+    writeFileSync(join(shimDir, 'git'), `#!/bin/sh
+case " $* " in *' status --porcelain '*)
+if [ "$(pwd -P)" = '${realpathSync(wt)}' ]; then
+${bindingGate.shWait()}
+fi ;;
+esac
+exec '${resolveBinary('git')}' "$@"
+`, { mode: 0o755 })
+    const origPath = process.env.PATH
+    process.env.PATH = `${shimDir}${delimiter}${origPath}`
     const settlePromise = engine.handleRuntimeEvent({
       type: 'chat.run.completed',
       data: { session_id: revRun.sessionId, run_id: revRun.runId },
     })
     try {
-      // Yield microtasks until serializeTodoSettlement (prev.catch().then(fn)) enters consumeReviewSettlement,
-      // removes activeReviews, adds settlingRuns, and suspends at async readReviewBinding (before atomic DB tx).
-      for (let i = 0; i < 6; i++) await Promise.resolve()
+      // Once the gate reports ready, consumeReviewSettlement has removed activeReviews, added settlingRuns, and is
+      // suspended in readReviewBinding. It cannot reach its atomic DB tx before the release in `finally`.
+      await bindingGate.waitReady({ label: 'consumeReviewSettlement suspended in readReviewBinding' })
       const midSettleTodo = engine.db.getTodo(cAutoMerge.id)
       assert.equal(midSettleTodo.phase, 'reviewing', 'consumeReviewSettlement is mid-flight in reviewing')
       assert.equal(
@@ -702,6 +718,8 @@ test('Review round-2 regressions: reservingBuilds post-stop drain never starves 
       assert.equal(engine.db.getTodo(cAutoMerge.id).reviewSha, '', 'reviewSha cleared immediately')
     } finally {
       rt.stop = origRtStop
+      process.env.PATH = origPath
+      bindingGate.release()
       await settlePromise
     }
     const afterSettle = engine.db.getTodo(cAutoMerge.id)

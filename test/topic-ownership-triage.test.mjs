@@ -6,7 +6,7 @@
 //   B. lead instructions and the rules hot-update notice (src/core/prompts.mjs); the rules version and the numbered
 //      rules stay as they are, #186 omitted-project rows stay attached to the map, and no MCP tool is added
 //   C. wiring guards: pill in the chat header only, ProjectAvatar, fixed-position menu, CSS placement, paired i18n
-//   D. a real lead turn on an in-process kernel carries the triage for an unassigned topic only (52 native MCP tools)
+//   D. a real lead turn on an in-process kernel carries the triage for an unassigned topic only (53 native MCP tools)
 //   E. real Chromium: create independent → lead set_topic_project (#193 push + #188 delta, no manual refresh) → board
 //      follows → change / un-assign from the pill, keyboard (↑↓/Home/End/Esc/Tab) + outside click, focused chat full
 //      label, missing project, no-project hidden state, zh/en + light/dark, 1440 / 390 / 360px phones (with #210 T-xx)
@@ -21,7 +21,6 @@ import zh from '../frontend/src/lib/i18n/zh.js'
 import en from '../frontend/src/lib/i18n/en.js'
 import {
   CHIEF_RULES_VERSION,
-  TOPIC_TRIAGE_RULES_TAG,
   buildChiefInstructions,
   buildChiefRulesUpdateNotice,
   buildTopicTriageLines,
@@ -125,11 +124,7 @@ test('B1 未归属话题的总管指令：项目映射之后追加三态分诊�
   assert.match(buildTopicTriageLines(null)[0], /topic_id=<当前话题 ID>/)
 })
 
-test('B2 热更新：未归属话题的规则指纹带分诊标签（老话题补发一次），通知在项目映射后带分诊；已归属话题不受影响', () => {
-  assert.equal(TOPIC_TRIAGE_RULES_TAG, 'topic-triage-v1')
-  const src = read('src/core/prompts.mjs')
-  assert.match(src, /\.\.\.\(!project && mappings\.length \? \[TOPIC_TRIAGE_RULES_TAG\] : \[\]\)/)
-  assert.match(src, /export const CHIEF_RULES_VERSION = 'v7-topic-executor'/)
+test('B2 热更新：分诊属于未归属话题的 context 分区，签名不随话题与项目顺序变化；通知在项目映射后带分诊；已归属话题不受影响', () => {
   const base = { chief, settings: { maxConcurrentBuilds: 4 }, agents }
   const k1 = computeChiefInstructionsKey({ ...base, project: null, projects: [projA, projB], topic: { id: 'a', autopilot: false } })
   const k2 = computeChiefInstructionsKey({ ...base, project: null, projects: [projB, projA], topic: { id: 'b', autopilot: false } })
@@ -157,7 +152,7 @@ function sliceBetween(source, start, end) {
 
 test('C1 接线：新建话题不带当前项目；看板跟随；聊天头与顶栏均无归属胶囊，由侧栏右键菜单承担；不新增 MCP 工具', () => {
   const app = read('frontend/src/App.jsx')
-  const create = sliceBetween(app, 'const handleCreateTopic = async () => {', 'const handleDeleteTopic')
+  const create = sliceBetween(app, 'const handleCreateTopic = ', 'const handleDeleteTopic')
   assert.match(create, /rpc\('create-topic', \{ \.\.\.newTopicPayload\(\) \}\)/)
   assert.doesNotMatch(create, /activeProjectId/)
   assert.match(app, /if \(!shouldFollowTopicProject\(prev, next\)\) return\n\s*if \(projects\.some\(p => p\.id === next\.projectId\)\) setActiveProjectId\(next\.projectId\)/)
@@ -218,7 +213,7 @@ function recordingAdapter(prompts) {
   }
 }
 
-test('D 真内核：新建话题（create-topic 只传空 projectId）独立，总管首回合带三态分诊；已归属话题首回合不带；原生工具仍为 52 个', async t => {
+test('D 真内核：新建话题（create-topic 只传空 projectId）独立，总管首回合带三态分诊；已归属话题首回合不带；原生工具仍为 53 个', async t => {
   const { root, defer } = tempDir(t, 'ic-topic-triage-')
   const prompts = []
   let core
@@ -229,7 +224,7 @@ test('D 真内核：新建话题（create-topic 只传空 projectId）独立，�
   core = createOrchestrator({ dataDir: root, workspaceDir: root, runtime, log: {} })
   defer(() => { core.dispose(); runtime.close() })
   await core.startupRecovery
-  assert.equal(core.tools.size, 52, 'no MCP tool added (local main has 52 native tools)')
+  assert.equal(core.tools.size, 53, 'topic ownership adds no MCP tool')
   const p = core.db.createProject({ name: '北辰台', autoDispatch: false })
   const { topic } = await core.dispatchRpc('create-topic', O.newTopicPayload())
   assert.equal(topic.projectId, '', 'independent')

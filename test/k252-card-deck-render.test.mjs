@@ -559,19 +559,18 @@ renderTest('#252 真渲染：居中许愿台全链路（左列表右详情、多
     await wait(`document.querySelector('[data-testid="deck-list"]').getClientRects().length > 0`)
     await capture('11-mobile-390-list-en-light')
 
-    // Switch back to ZH, mobile dark Delivery card + mobile light Decision card. #372 The phone chat has no top bar:
-    // step back to the topic list under the desk first.
-    await wait(`!!document.querySelector('[data-testid="chat-back"]')`)
-    await evaluate(`document.querySelector('[data-testid="chat-back"]').click()`)
-    await wait(`!!document.querySelector('[data-testid="topbar-more"]')`)
-    await evaluate(`localStorage.setItem('infinite-code:locale', 'zh')`)
-    await evaluate(`document.querySelector('[data-testid="topbar-more"]')?.click()`)
-    await wait(`!!document.querySelector('.ic-locale-toggle')`)
-    await evaluate(`document.querySelector('.ic-locale-toggle').click()`)
-    await wait(`document.documentElement.lang.startsWith('zh')`)
-    await evaluate(`document.querySelector('[data-testid="topbar-more"]')?.click()`)
-    await evaluate(`document.querySelector('[data-testid="topbar-theme"]')?.click()`)
-    await wait(`document.documentElement.dataset.theme === 'dark'`)
+    // Switch back to ZH, mobile dark Delivery card + mobile light Decision card. #423 Language and theme are in 「更多」,
+    // whose tab stays under the desk on every page, the chat included.
+    const fromMore = async (item, done) => {
+      await evaluate(`document.querySelector('[data-testid="mobile-tab-more"]').click()`)
+      await wait(`!!document.querySelector('[data-testid="${item}"]')`)
+      await evaluate(`document.querySelector('[data-testid="${item}"]').click()`)
+      await wait(done)
+      await evaluate(`document.querySelector('[data-testid="more-close"]').click()`)
+      await wait(`!document.querySelector('[data-testid="more-sheet"]')`)
+    }
+    await fromMore('locale-zh', `document.documentElement.lang.startsWith('zh')`)
+    await fromMore('more-theme', `document.documentElement.dataset.theme === 'dark'`)
     await evaluate(`document.querySelector('[data-testid="deck-row-' + ${q(deliveryCard.id)} + '"]').click()`)
     await wait(`document.querySelector('[data-testid="deck-active-card"]')?.dataset.cardId === ${q(deliveryCard.id)}`)
     await capture('10-mobile-390-delivery-zh-dark')
@@ -579,9 +578,7 @@ renderTest('#252 真渲染：居中许愿台全链路（左列表右详情、多
     // Mobile 390 light Decision card
     await evaluate(`document.querySelector('[data-testid="deck-close-btn"]').click()`)
     await wait(`!document.querySelector('[data-testid="card-deck-stage"]')`)
-    await evaluate(`document.querySelector('[data-testid="topbar-more"]')?.click()`)
-    await evaluate(`document.querySelector('[data-testid="topbar-theme"]')?.click()`)
-    await wait(`document.documentElement.dataset.theme === 'light'`)
+    await fromMore('more-theme', `document.documentElement.dataset.theme === 'light'`)
     await dispatchShortcut('D', 'KeyD', { metaKey: true, shiftKey: true })
     await wait(`document.querySelector('[data-testid="deck-list"]')?.getClientRects().length > 0`)
     await evaluate(`document.querySelector('[data-testid="deck-row-' + ${q(multiCard.id)} + '"]').click()`)
@@ -590,7 +587,7 @@ renderTest('#252 真渲染：居中许愿台全链路（左列表右详情、多
 
     // Restore Desktop 1440, capture ZH dark Decision card, then switch back to ZH light for full interactive flow
     await page.send('Emulation.setDeviceMetricsOverride', DESKTOP)
-    await wait(`window.innerWidth === 1440`)
+    await wait(`window.innerWidth === 1440 && !!document.querySelector('[data-testid="topbar-theme"]')`)
     await evaluate(`document.querySelector('[data-testid="topbar-theme"]').click()`)
     await wait(`document.documentElement.dataset.theme === 'dark'`)
     await capture('06-desktop-decision-zh-dark')

@@ -191,6 +191,19 @@ export function isTopicUnread(topic, cursors, { running, reply } = {}) {
   return cur ? isReplyAfter(latest, cur) : num(latest.at) > num(cursors.floor)
 }
 
+/**
+ * Ids of the unread topics: one answer for the topic rows and for every number that counts them. `replies` is what
+ * rememberTopicReplies keeps, `runningOf(topic)` the caller's running test.
+ */
+export function unreadTopicIds(topics, { cursors, replies, runningOf } = {}) {
+  const ids = new Set()
+  for (const tp of topics || []) {
+    const reply = newerReply(replies?.[tp.id], latestTopicReply(tp))
+    if (isTopicUnread(tp, cursors, { running: runningOf?.(tp), reply })) ids.add(tp.id)
+  }
+  return ids
+}
+
 /** Only the workbench, in a visible page, marks its open topic read; other views and hidden tabs keep the dot. */
 export function shouldMarkTopicRead({ view, topicId, pageHidden = false } = {}) {
   return view === 'workbench' && Boolean(topicId) && !pageHidden

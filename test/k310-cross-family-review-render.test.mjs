@@ -27,6 +27,7 @@ import { evidenceOut } from './helpers/evidence-out.mjs'
 import { findChromium, killOnAbort, launchChromium, openPage, renderTest, stop, waitFor } from './helpers/real-render.mjs'
 import { openWithPreferences } from './helpers/render-matrix.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
+import { openPhonePage } from './helpers/phone-page.mjs'
 
 const execFileAsync = promisify(execFile)
 const binary = findChromium()
@@ -242,13 +243,11 @@ renderTest('#310 真渲染：审查详情/时间线路由说明与审查官跨�
       await wait('Boolean(document.querySelector(".ic-queue-item"))', 'timeline items')
     }
     const goAgent = async (agentId, { mobile = false } = {}) => {
-      if (mobile) {
-        await wait('Boolean(document.querySelector(".ic-mobile-menu-btn"))', 'menu btn')
-        await evaluate('document.querySelector(".ic-mobile-menu-btn").click(); true')
-        await wait('Boolean(document.querySelector(".ic-sidebar.open"))', 'sidebar open')
+      if (mobile) await openPhonePage({ evaluate, wait }, 'agents')
+      else {
+        await wait('Boolean(document.querySelector(\'.ic-sb-foot [data-brand-icon="agents"]\'))', 'agents nav')
+        await evaluate('document.querySelector(\'.ic-sb-foot [data-brand-icon="agents"]\').closest("button").click(); true')
       }
-      await wait('Boolean(document.querySelector(\'.ic-sb-foot [data-brand-icon="agents"]\'))', 'agents nav')
-      await evaluate('document.querySelector(\'.ic-sb-foot [data-brand-icon="agents"]\').closest("button").click(); true')
       await wait(`Boolean(document.querySelector('[data-testid="agent-list-item-${agentId}"]'))`, 'agent tile')
       await evaluate(`document.querySelector('[data-testid="agent-list-item-${agentId}"]').click(); true`)
       await wait('Boolean(document.querySelector("[data-testid=toggle-auto-fallback]"))', 'agent detail')

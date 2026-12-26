@@ -19,6 +19,7 @@ import { createSessionRuntime, TERMINAL_CONNECT_EVENTS, TERMINAL_PLUGIN_EVENTS }
 import { createRuntimeEventForwarder } from './helpers/runtime-event-forwarder.mjs'
 import { exited, waitFor } from './helpers/real-render.mjs'
 import { cleanKernelEnv, spawnTestKernel, stopTestKernel } from './helpers/spawn-env.mjs'
+import { stubEngines } from './helpers/stub-engines.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
 import { createFileGate, waitUntil } from './helpers/deterministic.mjs'
 
@@ -593,13 +594,14 @@ test('真实内核收到 SIGTERM 后先取消并等到原 prompt 应答，再关
   // The Hermes manifest passes "acp --accept-hooks". Run the local ACP fixture as "node acp" instead.
   const fixture = new URL('./fixtures/fake-acp-agent.mjs', import.meta.url)
   writeFileSync(join(workspace, 'acp'), `import(${JSON.stringify(fixture.href)})\n`)
+  const bin = stubEngines(join(root, 'bin'))
   const cancelGate = createFileGate(root, 'sigterm-cancel')
   const child = spawnTestKernel([
     fileURLToPath(new URL('../main.mjs', import.meta.url)), '--port', '0', '--no-build-web',
     '--data-dir', dataDir, '--workspace', workspace,
   ], {
     env: {
-      HOME: root, PATH: root, INFINITE_CODE_HOME: root, INFINITE_CODE_HERMES_BIN: process.execPath,
+      HOME: root, PATH: bin, INFINITE_CODE_HOME: root, INFINITE_CODE_HERMES_BIN: process.execPath,
       FAKE_ACP_LIST: '1', FAKE_ACP_CANCEL_RELEASE_FILE: cancelGate.releasePath, FAKE_ACP_CANCEL_USAGE: '1',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -1689,9 +1691,8 @@ for (const state of ['running', 'queued']) {
     const { root, defer } = tempDir(t, 'ic-kernel-kill-')
     const workspace = join(root, 'workspace')
     const dataDir = join(root, 'data')
-    const bin = join(root, 'bin')
+    const bin = stubEngines(join(root, 'bin'))
     mkdirSync(workspace)
-    mkdirSync(bin)
     const busyFile = join(root, 'busy')
     const frames = join(root, 'frames.jsonl')
     // The Hermes manifest runs "<bin> acp --accept-hooks"; with node as the bin, ./acp in the workspace is the fake.

@@ -152,7 +152,7 @@ test('#78 helpers: rows, remedies, reset time, summary line, edit payload', () =
 const CHROMIUM = findChromium()
 const ON_QUOTA = `!!document.querySelector('[data-testid="quota-view"]') && !document.querySelector('.ic-set-section') && document.querySelector('.ic-topbar-title, .ic-phone-head-title')?.textContent.trim() === '额度与用量'`
 
-renderTest('#78 real render: every strip target, the rail, the mobile drawer and the settings link open 额度与用量',
+renderTest('#78 real render: every strip target, the rail, the phone tab and the settings link open 额度与用量',
   { skip: CHROMIUM ? false : 'no Chromium/Chrome binary found (set INFINITE_CODE_CHROMIUM)', timeout: 120000 },
   async signal => {
     const root = makeTempRoot('ic-k78-')
@@ -187,6 +187,11 @@ renderTest('#78 real render: every strip target, the rail, the mobile drawer and
         await waitFor(() => page.evaluate(`document.querySelector('[data-ic-ready="true"]') !== null`), 'app ready')
         await page.evaluate(`localStorage.setItem('infinite-code:sidebar-rail', '${rail}'), true`)
         await page.send('Page.reload', {})
+        // #423 A phone starts on the topic list, which has no strip; the board does.
+        if (width <= 860) {
+          await waitFor(() => page.evaluate(`!!document.querySelector('[data-testid="mobile-tab-board"]')`), 'tab bar')
+          await page.evaluate(`document.querySelector('[data-testid="mobile-tab-board"]').click(), true`)
+        }
         await waitFor(() => page.evaluate(`document.querySelectorAll('[data-testid^="quota-strip-chip-"]').length > 0`), `strip @${width}`)
       }
       const clickAndExpectQuota = async (selector, label) => {
@@ -262,12 +267,12 @@ renderTest('#78 real render: every strip target, the rail, the mobile drawer and
       assert.equal(await page.evaluate(`Math.round(document.querySelector('.ic-sidebar').getBoundingClientRect().width)`), 68)
       await clickAndExpectQuota('.ic-rail-btn[aria-label="额度与用量"]', 'rail nav')
 
-      // 4) phone drawer (390): open the drawer, tap the nav row.
-      await openWorkbench(390)
-      await page.evaluate(`document.querySelector('.ic-mobile-menu-btn').click(), true`)
-      await waitFor(() => page.evaluate(`document.querySelector('.ic-sidebar.open') !== null`), 'drawer')
-      await clickAndExpectQuota('.ic-sidebar.open .ic-rail-btn[aria-label="额度与用量"]', 'drawer nav')
-      assert.equal(await page.evaluate(`document.querySelector('.ic-sidebar.open') === null`), true, 'drawer closes after navigating')
+      // 4) phone (390): the quota tab, and the strip on the board.
+      for (const [sel, label] of [['[data-testid="mobile-tab-quota"]', 'quota tab'], ['[data-testid="quota-strip-open"]', 'strip on the phone board']]) {
+        await openWorkbench(390)
+        await clickAndExpectQuota(sel, label)
+      }
+      assert.equal(await page.evaluate(`document.querySelector('[data-testid="mobile-tab-quota"]').getAttribute('aria-current')`), 'page')
 
       // 5) empty strip ("未开启监控源 · 去配置") also lands on the quota page.
       const db2 = new DatabaseSync(join(dataDir, 'infinite-code.sqlite'))

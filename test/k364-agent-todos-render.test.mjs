@@ -86,8 +86,8 @@ renderTest('#364 任务抽屉的待办清单：三态与计数、实时更新、
       if (phone) {
         // #372 A phone opens ?topic= on the chat; the board is one step back.
         await evaluate("byId('chat-back').click()")
-        await wait("!!byId('phone-board')")
-        await evaluate("byId('phone-board').click()")
+        await wait("!!byId('mobile-tab-board')")
+        await evaluate("byId('mobile-tab-board').click()")
         await wait(cardReady)
       }
       await wait('streams.length > 0 && streams.at(-1).readyState === EventSource.OPEN')

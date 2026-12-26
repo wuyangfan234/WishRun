@@ -16,7 +16,7 @@ import {
 import { documentInReadScope } from './document-index.mjs'
 import { readChangedPathsBetweenCommits, readReviewBinding } from './git-engine.mjs'
 import { isWorkspaceProject } from './project-setup.mjs'
-import { isTerminalPhase } from './state-machine.mjs'
+import { TODO_PHASES, isTerminalPhase } from './state-machine.mjs'
 import { isDeployKind } from './text-deliverable.mjs'
 
 export function createCardViews({ db, dataDir, clock, readTodoBaseDrift, isSqliteLockError }) {
@@ -551,18 +551,27 @@ export function createCardViews({ db, dataDir, clock, readTodoBaseDrift, isSqlit
       return { ok: true, todoId: todo.id, snapshot }
     }
     const lim = Math.max(1, Math.min(100, Math.floor(Number(limit) || 50)))
-    const allTodos = db.listTodos({ projectId: String(projectId || ''), includeArchived: false })
-    const filtered = allTodos.filter(t => {
-      if (topicId && t.topicId !== String(topicId)) return false
+    // #444 Narrow card rows choose the cards, and only the chosen ones are read whole (diffs, conversation, run log).
+    const phases = TODO_PHASES.filter(p => !isTerminalPhase(p) || (includeCompleted && p === 'done'))
+    const candidates = []
+    let cursor = ''
+    do {
+      const page = db.listTodosPage({ projectId: String(projectId || ''), topicId: String(topicId || ''), phases, limit: 2000, cursor, projection: 'card' })
+      candidates.push(...page.todos)
+      cursor = page.nextCursor
+    } while (cursor)
+    const eligible = candidates.filter(t => {
       if (t.phase === 'review') return true
       if (includeCompleted && t.phase === 'done') return true
       if (t.unreviewedMergeAskSha && !isTerminalPhase(t.phase)) return true
       const proj = db.getProject(t.projectId)
       if (isDeployKind(t.kind) && proj?.requireHumanForDeploy !== false && !t.deployApprovedAt && !isTerminalPhase(t.phase)) return true
       return false
-    }).slice(0, lim)
+    })
+    // The order of listTodos; pages break ties by id. All cards are read before the first await, so as of one moment.
+    const selected = eligible.sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt).slice(0, lim).map(t => db.getTodo(t.id))
     const snapshots = []
-    for (const todo of filtered) {
+    for (const todo of selected) {
       snapshots.push(await buildHostDeliverySnapshotForTodo(todo))
     }
     return { ok: true, snapshots, total: snapshots.length, capturedAt: clock() }

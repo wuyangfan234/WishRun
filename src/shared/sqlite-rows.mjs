@@ -13,3 +13,20 @@ export function iterateRows(statement, ...params) {
   rows[STATEMENT] = statement
   return rows
 }
+
+const MAX_BATCHES = 5
+
+/**
+ * Run a cleanup statement that changes at most `batchLimit` rows, its last parameter, until nothing is left or it ran
+ * MAX_BATCHES times; the next pass takes the rest. Every run commits on its own, so no write lock is held for long and an
+ * error keeps what the batches before it did. Returns the number of rows changed.
+ */
+export function runInBatches(statement, params, batchLimit = 2000) {
+  let rows = 0
+  for (let batch = 0; batch < MAX_BATCHES; batch += 1) {
+    const changes = Number(statement.run(...params, batchLimit).changes)
+    rows += changes
+    if (changes < batchLimit) break
+  }
+  return rows
+}

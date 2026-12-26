@@ -516,13 +516,13 @@ renderTest('#171 真渲染：未完成三态圆环占比、单类/全完成/空�
       await setSize(w, h)
       await evaluate(`localStorage.setItem('infinite-code:locale', '${lang}')`)
       await send('Page.navigate', { url: `${kernel.base}/?theme=${theme}&welcome=0` })
-      await wait(`innerWidth === ${w} && document.documentElement.dataset.theme === '${theme}' && document.documentElement.lang.startsWith('${lang}') && document.querySelector('[data-testid="phone-board"]')?.offsetHeight`)
-      if (!(await evaluate("document.querySelector('[data-testid=\"phone-board\"]').ariaPressed === 'true'"))) {
-        const pb = await centerOf('[data-testid="phone-board"]')
+      await wait(`innerWidth === ${w} && document.documentElement.dataset.theme === '${theme}' && document.documentElement.lang.startsWith('${lang}') && document.querySelector('[data-testid="mobile-tab-board"]')?.offsetHeight`)
+      if (!(await evaluate("document.querySelector('[data-testid=\"mobile-tab-board\"]').ariaCurrent === 'page'"))) {
+        const pb = await centerOf('[data-testid="mobile-tab-board"]')
         await send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [pb] })
         await send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
       }
-      await wait("document.querySelector('[data-testid=\"phone-board\"]').ariaPressed === 'true' && document.querySelector('[data-testid=\"board-progress-ring\"]')?.getBoundingClientRect().width > 0")
+      await wait("document.querySelector('[data-testid=\"mobile-tab-board\"]').ariaCurrent === 'page' && document.querySelector('[data-testid=\"board-progress-ring\"]')?.getBoundingClientRect().width > 0")
       const rPt = await centerOf('[data-testid="board-progress-ring"]')
       await send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [rPt] })
       await send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })

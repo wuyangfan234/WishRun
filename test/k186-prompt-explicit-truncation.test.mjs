@@ -211,17 +211,21 @@ test('#186 总管 SOUL 与章程送达上限 = 存储上限：4000 字之后的�
   }
 })
 
-test('#186 规则签名：4000 字以内的数据签名与改前逐字节相同；4000 字之后的修改现在会改变签名', () => {
-  // Golden keys: pinned so unrelated prompt edits do not cause spurious rules updates on live sessions.
-  // #211 (PR #28) intentionally appended TOPIC_TRIAGE_RULES_TAG to unassigned topics (entries 1 & 3) so existing
-  // unassigned sessions receive the three-way triage once; bound topics (entry 2) keep the exact pre-#186/#211 key.
-  // #334: the visual-block rules join the signature only when the switch is on; off keeps the pre-#334 keys.
+test('#186 规则签名：分区哈希有固定基准值；4000 字之后的修改会改变签名', () => {
+  // Golden hashes: a refactor that keeps the wording must not cause spurious rules updates on live sessions. A wording
+  // change shows up here as the one partition it belongs to; renew only that hash.
+  // #440: the signature became one hash per partition, taken from the text the notice shows.
+  const fixed = { visualBlocks: '3d6a1bcf3af1', highlight: '2679b60ce5ea', completion: '2bcb1e4cc64d', visualDecision: '186271dcf2d4', agents: 'e7c00f6d85f2' }
   const golden = [
-    ['56e11b3b94b5ac5bc3282918', { chief: chiefOf(filler(208, '灵魂')), settings: { charter: '', maxConcurrentBuilds: 4, chiefReplyMaxChars: 1200, chiefVisualBlocksEnabled: false }, project: null, projects: mkProjects(11), agents, topic: { id: 't-1', autopilot: true } }],
-    ['b075473802c1f0e47309f799', { chief: chiefOf(filler(4000, '灵魂')), settings: { charter: filler(4000, '章程'), maxConcurrentBuilds: 6, chiefVisualBlocksEnabled: false }, project: mkProjects(1)[0], projects: mkProjects(3), agents, topic: { id: 't-2', autopilot: false } }],
-    ['471635b2aa6c6084d8603ac5', { chief: chiefOf('魂'), settings: { charter: filler(3999, '章程'), chiefVisualBlocksEnabled: false }, project: null, projects: mkProjects(2), agents, topic: null }],
+    [{ context: 'cbf2d0d78289', dispatch: 'd04503c7b56d', soul: '77c4db3d4001', charter: 'e3b0c44298fc' }, { chief: chiefOf(filler(208, '灵魂')), settings: { charter: '', maxConcurrentBuilds: 4, chiefReplyMaxChars: 1200, chiefVisualBlocksEnabled: false }, project: null, projects: mkProjects(11), agents, topic: { id: 't-1', autopilot: true } }],
+    [{ context: '1ae63d127efc', dispatch: '42bdb2597ca7', soul: '0b3e137bf4e7', charter: '288e61fc6a3b' }, { chief: chiefOf(filler(4000, '灵魂')), settings: { charter: filler(4000, '章程'), maxConcurrentBuilds: 6, chiefVisualBlocksEnabled: false }, project: mkProjects(1)[0], projects: mkProjects(3), agents, topic: { id: 't-2', autopilot: false } }],
+    [{ context: '83c1e84cb9d8', dispatch: '4d24086fb892', soul: '8fce04c9677c', charter: 'd309aca0093a' }, { chief: chiefOf('魂'), settings: { charter: filler(3999, '章程'), chiefVisualBlocksEnabled: false }, project: null, projects: mkProjects(2), agents, topic: null }],
   ]
-  for (const [key, input] of golden) assert.equal(computeChiefInstructionsKey(input), key)
+  for (const [parts, input] of golden) {
+    const [format, version, hashes] = computeChiefInstructionsKey(input).split(':')
+    assert.deepEqual([format, version], ['parts', 'v7-topic-executor'])
+    assert.deepEqual(Object.fromEntries(hashes.split(',').map(pair => pair.split('='))), { ...fixed, ...parts })
+  }
 
   // The signature must change exactly when the text shown to the Chief changes. Before: a tail edit past char 4000
   // changed neither, so the edit was silently lost; a signature left at 4000 with delivery at 20000 would lose it too.

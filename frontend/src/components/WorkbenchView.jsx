@@ -38,6 +38,8 @@ import {
 } from 'lucide-react'
 import { OrbitBoardIcon, SendLaunchIcon } from './Icons.jsx'
 import { usePresence } from '../lib/motion.js'
+import { LAYER } from '../lib/phone-nav.js'
+import useBackLayer from './useBackLayer.js'
 import { formatEffortLabel, formatHarnessLabel } from '../lib/agent-avatar.js'
 import { stopReasonKey } from '../lib/stop-reasons.js'
 import { harnessState } from '../lib/harness-matrix.js'
@@ -253,9 +255,8 @@ export default function WorkbenchView({
   onAssignTopic,
   deckCards = [],
   onOpenDeck,
-  // #372 Phones only: the panel on screen ('home' | 'board' | 'chat', owned by App) and what App puts into it.
-  phonePanel = 'home',
-  onPhonePanel,
+  // #372 Phones only: the panel on screen ('topics' | 'board' | 'chat', owned by App) and what App puts into it.
+  phonePanel = 'topics',
   phoneHome = null,
   phoneBack = null,
   phoneActions = null,
@@ -755,6 +756,9 @@ export default function WorkbenchView({
     setCtxPanel(null)
   }, [])
 
+  // One press of the back key closes what is open over the composer, the next one leaves the chat.
+  useBackLayer(isPhone && phonePanel === 'chat' && (optionsOpen || modelPicker || effortMenu || ctxPanel), LAYER.sheet, closePhoneOptions)
+
   // Buttons may blur the textarea without taking focus. Keep the original pointer target
   // through click, including the quota strip and pickers that live outside the form.
   useEffect(() => {
@@ -821,6 +825,8 @@ export default function WorkbenchView({
       if (viewport.scale !== 1) return
       shell.style.setProperty('--chat-viewport-height', `${viewport.height}px`)
       shell.style.setProperty('--chat-viewport-top', `${viewport.offsetTop}px`)
+      // Browser bars take less than this from the layout height; only a keyboard takes more.
+      shell.toggleAttribute('data-keyboard', document.documentElement.clientHeight - viewport.height > 120)
     }
     sync()
     viewport.addEventListener('resize', sync)
@@ -830,6 +836,7 @@ export default function WorkbenchView({
       viewport.removeEventListener('scroll', sync)
       shell.style.removeProperty('--chat-viewport-height')
       shell.style.removeProperty('--chat-viewport-top')
+      shell.removeAttribute('data-keyboard')
     }
   }, [isPhone, phonePanel])
 
@@ -2216,17 +2223,6 @@ export default function WorkbenchView({
       className={`ic-workbench ${layoutMode === 'board' ? 'board-only' : layoutMode === 'chat' ? 'chat-only' : 'is-split'} ${splitDragging ? 'is-resizing' : ''}`}
       style={layoutMode === 'split' && chatWidth ? { '--ic-chat-w': `${chatWidth}px` } : undefined}
     >
-      {isPhone && phonePanel !== 'chat' && (
-        <nav className="ic-phone-panels" aria-label={translate('workbench.workspacePanels')}>
-          <button type="button" aria-pressed={phonePanel === 'home'} onClick={() => onPhonePanel('home')} data-testid="phone-topics">
-            {translate('mobile.topics')}
-          </button>
-          <button type="button" aria-pressed={phonePanel === 'board'} onClick={() => onPhonePanel('board')} data-testid="phone-board">
-            {translate('workbench.taskBoard')}
-            {progress.total > 0 && <span className="ic-mono">{progress.done}/{progress.total}</span>}
-          </button>
-        </nav>
-      )}
       {/* Stays mounted behind the chat, so the list keeps its scroll position. */}
       {isPhone && phoneHome}
       {/* Left/Main: Chief Conversation Stream */}

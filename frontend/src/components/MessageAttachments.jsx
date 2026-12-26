@@ -25,6 +25,8 @@ import {
 } from '../lib/attachments.js'
 import RichContent, { ImageLightbox } from './RichContent.jsx'
 import { usePresence, useRetainedValue } from '../lib/motion.js'
+import { LAYER } from '../lib/phone-nav.js'
+import useBackLayer from './useBackLayer.js'
 
 const DOC_ICONS = {
   text: FileText,
@@ -101,6 +103,7 @@ export function AttachmentPreviewDrawer({ open, att, onClose, notify }) {
   const isOpen = open !== undefined ? Boolean(open && att) : Boolean(att)
   const { mounted, closing, onAnimationEnd } = usePresence(isOpen, 170, 'ic-drawer-exit')
   const shownAtt = useRetainedValue(att, isOpen)
+  useBackLayer(isOpen, LAYER.dialog, () => onClose?.())
   const href = shownAtt ? attachmentHref(shownAtt) : ''
   const info = shownAtt ? attachmentTypeInfo(shownAtt) : { icon: 'text', label: '', markdown: false }
   const name = shownAtt ? (shownAtt.originalName || shownAtt.id) : ''

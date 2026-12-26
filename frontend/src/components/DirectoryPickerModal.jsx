@@ -4,6 +4,8 @@ import React, { useEffect, useRef, useState } from 'react'
 import { ArrowUp, Check, Folder, FolderGit2, RefreshCw, X } from 'lucide-react'
 import { listLocalDirectory } from '../lib/api.js'
 import { usePresence, useRetainedValue } from '../lib/motion.js'
+import { LAYER } from '../lib/phone-nav.js'
+import useBackLayer from './useBackLayer.js'
 import useDialogFocus from './useDialogFocus.js'
 
 export default function DirectoryPickerModal({
@@ -40,6 +42,7 @@ export default function DirectoryPickerModal({
   // Focus in on open, Tab trap, focus back to the trigger (e.g. the browse button of the project dialog) on close.
   const dialogRef = useRef(null)
   useDialogFocus(dialogRef, { open })
+  useBackLayer(open, LAYER.dialog, () => onClose?.())
 
   // Directory loading is strictly keyed to [open, initialPath]: parent SSE re-renders that recreate
   // inline `onClose` callbacks must never re-fetch `/api/fs/list` or clobber the user's typed path.

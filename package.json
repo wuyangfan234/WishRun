@@ -1,6 +1,6 @@
 {
   "name": "infinite-code",
-  "version": "0.2.13",
+  "version": "0.2.14",
   "description": "Standalone harness-agnostic multi-agent coding workbench: native orchestration core (SQLite, Git worktrees, deterministic test gates, independent review, schedules, quotas), React 19 web UI, ACP agent runtime, and per-session MCP bridge.",
   "license": "Apache-2.0",
   "repository": {

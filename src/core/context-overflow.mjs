@@ -34,3 +34,20 @@ export function autoFreshDecision({ runs, errorCode, sessionId }) {
   if (errorCode !== CONTEXT_OVERFLOW_CODE) return ''
   return autoFreshUsed(runs, last.sessionId) ? '' : 'switch'
 }
+
+/**
+ * #431 What the card was told in the session that overflowed and never got done: the instructions of the overflow
+ * failures at the head of `runs` (newest first) in one session, oldest first. '' when the last run did not overflow.
+ * `instructionsOf(runId)` reads them from the run; `closings` = fixed text a new session gets anyway.
+ */
+export function overflowedInstructions(runs, { instructionsOf, closings = [] }) {
+  const last = runs[0]
+  if (!last || !isOverflow(last)) return ''
+  const asked = []
+  for (const run of runs) {
+    if (isInconclusive(run)) continue
+    if (!isOverflow(run) || run.sessionId !== last.sessionId) break
+    asked.unshift(closings.reduce((text, closing) => text.replaceAll(closing, ''), String(instructionsOf(run.runId) || '')).trim())
+  }
+  return [...new Set(asked.filter(Boolean))].join('\n\n')
+}

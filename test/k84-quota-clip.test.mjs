@@ -59,6 +59,11 @@ renderTest('#84/#172 quota strip: pinned chrome unclipped, single-row horizontal
       for (const width of [360, 390, 430, 768, 1024]) {
         await page.send('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: false })
         await page.send('Page.navigate', { url: `${base}/?welcome=0&w=${width}` })
+        // #423 A phone starts on the topic list, which has no strip; the board does.
+        if (width <= 860) {
+          await waitFor(() => page.evaluate(`location.search.endsWith('w=${width}') && !!document.querySelector('[data-testid="mobile-tab-board"]')`), `tab bar @${width}`)
+          await page.evaluate(`document.querySelector('[data-testid="mobile-tab-board"]').click(), true`)
+        }
         await waitFor(() => page.evaluate(`document.querySelectorAll('[data-testid^="quota-strip-chip-"]').length === 3`), `strip @${width}`)
         await sleep(150)
         results[width] = await page.evaluate(`(${JUDGE})('[data-testid="workbench-quota-strip"]', ${JSON.stringify(ITEMS)})`)

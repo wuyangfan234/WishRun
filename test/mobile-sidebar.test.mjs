@@ -166,10 +166,11 @@ renderTest('#109 手机抽屉优先展示话题，项目可折叠，分页与全
       assert.ok(row.visible >= 4 && row.firstVisible && row.ellipsis && !row.overflow && row.oneLine, where)
       assert.match(row.scroll, /^(auto|scroll)$/)
       const messages = locale === 'zh' ? zh : en
-      const names = ['workbench', 'agents', 'schedules', 'knowledge', 'quota', 'settings'].map(id => messages['nav.' + id])
+      // #423 The drawer lists the pages without a bottom tab; the others are one tap away under it.
+      const names = ['schedules', 'knowledge', 'settings'].map(id => messages['nav.' + id])
       assert.deepEqual(row.nav.map(n => n.name), names)
       assert.ok(row.nav.every(n => n.hit && n.width >= 40 && n.height >= 40 && n.name === n.title), where)
-      assert.ok(row.withUpdate.entries === 7 && row.withUpdate.height <= 100 && row.withUpdate.reachable, where)
+      assert.ok(row.withUpdate.entries === 4 && row.withUpdate.height <= 100 && row.withUpdate.reachable, where)
       // Repeat the complete touch sequence on the shorter phone for the evidence run.
       if (width === 390 || (evidence && width === 375)) {
         await tap('.ic-sb-project-toggle')
@@ -235,10 +236,9 @@ renderTest('#109 手机抽屉优先展示话题，项目可折叠，分页与全
         assert.equal(await evaluate("document.querySelector('.ic-topic-row.active .ic-nav-item-label')?.textContent"), row.end.last)
 
         row.visited = []
-        for (const name of [...names.slice(1), names[0]]) {
+        for (const name of names) {
           await tap(`.ic-sb-foot [aria-label="${name}"]`)
-          await wait(name === names[0] ? "!!document.querySelector('.ic-workbench-shell')" :
-            `document.querySelector('.ic-main .ic-page-title')?.textContent === '${name}'`)
+          await wait(`document.querySelector('.ic-main .ic-page-title')?.textContent === '${name}'`)
           await open()
           const active = await evaluate("document.querySelector('.ic-sb-foot .active[aria-current=page]')?.ariaLabel")
           assert.equal(active, name)

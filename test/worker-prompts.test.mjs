@@ -98,8 +98,8 @@ test('#233 主程提示词明确禁止裸跑 TMPDIR=$(mktemp -d) 并指引使用
   const prompt = buildWorkerPrompt({ todo: { ...todo, number: 233 } })
   assert.match(prompt, /禁止裸跑 `TMPDIR=\$\(mktemp -d\) \.\.\.`/)
   assert.match(prompt, /\.agents\/tools\/run-with-temp/)
-  assert.match(prompt, /ic-k233-\*/)
-  assert.match(prompt, /内核门禁会自动准备并回收带卡号前缀的受管 TMPDIR/)
+  assert.match(prompt, /必须带本卡前缀 `ic-k233-\*` 并在退出时自删/)
+  assert.match(prompt, /平台测试门禁的目录绝不删改/)
 })
 
 test('#261/#262 主程/方案/返工提示词：通用图形化解释纪律（不限于 UI、不把改 UI 等同必须拍板、不绑定特定用户/仓库、不泄露 create_card）', () => {
@@ -129,6 +129,52 @@ test('#261/#262 主程/方案/返工提示词：通用图形化解释纪律（�
   const wsFollow = buildFollowUpPrompt({ todo: cardTodo, project: { id: 'proj-ws', name: 'ws', mode: 'workspace' } })
   assert.match(wsFollow, /evidence\/k261-visual\//)
   assert.doesNotMatch(wsFollow, /工作树/)
+})
+
+test('#437 没有工作树的卡把图片放系统临时目录并用 save_document 转附件，代码卡仍落盘到 evidence/', () => {
+  const project = { id: 'proj-demo', name: 'demo', mode: 'repo', repoPath: '/srv/repo' }
+  for (const build of [buildWorkerPrompt, buildFollowUpPrompt]) {
+    for (const kind of ['question', 'research', 'ops', 'content', 'deploy']) {
+      const prompt = build({ todo: { ...todo, number: 437, kind }, project })
+      const saving = prompt.split('\n').filter(line => line.startsWith('  3. 落盘与登记：'))
+      assert.equal(saving.length, 1, kind)
+      assert.match(saving[0], /没有 git 工作树，图片不要写进项目仓库，存到系统临时目录中本卡的 `ic-k437-\*` 目录/, kind)
+      assert.match(saving[0], /`save_document` 正文中用 `!\[说明\]\(本地绝对路径\)` 引用，内核会自动转为附件/, kind)
+      assert.match(saving[0], /只引用 `save_document` 返回的文档或附件，不写裸临时路径/, kind)
+      assert.doesNotMatch(prompt, /本卡工作树|evidence\/k|\/api\/repo-asset/, kind)
+      // When a picture is required does not depend on the kind of card.
+      assert.match(prompt, /凡需人类拍板的事项.*必须附.*PNG 图片，不得用纯文字复述代替图示/, kind)
+    }
+    for (const kind of ['code', 'feature', 'bug']) {
+      const prompt = build({ todo: { ...todo, number: 437, kind }, project })
+      assert.match(prompt, /图形证据落盘至本卡工作树 `evidence\/k437-visual\/`/, kind)
+      assert.doesNotMatch(prompt, /本地绝对路径|裸临时路径/, kind)
+    }
+  }
+  // A planning turn of such a card does not get a worktree either.
+  const plan = buildWorkerPrompt({ todo: { ...todo, number: 437, kind: 'research' }, project, withPlan: true })
+  assert.match(plan, /图片不要写进项目仓库/)
+  assert.doesNotMatch(plan, /evidence\/k437/)
+})
+
+test('#437 提问红线在每份执行与审查提示词里各写一次：不代拍板、不预选、禁 iframe、不伪造', () => {
+  const project = { id: 'proj-demo', name: 'demo', mode: 'repo', requireUiConfirm: true }
+  for (const build of [buildWorkerPrompt, input => buildWorkerPrompt({ ...input, withPlan: true }), buildFollowUpPrompt, buildReviewPrompt]) {
+    for (const kind of ['code', 'research', 'ops']) {
+      const prompt = build({ todo: { ...todo, kind }, project })
+      for (const words of ['不得代替用户拍板', '严禁 HTML/JS/iframe', '严禁预选选项', '严禁伪造宿主事实']) {
+        assert.equal(prompt.split(words).length - 1, 1, `${kind}: ${words}`)
+      }
+    }
+  }
+})
+
+test('#437 交付措辞只有一种说法：回复写要点，长内容只写进文档', () => {
+  for (const kind of ['code', 'research']) {
+    const prompt = buildWorkerPrompt({ todo: { ...todo, kind } })
+    assert.match(prompt, /本轮最终回复写结论要点、关键证据位置与文档链接，长报告、逐行日志和大表用 `save_document` 写入文档，不在回复里再抄一遍/)
+    assert.doesNotMatch(prompt, /完整进展与结论写在本轮最终回复中/)
+  }
 })
 
 test('#261/#262 总管首轮指令、规则热更新与自动唤醒：通用待拍板图形化纪律 + 仅对真正需拍板项阻断 + 守住人类拍板与不可伪造边界', () => {

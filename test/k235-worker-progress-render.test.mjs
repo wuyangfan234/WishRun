@@ -273,8 +273,8 @@ renderTest('#235 真渲染：看板卡片 10 字以内单行摘要 + 卡片详�
     const openPhoneBoard = async () => {
       await wait(`innerWidth === 390 && !!document.querySelector('[data-testid="chat-back"]')`)
       await evaluate(`document.querySelector('[data-testid="chat-back"]').click()`)
-      await wait(`!!document.querySelector('[data-testid="phone-board"]')`)
-      await evaluate(`document.querySelector('[data-testid="phone-board"]').click()`)
+      await wait(`!!document.querySelector('[data-testid="mobile-tab-board"]')`)
+      await evaluate(`document.querySelector('[data-testid="mobile-tab-board"]').click()`)
     }
     await evaluate(`localStorage.setItem('infinite-code:locale', 'zh')`)
     await page.send('Emulation.setDeviceMetricsOverride', MOBILE)

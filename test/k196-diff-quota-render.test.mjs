@@ -33,6 +33,7 @@ import {
 import { openWithPreferences } from './helpers/render-matrix.mjs'
 import { waitCssSettled } from './helpers/deterministic.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
+import { openPhonePage } from './helpers/phone-page.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const binary = findChromium()
@@ -445,13 +446,11 @@ renderTest('#196 真渲染（PR #19 + PR #20）：差异页行号/+−列/折叠
         ...c,
         wrapPref: undefined,
       })
-      if (c.mobile) {
-        await wait('Boolean(document.querySelector(".ic-mobile-menu-btn"))', 'mobile menu')
-        await evaluate('document.querySelector(".ic-mobile-menu-btn").click(); true')
-        await wait('Boolean(document.querySelector(".ic-sidebar.open")) && Math.abs(document.querySelector(".ic-sidebar.open").getBoundingClientRect().left) < 1', 'sidebar open')
+      if (c.mobile) await openPhonePage({ evaluate, wait }, 'quota')
+      else {
+        await wait('Boolean(document.querySelector(\'.ic-sb-foot [data-brand-icon="quota"]\'))', 'quota nav')
+        await evaluate('document.querySelector(\'.ic-sb-foot [data-brand-icon="quota"]\').closest("button").click(); true')
       }
-      await wait('Boolean(document.querySelector(\'.ic-sb-foot [data-brand-icon="quota"]\'))', 'quota nav')
-      await evaluate('document.querySelector(\'.ic-sb-foot [data-brand-icon="quota"]\').closest("button").click(); true')
       await wait('Boolean(document.querySelector("[data-testid=quota-provider-qp-ahead]")) && Boolean(document.querySelector("[data-testid=quota-provider-qp-err]"))', 'quota cards')
       await evaluate('document.querySelector("[data-testid=quota-provider-qp-ahead]").scrollIntoView({ block: "nearest" }); true')
       await waitCssSettled(evaluate, '[data-testid=quota-provider-qp-ahead]', { signal })

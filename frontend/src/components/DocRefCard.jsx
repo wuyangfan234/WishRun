@@ -14,6 +14,8 @@ import {
 } from '../lib/doc-ref.js'
 import RichContent from './RichContent.jsx'
 import { usePresence } from '../lib/motion.js'
+import { LAYER } from '../lib/phone-nav.js'
+import useBackLayer from './useBackLayer.js'
 
 /**
  * #73: a document reference inside chat Markdown (`[标题](/api/documents/<id> "N 字")`), rendered as a
@@ -85,6 +87,7 @@ export default function DocRefCard({ docId, label = '', linkTitle = '', notify, 
 
 function DocPreviewDrawer({ open, doc, docId, fallbackTitle, missing, projectId, notify, onClose }) {
   const { mounted, closing, onAnimationEnd } = usePresence(open, 170, 'ic-drawer-exit')
+  useBackLayer(open, LAYER.dialog, onClose)
   useEffect(() => {
     if (!open) return undefined
     const onKey = e => {

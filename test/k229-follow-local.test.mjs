@@ -25,6 +25,9 @@ import { harnessAdapterLabel, harnessFollowDisabled, harnessFollowNotes, harness
 import { writeLocale } from '../frontend/src/lib/i18n/index.js'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 import { createFileGate, waitUntil } from './helpers/deterministic.mjs'
+import { dropCliOverrides } from './helpers/spawn-env.mjs'
+
+dropCliOverrides()
 
 const AGENT = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url))
 const posix = process.platform !== 'win32'

@@ -676,8 +676,8 @@ renderTest('#198 真渲染（PR #22）：桌面 1440 与手机 390 明暗双语�
 
       // Close drawer -> Board panel -> All projects scope
       await closeMobileSidebar()
-      await wait('Boolean(document.querySelector("[data-testid=phone-board]"))', 'phone board tab')
-      await evaluate('document.querySelector("[data-testid=phone-board]").click(); true')
+      await wait('Boolean(document.querySelector("[data-testid=mobile-tab-board]"))', 'phone board tab')
+      await evaluate('document.querySelector("[data-testid=mobile-tab-board]").click(); true')
       await wait('Boolean(document.querySelector("[data-testid=board-scope-all]"))', 'mobile board scope all')
       await evaluate('document.querySelector("[data-testid=board-scope-all]").click(); true')
       await wait('document.querySelectorAll("[data-testid=card-project]").length >= 4', 'mobile board chips')

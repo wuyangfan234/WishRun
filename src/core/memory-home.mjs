@@ -11,6 +11,7 @@ const groups = new Map([
 const order = [...groups.keys()]
 const group = m => groups.has(m.category) ? m.category : 'general'
 const TASK_SECTION = '任务相关'
+const LOOKUP = '按关键词 `list_memories(query)` 检索，再用 `get_memory(memory_id)` 读取全文（`list_memories` 默认分页预览）'
 // A row joins the task section when it scores at least this share of the best unfixed match.
 export const MEMORY_RELEVANCE_FLOOR = 0.2
 
@@ -62,8 +63,8 @@ export function buildMemoryHome(rows, {
     || (b.updatedAt || 0) - (a.updatedAt || 0) || a.id.localeCompare(b.id))
   const total = established.length
   const notice = (n, clipped = 0) => (n < total
-    ? `\n- [budget] 另有 ${total - n} 条记忆因预算未注入，已注入 ${n} / 总 ${total}。用 list_memories 或 get_memory 读取全文`
-    : '\n用 list_memories 或 get_memory 读取全文') + (clipped ? `（${clipped} 条正文已截断）` : '')
+    ? `\n- [budget] 另有 ${total - n} 条记忆因预算未注入，已注入 ${n} / 总 ${total}。${LOOKUP}`
+    : `\n${LOOKUP}`) + (clipped ? `（${clipped} 条正文已截断）` : '')
 
   // Sanitize the full text only once. Only the group headings and excerpt lengths vary between layouts.
   const previews = new Map(established.map(m => {

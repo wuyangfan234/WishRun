@@ -43,6 +43,8 @@ import {
 import { mergeQuotaRows } from '../lib/quota-auto-refresh.js'
 import TokenUsageDashboard from './TokenUsageDashboard.jsx'
 import { usePresence, useRetainedValue } from '../lib/motion.js'
+import { LAYER } from '../lib/phone-nav.js'
+import useBackLayer from './useBackLayer.js'
 
 const TONE_BADGE = { ok: 'success', warn: 'warn', danger: 'danger', muted: '' }
 
@@ -372,6 +374,7 @@ function QuotaProviderModal({ open, row, providers, onSaved, onClose, notify }) 
   const { mounted, closing, onAnimationEnd } = usePresence(open, 150, 'ic-modal-exit')
   const shownRow = useRetainedValue(row, Boolean(open))
   const shownCustom = useRetainedValue(custom, Boolean(open))
+  useBackLayer(open, LAYER.dialog, () => { if (!saving) onClose() })
 
   useEffect(() => {
     if (open) setCustom(false)

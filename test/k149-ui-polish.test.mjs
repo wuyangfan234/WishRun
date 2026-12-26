@@ -1244,10 +1244,12 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await wait("!document.querySelector('.ic-sidebar.open')")
 
     // Switch Moon to light on mobile 390 -> capture Moon light minimal topic list
-    await evaluate("document.querySelector('[data-testid=topbar-more]').click()")
-    await wait("Boolean(document.querySelector('[data-testid=topbar-tools].is-open'))")
-    await evaluate("document.querySelector('[data-testid=topbar-theme]').click()")
+    await evaluate("document.querySelector('[data-testid=mobile-tab-more]').click()")
+    await wait("Boolean(document.querySelector('[data-testid=more-sheet]'))")
+    await evaluate("document.querySelector('[data-testid=more-theme]').click()")
     await wait("document.documentElement.dataset.theme === 'light' && !document.documentElement.dataset.themeTransition")
+    await evaluate("document.querySelector('[data-testid=more-close]').click()")
+    await wait("!document.querySelector('[data-testid=more-sheet]')")
     await evaluate("document.querySelector('.ic-mobile-menu-btn').click()")
     await wait("document.querySelector('.ic-sidebar.open')?.getBoundingClientRect().left === 0")
     const moonMobileLight = await measureMobileList()
@@ -1443,49 +1445,52 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     assert.equal(touchReboundAnim, 'ic-send-rebound')
     await wait("!document.querySelector('[data-testid=btn-send-chat]').classList.contains('is-rebounding')")
 
-    // Switch mobile Tide to dark + verify phone topbar 「更多」 tray enter/exit/rapid-toggle/Esc-focus-return/outside-click
+    // Switch mobile Tide to dark + verify the phone's 「更多」 sheet: enter / exit / rapid toggle / Esc focus return / scrim
     await evaluate("document.querySelector('[data-testid=chat-back]').click()")
-    await wait("Boolean(document.querySelector('[data-testid=topbar-more]'))")
+    await wait("Boolean(document.querySelector('[data-testid=mobile-home]')?.offsetHeight)")
     await evaluate('document.startViewTransition = window.__origStartVT')
-    await evaluate("document.querySelector('[data-testid=topbar-more]').click()")
-    await wait("Boolean(document.querySelector('[data-testid=topbar-tools].is-open'))")
-    const topbarTrayEnter = await evaluate("getComputedStyle(document.querySelector('[data-testid=topbar-tools]')).animationName")
-    assert.equal(topbarTrayEnter, 'ic-pop-enter', 'mobile topbar More tray must animate on enter')
+    const openMore = async () => {
+      await evaluate("(() => { const tab = document.querySelector('[data-testid=mobile-tab-more]'); tab.focus(); tab.click() })()")
+      await wait("document.querySelector('.ic-more-layer')?.dataset.presence === 'open'")
+    }
+    await openMore()
+    const moreSheetEnter = await evaluate("getComputedStyle(document.querySelector('[data-testid=more-sheet]')).animationName")
+    assert.equal(moreSheetEnter, 'ic-more-enter', 'the sheet must animate on enter')
     // Rapid close -> reopen mid-exit
-    const trayMidReopen = await reopenMidExit(evaluate, {
-      selector: '[data-testid=topbar-tools]',
-      closeExpr: "document.querySelector('[data-testid=topbar-more]').click()",
-      reopenExpr: "document.querySelector('[data-testid=topbar-more]').click()",
+    const sheetMidReopen = await reopenMidExit(evaluate, {
+      selector: '.ic-more-layer',
+      closeExpr: "document.querySelector('[data-testid=more-close]').click()",
+      reopenExpr: "document.querySelector('[data-testid=mobile-tab-more]').click()",
     })
-    assert.equal(trayMidReopen.sawClosing, true, 'mobile topbar tray reopen must intercept closing phase')
-    await wait("document.querySelector('[data-testid=topbar-tools]')?.dataset?.presence === 'open'")
-    // Esc close must animate ic-pop-exit (display:flex + inert while closing, NOT immediate display:none), then return focus to topbar-more
-    await armClosingProbe('[data-testid=topbar-tools]')
+    assert.equal(sheetMidReopen.sawClosing, true, 'reopening the sheet must intercept its closing phase')
+    await wait("document.querySelector('.ic-more-layer')?.dataset?.presence === 'open'")
+    // Esc plays the exit on an inert layer, unmounts it and returns focus to 「更多」
+    await evaluate("document.querySelector('[data-testid=more-close]').click()")
+    await wait("!document.querySelector('.ic-more-layer')")
+    await openMore()
+    await armClosingProbe('.ic-more-layer')
     await key('Escape')
-    await wait("document.querySelector('[data-testid=topbar-tools]')?.dataset?.presence === 'closed'")
-    const topbarTrayClose = await evaluate(`({
+    await wait("!document.querySelector('.ic-more-layer')")
+    const moreSheetClose = await evaluate(`({
       probe: window.__closingProbe,
       focusedTestId: document.activeElement?.dataset?.testid || '',
-      finalDisplay: getComputedStyle(document.querySelector('[data-testid=topbar-tools]')).display,
     })`)
-    assert.equal(topbarTrayClose.probe?.presence, 'closing')
-    assert.equal(topbarTrayClose.probe?.animationName, 'ic-pop-exit')
-    assert.equal(topbarTrayClose.probe?.display, 'flex', 'topbar tray must stay visible (flex) during exit animation')
-    assert.equal(topbarTrayClose.probe?.inert, true)
-    assert.equal(topbarTrayClose.focusedTestId, 'topbar-more', 'Esc must return focus to topbar-more button')
-    assert.equal(topbarTrayClose.finalDisplay, 'none')
-    closingProbes.mobileTopbarTray = { enterAnimation: topbarTrayEnter, ...topbarTrayClose.probe }
-    // Outside click also closes tray cleanly
-    await evaluate("document.querySelector('[data-testid=topbar-more]').click()")
-    await wait("Boolean(document.querySelector('[data-testid=topbar-tools].is-open'))")
-    await evaluate("document.querySelector('.ic-phone-head').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))")
-    await wait("document.querySelector('[data-testid=topbar-tools]')?.dataset?.presence === 'closed'")
+    assert.equal(moreSheetClose.probe?.presence, 'closing')
+    assert.equal(moreSheetClose.probe?.display, 'block', 'the sheet must stay visible during its exit')
+    assert.equal(moreSheetClose.probe?.inert, true)
+    assert.equal(moreSheetClose.focusedTestId, 'mobile-tab-more', 'Esc must return focus to the 「更多」 tab')
+    closingProbes.mobileMoreSheet = { enterAnimation: moreSheetEnter, ...moreSheetClose.probe }
+    // The scrim closes it too
+    await openMore()
+    await evaluate("document.querySelector('[data-testid=more-scrim]').click()")
+    await wait("!document.querySelector('.ic-more-layer')")
 
-    // Now open tray and switch mobile Tide to dark
-    await evaluate("document.querySelector('[data-testid=topbar-more]').click()")
-    await wait("Boolean(document.querySelector('[data-testid=topbar-tools].is-open'))")
-    await evaluate("document.querySelector('[data-testid=topbar-theme]').click()")
+    // Now switch mobile Tide to dark from the sheet
+    await openMore()
+    await evaluate("document.querySelector('[data-testid=more-theme]').click()")
     await wait("document.documentElement.dataset.theme === 'dark' && !document.documentElement.dataset.themeTransition")
+    await evaluate("document.querySelector('[data-testid=more-close]').click()")
+    await wait("!document.querySelector('.ic-more-layer')")
     await snap('15-mobile-390-tide-dark')
     await evaluate("document.querySelector('.ic-mobile-menu-btn').click()")
     await wait("document.querySelector('.ic-sidebar.open')?.getBoundingClientRect().left === 0")
@@ -1495,15 +1500,14 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
     await evaluate("document.querySelector('.ic-sb-head button:not(.ic-sb-toggle)').click()")
     await wait("!document.querySelector('.ic-sidebar.open')")
 
-    // Reduced-motion check for mobile topbar tray before returning to desktop
+    // Reduced-motion check for the sheet before returning to desktop
     await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] })
     await wait("matchMedia('(prefers-reduced-motion: reduce)').matches")
-    await evaluate("document.querySelector('[data-testid=topbar-more]').click()")
-    await wait("Boolean(document.querySelector('[data-testid=topbar-tools].is-open'))")
-    const reducedTrayAnim = await evaluate("getComputedStyle(document.querySelector('[data-testid=topbar-tools]')).animationName")
-    assert.equal(reducedTrayAnim, 'none')
+    await openMore()
+    const reducedSheetAnim = await evaluate("getComputedStyle(document.querySelector('[data-testid=more-sheet]')).animationName")
+    assert.equal(reducedSheetAnim, 'none')
     await key('Escape')
-    await wait("document.querySelector('[data-testid=topbar-tools]')?.dataset?.presence === 'closed'")
+    await wait("!document.querySelector('.ic-more-layer')")
     await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] })
     await wait("!matchMedia('(prefers-reduced-motion: reduce)').matches")
 
@@ -1513,15 +1517,15 @@ renderTest('#149 真渲染：欢迎过渡、四态圆环、图标、CDP真实按
       tideLight: tideMobileLight,
       tideDark: tideMobileDark,
       touchReboundAnim,
-      topbarTrayEnter,
-      reducedTrayAnim,
+      moreSheetEnter,
+      reducedSheetAnim,
     }
 
     // 10. prefers-reduced-motion: reduce (even when startViewTransition is absent: zero veil, zero send transform)
     await send('Emulation.setTouchEmulationEnabled', { enabled: false })
     await size(1440, 900)
     await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] })
-    await wait("matchMedia('(prefers-reduced-motion: reduce)').matches")
+    await wait("matchMedia('(prefers-reduced-motion: reduce)').matches && Boolean(document.querySelector('[data-testid=topbar-theme]'))")
     await evaluate('document.startViewTransition = undefined; window.__reducedVeilSeen = false; new MutationObserver(() => { if (document.querySelector("[data-testid=theme-transition-veil]")) window.__reducedVeilSeen = true }).observe(document.body, { childList: true })')
     await evaluate("document.querySelector('[data-testid=topbar-theme]').click()")
     await wait("document.documentElement.dataset.theme === 'light'")

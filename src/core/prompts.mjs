@@ -167,81 +167,117 @@ function formatDetailedAgent(a, tag = '') {
   return `- ${a.id} ${a.name} (${roleInfo})${tag ? ` ${tag}` : ''} | harness=${a.harness} | authMode=${a.authMode}${a.model ? ` | model=${a.model}` : ''}${desc}`
 }
 
-export function computeChiefInstructionsKey({ chief = null, settings = {}, project = null, projects = [], agents = [], topic = null } = {}) {
-  const maxConcurrent = normalizeMaxConcurrent(settings)
-  // Hash only routing fields that are shown in the prompt. Activity timestamps and list
-  // order must not trigger another instructions update on every turn.
-  const byId = (a, b) => String(a?.id || '').localeCompare(String(b?.id || ''))
-  const roster = (Array.isArray(agents) ? agents : []).filter(Boolean).sort(byId)
-    .map(a => [a.id, a.name, a.role, a.roleLabel, a.description, a.harness, a.authMode, a.model])
-  const mappings = (Array.isArray(projects) ? projects : []).filter(Boolean).sort(byId)
-    .map(p => project
-      ? [p.id, p.displayName || p.name, p.ownerAgentId]
-      : [p.id, p.displayName || p.name, p.ownerAgentId, p.reviewerAgentId, p.mode, p.autoMergeAfterReview, p.requireHumanForDeploy, ...(p.requireUiConfirm ? [true] : [])])
-  const uiConfirmationEnabled = project ? project.requireUiConfirm : Array.isArray(projects) && projects.some(p => p?.requireUiConfirm)
-  const projectKey = project ? formatProjectBindingLines({ project, agents, settings }) : null
-  const autopilotKey = topic ? Boolean(topic.autopilot) : null
-  const payload = JSON.stringify([
-    CHIEF_RULES_VERSION,
-    String(chief?.name || '大总管'),
-    chiefSoulText(chief),
-    charterText(settings),
-    normalizeChiefReplyMaxChars(settings?.chiefReplyMaxChars),
-    Number.isFinite(Number(settings?.maxAutoReworks)) ? Number(settings.maxAutoReworks) : REWORK_STREAK_THRESHOLD,
-    maxConcurrent,
-    autopilotKey,
-    projectKey,
-    roster,
-    mappings,
-    ...(uiConfirmationEnabled ? [UI_CONFIRM_RULE] : []),
-    ...(visualBlocksOn(settings) ? [CHIEF_VISUAL_BLOCK_RULES] : []),
-    ...(!project && mappings.length ? [TOPIC_TRIAGE_RULES_TAG] : []),
-  ])
-  return sha256Hex(payload).slice(0, 24)
-}
+// #440 规则热更新的分区，以及增量通知里给总管看的名称。删除分区或改变分区含义时要提高 CHIEF_RULES_VERSION，
+// 旧签名随之失效，现存会话会收到一次全文。
+const CHIEF_RULE_PARTS = Object.freeze({
+  context: '身份、回复字数、AUTO 与话题所属项目（此前的绑定项目、项目映射和归属分诊一律作废，以本次为准）',
+  visualBlocks: '会话可视块',
+  highlight: '重点高亮',
+  dispatch: '调度与并发硬护栏（含首轮的「派单归属与并发铁律」）',
+  completion: '收口即沉淀',
+  visualDecision: '待拍板视觉与图形化证据纪律',
+  agents: '派工名单',
+  soul: '核心灵魂（SOUL）',
+  charter: '工作台章程',
+})
+const CHIEF_RULES_KEY_PREFIX = `parts:${CHIEF_RULES_VERSION}:`
 
-export function buildChiefRulesUpdateNotice({ chief = null, settings = {}, project = null, projects = [], agents = [], topic = null, personTurn = true } = {}) {
+/**
+ * 热更新通知的正文：按显示顺序排列的 [分区, 文本]，同一分区可以分成几段。全文通知、增量通知和规则签名都从这里取文本，
+ * 所以签名只在总管看得到的内容变化时才变。项目绑定、项目映射与归属分诊同属 context，切换归属时整块替换，不留旧块。
+ */
+function chiefRuleSections({ chief = null, settings = {}, project = null, projects = [], shownProjects = null, agents = [], topic = null } = {}) {
   const name = sanitizeTurnText(chief?.name || '大总管', 60) || '大总管'
   const maxConcurrent = normalizeMaxConcurrent(settings)
+  const allProjects = Array.isArray(projects) ? projects : []
   const autopilotNote = topic ? ` 当前话题 AUTO 自动唤醒=${topic.autopilot ? '开启' : '关闭'}。` : ''
-  const lines = [
-    `[WishRun 灵魂与规则热更新 | ${CHIEF_RULES_VERSION}]`,
-    `身份名称：${name}。${autopilotNote}以下更新立即生效，系统硬护栏高于灵魂历史措辞与旧记忆；${personTurn ? '业务取舍优先级低于用户本轮直接提出的要求' : '业务取舍优先级低于项目负责人（owner）的直接要求'}。`,
-    buildReplyDisciplineReminder(settings.chiefReplyMaxChars),
+  const sections = [
+    ['context', `身份名称：${name}。${autopilotNote}`],
+    ['context', buildReplyDisciplineReminder(settings.chiefReplyMaxChars)],
     // 会话已经收到过规则，关掉开关时要明说停用，否则它会照旧画图。
-    visualBlocksOn(settings) ? CHIEF_VISUAL_BLOCK_RULES : VISUAL_BLOCKS_OFF_NOTICE,
-    '### 调度与并发硬护栏',
-    ...buildChiefDispatchGuardLines({ maxConcurrent }),
-    COMPLETION_REPORT_RULES,
-    VISUAL_DECISION_RULES,
+    ['visualBlocks', visualBlocksOn(settings) ? CHIEF_VISUAL_BLOCK_RULES : VISUAL_BLOCKS_OFF_NOTICE],
+    ['highlight', CHIEF_HIGHLIGHT_RULES],
+    ['dispatch', ['### 调度与并发硬护栏', ...buildChiefDispatchGuardLines({ maxConcurrent })].join('\n')],
+    ['completion', COMPLETION_REPORT_RULES],
+    ['visualDecision', VISUAL_DECISION_RULES],
   ]
   if (project) {
-    lines.push('### 当前绑定项目（最新）', ...formatProjectBindingLines({ project, agents, settings }))
-  } else if (Array.isArray(projects) && projects.length) {
-    lines.push(
+    sections.push(['context', ['### 当前绑定项目（最新）', ...formatProjectBindingLines({ project, agents, settings })].join('\n')])
+  } else if (allProjects.length) {
+    sections.push(['context', [
       `### 项目与专属主程映射（全局并发上限=${maxConcurrent}）`,
-      ...projects.slice(0, CHIEF_PROJECT_MAP_LIMIT).map(p => {
+      ...(shownProjects || allProjects.slice(0, CHIEF_PROJECT_MAP_LIMIT)).map(p => {
         const ownerName = resolveAgentName(p.ownerAgentId, agents)
         return `- ${p.id} ${sanitizeTurnText(p.displayName || p.name, 48)} (${p.mode || 'repo'}) | 专属主程=${p.ownerAgentId ? `${ownerName || p.ownerAgentId} (${p.ownerAgentId})` : '未绑定'} | 审查官=${p.reviewerAgentId || '默认'} | 自动合入=${p.autoMergeAfterReview ? '开' : '关'} | 部署人工放行=${p.requireHumanForDeploy !== false ? '开' : '关'}`
       }),
-      ...omittedRows(projects.length, CHIEF_PROJECT_MAP_LIMIT, omittedProjectsRow),
+      ...omittedRows(allProjects.length, CHIEF_PROJECT_MAP_LIMIT, omittedProjectsRow),
       ...buildTopicTriageLines(topic),
-    )
+    ].join('\n')])
   }
-  const owned = buildOwnedProjectsMap(projects)
-  lines.push('### 最新派工名单（替代旧名单，未列出的 Agent 不可派工）')
+  const owned = buildOwnedProjectsMap(allProjects)
+  const roster = ['### 最新派工名单（替代旧名单，未列出的 Agent 不可派工）']
   for (const agent of agents || []) {
     if (!agent || agent.role === 'chief') continue
     const bindings = owned.get(agent.id)
-    lines.push(formatDetailedAgent(agent, bindings?.length ? ` [专属项目: ${bindings.map(p => p.id).join('、')}]` : ''))
+    roster.push(formatDetailedAgent(agent, bindings?.length ? ` [专属项目: ${bindings.map(p => p.id).join('、')}]` : ''))
   }
-  if (chief?.systemPrompt) {
-    lines.push('### 核心灵魂（SOUL）', chiefSoulText(chief))
+  sections.push(['agents', roster.join('\n')])
+  if (chief?.systemPrompt) sections.push(['soul', `### 核心灵魂（SOUL）\n${chiefSoulText(chief)}`])
+  if (settings?.charter) sections.push(['charter', `### 工作台章程\n${charterText(settings)}`])
+  return sections
+}
+
+/**
+ * 每个分区的短哈希。先把列表按 id 排序并去掉话题 id：项目按更新时间排列、话题各不相同，这些差异不算规则变化。
+ */
+function chiefRuleHashes({ agents = [], projects = [], topic = null, ...input } = {}) {
+  const byId = (a, b) => String(a?.id || '').localeCompare(String(b?.id || ''))
+  const listed = (Array.isArray(projects) ? projects : []).filter(Boolean)
+  const sections = chiefRuleSections({
+    ...input,
+    agents: (Array.isArray(agents) ? agents : []).filter(Boolean).sort(byId),
+    projects: [...listed].sort(byId),
+    shownProjects: listed.slice(0, CHIEF_PROJECT_MAP_LIMIT).sort(byId),
+    topic: topic && { autopilot: topic.autopilot },
+  })
+  return Object.keys(CHIEF_RULE_PARTS).map(part => {
+    const text = sections.filter(([key]) => key === part).map(([, body]) => body).join('\n')
+    return [part, sha256Hex(text).slice(0, 12)]
+  })
+}
+
+/** 规则签名：`parts:<规则版本>:<分区>=<哈希>,…`，存进 topics.instructions_key。 */
+export function computeChiefInstructionsKey(input = {}) {
+  return CHIEF_RULES_KEY_PREFIX + chiefRuleHashes(input).map(pair => pair.join('=')).join(',')
+}
+
+/**
+ * 规则热更新通知。`previousKey` 是会话上次收到的规则签名：
+ * - 不传、旧格式、其他规则版本，或与当前签名相同（调用方主动重发）：返回全文。
+ * - 当前版本的签名：只返回变化的分区；没有分区变化时返回空串，调用方跳过发送。
+ */
+export function buildChiefRulesUpdateNotice({ personTurn = true, previousKey = '', ...input } = {}) {
+  const priority = personTurn ? '业务取舍优先级低于用户本轮直接提出的要求' : '业务取舍优先级低于项目负责人（owner）的直接要求'
+  const sections = chiefRuleSections(input)
+  const previous = String(previousKey || '')
+  if (!previous.startsWith(CHIEF_RULES_KEY_PREFIX) || previous === computeChiefInstructionsKey(input)) {
+    const [[, identity], ...rest] = sections
+    return [
+      `[WishRun 灵魂与规则热更新 | ${CHIEF_RULES_VERSION}]`,
+      `${identity}以下更新立即生效，系统硬护栏高于灵魂历史措辞与旧记忆；${priority}。`,
+      ...rest.map(([, text]) => text),
+    ].join('\n')
   }
-  if (settings?.charter) {
-    lines.push('### 工作台章程', charterText(settings))
-  }
-  return lines.join('\n')
+  const known = new Set(previous.slice(CHIEF_RULES_KEY_PREFIX.length).split(','))
+  const changed = chiefRuleHashes(input).filter(pair => !known.has(pair.join('='))).map(([part]) => part)
+  if (!changed.length) return ''
+  // 灵魂或章程被清空后没有正文可发，要明说作废，否则会话按「未列出的继续有效」沿用旧内容。
+  const names = changed.map(part => CHIEF_RULE_PARTS[part] + (sections.some(([key]) => key === part) ? '' : '（已清空，此前内容作废）'))
+  return [
+    `[WishRun 灵魂与规则热更新·增量分区 | ${CHIEF_RULES_VERSION}] 以下分区替换此前同名分区，未列出的分区沿用此前已收到内容继续有效；系统硬护栏高于历史措辞与旧记忆。${priority}。`,
+    `本次更新：${names.join('；')}。`,
+    ...sections.filter(([part]) => changed.includes(part)).map(([, text]) => text),
+  ].join('\n')
 }
 
 export function buildMemoryDeltaNotice({ delta, fullMemories = [] } = {}) {
@@ -343,10 +379,10 @@ export const VISUAL_DECISION_RULES = [
 ].join('\n')
 
 export const REPLY_DISCIPLINE_HEADING = '## 回复长度纪律（硬性，每条回复都适用）'
-export const BRIEF_DISCIPLINE_RULE = `话题简报要短：调用 \`update_topic_brief\` 时控制 goal ≤${BRIEF_SOFT_LIMITS.goal} 字、progress ≤${BRIEF_SOFT_LIMITS.progress} 字、next ≤${BRIEF_SOFT_LIMITS.next} 字；长内容用 \`save_document\` 另存文档并在简报中精简概括，切勿把大段日志或全文堆进简报。`
+export const BRIEF_DISCIPLINE_RULE = `话题简报要短：调用 \`update_topic_brief\` 时控制 goal ≤${BRIEF_SOFT_LIMITS.goal} 字、progress ≤${BRIEF_SOFT_LIMITS.progress} 字、next ≤${BRIEF_SOFT_LIMITS.next} 字；长内容用 \`save_document\` 另存文档并在简报中精简概括，切勿把大段日志或全文堆进简报。仅在目标、阶段、关键进展或待拍板项发生实质变化时更新，例行汇报或无变化不更新（工具返回很长，少调即省 token）。`
 // #139 / #235: card sessions cannot call Chief-only update_topic_brief, but active builders may report concise card progress via update_todo_progress.
-const AGENT_TODOS_HINT = '多步骤任务建议用 `write_todos` 维护结构化待办清单并随步骤推进更新（仍可与 `update_todo_progress` 搭配）'
-export const WORKER_BRIEF_RULE = `话题简报由总管维护：执行者无需也无权调用 \`update_topic_brief\`；长任务中途在关键阶段切换时（如完成调研/方案、改码完成、开始跑门禁）可低频调用 \`update_todo_progress\` 更新本卡一句话进展（仅写当前阶段与进度，上限 ${MAX_TODO_PROGRESS_CHARS} 字，勿含凭据、勿每步刷写）；${AGENT_TODOS_HINT}；完整进展与结论写在本轮最终回复中，长内容用 \`save_document\` 另存并在回复中引用。`
+const AGENT_TODOS_HINT = '多步骤任务用 `write_todos` 维护计划，用法见「任务待办清单」'
+export const WORKER_BRIEF_RULE = `话题简报由总管维护：执行者无需也无权调用 \`update_topic_brief\`；长任务中途在关键阶段切换时（如完成调研/方案、改码完成、开始跑门禁）可低频调用 \`update_todo_progress\` 更新本卡一句话进展（仅写当前阶段与进度，上限 ${MAX_TODO_PROGRESS_CHARS} 字，勿含凭据、勿每步刷写）；${AGENT_TODOS_HINT}；本轮最终回复写结论要点、关键证据位置与文档链接，长报告、逐行日志和大表用 \`save_document\` 写入文档，不在回复里再抄一遍。`
 
 export const AGENT_TODOS_HEADING = '## 任务待办清单（`write_todos`）'
 const AGENT_TODOS_GUIDE = [
@@ -409,6 +445,14 @@ export const CHIEF_VISUAL_BLOCK_RULES = [
   '{"v":1,"type":"steps","title":"标题","summary":"一句话结论","steps":[{"label":"步骤一","status":"done","note":"可选说明"},{"label":"步骤二","status":"doing"}]}',
   '```',
   '`steps` 的 `status` 只能是 done / doing / todo / blocked / failed：done 只给已通过的步骤，doing 只给已经启动的步骤、还没启动的写 todo，未通过或被要求修改写 failed，等待别的事项写 blocked；最多 12 步。',
+].join('\n')
+// #430 重点高亮规则，只给总管。不随可视块开关变化，所以正文不提可视块。
+export const CHIEF_HIGHLIGHT_RULES = [
+  '## 重点高亮（`==短语==`）',
+  '- 回复里写 `==短语==`，界面会给这几个字加一层与主题一致的淡色底。只划两类：需要用户拍板的动作、选项或取舍点；极重要的结论、关键数字或风险。',
+  '- 每条回复 0～3 处，普通进度汇报和简短问答 0 处。单处 ≤20 字，只划短语，不划整句、整段、整行列表或大段表格，也不与 `**粗体**` 整段叠用。',
+  '- 只用在普通段落或列表项的正文里，两端紧贴文字、不跨行。代码块、行内代码和链接标题里不用，那里会原样显示符号。',
+  '- 高亮只是视觉引导，不能代替提问：需要用户拍板时，仍按原规则调用 `ask_user` 或建卡。',
 ].join('\n')
 const VISUAL_BLOCKS_OFF_NOTICE = '会话可视块已关闭：之后的回复不要再写 `wishrun-visual` 代码块，趋势、对比和进度用文字或 Markdown 表格。'
 const visualBlocksOn = settings => settings?.chiefVisualBlocksEnabled !== false
@@ -473,6 +517,8 @@ export function buildChiefInstructions({
     buildReplyDisciplineSection(settings.chiefReplyMaxChars),
     ...(visualBlocksOn(settings) ? ['', CHIEF_VISUAL_BLOCK_RULES] : []),
     '',
+    CHIEF_HIGHLIGHT_RULES,
+    '',
     COMPLETION_REPORT_RULES,
     '',
     VISUAL_DECISION_RULES,
@@ -495,10 +541,6 @@ export function buildChiefInstructions({
       ...omittedRows(allProjects.length, CHIEF_PROJECT_MAP_LIMIT, omittedProjectsRow),
       ...buildTopicTriageLines(topic),
     )
-  }
-  if (topic) {
-    const code = formatTopicCode(topic.number)
-    parts.push('', `## 当前话题: ${code ? `${code} ` : ''}${topic.title} (${topic.id})${topic.autopilot ? ' [AUTO 自动唤醒=开]' : ' [AUTO 自动唤醒=关]'}`)
   }
   if (agentList.length) {
     const ownerId = project?.ownerAgentId || ''
@@ -558,6 +600,11 @@ export function buildChiefInstructions({
     if (chiefs.length) {
       parts.push(`（注：总管角色 ${chiefs.map(c => `${c.name}/${c.id}`).join('、')} 仅负责编排调度，不可作为任务卡执行者派发。）`)
     }
+  }
+  // #440 话题行放在公共规则和 Agent 名单之后，不同话题的新会话能共用更长的缓存前缀。
+  if (topic) {
+    const code = formatTopicCode(topic.number)
+    parts.push('', `## 当前话题: ${code ? `${code} ` : ''}${topic.title} (${topic.id})${topic.autopilot ? ' [AUTO 自动唤醒=开]' : ' [AUTO 自动唤醒=关]'}`)
   }
   const openTodos = (Array.isArray(activeTodos) ? activeTodos : []).filter(t => t && !t.archived && t.phase !== 'done' && t.phase !== 'closed')
   if (activeSnapshot) {
@@ -704,24 +751,29 @@ export function buildSelfServeRule({ mode = 'worktree', memoryToken = '', inboxD
 function cardDecisionRule(todo) {
   const cardId = todo?.id ? `（${todo.id}）` : ''
   return [
-    `- 遇到必须由总管或用户拍板的事项（业务取舍、规格歧义、跨车道或额外文件授权、人工确认等），必须调用 infinite-code MCP 工具 \`ask_user\`，传入本卡 \`todo_id\`${cardId}、\`title\`、\`why\`、\`recommendation\`、\`options\`（多题取舍可附加 \`questions[]\`、\`pro\`/\`con\`、\`evidence[]\` 与可选 7 维 \`risk\`，严禁 HTML/JS/iframe 或预选选项）。`,
-    '- 提问后结束本轮，等待答复后再继续。不得只在对话里用文字提问等待，也不得一边提问一边自行假设继续。',
+    `- 遇到必须由总管或用户拍板的事项（业务取舍、规格歧义、跨车道或额外文件授权、人工确认等），必须调用 infinite-code MCP 工具 \`ask_user\`，传入本卡 \`todo_id\`${cardId}、\`title\`、\`why\`、\`recommendation\`、\`options\`（多题取舍可附加 \`questions[]\`、\`pro\`/\`con\`、\`evidence[]\` 与可选 7 维 \`risk\`）。严禁 HTML/JS/iframe、严禁预选选项、严禁伪造宿主事实。`,
+    '- 提问后结束本轮，等待答复后再继续。不得代替用户拍板，不得只在对话里用文字提问等待，也不得一边提问一边自行假设继续。',
   ].join('\n')
 }
 
+// Only code cards of a git project get a worktree, and the kernel finds their images there. The other cards of such a
+// project run in the main checkout: their images go to the system temp area and into a document as attachments.
 function buildWorkerVisualEvidenceRule(todo, { project = null, workspace = false } = {}) {
   const num = Number(todo?.number)
   const cardDir = Number.isInteger(num) && num > 0 ? `evidence/k${num}-visual/` : 'evidence/k<卡号>-visual/'
   const pid = project?.id || '<project_id>'
   const tid = todo?.id ? `&todoId=${todo.id}` : ''
   const saveWhere = workspace
-    ? `将图形证据保存在交付目录的 \`${cardDir}\`（PNG/JPG/WebP）`
-    : `将图形证据落盘至本卡工作树 \`${cardDir}\`（PNG/JPG/WebP，内核会自动发现并挂载到关联的待拍板卡片与交付摘要）`
+    ? `图形证据保存在交付目录的 \`${cardDir}\`（PNG/JPG/WebP）`
+    : `图形证据落盘至本卡工作树 \`${cardDir}\`（PNG/JPG/WebP，内核会自动发现并挂载到关联的待拍板卡片与交付摘要）`
+  const saving = !workspace && isNoCodeKind(todo?.kind)
+    ? `本卡没有 git 工作树，图片不要写进项目仓库，存到系统临时目录中本卡的 \`${cardTempPrefix(todo)}*\` 目录，在 \`save_document\` 正文中用 \`![说明](本地绝对路径)\` 引用，内核会自动转为附件。用 \`get_document\` 回读确认已转换后再删临时图片。回复与 \`ask_user\` 的 \`evidence[]\` 只引用 \`save_document\` 返回的文档或附件，不写裸临时路径。`
+    : `${saveWhere}，并在最终回复、方案正文或 \`save_document\` 文档中登记宿主可核验图片引用（如 \`![方案对照图](/api/repo-asset?projectId=${pid}&path=${cardDir}after-main.png${tid})\`）。发起 \`ask_user\` 时把对比图/流程图传入 \`evidence[]\`。`
   return [
-    '- 待拍板事项图形化解释纪律（硬性，通用规则不限于 UI，图是主体、文字只做结论与图注，禁止只在文字里重复解释）：',
-    '  1. 凡需人类拍板的事项（方案确认、业务逻辑/流程/状态对比、架构/数据流取舍、交付验收、部署放行等）：必须用真实渲染或绘图工具生成流程图、状态图、对照图或架构示意图 PNG 图片并挂载到卡片证据区，不得用纯文字复述代替图示。',
+    '- 待拍板事项图形化解释纪律（硬性，通用规则不限于 UI，图是主体、文字只做结论与图注）：',
+    '  1. 凡需人类拍板的事项（方案确认、业务逻辑/流程/状态对比、架构/数据流取舍、交付验收、部署放行等）：必须附真实渲染或绘图工具生成的流程图、状态图、对照图或架构示意图 PNG 图片，不得用纯文字复述代替图示。',
     '  2. 涉及界面 / 视觉变动时：产出旧/新配对真渲染截图（优先按 `before-*.png` / `after-*.png` 或 `*-before.png` / `*-after.png` 成对命名，标注关键差异区域），供许愿台卡片并排/卷帘对比。未开启 UI 人工确认时，仅改 UI 文件本身并不构成必须停卡等待人类拍板的理由，图形证据同时作为总管沟通与交付摘要材料。',
-    `  3. 落盘与登记：${saveWhere}，并在最终回复、方案正文、交付物或通过 \`save_document\` 保存的带图文档中显式登记宿主可核验图片引用（如 \`![方案对照图](/api/repo-asset?projectId=${pid}&path=${cardDir}after-main.png${tid})\`）；发起 \`ask_user\` 拍板时同步把对比图/流程图传入 \`evidence[]\`（严禁 HTML/JS/iframe、严禁预选选项、严禁伪造宿主事实）。`,
+    `  3. 落盘与登记：${saving}`,
     ...(!workspace && project?.requireUiConfirm && isCodeKind(todo?.kind) ? [
       '  4. 本项目已开启 `requireUiConfirm`。改动 UI 源码时，先提交代码和截图，保持工作树干净。在内核门禁前用本卡 `ask_user` 请用户看图确认，`evidence[]` 传 `before_after` 真渲染截图，单题单选，仅确认项设 `confirm_ui: true`，另给调整或拒绝选项。用户确认后直接收尾，提交与截图未变且门禁通过后自动送独立审查。确认后再改代码需重新确认，已生效确认后的纯非 UI 返工无需重复询问。',
     ] : []),
@@ -747,7 +799,7 @@ function cardTempPrefix(todo) {
 // #405 The kernel's sweep reclaims only registered leftovers, later and by age, so each card checks the machine before
 // heavy work and removes what it produced before the turn ends. Ownership bounds every cleanup: a match by name alone
 // would also hit the resident kernel, the card's own session, the gates and the cards running in parallel.
-const HYGIENE_OWNERSHIP_RULE = '归属核对：系统临时区由所有卡共用，名字相符或刚出现都不能证明属于本卡。已登记的目录查 `infinite-code-temp-registry-<uid>/*.json`：一条记录可有多个持有者（`holders`，`group: true` 指整个进程组），任一存活就不能删；全部退出后，`worktree` 或 `todoId` 指向本卡的可以删，`worktree` 已不存在的视为无主。`worktree` 也可能是测试夹具路径，夹具还在时先确认由本轮测试创建。未登记的目录要确认由本轮创建且没有进程在用。只删目录，不手动删改登记文件，内核清扫会注销已消失的目录。其他卡或平台测试门禁正在用的目录绝不删。'
+const HYGIENE_OWNERSHIP_RULE = '归属核对：停进程前核对 PID、PPID、启动时间和命令行，PPID 为 1 不代表无主，本卡会话不能停。临时区各卡共用，名字相符或刚出现都不能证明属于本卡。已登记的查 `infinite-code-temp-registry-<uid>/*.json`：`holders`（`group: true` 指整个进程组）任一存活就不能删；全部退出后，`worktree` 或 `todoId` 指向本卡、或 `worktree` 已不存在的才可删。未登记的或登记为测试夹具的，须确认由本轮创建且没有进程在用。不改登记文件。其他卡或平台测试门禁的目录绝不删改。'
 const HYGIENE_REDLINE_RULE = '红线：只清理已核实 PID 或进程组的进程，以及确认归属且没有存活进程使用的路径。严禁 `pkill -f node`、`killall node`、`killall Chromium`、`rm -rf /tmp/*` 等不分归属的命令，它们会误伤常驻 WishRun 内核、本卡会话、平台测试门禁和其他并行卡。不执行 `purge` 等系统级清理，不动其他来源的缓存。归属拿不准就不删，在汇报里说明。'
 
 /**
@@ -759,14 +811,14 @@ export function buildResourceHygieneRules({ todo = null, role = 'worker', worksp
   const gitTree = !workspace && (withPlan || !isNoCodeKind(kind))
   const place = gitTree ? '工作树' : '工作目录'
   const prefix = cardTempPrefix(todo)
-  const healthCheck = `跑前健康检查：跑测试（尤其是真渲染、多轮、压测、变异测试）、启动本地服务或内核、打开多个浏览器窗口之前，先看系统负载和可用内存（macOS 用 \`uptime\`、\`vm_stat\`，Linux 用 \`uptime\`、\`free -m\`）。再用 \`ps -axo pid,ppid,pgid,etime,rss,command\` 按本卡${place}路径和 \`${prefix}\` 查残留进程，并查看系统临时区（\`$TMPDIR\`，macOS 另有 \`getconf DARWIN_USER_TEMP_DIR\`）里遗留的测试目录，记下现有条目供收尾对比。`
+  const healthCheck = `跑前健康检查：真渲染、多轮、压测、变异测试或启动服务、内核、多个浏览器前（小测试不必反复查），先看负载和内存，用 \`ps\` 按本卡${place}路径和 \`${prefix}\` 查残留进程，记下系统临时区（\`$TMPDIR\`、macOS \`getconf DARWIN_USER_TEMP_DIR\`）现有目录，无主残留先清掉。系统吃紧时先等待或降低并发，仍不行就`
   const numbered = items => items.map((item, idx) => `  ${idx + 1}. ${item}`)
 
   if (role === 'review') {
     return [
       '- 资源卫生纪律（审查中自行跑测试、变异验证、浏览器或本地服务时适用，不改变只读要求）：',
       ...numbered([
-        `${healthCheck}负载过高或内存严重不足时先等待或降低并发，仍不行就在审查意见里说明。`,
+        `${healthCheck}在审查意见里说明。`,
         `跑后清理：会改文件的变异验证只在临时副本里做。结束前停掉自己启动的进程，关闭自己打开的浏览器窗口，删除自己产生的临时目录（含 \`com.google.chrome.for.testing.*\`、\`*url_fetcher_*\` 等浏览器残留）、测试副本和输出文件。${place}里原有的文件不改不删，执行者遗留的垃圾只在审查意见里指出。`,
         HYGIENE_OWNERSHIP_RULE,
         HYGIENE_REDLINE_RULE,
@@ -779,21 +831,52 @@ export function buildResourceHygieneRules({ todo = null, role = 'worker', worksp
   }
 
   return [
-    '- 资源卫生纪律（硬性，每轮都适用）：高资源任务前先确认系统健康，每轮结束前把本卡产生的垃圾全部带走，不留给平台定期清扫。',
+    '- 资源卫生纪律（硬性，每轮都适用）：每轮结束前把本卡产生的垃圾全部带走，不留给平台定期清扫。',
     ...numbered([
-      healthCheck,
-      '跑前清残留：可疑进程先核对 PID、PPID、启动时间和命令行里的路径或卡号，确认是本卡留下的，或所属会话已结束且无人使用，才能清理。查到的也可能是本卡正在运行的会话进程，不能停。PPID 为 1 不代表无主，常驻内核也是如此。先发 SIGTERM，稍等仍未退出再发 SIGKILL，整组进程都确认过才对进程组发信号。无主的测试临时目录一并清掉，避免 profile 锁、端口或路径冲突。',
-      '系统吃紧时：负载持续过高或内存严重不足，且占用来自平台测试门禁或其他并行卡时，不要硬挤并发压测。先等待或降低并发，仍不行就在汇报里如实说明，不能因此跳过必需的测试。',
-      '收尾清进程和浏览器：停掉本卡启动的后台进程及其后代（测试运行器、dev server、临时内核、守护循环），关闭自己打开的浏览器窗口和实例，释放内存。使用共享 Chromium 时只关自己的 page / context，不强杀共享主进程，也不绕过 `IC_RENDER_SLOTS` 并发槽位。任务要求常驻的服务保留。',
-      `收尾清系统临时区：对比跑前清单，清掉本卡留下的全部临时目录。除 \`${prefix}*\` 外，还包括 \`com.google.chrome.for.testing.*\`、\`ic-test-tracks-*\`、\`*url_fetcher_*\`、Playwright 等工具的 \`user-data-dir\` profile、手写 \`mktemp\` 或固定名目录、变异测试和压测的临时副本。`,
-      gitTree
-        ? '收尾清工作树：用 `git status --short --untracked-files=all` 自查（加 `--ignored` 可看到被忽略的文件），删除本卡产生的临时脚本、调试日志、测试输出、草稿截图或录屏、`.tmp`、对照用的克隆仓库、临时 `node_modules` 和缓存。仓库原有文件、交付文件、要保留的 `evidence/` 证据和平台预置的依赖软链（如 `node_modules`、`.venv`）不动。'
-        : '收尾清工作目录：删除本卡产生的临时脚本、调试日志、测试输出、草稿截图或录屏、`.tmp`、对照用的克隆仓库、临时 `node_modules` 和缓存。目录里原有的文件和交付文件不动，分不清是不是本卡产生的就保留。',
-      '外溢文件：临时产物不要写到项目主仓、其他卡的目录、桌面、家目录或用户缓存目录。误写的文件、工具下载缓存和日志收尾时一并删除，用户原有的文件和缓存不动。',
+      `${healthCheck}如实汇报，不得跳过必需的测试。`,
+      `临时目录：必须带本卡前缀 \`${prefix}*\` 并在退出时自删，禁止裸跑 \`TMPDIR=$(mktemp -d) ...\`${gitTree ? '，优先用受管入口（如 `.agents/tools/run-with-temp`）' : ''}。不写到项目主仓、其他卡的目录、桌面、家目录或用户缓存。`,
+      '收尾清进程：停掉本卡启动的进程及其后代（先 SIGTERM，不退再 SIGKILL），关闭自己打开的浏览器。共享 Chromium 只关自己的 page / context，不杀主进程，不绕过 `IC_RENDER_SLOTS`。要求常驻的服务保留。',
+      `收尾清文件：对比跑前记录，删除本卡的临时目录（含 \`com.google.chrome.for.testing.*\`、\`*url_fetcher_*\` 等浏览器和测试残留）、误写到别处的文件，以及${place}里的临时脚本、日志、草稿截图、克隆仓库和缓存${gitTree ? '（用 `git status -uall --ignored` 自查）。原有和交付文件、`evidence/` 证据和预置依赖软链不动。' : '。原有的文件和交付文件不动，分不清是不是本卡产生的就保留。'}`,
       HYGIENE_OWNERSHIP_RULE,
       HYGIENE_REDLINE_RULE,
     ]),
   ].join('\n')
+}
+
+/**
+ * The redlines alone, for a rework that goes to the session which already has the full rules. The one-line rule of
+ * question and content cards is as short as this, so they keep it.
+ */
+export function buildResourceHygieneReminder({ todo = null, workspace = false } = {}) {
+  if (['question', 'content'].includes(normalizeTodoKind(todo?.kind))) return buildResourceHygieneRules({ todo, workspace })
+  const place = !workspace && !isNoCodeKind(todo?.kind) ? '工作树' : '工作目录'
+  return `- 资源卫生红线（完整纪律已在本会话此前的提示词中给出，仍然有效）：临时目录必须带本卡前缀 \`${cardTempPrefix(todo)}*\` 并在退出时自删，禁止裸用 \`mktemp -d\`。收尾停掉本卡启动的测试、服务和浏览器进程，删除本卡在系统临时区和${place}里产生的临时产物。只清理已核实 PID 和归属的目标，严禁用 \`pkill\`、\`killall\` 按进程名批量清理，以免误伤常驻内核、其他卡和用户的浏览器与应用。归属拿不准就不删，在汇报里说明。大任务或真渲染前先看内存和并发负载，吃紧时先等待或降低并发。`
+}
+
+export const COMPACT_FOLLOWUP_HYGIENE_ENV = 'INFINITE_CODE_COMPACT_FOLLOWUP_HYGIENE'
+
+/** `0` sends the full rules with every rework again. Anything else keeps the reminder for continued sessions. */
+export function compactFollowUpHygieneEnabled(env = process.env) {
+  return !/^(off|0|false|no)$/i.test(String(env?.[COMPACT_FOLLOWUP_HYGIENE_ENV] ?? '').trim())
+}
+
+/**
+ * 'continued' only if the session of this card provably still holds the full rules, otherwise 'fresh'. Proof is that
+ * the engine still has the session open, its last run completed, and the prompt of that run carried the full rules, or
+ * the reminder, which is only sent on the same proof. An engine that lost a session opens a new one under the same id
+ * without telling the core, so any other prompt in between (an answer, a note) breaks the chain. `adapter.hasSession`
+ * is missing on engines that start a new process with a summary for every turn.
+ * `direct` = the prompt goes out now. A queued one can meet a restarted engine.
+ */
+export function followUpSessionContext({ todo, project, runtime, adapter, direct = false } = {}) {
+  const sessionId = todo?.sessionId
+  if (!direct || !sessionId || !adapter?.hasSession || !runtime?.hasLiveSession?.(sessionId)) return 'fresh'
+  if (runtime.getLatestRunForSession?.(sessionId)?.status !== 'completed') return 'fresh'
+  // The newest row is the reply of that run, the one before it its prompt.
+  const [prompt] = runtime.messages(sessionId, { limit: 1, offset: 1, tail: true }).messages
+  if (prompt?.role !== 'user') return 'fresh'
+  const scope = { todo, workspace: project?.mode === 'workspace' }
+  return [buildResourceHygieneRules(scope), buildResourceHygieneReminder(scope)].some(text => prompt.content.includes(text)) ? 'continued' : 'fresh'
 }
 
 export function buildWorkerPrompt({
@@ -892,14 +975,12 @@ export function buildWorkerPrompt({
       ? '- 执行时在卡号目录中产出文件，交付时说明核验结果。'
       : '- 执行时在项目目录中产出文件，交付时说明核验结果。')
   } else {
-    const cardPrefix = cardTempPrefix(todo)
     const baseBranchLabel = baseDrift?.baseBranch || todo.baseBranch || project?.defaultBranch || 'main'
     const diffBaseRef = String(baseDrift?.diffBaseSha || todo.baseSha || '').slice(0, 12) || baseBranchLabel
     lines.push(
       '- 本卡运行在独立工作树中，同项目可能另有其他并行任务卡同时执行；所有代码改动必须严格限制在当前 worktree 内并提交到当前分支，严禁修改项目主仓库目录或其他工作树。',
       `- 核对本卡改动请基于基线或三点 diff（如 \`git diff --stat ${diffBaseRef}...HEAD\`），勿直接执行 \`git diff --stat ${baseBranchLabel} HEAD\`（并行期间基准分支前进会把他人新增文件误显为本卡删除）；若基准分支已前进或存在冲突风险，请在工作树自行评估是否同步/合并（内核不会自动替你合并或推送）。`,
       workerTestRule(project),
-      `- 需要隔离 TMPDIR 或临时目录跑测试/自检时，禁止裸跑 \`TMPDIR=$(mktemp -d) ...\`（会向系统临时区遗留无归属目录）：优先使用仓库受管入口（如 \`.agents/tools/run-with-temp\` 或 \`node scripts/run-with-temp.mjs\`），否则临时目录须带本卡前缀（\`${cardPrefix}*\`）并确保退出时自删（如 \`trap 'rm -rf ...' EXIT\`）；内核门禁会自动准备并回收带卡号前缀的受管 TMPDIR。`,
     )
   }
   lines.push(
@@ -932,7 +1013,8 @@ function workspaceDirectory(todo, project) {
   return todo?.deliverable?.workspaceDir || project?.repoPath || '项目工作目录'
 }
 
-export function buildFollowUpPrompt({ todo, project, trigger = 'changes_requested', queued = false, note = '', testGate = null, review = null, baseDrift = null } = {}) {
+/** `sessionContext`: see followUpSessionContext. Without it the prompt carries the full hygiene rules. */
+export function buildFollowUpPrompt({ todo, project, trigger = 'changes_requested', queued = false, note = '', testGate = null, review = null, baseDrift = null, sessionContext = 'fresh' } = {}) {
   const lines = [
     `## WishRun 续跑指令（${trigger}）`,
     `任务 #${todo?.number || ''} (${todo?.id || ''}): ${todo?.title || ''}`,
@@ -959,7 +1041,8 @@ export function buildFollowUpPrompt({ todo, project, trigger = 'changes_requeste
     ? `请根据反馈在 ${directory} 中修改交付文件，逐项核验并说明结果。`
     : '请基于以上反馈修复问题、运行相关定向测试验证，并提交最新变更。')
   if (!workspace && !isNoCodeKind(todo?.kind)) lines.push(workerTestRule(project))
-  lines.push(buildResourceHygieneRules({ todo, workspace }))
+  const buildHygiene = sessionContext === 'continued' && compactFollowUpHygieneEnabled() ? buildResourceHygieneReminder : buildResourceHygieneRules
+  lines.push(buildHygiene({ todo, workspace }))
   lines.push('', cardDecisionRule(todo))
   lines.push(buildWorkerVisualEvidenceRule(todo, { project, workspace }))
   lines.push(`- 长任务返工阶段切换时可低频调用 \`update_todo_progress\` 更新本卡一句话进展（仅写当前阶段与进度，上限 ${MAX_TODO_PROGRESS_CHARS} 字，勿含凭据、勿每步刷写）。${AGENT_TODOS_HINT}。`)
@@ -1180,9 +1263,9 @@ function wakeGuidance({ trigger = 'update', todo = null, project = null } = {}) 
       return '本卡已完成验收并进入 `done`，内核已自动解锁下游依赖卡并释放并发槽位；请核对是否还有同话题在飞任务卡，全部收口后向用户汇总交付。'
     case 'gate_failed':
       if (failedMergeGate(todo?.testGate)) {
-        return '审查已通过，但合入前的全量测试门禁未通过，代码未合入。请先调 `get_todo_detail` 查看失败用例：属于本卡改动的，用 `message_todo` 指示原项目专属主程修复，修复后重新过门禁与审查；确认是环境或偶发故障的，用 `retry_merge` 退回 `review` 再调 `merge_build`，内核会重跑全量。'
+        return '审查已通过，但合入前的全量测试门禁未通过，代码未合入。请先调 `get_delivery_snapshot` 看门禁与快照中的失败用例，需要详情用 `get_todo_detail`（默认摘要，传 `include` 取原文）：属于本卡改动的，用 `message_todo` 指示原项目专属主程修复，修复后重新过门禁与审查；确认是环境或偶发故障的，用 `retry_merge` 退回 `review` 再调 `merge_build`，内核会重跑全量。'
       }
-      return '确定性测试门禁未通过；请先调 `get_todo_detail` 查看失败用例，再优先用 `message_todo`（保留工作树与上下文）或 `run_build` 指示原项目专属主程修复，切勿换派通用 Agent。'
+      return '确定性测试门禁未通过；请先调 `get_delivery_snapshot` 看门禁与快照中的失败用例，需要详情用 `get_todo_detail`（默认摘要，传 `include` 取原文），再优先用 `message_todo`（保留工作树与上下文）或 `run_build` 指示原项目专属主程修复，切勿换派通用 Agent。'
     case 'deliverable_insufficient':
       return '非代码卡文本交付未通过充分性判定（卡片已停靠在待处理 `review`）；请调用 `message_todo` 要求原 Agent 补充具体文件、命令输出或核验依据，勿直接 `complete_todo` 或用 `fresh:true` 丢弃上下文。'
     case 'build_completed': {
@@ -1191,7 +1274,7 @@ function wakeGuidance({ trigger = 'update', todo = null, project = null } = {}) 
       }
       if (workspace) return `请核验 ${workspaceDirectory(todo, project)} 中的交付文件，按需调用 \`run_review\` 审查。不足时请原执行者补全，用户确认通过后再调用 \`complete_todo\` 收口。`
       if (isNoCodeKind(todo?.kind)) {
-        return '交付物已进入待验收（review）；请用 `get_todo_detail` / `get_todo_conversation` 核验结果，达标后调用 `complete_todo` 收口，不足则调用 `message_todo` 要求补全。'
+        return '交付物已进入待验收（review）；请先调 `get_delivery_snapshot` 看快照，再用 `get_todo_detail`（默认摘要，传 `include` 取原文）/ `get_todo_conversation`（默认已折叠平台长提示词，查提示词原文传 `include_prompts`）核验结果，达标后调用 `complete_todo` 收口，不足则调用 `message_todo` 要求补全。'
       }
       if (project?.requireUiConfirm) {
         return '先用 `get_delivery_snapshot` 查看门禁、`deliveryState.uiConfirmPending` 与 `evidence.images`。UI 待确认时等用户核对截图并拍板。已确认或没有 UI 改动时，核对当前阶段，仅在尚未送审且门禁满足要求时调用 `run_review`。'
@@ -1210,11 +1293,11 @@ function wakeGuidance({ trigger = 'update', todo = null, project = null } = {}) 
     case 'review_stale':
       return '审查期间工作树发生变更导致审查结论失效；请核对最新提交状态后重新调用 `run_review`。'
     case 'review_inconclusive':
-      return '独立审查未输出明确 VERDICT 裁决（已退回 `review` 且未消耗返工次数）；请调用 `get_todo_conversation` 查看审查原文后决定重审（`run_review`）或让原主程返工（`message_todo`）。'
+      return '独立审查未输出明确 VERDICT 裁决（已退回 `review` 且未消耗返工次数）；请调用 `get_todo_conversation`（默认已折叠平台长提示词，查提示词原文传 `include_prompts`）查看审查原文后决定重审（`run_review`）或让原主程返工（`message_todo`）。'
     case 'stall_resweep':
     case 'stall_healed':
     case 'gate_resweep':
-      return '请先调用 `get_todo_detail` 核对卡片当前真实阶段与会话状态，再按实际阶段推进（续跑、重审、合入或向用户说明），切勿凭记忆猜测。'
+      return '请先调用 `get_todo_detail`（默认摘要，传 `include` 取原文）核对卡片当前真实阶段与会话状态，再按实际阶段推进（续跑、重审、合入或向用户说明），切勿凭记忆猜测。'
     default:
       return '请结合当前真实阶段决定下一步动作，严格遵守项目专属 Agent 归属与单 Agent 多卡并发规则。'
   }
@@ -1242,10 +1325,8 @@ export function buildAutomatedWakePrompt({ trigger = 'update', todo, project = n
 }
 
 // New topics start independent (no project). An unbound topic carries this three-way triage so the lead settles its
-// ownership on the first turn; the tag joins the instructions key of unbound topics, so topics created before it get
-// the rules once through the hot-update notice. It is a section of the project map, never a numbered rule.
-export const TOPIC_TRIAGE_RULES_TAG = 'topic-triage-v1'
-
+// ownership on the first turn. It is a section of the project map, never a numbered rule, and part of the `context`
+// rules partition, so a wording change reaches live unbound topics through the hot-update notice.
 export function buildTopicTriageLines(topic = null) {
   const topicId = topic?.id ? String(topic.id) : '<当前话题 ID>'
   return [

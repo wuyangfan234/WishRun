@@ -32,20 +32,19 @@ export function createMergeSettlement({
   settleSupersededCardsForTodo, createAutoMergedSummaryCardSync,
 }) {
   function syncWorkJournal(todoId = '', retry = true) {
-    let pending = 0
     for (const entry of db.listPendingWorkJournal(todoId)) {
       try {
         // The original key survives a crash between the insert and acknowledgement.
         if (!db.appendWorkJournal(entry)) throw new Error('未找到写入的完工流水')
         db.acknowledgeWorkJournal(entry.idempotencyKey)
       } catch (err) {
-        pending++
         log?.warn?.('[core] work_journal pending', { todoId: entry.todoId, error: String(err?.message || err) })
         continue
       }
       if (retry && entry.todoId) db.appendTodoTimeline(entry.todoId, '完工流水已补写')
     }
-    return pending
+    // Counted in the table: a row the list skipped as damaged is still waiting.
+    return db.countPendingWorkJournal(todoId)
   }
 
   function unlockDependentTodos(completedTodo, eventsToEmit = null) {

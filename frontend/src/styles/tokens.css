@@ -67,6 +67,9 @@
   --status-warn: #6e4500;
   --status-warn-bg: #fff4d6;
   --status-warn-border: #e7c268;
+  /* Highlighted phrases (#430): a thin wash of the palette's own accent, in light and dark, under the normal ink. */
+  --mark-bg: color-mix(in srgb, var(--accent-border) 50%, transparent);
+  --mark-fg: var(--text-primary);
 
   --status-danger: #9e1f24;
   --status-danger-bg: #feebec;
@@ -674,6 +677,7 @@
   --accent-soft: #d4eaf7;
   --accent-inset: rgba(29, 28, 28, 0.08);
   --accent-border: #71c4ef;
+  --mark-bg: color-mix(in srgb, var(--accent-border) 36%, transparent); /* a vivid border colour: less of it */
   --text-primary: #1d1c1c;
   --text-heading: #1d1c1c;
   --text-accent: #00668c;
@@ -724,6 +728,7 @@
   --accent-soft: #172b3d;
   --accent-inset: rgba(225, 255, 255, 0.08);
   --accent-border: #006fff;
+  --mark-bg: color-mix(in srgb, var(--accent-border) 32%, transparent);
   --text-primary: #ffffff;
   --text-heading: #ffffff;
   --text-accent: #69b4ff;

@@ -4,6 +4,8 @@ import { createPortal } from 'react-dom'
 import { AlertTriangle, AppWindow, Copy, Download, ExternalLink, RefreshCw, Shield, X } from 'lucide-react'
 import { artifactArchiveUrl, copyText, createArtifactPreview, formatFileSize, formatShanghaiTime, resolveAbsoluteUrl } from '../lib/api.js'
 import { usePresence, useRetainedValue } from '../lib/motion.js'
+import { LAYER } from '../lib/phone-nav.js'
+import useBackLayer from './useBackLayer.js'
 import useDialogFocus from './useDialogFocus.js'
 
 // A link lasts an hour. Renewing it while the drawer is open keeps "copy" and "new tab" fresh.
@@ -40,6 +42,7 @@ export default function ArtifactPreviewDrawer({ artifact, version, owner, onVers
   const shown = useRetainedValue(artifact && { ...artifact, owner, version }, open)
   const [links, retry] = usePreviewLinks(artifact?.id || '', version)
   useDialogFocus(ref, { open, onEscape: onClose })
+  useBackLayer(open, LAYER.dialog, onClose)
 
   if (!mounted || !shown) return null
   const current = shown.versions.find(v => v.version === shown.version)

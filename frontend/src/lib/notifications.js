@@ -278,7 +278,8 @@ export function gateLabel(td, kind = todoGateKind(td)) {
 }
 
 const ts = x => Number(x?.updatedAt || 0)
-const plain = (text, max) => String(text || '').replace(/[#*`>_~\[\]]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max)
+// A highlight (`==text==`) keeps its text; a comparison such as `rc==0` is left alone.
+const plain = (text, max) => String(text || '').replace(/(^|[^\w=])==(?=\S)([^=\n]*?[^\s=])==(?![\w=])/g, '$1$2').replace(/[#*`>_~\[\]]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max)
 
 function lastAssistant(topic) {
   const list = Array.isArray(topic?.messages) ? topic.messages : []

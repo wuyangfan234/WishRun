@@ -2,6 +2,8 @@ import { t as translate } from '../lib/i18n/index.js'
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { AlertTriangle, X } from 'lucide-react'
 import { usePresence, useRetainedValue } from '../lib/motion.js'
+import { LAYER } from '../lib/phone-nav.js'
+import useBackLayer from './useBackLayer.js'
 
 /**
  * Shared confirmation dialog for irreversible actions (delete card / schedule / topic …).
@@ -29,6 +31,7 @@ export default function ConfirmDialog({
     { title, message, detail, confirmLabel, cancelLabel, tone, testId },
     Boolean(open),
   )
+  useBackLayer(open, LAYER.dialog, () => { if (!busy) onCancel?.() })
 
   useEffect(() => {
     if (!open) return undefined

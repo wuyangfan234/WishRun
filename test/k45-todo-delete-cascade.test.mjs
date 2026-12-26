@@ -27,6 +27,7 @@ const TODO_TABLES = {
   work_journal_pending: 'todo_id',
   artifacts: 'todo_id',
   artifact_versions: 'todo_id',
+  external_waits: 'todo_id',
 }
 const quiet = { info() {}, warn() {}, error() {} }
 
@@ -111,6 +112,8 @@ function seedTodoRows(db, { projectId, todoId, topicId }) {
   db.db.prepare('INSERT INTO work_journal_pending (idempotency_key, todo_id, entry_json) VALUES (?, ?, ?)')
     .run(`${todoId}:completed:1`, todoId, JSON.stringify({ projectId, topicId, eventKind: 'completed', finalStatus: 'done' }))
   db.issueMemoryToken({ projectId, todoId })
+  db.db.prepare(`INSERT INTO external_waits (id, topic_id, todo_id, kind, params_json, dedupe_key, next_check_at, deadline_at, created_at, updated_at)
+    VALUES (?, ?, ?, 'github_ci', '{}', ?, 1, 1, 1, 1)`).run(`wait-${todoId}`, topicId, todoId, todoId)
   db.artifacts.addVersion({ title: 'card page', projectId, todoId, topicId, files: [], totalBytes: 0, archiveBytes: 0, at: Date.now(), versionFloor: () => 0, place() {} })
   db.saveMemory({ scope: 'project', scopeId: projectId, title: 'pending', content: 'waits for review', status: 'pending', sourceTodoId: todoId })
   return db.saveMemory({ scope: 'project', scopeId: projectId, title: 'approved', content: 'project knowledge', status: 'approved', sourceTodoId: todoId })
@@ -221,6 +224,7 @@ test('#45 deleting a running card stops it, removes its worktree + merged branch
     assert.equal(report.detached.work_journal, 1, 'work journal kept as history, card id cleared')
     assert.equal(report.detached.work_journal_pending, 1, 'pending journal entries also survive detached')
     assert.deepEqual([report.detached.artifacts, report.detached.artifact_versions], [1, 1], 'published pages are kept, card id cleared')
+    assert.equal(report.detached.external_waits, 1, 'the topic keeps waiting, card id cleared')
     for (const t of ['todo_watches', 'schedules', 'wake_log', 'memory_tokens']) assert.equal(report.cascade[t], before[t], `${t} rows deleted`)
     // #47: documents are detached, never deleted (the legacy plugin's deleteTodoCascade does not touch documents).
     assert.equal(before.documents, 2, 'fixture: the card has two documents')

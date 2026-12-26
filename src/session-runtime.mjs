@@ -20,7 +20,8 @@ import {
 } from './shared/context-window.mjs'
 import { effortFailure } from './shared/reasoning-effort.mjs'
 import { classifyHarnessFailure } from './shared/failure-classifier.mjs'
-import { iterateRows } from './shared/sqlite-rows.mjs'
+import { WAL_SIZE_LIMIT_BYTES } from './shared/limits.mjs'
+import { iterateRows, runInBatches } from './shared/sqlite-rows.mjs'
 import {
   USAGE_SCOPES,
   extractTokenCounts,
@@ -359,7 +360,7 @@ function openStore(dataDir, connection) {
   mkdirSync(dataDir, { recursive: true })
   assertNoPendingRestore(dataDir) // #355
   const db = connection ?? openSupportedDatabase(join(dataDir, 'kernel.sqlite'))
-  db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;')
+  db.exec(`PRAGMA journal_mode = WAL; PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES}; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;`)
   db.exec(`
     CREATE TABLE IF NOT EXISTS sessions (
       id TEXT PRIMARY KEY, title TEXT NOT NULL, agent TEXT NOT NULL, cwd TEXT NOT NULL,
@@ -1241,6 +1242,44 @@ export function createSessionRuntime({
     } catch {
       return 0
     }
+  }
+
+  // #439 Daily retention, driven by createDailyMaintenance (src/core/entry-loops.mjs). Unlike the accessors above, these
+  // three let every error through: the receipts of the other database may only go once this side is known to be done.
+
+  // A started run has its prompt twice: here, read once at the start, and as the user message of its session. The copy
+  // here goes, but only if that message is really there. A run cancelled in the queue has none and keeps its text.
+  // The length check spares reading every long message of a long session (octet_length only looks at the row header).
+  function clearOldRunInputs({ olderThanMs, now: at = now(), batchLimit } = {}) {
+    return runInBatches(db.prepare(`
+      UPDATE runs SET input = '' WHERE rowid IN (
+        SELECT r.rowid FROM runs r
+        WHERE r.status IN ('completed', 'failed', 'stopped') AND r.ended_at > 0 AND r.ended_at < ? AND r.input <> ''
+          AND EXISTS (
+            SELECT 1 FROM messages m WHERE m.session_id = r.session_id AND m.role = 'user'
+              AND octet_length(m.content) = octet_length(r.input) AND m.content = r.input)
+        LIMIT ?)
+    `), [at - olderThanMs], batchLimit)
+  }
+
+  // The latest run of a session keeps its row however old it is: «stop» on an idle topic falls back to that run
+  // (persistStopIntentInKernel, same order) and would write a new, unapplied row if it found none.
+  function pruneAppliedOutbox({ olderThanMs, now: at = now(), batchLimit } = {}) {
+    return runInBatches(db.prepare(`
+      DELETE FROM settlement_outbox WHERE rowid IN (
+        SELECT rowid FROM settlement_outbox
+        WHERE applied_at IS NOT NULL AND applied_at < ?
+          AND run_id NOT IN (SELECT id FROM (
+            SELECT id, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY created_at DESC, rowid DESC) AS n FROM runs
+          ) WHERE n = 1)
+        LIMIT ?)
+    `), [at - olderThanMs], batchLimit)
+  }
+
+  function listOutboxRunIds() {
+    const ids = []
+    for (const row of iterateRows(db.prepare('SELECT run_id FROM settlement_outbox'))) ids.push(row.run_id)
+    return ids
   }
 
   function markOutboxApplied(runId, appliedAt = now()) {
@@ -2562,6 +2601,7 @@ export function createSessionRuntime({
     stopStatus, acknowledgeStop, pendingStopSessions,
     getRun, getLatestRunForSession, getOutboxEntry, listPendingOutbox, markOutboxApplied,
     commitExternalOutbox, hasPendingOutboxForTodo, removeTodoOutbox,
+    clearOldRunInputs, pruneAppliedOutbox, listOutboxRunIds,
     recordStopIntent, clearStopIntent, updateRunSettlementMeta,
     flushPendingCommits, getAuthoritativeRunState,
     remove, rename, archive, setWorkspace, setCategory,

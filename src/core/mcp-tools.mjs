@@ -1,4 +1,4 @@
-// Registers all 52 native infinite-code workbench MCP tools into a Map compatible with src/mcp-bridge.mjs.
+// Registers all 53 native infinite-code workbench MCP tools into a Map compatible with src/mcp-bridge.mjs.
 // Each tool entry follows `{ name, description, inputSchema, readOnly, execute(args, run) }`.
 import { isDeployKind, normalizeTodoKind } from './text-deliverable.mjs'
 import { CARD_KINDS, CARD_STATUSES } from './cards.mjs'
@@ -8,6 +8,8 @@ import { documentIndexHash, documentInInjectionScope, documentInReadScope } from
 import { memoryContentHash, summarizeAgentTodos } from './memory-ops.mjs'
 import { knowledgeReadScopes, memoryInScope } from './knowledge-scope.mjs'
 import { DEFAULT_QUERY_RANKING, QUERY_RANKINGS, queryKnowledge } from './knowledge-search.mjs'
+import { EXTERNAL_WAIT_ACTIONS, EXTERNAL_WAIT_KINDS, EXTERNAL_WAIT_LIMITS } from './external-waits.mjs'
+import { formatShanghaiMinute } from './schedule-engine.mjs'
 import {
   AGENT_TODO_STATUSES,
   BRIEF_SOFT_LIMITS,
@@ -51,6 +53,29 @@ const MAX_TODO_LIST_LIMIT = 100
 const MAX_ARTIFACT_FILES_LISTED = 200
 const DEFAULT_TOPIC_MESSAGES_LIMIT = 50
 const MAX_TOPIC_MESSAGES_LIMIT = 200
+const RECEIPT_MAX_CHARS = 8000
+// Longest timeline event and failed test name. The first length that keeps the receipt in its budget is used.
+const RECEIPT_LINE_CHARS = Object.freeze([300, 120, 40])
+const RECEIPT_TIMELINE_ENTRIES = 8
+const RECEIPT_DELIVERABLE_CHARS = 2000 // what a delivery report quotes
+const ERROR_MAX_CHARS = 4000
+const ERROR_HEAD_CHARS = 2000
+const ERROR_TAIL_CHARS = 1800
+const DETAIL_INCLUDES = Object.freeze(['spec', 'diffs', 'timeline', 'build_chat', 'all'])
+const DETAIL_TEXT_CHARS = 2000 // spec and plan
+const DETAIL_TIMELINE_ENTRIES = 15
+const DETAIL_CHAT_ENTRIES = 2
+const DETAIL_CHAT_CHARS = 500
+const DETAIL_DIFF_FILES = 200
+const PROMPT_FOLD_CHARS = 500
+const PROMPT_HEAD_CHARS = 300
+const PROMPT_TAIL_CHARS = 200
+const DIFF_HUNKS_CHARS = 30_000 // up to here get_todo_diff sends the hunks unasked
+const DIFF_FILE_HUNK_CHARS = 60_000
+const DEFAULT_MEMORY_LIST_LIMIT = 50
+const MAX_MEMORY_LIST_LIMIT = 200
+const MEMORY_PREVIEW_CHARS = 120
+const AGENT_DESCRIPTION_CHARS = 160
 const SAFE_TOPIC_META_KEYS = Object.freeze([
   'kind', 'role', 'agentId', 'agentName', 'automatedWake', 'trigger', 'todoId',
   'expectedPhase', 'scheduleId', 'coalesced', 'coalescedCount', 'coalescedTodoIds',
@@ -112,21 +137,354 @@ export const NATIVE_MCP_TOOL_NAMES = Object.freeze([
   'list_artifacts',
   'read_artifact',
   'write_todos',
+  'wait_for_external',
 ])
 
 function ok(data, content = '') {
   return {
     ok: true,
     data,
-    content: content || JSON.stringify(data, null, 2),
+    content: content || JSON.stringify(data),
   }
+}
+
+// Both ends of a long text. `note` words how many characters are missing between them.
+function keepEnds(text, head, tail, note) {
+  return `${text.slice(0, head).toWellFormed()}\n…[${note(text.length - head - tail)}]…\n${text.slice(-tail).toWellFormed()}`
+}
+
+// #442 An error can carry a whole stderr (a Git hook printing thousands of lines). Its start names the step that
+// failed, its end the reason.
+function clampError(message) {
+  const text = String(message || 'tool execution failed')
+  if (text.length <= ERROR_MAX_CHARS) return text
+  return keepEnds(text, ERROR_HEAD_CHARS, ERROR_TAIL_CHARS, n => `中间省略 ${n} 字符；完整错误已截断保护上下文`)
 }
 
 function fail(message, data = undefined) {
   return {
     ok: false,
-    error: String(message || 'tool execution failed'),
+    error: clampError(message),
     ...(data !== undefined ? { data } : {}),
+  }
+}
+
+// ---- #442 Receipts: what a write tool sends to the model ----
+// The bridge forwards only `content`, so the write tools put a receipt there. `data`, read by callers in this process,
+// stays the whole result.
+const arrayOf = value => (Array.isArray(value) ? value : [])
+
+function gateReceipt(gate, configured, lineChars) {
+  const executed = Boolean(gate?.executed)
+  const exitCode = executed && typeof gate.exitCode === 'number' ? gate.exitCode : null // a skipped gate has no rc
+  return {
+    configured,
+    executed,
+    passed: exitCode === 0,
+    exitCode,
+    ...(gate ? {
+      durationMs: gate.durationMs,
+      headSha: gate.headSha || '',
+      scope: executed ? (gate.scope || 'full') : '',
+      summary: clampText(gate.summary, 500),
+      failureCount: Number(gate.failureCount || 0),
+      failures: arrayOf(gate.failures).slice(0, 5).map(line => clampText(line, Math.min(200, lineChars))),
+    } : {}),
+  }
+}
+
+function reviewReceipt({ review, reviewSha }) {
+  if (!review) return { present: false }
+  const summary = String(review.summary || '')
+  return {
+    present: true,
+    verdict: review.verdict || '',
+    approved: Boolean(review.verdict === 'APPROVED' && reviewSha && !review.stale),
+    ...(review.stale ? { stale: true } : {}),
+    reviewSha: reviewSha || '',
+    reviewerAgentId: review.reviewerAgentId || '',
+    reviewedAt: Number(review.reviewedAt || 0),
+    summary: clampText(summary, 1000),
+    ...(summary.length > 1000 ? { summaryChars: summary.length } : {}),
+  }
+}
+
+function deliverableReceipt(deliverable) {
+  if (!deliverable) return null
+  const text = String(deliverable.text || '')
+  return {
+    delivered: deliverable.delivered,
+    text: text.slice(0, RECEIPT_DELIVERABLE_CHARS).toWellFormed(),
+    ...(text.length > RECEIPT_DELIVERABLE_CHARS ? { truncated: true, textChars: text.length } : {}),
+    workspaceDir: deliverable.workspaceDir,
+  }
+}
+
+function todoReceipt(todo, { gateConfigured, lineChars }) {
+  const spec = String(todo.spec || '')
+  const diffs = arrayOf(todo.diffs)
+  const chat = arrayOf(todo.buildChat)
+  const timeline = arrayOf(todo.timeline)
+  const acceptance = arrayOf(todo.acceptance)
+  const steps = summarizeAgentTodos(arrayOf(todo.agentTodos))
+  const stat = todo.diffStat || {}
+  const omitted = [
+    spec && `spec ${spec.length} 字`,
+    todo.plan && '实施方案',
+    acceptance.length && `验收 ${acceptance.length} 条`,
+    diffs.length && `差异正文 ${diffs.length} 个文件`,
+    chat.length && `buildChat ${chat.length} 条`,
+    timeline.length > RECEIPT_TIMELINE_ENTRIES && `更早的 timeline ${timeline.length - RECEIPT_TIMELINE_ENTRIES} 条`,
+  ].filter(Boolean)
+  return {
+    id: todo.id,
+    number: todo.number,
+    title: clampText(todo.title, 120),
+    projectId: todo.projectId,
+    topicId: todo.topicId,
+    kind: todo.kind,
+    phase: todo.phase,
+    agentId: todo.agentId,
+    reviewerAgentId: todo.reviewerAgentId,
+    ...(todo.dependsOn?.length ? { dependsOn: todo.dependsOn } : {}),
+    branchName: todo.branchName,
+    baseBranch: todo.baseBranch,
+    baseSha: todo.baseSha,
+    mergeCommitSha: todo.mergeCommitSha,
+    reviewSha: todo.reviewSha,
+    sessionId: todo.sessionId,
+    reworkCount: todo.reworkCount,
+    failedCount: todo.failedCount,
+    progress: clampText(todo.progress, MAX_TODO_PROGRESS_CHARS),
+    ...(todo.lastError ? { lastError: clampText(todo.lastError, 300) } : {}),
+    ...(todo.question && !todo.question.answeredAt ? { question: { pending: true, title: clampText(todo.question.title, 100), answered: false } } : {}),
+    testGate: gateReceipt(todo.testGate, gateConfigured, lineChars),
+    review: reviewReceipt(todo),
+    deliverable: deliverableReceipt(todo.deliverable),
+    diffStat: { files: stat.files ?? diffs.length, additions: stat.additions, deletions: stat.deletions, headSha: stat.headSha },
+    ...(steps.total ? { agentTodos: { total: steps.total, completed: steps.completed, inProgress: steps.inProgress } } : {}),
+    timeline: timeline.slice(-RECEIPT_TIMELINE_ENTRIES).map(entry => ({ at: entry?.at, kind: entry?.kind, event: clampText(entry?.event, lineChars) })),
+    specChars: spec.length,
+    buildChatCount: chat.length,
+    omitted: `精简回执${omitted.length ? `，未返回 ${omitted.join('、')}` : ''}。完整内容用 get_todo_detail 查看`,
+  }
+}
+
+const driftReceipt = drift => ({
+  baseBranch: drift.baseBranch,
+  status: drift.status,
+  recordedBaseSha: drift.recordedBaseSha,
+  baseTipSha: drift.baseTipSha,
+  headSha: drift.headSha,
+  ahead: drift.ahead,
+  behind: drift.behind,
+  mergeable: drift.mergeable,
+  conflictCount: drift.conflictCount,
+  summary: clampText(drift.summary || drift.notice, 600),
+})
+
+/** The receipt text of a result that carries a card. The fields next to the card are kept, only their long parts are cut. */
+function cardReceipt(result, gateConfigured) {
+  const { todo, queueItem, baseDrift, discard } = result
+  const render = lineChars => JSON.stringify({
+    ...result,
+    ...(todo ? { todo: todoReceipt(todo, { gateConfigured, lineChars }) } : {}),
+    ...(queueItem ? { queueItem: { id: queueItem.id, status: queueItem.status, priority: queueItem.priority, reason: clampText(queueItem.reason, 200) } } : {}),
+    ...(baseDrift ? { baseDrift: driftReceipt(baseDrift) } : {}),
+    ...(discard?.failed?.length ? { discard: { ...discard, failed: discard.failed.map(entry => ({ ...entry, error: clampText(entry.error, 500) })) } } : {}),
+  })
+  let text = ''
+  for (const lineChars of RECEIPT_LINE_CHARS) {
+    text = render(lineChars)
+    if (text.length <= RECEIPT_MAX_CHARS) break
+  }
+  return text
+}
+
+/** ask_user: which card is waiting and for what. The caller has just written the questions, so they are not repeated. */
+function askReceipt({ todo, topic, card, ...rest }) {
+  const evidence = arrayOf(card.evidence)
+  const questions = arrayOf(card.questions)
+  const unreadable = evidence.filter(item => [item, item?.before, item?.after].some(ref => ref?.exists === false)).length
+  const { waitingOnYou, waitingTitle } = topic?.brief || {}
+  return JSON.stringify({
+    ...rest,
+    ...(todo ? { todoId: todo.id, topicId: todo.topicId, phase: todo.phase } : {}),
+    ...(topic ? {
+      topic: {
+        id: topic.id,
+        title: topic.title,
+        projectId: topic.projectId,
+        running: topic.running,
+        ...(waitingOnYou ? { waitingOnYou: clampText(waitingOnYou, 200) } : {}),
+        ...(waitingTitle ? { waitingTitle: clampText(waitingTitle, 200) } : {}),
+      },
+    } : {}),
+    card: {
+      id: card.id,
+      lifecycleId: card.lifecycleId,
+      offerId: card.offerId,
+      revision: card.revision,
+      status: card.status,
+      title: card.title,
+      evidence: {
+        count: evidence.length,
+        labels: evidence.slice(0, 10).map(item => clampText(item?.label || item?.title || item?.originalName || item?.path || item?.kind, 60)),
+        ...(unreadable ? { unreadable } : {}),
+      },
+    },
+    question: {
+      count: questions.length,
+      prompt: clampText(questions[0]?.prompt, 200),
+      options: arrayOf(questions[0]?.options).map(({ id, label, confirmUi }) => ({ id, label: clampText(label, 120), ...(confirmUi ? { confirmUi } : {}) })),
+    },
+    omitted: '精简回执，未返回题目全文与任务卡。完整决策卡用 get_card 查看',
+  })
+}
+
+const topicReceipt = ({ id, title, projectId, brief, running }) => ({ id, title, projectId, brief, running })
+
+// ---- #443 Summaries: what a read tool sends to the model unless it asks for the whole text ----
+// `data` keeps the full result here as well.
+const hunkCharsOf = diffs => diffs.reduce((sum, file) => sum + String(file?.hunk || '').length, 0)
+const diffFile = ({ path, status, additions, deletions }) => ({ path, status, additions, deletions })
+
+function questionSummary(question) {
+  const { cardId, title, askedAt, answeredAt, answeredOptionId } = question
+  return {
+    cardId, title, askedAt, answeredAt, answeredOptionId,
+    answeredText: clampText(question.answeredText, 500),
+    recommendation: clampText(question.recommendation, 300),
+    questionCount: arrayOf(question.questions).length || 1,
+    options: arrayOf(question.options).map(({ id, label }) => ({ id, label: clampText(label, 120) })),
+  }
+}
+
+/** get_todo_detail: every small field as it is, the long ones cut. The parts named in `include` stay whole. */
+function todoSummary(todo, { gateConfigured, include }) {
+  const { plan, question, testGate, review, deliverable, ...summary } = todo
+  const spec = String(todo.spec || '')
+  const planText = String(plan?.text || '')
+  const diffs = arrayOf(todo.diffs)
+  const timeline = arrayOf(todo.timeline)
+  const chat = arrayOf(todo.buildChat)
+  const shownChat = chat.filter(entry => String(entry?.text || '').trim()).slice(-DETAIL_CHAT_ENTRIES)
+  const omitted = []
+  const leaveOut = (part, excess, text) => { if (excess > 0) omitted.push(`${text}（传 include:['${part}'] 看全文）`) }
+
+  if (!include.includes('spec')) {
+    summary.spec = clampText(spec, DETAIL_TEXT_CHARS)
+    leaveOut('spec', spec.length - DETAIL_TEXT_CHARS, `spec 后 ${spec.length - DETAIL_TEXT_CHARS} 字`)
+  }
+  if (!include.includes('diffs')) {
+    const hunkChars = hunkCharsOf(diffs)
+    const unlisted = diffs.length - DETAIL_DIFF_FILES
+    summary.diffs = diffs.slice(0, DETAIL_DIFF_FILES).map(diffFile)
+    leaveOut('diffs', hunkChars, `${diffs.length} 个文件的差异正文 ${hunkChars} 字符`)
+    leaveOut('diffs', unlisted, `未列出的 ${unlisted} 个文件`)
+  }
+  if (!include.includes('timeline')) {
+    const earlier = timeline.length - DETAIL_TIMELINE_ENTRIES
+    summary.timeline = timeline.slice(-DETAIL_TIMELINE_ENTRIES)
+      .map(entry => ({ at: entry?.at, kind: entry?.kind, event: clampText(entry?.event, RECEIPT_LINE_CHARS[0]) }))
+    leaveOut('timeline', earlier, `更早的 timeline ${earlier} 条`)
+  }
+  if (!include.includes('build_chat')) {
+    const others = chat.length - shownChat.length
+    summary.buildChat = shownChat.map(({ at, role, text }) => ({ at, role, text: clampText(text, DETAIL_CHAT_CHARS) }))
+    leaveOut('build_chat', others, `其余 buildChat ${others} 条`)
+  }
+  leaveOut('all', planText.length - DETAIL_TEXT_CHARS, `实施方案后 ${planText.length - DETAIL_TEXT_CHARS} 字`)
+
+  return {
+    ...summary,
+    specChars: spec.length,
+    buildChatCount: chat.length,
+    ...(plan ? { plan: { ...plan, text: clampText(planText, DETAIL_TEXT_CHARS) } } : {}),
+    ...(question ? { question: questionSummary(question) } : {}),
+    testGate: {
+      ...gateReceipt(testGate, gateConfigured, RECEIPT_LINE_CHARS[0]),
+      ...(testGate?.baseDrift ? { baseDrift: driftReceipt(testGate.baseDrift) } : {}),
+      // Why a gate failed is what its card is opened for, and no `include` part carries it.
+      ...(testGate?.executed && testGate.exitCode !== 0 && testGate.outputTail ? { outputTail: testGate.outputTail } : {}),
+    },
+    review: reviewReceipt(todo),
+    deliverable: deliverable ? { ...deliverableReceipt(deliverable), reason: deliverable.reason, hint: deliverable.hint } : null,
+    workJournal: arrayOf(todo.workJournal).map(({ createdAt, eventKind, finalStatus, summary: text }) => ({ createdAt, eventKind, finalStatus, summary: clampText(text, 200) })),
+    omitted: `默认摘要${omitted.length ? `，未返回 ${omitted.join('、')}` : ''}。门禁、审查、交付物等字段的原文传 include:['all']`,
+  }
+}
+
+/** get_todo_conversation: the prompts this workbench wrote itself are most of a session. Only their ends are sent. */
+function foldPrompts(conversation) {
+  let promptTruncated = 0
+  const fold = messages => arrayOf(messages).map(message => {
+    if (message?.role !== 'user' || typeof message.content !== 'string' || message.content.length <= PROMPT_FOLD_CHARS) return message
+    promptTruncated++
+    return { ...message, content: keepEnds(message.content, PROMPT_HEAD_CHARS, PROMPT_TAIL_CHARS, n => `省略 ${n} 字`) }
+  })
+  const folded = { ...conversation, messages: fold(conversation.messages), reviewMessages: fold(conversation.reviewMessages) }
+  return promptTruncated
+    ? { ...folded, promptTruncated, promptNote: `${promptTruncated} 条 user 消息只保留首尾，传 include_prompts:true 看全文` }
+    : folded
+}
+
+/** get_todo_diff: hunks are sent when they are few or asked for, otherwise the files with their sizes. */
+function diffSummary(snapshot, { paths, includeHunks }) {
+  const files = arrayOf(snapshot.diffs)
+  if (paths.length) {
+    const missingPaths = paths.filter(path => !files.some(file => file.path === path))
+    const cut = file => {
+      const { length } = String(file.hunk || '')
+      return includeHunks || length <= DIFF_FILE_HUNK_CHARS ? file : {
+        ...file, hunkChars: length,
+        hunk: `${file.hunk.slice(0, DIFF_FILE_HUNK_CHARS).toWellFormed()}\n…[省略 ${length - DIFF_FILE_HUNK_CHARS} 字符，传 include_hunks:true 看全文]`,
+      }
+    }
+    return {
+      ...snapshot,
+      diffs: files.filter(file => paths.includes(file.path)).map(cut),
+      ...(missingPaths.length ? { missingPaths } : {}),
+    }
+  }
+  const hunkChars = hunkCharsOf(files)
+  if (includeHunks || hunkChars <= DIFF_HUNKS_CHARS) return snapshot
+  return {
+    ...snapshot,
+    diffs: files.map(file => ({ ...diffFile(file), hunkChars: String(file.hunk || '').length })),
+    hunksOmitted: `差异共 ${hunkChars} 字符已省略正文，传 include_hunks:true 或指定 paths 查看`,
+  }
+}
+
+const memoryPreview = ({ id, title, category, scope, scopeId, status, updatedAt, content, snippet, matchedFields, source }) => ({
+  id, title, category, scope, scopeId, status, updatedAt,
+  preview: clampText(content, MEMORY_PREVIEW_CHARS),
+  ...(matchedFields ? { snippet, matchedFields, source } : {}),
+})
+
+const cardSummary = card => ({
+  id: card.id,
+  kind: card.kind,
+  status: card.status,
+  title: clampText(card.title, 120),
+  summary: clampText(card.summary, 200),
+  todoId: card.todoId,
+  topicId: card.topicId,
+  questionCount: arrayOf(card.questions).length,
+  optionCount: arrayOf(card.questions).reduce((sum, question) => sum + arrayOf(question?.options).length, 0),
+  evidenceCount: arrayOf(card.evidence).length,
+  updatedAt: card.updatedAt,
+})
+
+// A description is free text its owner may have put credentials in, so the model sees no more than it needs to pick.
+function agentSummary({ systemPrompt, description, modelConfigs, avatar, baseUrl, createdAt, updatedAt, ...agent }) {
+  const { length } = String(description || '')
+  return {
+    ...agent,
+    description: clampText(description, AGENT_DESCRIPTION_CHARS),
+    ...(length > AGENT_DESCRIPTION_CHARS ? { descriptionTruncated: true, descriptionChars: length } : {}),
+    systemPromptChars: String(systemPrompt || '').length,
+    modelConfigs: arrayOf(modelConfigs).map(({ id, label, harness, model, effort }) => ({ id, label, harness, model, effort })),
   }
 }
 
@@ -173,6 +531,8 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
     if (role && role !== 'chief') return false
     return role === 'chief' || Boolean(orchestrator.db?.getTopicBySessionId?.(sid))
   }
+  const hasGate = todo => Boolean(String((todo && orchestrator.db.getProject(todo.projectId))?.testCommand || '').trim())
+  const okCard = result => ok(result, cardReceipt(result, hasGate(result.todo)))
 
   function register({ name, description, inputSchema, readOnly = false, workerAllowed = false, execute }) {
     tools.set(name, {
@@ -238,10 +598,13 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   // 3. list_agents
   register({
     name: 'list_agents',
-    description: '列出所有已配置 Agent 及其所属项目（ownedProjects）、当前并发在飞数、原生 harness、备选链与冷却状态。注意：所有执行 Agent 均支持多张任务卡同时并发执行（concurrentCapable=true），严禁跨项目混用其他项目专属主程。',
+    description: '列出所有已配置 Agent 及其所属项目（ownedProjects）、当前并发在飞数、原生 harness、备选链与冷却状态。注意：所有执行 Agent 均支持多张任务卡同时并发执行（concurrentCapable=true），严禁跨项目混用其他项目专属主程。默认不返回 systemPrompt，description 只给前 160 字预览，备选链只列标识、引擎与模型。用 configure_agent 改这些字段前先传 full:true 取全文，不要把预览写回。',
     readOnly: true,
-    inputSchema: { type: 'object', properties: {} },
-    execute: async () => {
+    inputSchema: {
+      type: 'object',
+      properties: { full: { type: 'boolean', default: false, description: '返回完整的 systemPrompt、description 与备选链配置' } },
+    },
+    execute: async args => {
       const ownedByAgent = new Map()
       for (const p of orchestrator.db.listProjects()) {
         if (!p.ownerAgentId) continue
@@ -263,7 +626,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
           concurrentCapable: a.role !== 'chief',
         }
       })
-      return ok({ agents })
+      return ok({ agents }, args.full ? '' : JSON.stringify({ agents: agents.map(agentSummary) }))
     },
   })
 
@@ -335,12 +698,13 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
       },
     },
     execute: async (args, run) => {
-      const topic = args.topic_id
-        ? orchestrator.db.getTopic(args.topic_id)
-        : orchestrator.db.getTopicBySessionId(callerSessionId(run))
+      // #431 An id that names no topic (a project id, once) is never stored: no wake of the card would arrive.
+      const named = args.topic_id ? orchestrator.db.getTopic(args.topic_id) : null
+      const topic = named || orchestrator.db.getTopicBySessionId(callerSessionId(run))
+      if (args.topic_id && !topic) return fail(`Topic not found: ${args.topic_id}（topic_id 须为话题 ID，不确定时留空）`)
       const res = await orchestrator.createTodo({
         projectId: args.project_id,
-        topicId: topic?.id || args.topic_id || '',
+        topicId: topic?.id || '',
         title: args.title,
         spec: args.spec || '',
         tags: args.tags,
@@ -354,7 +718,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         allowAgentOverride: Boolean(args.allow_agent_override),
         overrideReason: String(args.override_reason || ''),
       })
-      return ok({ todo: res.todo })
+      return okCard({ todo: res.todo, ...(args.topic_id && !named ? { topicNotice: `topic_id ${args.topic_id} 不是有效话题，已改为当前话题 ${topic.id}` } : {}) })
     },
   })
 
@@ -409,9 +773,9 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
       })
       if (args.depends_on !== undefined && todo?.phase === 'queued') {
         await orchestrator.drainTodoQueue?.()
-        return ok({ todo: orchestrator.db.getTodo(args.todo_id) || todo })
+        return okCard({ todo: orchestrator.db.getTodo(args.todo_id) || todo })
       }
-      return ok({ todo })
+      return okCard({ todo })
     },
   })
 
@@ -438,7 +802,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         const cur = orchestrator.db.getTodo(args.todo_id)
         if (cur) orchestrator.assertAdhocAgentUnchanged(cur, args.agentId)
       }
-      return ok(await orchestrator.startBuild({
+      return okCard(await orchestrator.startBuild({
         todoId: args.todo_id,
         agentId: args.agent_id,
         configId: args.config_id || '',
@@ -455,7 +819,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   // 8. get_todo_conversation
   register({
     name: 'get_todo_conversation',
-    description: '获取任务卡执行和审查会话的最近消息。超出返回字节预算时，truncated 为 true，truncationNote 说明省略量。',
+    description: '获取任务卡执行和审查会话的最近消息。超过 500 字的 user 消息（多为平台下发的任务书与提示词）默认只保留首尾，折叠条数见 promptTruncated，原文传 include_prompts:true。超出返回字节预算时，truncated 为 true，truncationNote 说明省略量。',
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -463,6 +827,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
       properties: {
         todo_id: { type: 'string' },
         limit: { type: 'number' },
+        include_prompts: { type: 'boolean', default: false, description: '返回 user 消息原文，不折叠长提示词' },
       },
     },
     execute: async args => {
@@ -475,34 +840,57 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
           return Buffer.byteLength(json) + Buffer.byteLength(JSON.stringify(json))
         },
       )
-      return ok(data, JSON.stringify(data))
+      return ok(data, JSON.stringify(args.include_prompts ? data : foldPrompts(data)))
     },
   })
 
   // 9. get_todo_detail
   register({
     name: 'get_todo_detail',
-    description: '获取任务卡完整详情（含时间线、门禁、审查结论、裁剪后的差异及基准分支前进/落后状态）。',
+    description: '获取任务卡详情。默认返回摘要：spec 前 2000 字、文件级 diff、末 15 条时间线、最近 2 条对话、门禁与审查结论、交付物前 2000 字、验收及基准分支前进/落后状态，omitted 写明省略了什么。需要原文时传 include，按需取 spec / diffs / timeline / build_chat 全文，all 返回完整详情（重型卡可达数十万字符）。只看门禁状态先用 get_delivery_snapshot。',
     readOnly: true,
     inputSchema: {
       type: 'object',
       required: ['todo_id'],
-      properties: { todo_id: { type: 'string' } },
+      properties: {
+        todo_id: { type: 'string' },
+        include: { type: 'array', items: { type: 'string', enum: [...DETAIL_INCLUDES] }, description: '在默认摘要上补回全文的部分' },
+      },
     },
-    execute: async args => ok(await orchestrator.getTodoDetail({ todoId: args.todo_id })),
+    execute: async args => {
+      const include = args.include ?? []
+      if (!Array.isArray(include) || !include.every(part => DETAIL_INCLUDES.includes(part))) {
+        return fail(`include 必须是数组，可选值：${DETAIL_INCLUDES.join(' / ')}`)
+      }
+      const data = await orchestrator.getTodoDetail({ todoId: args.todo_id })
+      if (include.includes('all')) return ok(data)
+      // The detail as a whole keeps to a transport budget, which may have cut these parts. The card has them in full.
+      const { spec, diffs, timeline, buildChat } = orchestrator.db.getTodo(data.todoId)
+      const todo = todoSummary({ ...data.todo, spec, diffs, timeline, buildChat }, { gateConfigured: hasGate(data.todo), include })
+      return ok(data, JSON.stringify({ ...data, todo }))
+    },
   })
 
   // 10. get_todo_diff
   register({
     name: 'get_todo_diff',
-    description: '实时采集任务卡 worktree 的最新 Git Diff 快照（基于 baseSha / merge-base 对比，附带基准分支前进/落后与冲突预检信息）。',
+    description: '实时采集任务卡 worktree 的最新 Git Diff 快照（基于 baseSha / merge-base 对比，附带基准分支前进/落后与冲突预检信息）。正文合计不超过 30000 字符时直接返回，超出时只列文件、增删行与每个文件的正文字符数，再用 paths 看指定文件，或用 include_hunks 取全部正文。',
     readOnly: true,
     inputSchema: {
       type: 'object',
       required: ['todo_id'],
-      properties: { todo_id: { type: 'string' } },
+      properties: {
+        todo_id: { type: 'string' },
+        paths: { type: 'array', items: { type: 'string' }, description: '只返回这些文件的差异（含正文），路径须与文件清单一致' },
+        include_hunks: { type: 'boolean', default: false, description: '无论多大都返回正文' },
+      },
     },
-    execute: async args => ok(await orchestrator.refreshTodoDiff({ todoId: args.todo_id })),
+    execute: async args => {
+      const paths = args.paths ?? []
+      if (!Array.isArray(paths)) return fail('paths 必须是文件路径数组')
+      const data = await orchestrator.refreshTodoDiff({ todoId: args.todo_id })
+      return ok(data, JSON.stringify(diffSummary(data, { paths, includeHunks: Boolean(args.include_hunks) })))
+    },
   })
 
   // 11. run_review
@@ -517,7 +905,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         reviewer_agent_id: { type: 'string', description: '可选，留空自动使用任务卡/项目默认审查官（仅限 role=reviewer）' },
       },
     },
-    execute: async args => ok(await orchestrator.runIndependentReview({
+    execute: async args => okCard(await orchestrator.runIndependentReview({
       todoId: args.todo_id,
       reviewerAgentId: args.reviewer_agent_id || '',
       caller: 'chief',
@@ -645,7 +1033,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
       const resolvedTopicId = workerTodo
         ? ''
         : (reqTopicId || (!resolvedTodoId ? (orchestrator.db.getTopicBySessionId(sid)?.id || '') : ''))
-      return ok(await orchestrator.askUser({
+      const asked = await orchestrator.askUser({
         todoId: resolvedTodoId,
         topicId: resolvedTopicId,
         cardId: typeof args.card_id === 'string' ? args.card_id.trim() : '',
@@ -662,7 +1050,8 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         caller: workerTodo ? 'worker' : 'chief',
         callerAgentId: workerTodo?.agentId || '',
         callerSessionId: sid,
-      }))
+      })
+      return ok(asked, askReceipt(asked))
     },
   })
 
@@ -678,7 +1067,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         note: { type: 'string' },
       },
     },
-    execute: async args => ok(await orchestrator.confirmPlan({
+    execute: async args => okCard(await orchestrator.confirmPlan({
       todoId: args.todo_id,
       note: args.note || '',
       caller: 'chief',
@@ -723,7 +1112,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
       if (res?.queuedDuringActiveRun) {
         return ok(res, '该任务卡正在构建中，指令已安全暂存（未覆盖运行中回合）。若需立刻打断当前回合马上转向，请带 interrupt=true 重调；若当前回合先顺利完工，此条暂存指令将自动作废以免触发过期重复返工。')
       }
-      return ok(res)
+      return okCard(res)
     },
   })
 
@@ -751,7 +1140,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         },
       },
     },
-    execute: async (args, run) => ok(await orchestrator.dispatchMerge({
+    execute: async (args, run) => okCard(await orchestrator.dispatchMerge({
       todoId: args.todo_id,
       commitMessage: args.commit_message || '',
       acceptanceResults: Array.isArray(args.acceptance_results) ? args.acceptance_results : [],
@@ -769,7 +1158,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
       required: ['todo_id'],
       properties: { todo_id: { type: 'string' } },
     },
-    execute: async args => ok(await orchestrator.retryMerge({ todoId: args.todo_id })),
+    execute: async args => okCard(await orchestrator.retryMerge({ todoId: args.todo_id })),
   })
 
   // 17. watch_todos
@@ -808,7 +1197,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         discard: { type: 'boolean' },
       },
     },
-    execute: async args => ok(await orchestrator.cancelBuild({ todoId: args.todo_id, discard: Boolean(args.discard) })),
+    execute: async args => okCard(await orchestrator.cancelBuild({ todoId: args.todo_id, discard: Boolean(args.discard) })),
   })
 
   // 19. complete_todo
@@ -834,7 +1223,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         },
       },
     },
-    execute: async args => ok(await orchestrator.completeTodo({
+    execute: async args => okCard(await orchestrator.completeTodo({
       todoId: args.todo_id,
       acceptanceResults: Array.isArray(args.acceptance_results) ? args.acceptance_results : [],
       caller: 'chief',
@@ -867,7 +1256,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         isUserNamed: Boolean(args.force && cur.isUserNamed),
       })
       orchestrator.emit?.('core.topic.updated', { topicId: topic.id, title: topic.title })
-      return ok({ topic })
+      return ok({ topic }, JSON.stringify({ topic: topicReceipt(topic) }))
     },
   })
 
@@ -906,7 +1295,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
       }
       const oversized = findOversizedBriefFields(brief)
       const topic = orchestrator.db.updateTopic(args.topic_id, { brief })
-      return ok({ topic, oversized })
+      return ok({ topic, oversized }, JSON.stringify({ topic: topicReceipt(topic), oversized }))
     },
   })
 
@@ -932,13 +1321,14 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         topicId: args.topic_id,
         projectId: args.project_id,
       })
-      return ok({
+      const result = {
         topic,
         reason: args.reason || '',
         changed,
         previousProjectId,
         project: project ? topicProjectSummary(orchestrator.db, project) : null,
-      })
+      }
+      return ok(result, JSON.stringify({ ...result, topic: topicReceipt(topic) }))
     },
   })
 
@@ -1247,7 +1637,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   // 30. list_memories
   register({
     name: 'list_memories',
-    description: '列出全局、项目或 Agent 维度的记忆条目。总管可读全部；任务卡与执行会话只返回全局、本项目和本 Agent 的记忆，其它 scope/scope_id 返回空。query 仅在可读范围内检索，相关性排序附命中片段 snippet、匹配字段 matchedFields 和来源 source。',
+    description: '列出全局、项目或 Agent 维度的记忆条目。总管可读全部；任务卡与执行会话只返回全局、本项目和本 Agent 的记忆，其它 scope/scope_id 返回空。query 仅在可读范围内检索，相关性排序附命中片段 snippet、匹配字段 matchedFields 和来源 source。每条只给 120 字预览 preview，全文用 get_memory。默认每页 50 条，hasMore 为 true 时保留筛选条件，把 nextOffset 传给 offset 继续查。',
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -1257,9 +1647,15 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         category: { type: 'string' },
         status: { type: 'string', enum: ['approved', 'active', 'pending', 'rejected', 'archived'] },
         ...knowledgeQuery,
+        limit: { type: 'integer', minimum: 1, maximum: MAX_MEMORY_LIST_LIMIT, default: DEFAULT_MEMORY_LIST_LIMIT },
+        offset: { type: 'integer', minimum: 0, default: 0, description: '上一页返回的 nextOffset' },
       },
     },
     execute: async (args, run) => {
+      const limit = args.limit ?? DEFAULT_MEMORY_LIST_LIMIT
+      const offset = args.offset ?? 0
+      if (!Number.isInteger(limit) || limit < 1 || limit > MAX_MEMORY_LIST_LIMIT) return fail(`limit 必须是 1 至 ${MAX_MEMORY_LIST_LIMIT} 的整数`)
+      if (!Number.isInteger(offset) || offset < 0) return fail('offset 必须是不小于 0 的整数')
       const memories = orchestrator.db.listMemories({
         scope: args.scope || '',
         scopeId: args.scope_id || '',
@@ -1269,11 +1665,14 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         query: '',
       })
       // The caller's filters only narrow the result. They never widen the read scope.
-      const { rows } = queryKnowledge(memories, {
-        type: 'memory', query: args.query, ranking: args.ranking,
+      // Ranked results have no key to resume from, so pages are counted, as in the list-memories RPC.
+      const { rows, total } = queryKnowledge(memories, {
+        type: 'memory', query: args.query, ranking: args.ranking, limit, offset,
         readScope: readScopes(run).memoryReadScope, getTodoNumber: orchestrator.db.getTodoNumber,
       })
-      return ok({ memories: rows })
+      const next = offset + rows.length
+      const page = { total, returned: rows.length, hasMore: next < total, nextOffset: next < total ? next : null }
+      return ok({ memories: rows, ...page }, JSON.stringify({ ...page, memories: rows.map(memoryPreview) }))
     },
   })
 
@@ -2264,7 +2663,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   // 45. list_cards (#248): scoped read-only listing of declarative decision/delivery/plan/note cards.
   register({
     name: 'list_cards',
-    description: '只读列出声明式卡片（decision / delivery / plan / note），默认返回 open 与 put_aside，可按 project_id / topic_id / todo_id / kind / status / include_closed 过滤。已归档的卡默认不返回也不计入 counts；include_archived=true 时一并返回，只有已处理的卡会归档，须同时传 include_closed 或 status。总管可读全部；任务卡会话仅可读本卡卡片；执行会话仅可读本话题卡片；未识别或已退役会话返回空。',
+    description: '只读列出声明式卡片（decision / delivery / plan / note），默认返回 open 与 put_aside，可按 project_id / topic_id / todo_id / kind / status / include_closed 过滤。已归档的卡默认不返回也不计入 counts；include_archived=true 时一并返回，只有已处理的卡会归档，须同时传 include_closed 或 status。每张卡只返回标题、摘要及题目、选项、证据的数量，详情用 get_card。总管可读全部；任务卡会话仅可读本卡卡片；执行会话仅可读本话题卡片；未识别或已退役会话返回空。',
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -2314,7 +2713,10 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         cursor: String(args.cursor || '').trim(),
       })
       const visible = readScope ? res.cards.filter(c => cardInReadScope(c, readScope)) : res.cards
-      return ok({ ...res, cards: visible })
+      return ok({ ...res, cards: visible }, JSON.stringify({
+        ...res, cards: visible.map(cardSummary),
+        ...(visible.length ? { omitted: '未返回正文、题目、选项与证据明细，用 get_card 查看' } : {}),
+      }))
     },
   })
 
@@ -2659,9 +3061,68 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
     execute: async (args, run) => {
       const { todo, refusal } = reportingCard(args, run, { tool: 'write_todos', field: 'todos', what: '待办清单' })
       if (refusal) return refusal
-      const { agentTodos: todos } = orchestrator.updateAgentTodos({ todoId: todo.id, todos: args.todos })
-      const data = { ok: true, todos, state: { todos }, summary: summarizeAgentTodos(todos) }
-      return ok(data, `${JSON.stringify(data)}\n\n${WRITE_TODOS_REMINDER}`)
+      const { todoId, agentTodos: todos, progress } = orchestrator.updateAgentTodos({ todoId: todo.id, todos: args.todos })
+      const summary = summarizeAgentTodos(todos)
+      return ok(
+        { ok: true, todos, state: { todos }, summary },
+        `${JSON.stringify({ ok: true, todoId, todos, progress, summary })}\n\n${WRITE_TODOS_REMINDER}`,
+      )
+    },
+  })
+
+  // 53. wait_for_external (#429): the kernel watches the condition, the topic of the calling Chief is woken once.
+  const waitReceipt = ({ detail, params, ...wait }) => ({
+    waitId: wait.id, kind: wait.kind, ...params, dedupeKey: wait.dedupeKey, state: wait.state,
+    deadline: `${formatShanghaiMinute(wait.deadlineAt)}（北京时间）`,
+    ...(wait.note ? { note: wait.note } : {}),
+    ...(wait.todoId ? { todoId: wait.todoId } : {}),
+    ...(detail.checkedAt ? {
+      lastCheck: {
+        at: `${formatShanghaiMinute(detail.checkedAt)}（北京时间）`, total: detail.total, passed: detail.passed,
+        skipped: detail.skipped, pending: detail.pendingCount, failed: detail.failedCount,
+      },
+    } : {}),
+    ...(detail.error ? { lastError: detail.error } : {}),
+  })
+  const waitForExternalSchema = {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      action: { type: 'string', enum: [...EXTERNAL_WAIT_ACTIONS], default: 'arm', description: 'arm 新建等待，cancel 取消本话题的一条等待，list 列出本话题未结束的等待' },
+      kind: { type: 'string', enum: [...EXTERNAL_WAIT_KINDS], default: 'github_ci' },
+      repo: { type: 'string', description: 'owner/repo，默认取本话题所属项目的 GitHub 仓库' },
+      sha: { type: 'string', pattern: '^[0-9a-fA-F]{40}$', description: 'arm 必填，40 位完整提交 SHA' },
+      timeoutMinutes: { type: 'integer', minimum: 1, maximum: EXTERNAL_WAIT_LIMITS.maxTimeoutMinutes, default: EXTERNAL_WAIT_LIMITS.defaultTimeoutMinutes, description: '多少分钟后超时，与 deadline 二选一' },
+      deadline: { type: 'string', description: '截止时间，ISO 格式，不带时区时按北京时间，最远 24 小时后' },
+      dedupeKey: { type: 'string', maxLength: EXTERNAL_WAIT_LIMITS.dedupeKeyChars, description: '默认由仓库、SHA 和类型组成。本话题内相同键的旧等待会被新等待取代' },
+      note: { type: 'string', maxLength: EXTERNAL_WAIT_LIMITS.noteChars, description: '随唤醒原样附带的一行备注' },
+      todo_id: { type: 'string', description: '可选，相关任务卡，只作标注，须属于本话题' },
+      waitId: { type: 'string', description: 'cancel 时使用，与 dedupeKey 二选一' },
+    },
+  }
+  register({
+    name: 'wait_for_external',
+    description: `让内核等待指定提交的 GitHub CI 出最终结论，等到后唤醒本话题一次，期间无需轮询或占用会话。全部通过、有失败、超时或连续查询出错都会唤醒，消息只写事实，不会推送、合入或部署。没有任何检查时继续等待，不算通过。每条等待只唤醒一次，不自动续期。每个话题最多同时 ${EXTERNAL_WAIT_LIMITS.armedPerTopic} 条。仅限总管会话，只能操作本话题的等待。`,
+    inputSchema: waitForExternalSchema,
+    execute: async (args, run) => {
+      const unknown = Object.keys(args).filter(key => !Object.hasOwn(waitForExternalSchema.properties, key))
+      if (unknown.length) return fail(`wait_for_external 不支持参数：${unknown.join('、').slice(0, 200)}`)
+      const action = args.action ?? 'arm'
+      if (!EXTERNAL_WAIT_ACTIONS.includes(action)) return fail(`action 只能是 ${EXTERNAL_WAIT_ACTIONS.join('、')}`)
+      const topic = isChiefCaller(run) ? orchestrator.db.getTopicBySessionId(callerSessionId(run)) : null
+      if (!topic) return fail('权限不足：wait_for_external 只能由话题的总管会话调用')
+      const waits = orchestrator.externalWaits
+      if (action === 'list') {
+        const armed = waits.list(topic.id).map(waitReceipt)
+        return ok({ waits: armed, total: armed.length, limit: EXTERNAL_WAIT_LIMITS.armedPerTopic })
+      }
+      if (action === 'cancel') return ok({ wait: waitReceipt(waits.cancel(topic.id, args)) })
+      const { wait, replaced } = await waits.arm(topic.id, args)
+      return ok({
+        wait: waitReceipt(wait),
+        ...(replaced.length ? { replaced } : {}),
+        ...(topic.autopilot ? {} : { notice: '本话题未开 AUTO：结果出来后只在话题里留一条系统消息，不会自动开跑' }),
+      })
     },
   })
 

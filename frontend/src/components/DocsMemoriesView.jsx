@@ -4,6 +4,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AppWindow, Archive, ArchiveRestore, BookOpen, Check, Combine, Copy, Download, Eye, FileText, FolderOpen, History, ImagePlus, Pencil, Plus, RefreshCw, RotateCcw, Search, Trash2, X } from 'lucide-react'
 import { OrbitSparkIcon } from './Icons.jsx'
 import { usePresence, useRetainedValue } from '../lib/motion.js'
+import { LAYER } from '../lib/phone-nav.js'
+import useBackLayer from './useBackLayer.js'
 import {
   MAX_ATTACHMENT_BYTES,
   artifactArchiveUrl,
@@ -401,6 +403,11 @@ export default function DocsMemoriesView({ state, activeProject, initialTab = 'm
     closeDetail()
     setTab(next)
   }
+
+  useBackLayer(selected, LAYER.card, closeDetail)
+  useBackLayer(memModal, LAYER.dialog, () => setMemModal(false))
+  useBackLayer(docModal, LAYER.dialog, () => setDocModal(false))
+  useBackLayer(mergeDraft, LAYER.dialog, () => { if (!busy) setMergeDraft(null) })
 
   useEffect(() => {
     if (!selected || memModal || docModal || mergeDraft) return undefined

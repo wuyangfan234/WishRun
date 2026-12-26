@@ -30,6 +30,8 @@ import DocRefCard from './DocRefCard.jsx'
 import FilePreviewDrawer from './FilePreviewDrawer.jsx'
 import VisualBlock from './VisualBlock.jsx'
 import { usePresence, useRetainedValue } from '../lib/motion.js'
+import { LAYER } from '../lib/phone-nav.js'
+import useBackLayer from './useBackLayer.js'
 
 function compactDisplayUrl(url, maxLen = 110) {
   const s = String(url || '')
@@ -64,6 +66,7 @@ export function ImageLightbox({ open, src = '', alt = '', metaText = '', downloa
   const isOpen = open !== undefined ? Boolean(open && src) : Boolean(src)
   const { mounted, closing, onAnimationEnd } = usePresence(isOpen, 150, 'ic-modal-exit')
   const shown = useRetainedValue({ src, alt, metaText, downloadUrl, external, gallery }, isOpen)
+  useBackLayer(isOpen, LAYER.dialog, () => onClose?.())
   const [zoom, setZoom] = useState(1)
   const [copyState, setCopyState] = useState('')
   const [linkCopied, setLinkCopied] = useState(false)
@@ -520,7 +523,7 @@ function renderInline(text, keyPrefix, ctx) {
   return renderInlineTokens(parseInlineTokens(text), keyPrefix, ctx)
 }
 
-// Bold / italic / strike render their parsed children (inline code, links, nested emphasis); parseInlineTokens caps
+// Bold / italic / strike / mark render their parsed children (inline code, links, nested emphasis); parseInlineTokens caps
 // the nesting depth, so this recursion is bounded too.
 function renderInlineTokens(tokens, keyPrefix, ctx) {
   const { notify, projectId, baseDir, repoBaseDir, onOpenFile, onOpenImage } = ctx
@@ -533,6 +536,7 @@ function renderInlineTokens(tokens, keyPrefix, ctx) {
     if (tok.type === 'bold') return <strong key={key}>{inner(tok, key)}</strong>
     if (tok.type === 'italic') return <em key={key}>{inner(tok, key)}</em>
     if (tok.type === 'strike') return <del key={key}>{inner(tok, key)}</del>
+    if (tok.type === 'mark') return <mark key={key} className="ic-md-mark">{inner(tok, key)}</mark>
     if (tok.type === 'link') {
       const normalizedHref = normalizeKernelApiUrl(tok.href)
       const docId = parseDocumentHref(normalizedHref)

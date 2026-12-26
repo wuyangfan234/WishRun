@@ -238,8 +238,8 @@ test('#330 MCP 完整 HTTP 响应计入 JSON 二次转义，超限明确告知�
   await bridge.listen(0)
   defer(() => bridge.close())
   const url = bridge.urlFor(bridge.issueToken({ sessionId: 'chief' }))
-  const read = async () => {
-    const params = { name: 'get_todo_conversation', arguments: { todo_id: todoId } }
+  const read = async (args = {}) => {
+    const params = { name: 'get_todo_conversation', arguments: { todo_id: todoId, ...args } }
     const res = await fetch(url, {
       method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(10_000),
       body: JSON.stringify({ jsonrpc: '2.0', id: 'request-330', method: 'tools/call', params }),
@@ -269,4 +269,17 @@ test('#330 MCP 完整 HTTP 响应计入 JSON 二次转义，超限明确告知�
   assert.ok(bytes(direct) <= budget)
   assert.deepEqual(direct.data, data)
   assert.equal(direct.content, JSON.stringify(data))
+
+  // #443 The prompts of the workbench are folded unless asked for. The byte budget holds either way.
+  const prompt = `任务书开头${'甲'.repeat(3000)}任务书结尾`
+  add('prompt', prompt, { role: 'user' })
+  const folded = await read()
+  assert.equal(folded.promptTruncated, 1)
+  assert.equal(folded.messages.at(-1).content, `${prompt.slice(0, 300)}\n…[省略 ${prompt.length - 500} 字]…\n${prompt.slice(-200)}`)
+  const whole = await read({ include_prompts: true })
+  assert.equal(whole.promptTruncated, undefined)
+  assert.equal(whole.messages.at(-1).content, prompt)
+  const both = await core.tools.get('get_todo_conversation').execute({ todo_id: todoId })
+  assert.ok(bytes(both) <= budget)
+  assert.deepEqual(both.data, whole, 'data keeps the whole prompt')
 })

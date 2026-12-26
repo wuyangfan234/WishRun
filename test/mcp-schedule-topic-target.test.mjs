@@ -34,8 +34,8 @@ async function setup() {
 test('create_schedule / update_schedule schemas expose target, topic_id and retry_after; todo_id is no longer required', async () => {
   const ctx = await setup()
   try {
-    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 52, 'native MCP tool count stays 52')
-    assert.equal(ctx.tools.size, 52)
+    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 53, 'native MCP tool count stays 53')
+    assert.equal(ctx.tools.size, 53)
     const create = ctx.tools.get('create_schedule').inputSchema
     assert.deepEqual(create.required, ['frequency'])
     assert.deepEqual(create.properties.target.enum, ['card', 'topic'])

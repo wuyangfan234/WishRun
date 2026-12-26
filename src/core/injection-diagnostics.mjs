@@ -6,6 +6,7 @@ import { documentInReadScope, resolveDocumentIndexBudget } from './document-inde
 import { knowledgeReadScopes, memoryInScope } from './knowledge-scope.mjs'
 import { memoryTaskContext } from './memory-fts.mjs'
 import { ensureAdhocWorkspace } from './project-setup.mjs'
+import { buildResourceHygieneReminder, buildResourceHygieneRules, compactFollowUpHygieneEnabled } from './prompts.mjs'
 import {
   formatSkillIndex, listWorktreeSkills, SKILL_INDEX_MAX_CHARS, TEAM_SKILL_LIST_MAX, unshadowedGlobalSkills,
 } from './skill-ledger.mjs'
@@ -108,6 +109,21 @@ function skillSections(core, card, input, stop) {
   }
 }
 
+// #427 The section itself is what a first turn or a new session gets, `reminder` what a rework in a continued one gets.
+function hygieneSection(core, card, review, stop) {
+  const scope = stop ? null : { todo: card, workspace: core.db.getProject(card.projectId)?.mode === 'workspace' }
+  const section = measure({
+    stop, budget: { maxChars: null, maxItems: null },
+    render: observe => {
+      const text = buildResourceHygieneRules({ ...scope, role: review ? 'review' : 'worker' })
+      observe('rules', text, [])
+      return { text }
+    },
+  })
+  if (stop || review) return section
+  return { ...section, reminder: usage(buildResourceHygieneReminder(scope)), compactFollowUp: compactFollowUpHygieneEnabled() }
+}
+
 export function injectionDiagnostics(core, sessionId, input, pickChief) {
   const { db } = core
   const sid = typeof sessionId === 'string' ? sessionId : ''
@@ -155,5 +171,6 @@ export function injectionDiagnostics(core, sessionId, input, pickChief) {
       excluded: id => !stop && canRead(db.getDocument(id)) ? 'outside_injection_scope' : missing,
     }),
     ...skillSections(core, card, input, stop || ((!card || review) && 'not_applicable')),
+    resourceHygiene: hygieneSection(core, card, review, stop || (!card && 'not_applicable')),
   }
 }

@@ -2,10 +2,20 @@ import { spawn } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
+// #436: a Claude Code session exports the path of its own CLI, codex-acp passes one on to Codex. To the kernel and to an
+// adapter in this process (it inherits process.env) that is the user's explicit choice of CLI, so a test started from
+// such a session finds the real one instead of its stand-in. These are the `follow.companion.env` of harnesses/*.
+export const CLI_OVERRIDES = ['CLAUDE_CODE_EXECUTABLE', 'CODEX_PATH']
+
+export function dropCliOverrides(env = process.env) {
+  for (const name of CLI_OVERRIDES) delete env[name]
+  return env
+}
+
 // 内核注入的 INFINITE_CODE_* 会污染 spawn 启动的 main.mjs 子进程，
 // 例如继承 INFINITE_CODE_HOST=0.0.0.0 会导致默认监听地址 127.0.0.1 的断言假失败。
 export function cleanKernelEnv(extra = {}) {
-  const env = { ...process.env }
+  const env = dropCliOverrides({ ...process.env })
   delete env.INFINITE_CODE_HOST
   delete env.INFINITE_CODE_PORT
   delete env.INFINITE_CODE_MCP_PORT

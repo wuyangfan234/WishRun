@@ -110,8 +110,8 @@ async function readUnderGc() {
   db.db.exec('BEGIN')
   for (const i of range) {
     db.saveDocument({ ...owner(i), id: `doc-scan-${i}`, title: `needle ${i}`, content: `needle ![](att-documents) doc-scan-${i}${i === N - 1 ? ' doc-kept' : ''}` })
-    db.createTodo({ id: `td${i}`, projectId: `p${i}`, topicId: `tp${i}`, title: `t${i}`, spec: 'att-todos' })
     db.createTopic({ id: `tp${i}`, projectId: `p${i}`, title: `t${i}`, brief: { goal: 'att-topics' } })
+    db.createTodo({ id: `td${i}`, projectId: `p${i}`, topicId: `tp${i}`, title: `t${i}`, spec: 'att-todos' })
     db.appendTopicMessage(`tp${i}`, { content: `att-messages${i === 0 ? ' att-scan-first' : ''}${i === N - 1 ? ' att-scan-last' : ' att-scan-other'}` })
     db.createCard({ ...owner(i), id: `card-${i}`, title: `c${i}`, summary: 'att-cards' })
     db.saveMemory({ scope: 'project', scopeId: `p${i}`, title: `m${i}`, content: 'att-memories', sourceTopicId: `tp${i}`, sourceTodoId: `td${i}` })

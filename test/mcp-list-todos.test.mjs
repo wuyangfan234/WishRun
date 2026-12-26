@@ -63,16 +63,24 @@ test('#89 large project stays readable over HTTP before and after the bridge iss
       assert.equal(get.status, 405)
       await get.text()
       const { tools } = (await post('tools/list')).result
-      assert.equal(tools.length, 52)
+      assert.equal(tools.length, 53)
       const result = (await post('tools/call', params)).result
       assert.equal(result.isError, false)
       const { todos } = JSON.parse(result.content[0].text)
       assert.equal(todos.length, 32)
       for (const key of ['buildChat', 'timeline', 'diffs', 'spec', 'plan']) assert.ok(!(key in todos[0]))
-      const detail = await post('tools/call', { name: 'get_todo_detail', arguments: { todo_id: todos[0].id } })
-      const { todo } = JSON.parse(detail.result.content[0].text)
-      assert.equal(todo.spec, 'detail only')
-      assert.equal(todo.buildChat[0].text.length, text.length)
+      const detail = async args => {
+        const res = await post('tools/call', { name: 'get_todo_detail', arguments: { todo_id: todos[0].id, ...args } })
+        return JSON.parse(res.result.content[0].text).todo
+      }
+      const brief = await detail({})
+      assert.equal(brief.spec, 'detail only')
+      assert.deepEqual([brief.buildChat.length, brief.buildChat[0].text.length, brief.buildChatCount], [2, 500, 12])
+      for (const include of [['build_chat'], ['all']]) {
+        const todo = await detail({ include })
+        assert.equal(todo.spec, 'detail only')
+        assert.deepEqual(todo.buildChat.map(entry => entry.text.length), buildChat.map(() => text.length))
+      }
       previous = token
     } finally {
       await bridge.close()

@@ -1,8 +1,8 @@
 // Zero-dependency attachment validation (images + #71 documents), multipart/form-data parsing, safe disk storage,
 // and read-only project image asset serving for infinite-code.
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { dirname, extname, relative, resolve, sep } from 'node:path'
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { dirname, extname, join, relative, resolve, sep } from 'node:path'
 import { safeJoin } from './http.mjs'
 import {
   BLOCKED_ATTACHMENT_EXTENSIONS,
@@ -618,6 +618,33 @@ export function storeAttachment({
       localPath: absPath,
     },
   }
+}
+
+// What storeAttachment leaves on disk: <YYYY-MM>/<id><ext>, and <id><ext>.<8 hex>.tmp while the file is being written.
+const STORED_MONTH_RE = /^\d{4}-(?:0[1-9]|1[0-2])$/
+const STORED_FILE_RE = /^(att-[0-9a-f]{12})\.[a-z0-9]{1,10}(?:\.[0-9a-f]{8}\.tmp)?$/
+
+/**
+ * #441 Stored files whose id is not in `knownIds`, last changed before `olderThan`, as [{ id, path }]. Read-only.
+ * Only names storeAttachment gives, in the place it puts them. Symlinks are never followed, not even the attachments
+ * directory itself: it may be shared with a data directory whose database knows these files.
+ */
+export function listUnknownAttachmentFiles({ dataDir, knownIds, olderThan }) {
+  const root = resolve(dataDir, 'attachments')
+  const lstat = path => { try { return lstatSync(path) } catch { return null } }
+  const names = dir => { try { return lstat(dir)?.isDirectory() ? readdirSync(dir).sort() : [] } catch { return [] } }
+  const files = []
+  for (const month of names(root)) {
+    if (!STORED_MONTH_RE.test(month)) continue
+    for (const name of names(join(root, month))) {
+      const id = STORED_FILE_RE.exec(name)?.[1]
+      if (!id || knownIds.has(id)) continue
+      const path = join(root, month, name)
+      const st = lstat(path)
+      if (st?.isFile() && st.mtimeMs < olderThan) files.push({ id, path })
+    }
+  }
+  return files
 }
 
 export function loadAttachment({ db, dataDir, id }) {

@@ -360,7 +360,6 @@ export function createCardWriters({
     const nowTs = clock()
 
     if (existing) {
-      const sameFacts = existing.facts?.snapshotOfferId === snap.snapshotOfferId
       const sameTitle = existing.title === normalized.title
       const sameBody = existing.body === normalized.body
       const sameActions = JSON.stringify(existing.actions || []) === JSON.stringify(normalized.actions || [])

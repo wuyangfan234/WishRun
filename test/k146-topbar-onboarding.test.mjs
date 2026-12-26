@@ -1,5 +1,5 @@
 // @tier render @area projects shell
-// #146 Phone top bar on one row (language / theme / sign-out in a 「更多」 tray) and the setup guide: hidden everywhere
+// #146 Phone top bar on one row (language / theme / sign-out are in the 「更多」 sheet, #423) and the setup guide: hidden everywhere
 // once onboarding is complete and reopened only from 设置 → 通用. Opening / closing it by hand does not write
 // onboardingCompleted; finishing the wizard still saves onboardingCompleted: true.
 // IC_K146_EVIDENCE=1 node --test test/k146-topbar-onboarding.test.mjs regenerates the screenshots and report.
@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, rpc, startKernel, stop, waitFor } from './helpers/real-render.mjs'
 import zh from '../frontend/src/lib/i18n/zh.js'
 import en from '../frontend/src/lib/i18n/en.js'
-import { settleFrames } from './helpers/deterministic.mjs'
+import { settleFrames, waitCssSettled } from './helpers/deterministic.mjs'
 import { evidenceOut } from './helpers/evidence-out.mjs'
 import { makeTempRoot } from './helpers/temp-dir.mjs'
 
@@ -108,7 +108,7 @@ async function measureTopbar() {
   const centerDelta = Math.max(...all.map(i => Math.abs(i.cy - barBox.cy)))
   const overlaps = actions.slice(1).filter((a, i) => a.left < actions[i].right - 0.5).map(a => a.id)
   const brand = phoneHead || bar.querySelector('.ic-topbar-brand')
-  const tabBadge = document.querySelector('[data-testid="mobile-tab-badge-agents"]')
+  const tabBadge = document.querySelector('[data-testid="mobile-tab-badge-board"]')
   const has = sel => visible(bar.querySelector(sel))
   return {
     width: innerWidth, locale: document.documentElement.lang.split('-')[0], theme: document.documentElement.dataset.theme,
@@ -123,7 +123,7 @@ async function measureTopbar() {
     docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
     barOverflow: bar.scrollWidth > bar.clientWidth + 0.5 || right.scrollWidth > right.clientWidth + 0.5,
     compass: Boolean(bar.querySelector('.lucide-compass')),
-    more: has('[data-testid="topbar-more"]'),
+    more: visible(document.querySelector('[data-testid="mobile-tab-more"]')),
     tabBadge: visible(tabBadge) ? { text: tabBadge.textContent, inside: box(tabBadge).left >= 0 && box(tabBadge).right <= innerWidth && tabBadge.scrollWidth <= tabBadge.clientWidth } : null,
     inline: { locale: has('[data-testid="topbar-locale"]'), theme: has('[data-testid="topbar-theme"]'), logout: has('[data-testid="topbar-logout"]') },
     actions: actions.map(a => ({ id: a.id, left: +a.left.toFixed(1), w: +a.w.toFixed(1), h: +a.h.toFixed(1), cy: +a.cy.toFixed(1) })),
@@ -131,21 +131,19 @@ async function measureTopbar() {
   }
 }
 
-async function measureTray() {
-  const tray = document.querySelector('[data-testid="topbar-tools"]')
-  const bar = document.querySelector('.ic-topbar').getBoundingClientRect()
-  const more = document.querySelector('[data-testid="topbar-more"]')
-  const items = [...tray.querySelectorAll('button')].filter(el => el.getClientRects().length).map(el => {
+async function measureSheet() {
+  const sheet = document.querySelector('[data-testid="more-sheet"]')
+  const items = [...sheet.querySelectorAll('button')].filter(el => el.getClientRects().length).map(el => {
     const r = el.getBoundingClientRect()
     return {
       id: el.dataset.testid, w: r.width, h: r.height, left: r.left, right: r.right, top: r.top, bottom: r.bottom,
       reachable: el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)),
     }
   })
-  const t = tray.getBoundingClientRect()
+  const t = sheet.getBoundingClientRect()
   return {
-    open: tray.classList.contains('is-open'), expanded: more.getAttribute('aria-expanded'),
-    tray: { left: t.left, right: t.right, top: t.top, bottom: t.bottom }, barBottom: bar.bottom, width: innerWidth, items,
+    expanded: document.querySelector('[data-testid="mobile-tab-more"]').getAttribute('aria-expanded'),
+    sheet: { left: t.left, right: t.right, top: t.top, bottom: t.bottom }, width: innerWidth, height: innerHeight, items,
   }
 }
 
@@ -177,11 +175,19 @@ function pageHelpers({ send, evaluate }) {
     await clickAt(at.x, at.y)
   }
   const exists = sel => evaluate(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); return Boolean(el && el.getClientRects().length) })()`)
+  // The desktop has the switch in its top bar, a phone in the 「更多」 sheet, which stays open after the change.
   const setLocale = async locale => {
-    if (!await evaluate(`document.documentElement.lang.startsWith('${locale}')`)) {
-      await evaluate("document.querySelector('.ic-locale-toggle').click()")
-      await waitFor(() => evaluate(`document.documentElement.lang.startsWith('${locale}')`), 'locale ' + locale)
-    }
+    if (await evaluate(`document.documentElement.lang.startsWith('${locale}')`)) return
+    const phone = !(await exists('.ic-locale-toggle'))
+    if (phone) {
+      await evaluate(`document.querySelector('[data-testid="mobile-tab-more"]').click()`)
+      await waitFor(() => exists(`[data-testid="locale-${locale}"]`), 'sheet with the language row')
+      await evaluate(`document.querySelector('[data-testid="locale-${locale}"]').click()`)
+    } else await evaluate("document.querySelector('.ic-locale-toggle').click()")
+    await waitFor(() => evaluate(`document.documentElement.lang.startsWith('${locale}')`), 'locale ' + locale)
+    if (!phone) return
+    await evaluate(`document.querySelector('[data-testid="more-close"]').click()`)
+    await waitFor(async () => !(await exists('[data-testid="more-sheet"]')), 'sheet closed')
   }
   // #372 Phone and desktop have different top bars: resolve once the one for this width is on screen.
   const viewport = async (width, height = 844) => {
@@ -374,7 +380,7 @@ renderTest('#146 首启与设置引导、完成后的手机顶栏与工具托盘
     await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + crowdedFixture + ')()' })
     const report = { browser: (await send('Browser.getVersion')).product, deviceScaleFactor: 2,
       fixture: 'main.mjs --no-engine. In the browser only /api/auth/state (signed in) get-state (activeBuilds / activeReviews) and list-cards (open decisions) are padded to crowd the action group. Units are CSS px.',
-      checks: [], trays: [] }
+      checks: [], sheets: [] }
     const scenarios = [
       { name: 'crowded', query: 'counts=12,12,12&auth=1', signedIn: true },
       { name: 'plain', query: 'counts=0,0,0&auth=0', signedIn: false },
@@ -414,7 +420,7 @@ renderTest('#146 首启与设置引导、完成后的手机顶栏与工具托盘
             if (s.name === 'crowded') {
               const ids = row.actions.map(a => a.id)
               assert.equal(ids.filter(id => /badge/.test(id)).length, phone ? 0 : 2, 'both activity counts stay visible ' + where)
-              assert.deepEqual(row.tabBadge, phone ? { text: '24', inside: true } : null, 'phones add them up on the Agent tab ' + where)
+              assert.deepEqual(row.tabBadge, phone ? { text: '12', inside: true } : null, 'phones: the decisions are on the board tab ' + where)
               assert.ok(ids.includes('approval-inbox-btn') && ids.includes('topbar-search-trigger'), where)
             }
             if (evidence && s.name === 'crowded' && [360, 390, 430, 1280].includes(width)) {
@@ -424,53 +430,57 @@ renderTest('#146 首启与设置引导、完成后的手机顶栏与工具托盘
             report.checks.push({ scenario: s.name, ...row })
           }
         }
-        // The tray: real mouse clicks at each phone width, in both themes (zh light / en dark).
+        // #423 更多: real mouse clicks at each phone width, in both themes (zh light / en dark).
+        const openSheet = async what => {
+          await h.click('[data-testid="mobile-tab-more"]')
+          await waitFor(() => h.exists('[data-testid="more-sheet"]'), what)
+          await waitCssSettled(evaluate, '[data-testid="more-sheet"]', { label: what })
+        }
+        const sheetGone = what => waitFor(async () => !(await h.exists('[data-testid="more-sheet"]')), what)
         if (s.name !== 'crowded') continue
         const locale = theme === 'light' ? 'zh' : 'en'
         await h.setLocale(locale)
         for (const width of [320, 360, 390, 430]) {
           await h.viewport(width)
           await evaluate('(' + measureTopbar + ')()')
-          await h.click('[data-testid="topbar-more"]')
-          await waitFor(() => h.exists('[data-testid="topbar-tools"].is-open'), 'tray open')
-          const tray = await evaluate('(' + measureTray + ')()')
-          const where = JSON.stringify(tray)
-          assert.equal(tray.expanded, 'true', where)
-          assert.deepEqual(tray.items.map(i => i.id), ['topbar-settings', 'topbar-locale', 'topbar-logout', 'topbar-theme'], where)
-          for (const item of tray.items) {
-            assert.ok(item.w >= 40 && item.h >= 40, 'tray target ' + where)
-            assert.ok(item.left >= 0 && item.right <= width && item.top >= tray.barBottom, 'tray inside viewport ' + where)
-            assert.ok(item.reachable, 'tray item reachable ' + where)
+          await openSheet('sheet open')
+          const sheet = await evaluate('(' + measureSheet + ')()')
+          const where = JSON.stringify(sheet)
+          assert.equal(sheet.expanded, 'true', where)
+          assert.deepEqual(sheet.items.map(i => i.id), ['more-close', 'more-deck', 'more-search', 'more-new-topic', 'more-new-todo',
+            'more-schedules', 'more-knowledge', 'more-settings', 'more-projects', 'locale-zh', 'locale-en', 'more-theme', 'more-logout'], where)
+          for (const item of sheet.items) {
+            assert.ok(item.w >= 40 && item.h >= 40, 'sheet target ' + where)
+            assert.ok(item.left >= 0 && item.right <= width && item.top >= 0 && item.bottom <= sheet.height, 'sheet inside viewport ' + where)
+            assert.ok(item.reachable, 'sheet item reachable ' + where)
           }
-          assert.equal((await evaluate(`document.querySelector('[data-testid="topbar-theme"]').getAttribute('aria-label')`)), messages[locale]['app.switchTheme'])
-          if (width === 390) await h.shot(`tray-${width}-${locale}-${theme}.png`, { x: 0, y: 0, width, height: 200 })
-          report.trays.push({ width, locale, theme, ...tray })
+          assert.equal((await evaluate(`document.querySelector('[data-testid="more-theme"] > span').textContent`)), messages[locale][theme === 'light' ? 'app.useDarkTheme' : 'app.useLightTheme'])
+          if (width === 390) await h.shot(`more-${width}-${locale}-${theme}.png`, { x: 0, y: 0, width, height: sheet.height })
+          report.sheets.push({ width, locale, theme, ...sheet })
           // Escape closes and hands focus back to 「更多」.
           await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
           await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
-          await waitFor(async () => !(await h.exists('[data-testid="topbar-tools"].is-open')), 'tray closed by Escape')
-          assert.equal(await evaluate(`document.activeElement?.dataset.testid`), 'topbar-more')
-          // A pointer outside the tray closes it.
-          await h.click('[data-testid="topbar-more"]')
-          await waitFor(() => h.exists('[data-testid="topbar-tools"].is-open'), 'tray reopened')
-          const blank = await evaluate(`(() => { const b = document.querySelector('.ic-phone-head').getBoundingClientRect(); return { x: b.right + 6, y: b.top + b.height / 2 } })()`)
-          await h.clickAt(blank.x, blank.y)
-          await waitFor(async () => !(await h.exists('[data-testid="topbar-tools"].is-open')), 'tray closed by outside pointer')
+          await sheetGone('sheet closed by Escape')
+          assert.equal(await evaluate(`document.activeElement?.dataset.testid`), 'mobile-tab-more')
+          // A pointer above the sheet closes it.
+          await openSheet('sheet reopened')
+          await h.clickAt(width / 2, 20)
+          await sheetGone('sheet closed by outside pointer')
         }
-        // Picking an action from the tray runs it and closes the tray.
+        // The theme switches under the open sheet, so the result is on screen.
         await h.viewport(390)
-        await h.click('[data-testid="topbar-more"]')
-        await waitFor(() => h.exists('[data-testid="topbar-tools"].is-open'), 'tray open for theme')
-        await h.click('[data-testid="topbar-theme"]')
+        await openSheet('sheet open for theme')
+        await h.click('[data-testid="more-theme"]')
         const flipped = theme === 'light' ? 'dark' : 'light'
-        // Wait for #149 lamp-switch View Transition to finish before probing elementFromPoint on topbar-more.
-        await waitFor(() => evaluate(`document.documentElement.dataset.theme === '${flipped}' && !document.documentElement.dataset.themeTransition`), 'theme switched from the tray')
-        assert.equal(await h.exists('[data-testid="topbar-tools"].is-open'), false)
-        // Desktop never shows the tray or 「更多」; leaving the phone layout resets an open tray.
-        await h.click('[data-testid="topbar-more"]')
-        await waitFor(() => h.exists('[data-testid="topbar-tools"].is-open'), 'tray open before resize')
+        await waitFor(() => evaluate(`document.documentElement.dataset.theme === '${flipped}' && !document.documentElement.dataset.themeTransition`), 'theme switched from the sheet')
+        assert.equal(await h.exists('[data-testid="more-sheet"]'), true)
+        // The desktop never shows the sheet; leaving the phone layout closes it for good.
         await h.viewport(1280)
-        await waitFor(async () => !(await evaluate(`document.querySelector('[data-testid="topbar-tools"]').classList.contains('is-open')`)), 'tray reset on desktop')
+        await sheetGone('no sheet on the desktop')
+        await h.viewport(390)
+        await waitFor(() => h.exists('[data-testid="mobile-tab-more"]'), 'phone again')
+        assert.equal(await h.exists('[data-testid="more-sheet"]'), false)
+        await h.viewport(1280)
       }
     }
     // #162 Wide-metric font regression: Linux/Ubuntu default sans-serif (DejaVu Sans Bold) renders "12" at 11px/600 as
@@ -515,7 +525,7 @@ renderTest('#146 首启与设置引导、完成后的手机顶栏与工具托盘
       await h.viewport(320)
       const row = await evaluate('(' + measureTopbar + ')()')
       const where = JSON.stringify({ scenario: 'crowded-wide-metric', wideCal, ...row })
-      assert.deepEqual(row.tabBadge, { text: '24', inside: true }, 'activity count visible under wide font ' + where)
+      assert.deepEqual(row.tabBadge, { text: '12', inside: true }, 'tab badge visible under wide font ' + where)
       assert.ok(Math.abs(row.barH - row.barMinH) <= 0.5, 'bar height under wide font ' + where)
       assert.ok(row.centerDelta <= 1, 'centre line under wide font ' + where)
       assert.deepEqual(row.outsideBar, [], where)

@@ -5,6 +5,7 @@
 // - AgentsView overview & detail hero render the sovereign avatar ring + crown + platform orchestration badge ONLY for Chief (never collaborators)
 // - CSS stays before #81, token-only, single-shot entry transition with prefers-reduced-motion static fallback (zero looping animation)
 // - Real Chromium render (--no-engine, ?welcome=0) across 1440/390/360 x zh/en x light/dark + reduced-motion + click-through interaction.
+// - #450 phone chief card: no status text and no wide system font may cut the role badge off.
 // Set IC_K168_EVIDENCE=1 to write screenshots + report.json to evidence/k168-chief-crown/.
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -30,8 +31,9 @@ import {
   stop,
   waitFor,
 } from './helpers/real-render.mjs'
-import { openWithPreferences } from './helpers/render-matrix.mjs'
-import { waitUntil } from './helpers/deterministic.mjs'
+import { openWithPreferences, useWideFont } from './helpers/render-matrix.mjs'
+import { settleFrames, waitUntil } from './helpers/deterministic.mjs'
+import { openPhonePage, shows, withPhonePage } from './helpers/phone-page.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -306,15 +308,12 @@ renderTest('k168 真渲染：桌面1440与手机390/360 × 中英 × 明暗下�
       })()`)
     }
     const goAgents = async mobile => {
-      if (mobile) {
-        await wait("Boolean(document.querySelector('.ic-mobile-menu-btn'))")
-        await evaluate("document.querySelector('.ic-mobile-menu-btn')?.click()")
-        await wait("Boolean(document.querySelector('.ic-sidebar.open')) && Math.abs(document.querySelector('.ic-sidebar.open').getBoundingClientRect().left) < 1")
+      if (mobile) await openPhonePage({ evaluate, wait }, 'agents')
+      else {
+        await wait(`Boolean(document.querySelector('.ic-sb-foot [data-brand-icon="agents"]'))`)
+        await evaluate(`document.querySelector('.ic-sb-foot [data-brand-icon="agents"]')?.closest('button')?.click()`)
       }
-      await wait(`Boolean(document.querySelector('.ic-sb-foot [data-brand-icon="agents"]'))`)
-      await evaluate(`document.querySelector('.ic-sb-foot [data-brand-icon="agents"]')?.closest('button')?.click()`)
       await wait("Boolean(document.querySelector('[data-testid=agents-overview]'))")
-      if (mobile) await wait("!document.querySelector('.ic-sidebar.open')")
       await waitSettled()
     }
     const snap = async (name, clip = null) => {
@@ -505,3 +504,80 @@ renderTest('k168 真渲染：桌面1440与手机390/360 × 中英 × 明暗下�
     removeTempRoot(root)
   }
 })
+
+// #450 The status on the phone card depends on the host: Idle where an engine is installed, "Not installed" on CI. The
+// matrix above sees only one of them, so each status is set here. Layout data only, nothing runs on the kernel.
+function chiefStatusFixture() {
+  const q = new URLSearchParams(location.search), fetch0 = window.fetch
+  window.fetch = async (...args) => {
+    const res = await fetch0(...args)
+    if (String(args[0]) !== '/api/rpc/get-state' || !res.ok) return res
+    const data = await res.json(), { topics, harnesses } = data.result
+    topics?.forEach((topic, i) => { topic.running = i < Number(q.get('running')) })
+    harnesses?.forEach(h => { h.status = { ...h.status, state: q.get('engine') || 'available' } })
+    return Response.json(data)
+  }
+}
+
+function measureChiefCard() {
+  const tile = document.querySelector('[data-testid=agent-list-item-agent-chief]')
+  const badge = tile.querySelector('[data-testid=chief-orchestration-badge]'), status = tile.querySelector('[data-testid=agent-status-agent-chief]')
+  const [t, b, s] = [tile, badge, status].map(el => el.getBoundingClientRect())
+  const cut = el => el.scrollWidth > el.clientWidth || el.scrollHeight > el.clientHeight
+  return {
+    status: status.textContent,
+    badge: badge.textContent.trim(),
+    // What is left of the line once the whole badge is on it; negative when it is cut off.
+    spare: tile.querySelector('.ic-agent-tile-info').clientWidth - badge.scrollWidth - 2,
+    problems: [
+      cut(badge) && 'badge cut off',
+      cut(status) && 'status cut off',
+      (s.left < t.left || s.right > t.right || s.top < t.top || s.bottom > t.bottom) && 'status outside the card',
+      s.left < b.right && s.right > b.left && s.top < b.bottom && s.bottom > b.top && 'status over the badge',
+      document.documentElement.scrollWidth > innerWidth && 'page scrolls sideways',
+    ].filter(Boolean),
+  }
+}
+
+renderTest('#450 phone chief card: Running N, a missing engine and a wide system font leave the role badge whole, with room to spare', {
+  skip: !binary && 'no Chromium/Chrome binary found',
+  timeout: 110_000,
+}, signal => withPhonePage(signal, dataDir => {
+  const db = openCoreDb({ dataDir })
+  try {
+    db.updateSettings({ onboardingCompleted: true })
+    for (const id of ['one', 'two']) db.createTopic({ id, title: 'Star chart ' + id })
+  } finally {
+    db.close()
+  }
+}, async ({ send, evaluate, wait, size, go }) => {
+  await send('Page.addScriptToEvaluateOnNewDocument', { source: `(${chiefStatusFixture})()` })
+  const problems = []
+  for (const [locale, messages] of [['en', en], ['zh', zh]]) {
+    const running = n => messages['mobile.agentRunning'].replace('{count}', n)
+    for (const [query, status] of [
+      ['', messages['mobile.agentIdle']],
+      ['&running=1', running(1)],
+      ['&running=2', running(2)],
+      ['&engine=not-installed', messages['settings.notInstalled']],
+      ['&engine=needs-auth', messages['harnessMatrix.loginRequired']],
+    ]) {
+      for (const [width, height] of [[390, 844], [360, 740]]) {
+        await size(width, height)
+        await go(query, locale)
+        await openPhonePage({ evaluate, wait }, 'agents')
+        await wait(shows('agents-overview'))
+        for (const font of ['system', 'wide']) {
+          if (font === 'wide') await useWideFont(evaluate)
+          await settleFrames(evaluate)
+          const m = await evaluate(`(${measureChiefCard})()`)
+          const where = `${locale} ${width} ${font}: ${JSON.stringify(m)}`
+          assert.deepEqual([m.status, m.badge], [status, messages['agents.chiefPlatformRole']], where)
+          // Fonts differ between systems, so a badge that only just fits here is cut off somewhere else.
+          if (m.problems.length || m.spare < 16) problems.push(where)
+        }
+      }
+    }
+  }
+  assert.deepEqual(problems, [])
+}))

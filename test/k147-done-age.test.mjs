@@ -265,8 +265,8 @@ renderTest('#147 真渲染：已完成卡右下角显示完成时长，中英文
       await waitFor(() => evaluate(`!!document.body`), 'body')
       await evaluate(`localStorage.setItem('infinite-code:locale', '${locale}'); true`)
       await send('Page.navigate', { url: kernel.base + '/?theme=' + theme })
-      await waitFor(() => evaluate(`document.documentElement.dataset.theme === '${theme}' && document.documentElement.lang.startsWith('${locale}') && !!${byId(phone ? 'phone-board' : 'lane-done')}`), 'board ' + locale + width)
-      if (phone) await evaluate(`${byId('phone-board')}.click(); true`)
+      await waitFor(() => evaluate(`document.documentElement.dataset.theme === '${theme}' && document.documentElement.lang.startsWith('${locale}') && !!${byId(phone ? 'mobile-tab-board' : 'lane-done')}`), 'board ' + locale + width)
+      if (phone) await evaluate(`${byId('mobile-tab-board')}.click(); true`)
       await waitFor(() => evaluate(`${doneIds.map(id => `!!${byId('todo-card-done-age-' + id)}`).join(' && ')}`), 'done ages ' + locale + width)
 
       const check = async (stage, expectIdx) => {

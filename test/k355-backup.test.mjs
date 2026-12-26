@@ -481,6 +481,36 @@ test('#355 order: the opposite order does lose a settled reply (why kernel.sqlit
   assert.equal(replies(again, topicId).includes('回复二'), false)
 })
 
+// #439 The daily retention takes old rows out of both databases: the outbox first, then the receipts.
+test('#439 a backup taken after the daily retention restores with nothing pending and no orphans; receipts first would orphan every run', async t => {
+  const { root, dataDir, outDir, defer } = setup(t)
+  const env = boot(dataDir, root)
+  defer(() => env.close())
+  await env.core.startupRecovery
+  const { topicId, between } = await busyTopic(env)
+  await between()
+  const later = Date.now() + 40 * DAY
+  const receiptsFirst = join(root, 'receipts-first')
+  mkdirSync(receiptsFirst)
+  for (const name of BACKUP_DATABASES) snapshotDatabase({ source: join(dataDir, name), target: join(receiptsFirst, name) })
+  const copy = openCoreDb({ dataDir: receiptsFirst })
+  assert.equal(copy.pruneAppliedSettlements({ olderThanMs: 30 * DAY, now: later, kernelOutboxRunIds: [] }), 2)
+  copy.close()
+  assert.equal(settlementReport(receiptsFirst).orphaned.length, 2, 'the wrong order: applied runs without a receipt')
+
+  env.db.updateSettings({ topicAutoArchive: false })
+  const { kernelRetention } = await env.o.tickMaintenance(later)
+  assert.deepEqual(kernelRetention, { runInputsCleared: 2, outboxDeleted: 1, outboxKept: 1, receiptsDeleted: 1 })
+  const group = await createBackup({ dataDir, outDir })
+  env.close()
+  const restored = restoreToDirectory({ group: group.path, to: join(root, 'restored') })
+  assert.deepEqual(restored.settlements, { pending: 0, orphaned: [] })
+  const again = boot(restored.to, root)
+  defer(() => again.close())
+  assert.deepEqual((await again.core.startupRecovery).outboxReplayed, [])
+  assert.deepEqual(replies(again, topicId), ['回复一', '回复二'])
+})
+
 // ---- restore -------------------------------------------------------------------------------------------------
 
 test('#355 restore into a directory: round trip, and damaged or incomplete groups are refused without a trace', async t => {

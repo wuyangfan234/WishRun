@@ -645,7 +645,7 @@ renderTest('E real render: mixed card + topic schedule section (membership / cou
     await evaluate(`localStorage.removeItem('infinite-code:workbench-split')`)
     await viewport(360, 780, true)
     await load()
-    await evaluate(`${q('[data-testid="phone-board"]')}.click()`)
+    await evaluate(`${q('[data-testid="mobile-tab-board"]')}.click()`)
     await waitFor(async () => (await section()).present, 'phone board')
     g = await geometry()
     await shot('360-phone', g)

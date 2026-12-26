@@ -603,6 +603,7 @@ renderTest('k167 真渲染：全站空态图形清晰、无虚线违和边框、
     // Quota & Token Usage empty (desktop 1440 dark)
     await setViewport(1440, 900)
     await evaluate("document.documentElement.dataset.theme = 'dark'; document.documentElement.classList.add('dark'); true")
+    await wait(`[...document.querySelectorAll('.ic-sidebar button')].some(b => b.textContent.includes('额度'))`)
     await evaluate(`[...document.querySelectorAll('.ic-sidebar button')].find(b => b.textContent.includes('额度'))?.click(); true`)
     await wait("Boolean(document.querySelector('[data-testid=quota-empty]')) && Boolean(document.querySelector('[data-testid=token-usage-empty]'))")
     await settle()

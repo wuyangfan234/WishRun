@@ -26,6 +26,8 @@ import {
 import { formatShanghaiTime, openWorkbenchStream, rpc } from '../lib/api.js'
 import { imeGuardProps, isImeComposing } from '../lib/ime.js'
 import { usePresence } from '../lib/motion.js'
+import { LAYER } from '../lib/phone-nav.js'
+import useBackLayer from './useBackLayer.js'
 import useDialogFocus from './useDialogFocus.js'
 import useDeckPage from './useDeckPage.js'
 import { useConfirm } from './ConfirmDialog.jsx'
@@ -213,6 +215,8 @@ export default function CardDeckStage({
     onClose?.()
   }, [declineOpen, onClose])
 
+  useBackLayer(open, LAYER.desk, handleEscape)
+  useBackLayer(open && pane === 'detail', LAYER.desk, () => setPane('list')) // phones: from the card to the list first
   useDialogFocus(stageRef, {
     open,
     onEscape: handleEscape,

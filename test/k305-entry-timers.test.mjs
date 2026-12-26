@@ -42,10 +42,10 @@ function kvDb(extra = {}) {
   }
 }
 
-function dailyMaintenance({ timers, db = kvDb(), wallClock = () => 0, hygiene = { startupDelayMs: 45_000 }, sweeps = [] }) {
+function dailyMaintenance({ timers, db = kvDb(), runtime, wallClock = () => 0, hygiene = { startupDelayMs: 45_000 }, sweeps = [] }) {
   let stopping = false
   const dm = createDailyMaintenance({
-    db, clock: () => T0, wallClock, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
+    db, runtime, clock: () => T0, wallClock, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
     emit() {}, log: quiet, isStopping: () => stopping, hygiene,
     hygieneService: {
       sweep: async opts => {
@@ -120,6 +120,61 @@ test('#305 每日维护的耗时取自注入的 wallClock，记录时间取业�
   assert.equal(report.ms, 250)
   assert.equal(db.kv.get('maintenance.daily').ms, 250)
   assert.equal(timers.calls.setTimeout.length, 0, 'the daily pass schedules no timer of its own')
+})
+
+// #439: the receipts (step 3) may only go after both kernel steps, and only with the list of rows those left.
+test('#439 每日维护的内核库清理：依次执行三步；前两步或读取剩余行失败时，第三步一次也不调用', async () => {
+  const DAY = 24 * 60 * 60 * 1000
+  async function pass(broken = '') {
+    const calls = []
+    const step = (name, result) => args => {
+      calls.push(args ? [name, args] : [name])
+      if (name === broken) throw new Error(`${name} failed`)
+      return result
+    }
+    const db = kvDb({
+      getSettings: () => ({ topicAutoArchive: false, topicAutoArchiveDays: 30 }),
+      runRetentionCleanup: () => ({}),
+      memoryGovernanceStats: () => ({}),
+      pruneAppliedSettlements: step('receipts', 3),
+    })
+    const runtime = {
+      clearOldRunInputs: step('inputs', 1), pruneAppliedOutbox: step('outbox', 2), listOutboxRunIds: step('list', ['run-kept']),
+    }
+    const { dm } = dailyMaintenance({ timers: countingTimers(), db, runtime })
+    const { ran, kernelRetention } = await dm.tickMaintenance(T0)
+    assert.equal(ran, true)
+    assert.deepEqual(db.kv.get('maintenance.daily').kernelRetention, kernelRetention)
+    return { calls, kernelRetention }
+  }
+
+  const kernelSide = [['inputs', { olderThanMs: 14 * DAY, now: T0 }], ['outbox', { olderThanMs: 14 * DAY, now: T0 }]]
+  assert.deepEqual(await pass(), {
+    calls: [...kernelSide, ['list'], ['receipts', { olderThanMs: 30 * DAY, now: T0, kernelOutboxRunIds: ['run-kept'] }]],
+    kernelRetention: { runInputsCleared: 1, outboxDeleted: 2, outboxKept: 1, receiptsDeleted: 3 },
+  })
+  assert.deepEqual(await pass('inputs'), {
+    calls: kernelSide,
+    kernelRetention: { outboxDeleted: 2, receiptsSkipped: 'kernel-side-failed', errors: { runInputsCleared: 'inputs failed' } },
+  })
+  assert.deepEqual(await pass('outbox'), {
+    calls: kernelSide,
+    kernelRetention: { runInputsCleared: 1, receiptsSkipped: 'kernel-side-failed', errors: { outboxDeleted: 'outbox failed' } },
+  })
+  assert.deepEqual(await pass('list'), {
+    calls: [...kernelSide, ['list']],
+    kernelRetention: { runInputsCleared: 1, outboxDeleted: 2, receiptsSkipped: 'kernel-side-failed', errors: { outboxKept: 'list failed' } },
+  })
+})
+
+test('#439 没有运行时的进程（如 --no-engine）不碰回执', async () => {
+  const db = kvDb({
+    getSettings: () => ({ topicAutoArchive: false, topicAutoArchiveDays: 30 }),
+    runRetentionCleanup: () => ({}), memoryGovernanceStats: () => ({}),
+    pruneAppliedSettlements: () => assert.fail('receipts must stay'),
+  })
+  const { dm } = dailyMaintenance({ timers: countingTimers(), db })
+  assert.deepEqual((await dm.tickMaintenance(T0)).kernelRetention, { skipped: 'no-runtime' })
 })
 
 // Only the boot drain is exercised here: every dependency the guarded boot steps would use is left out, so each of

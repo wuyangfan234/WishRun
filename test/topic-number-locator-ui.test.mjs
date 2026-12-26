@@ -248,7 +248,7 @@ test('C1 接线：聊天头显示话题名称、无编号徽标（全局顶栏�
   const app = read('frontend/src/App.jsx')
   const topbar = sliceBetween(app, '<header className="ic-topbar">', '</header>')
   assert.doesNotMatch(topbar, /topicCode|ic-topic-code|chat-topic-code|topic-locator/, 'no topic number in the global top bar')
-  const sync = sliceBetween(app, 'const urlTopicId = activeTopic?.id', '}, [urlTopicId, isMobile, phoneChat])')
+  const sync = sliceBetween(app, 'const urlTopicId = activeTopic?.id', '}, [urlTopicId, isMobile])')
   assert.match(sync, /window\.history\.replaceState\(window\.history\.state, '', next\)/)
   assert.match(sync, /withTopicParam\(window\.location\.href, urlTopicId\)/)
   assert.doesNotMatch(sync, /setView|setActiveView|pushState|setActiveTopicId/, 'the address sync never switches views or topics')

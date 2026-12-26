@@ -36,6 +36,7 @@ import {
 } from './helpers/real-render.mjs'
 import { openWithPreferences } from './helpers/render-matrix.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
+import { openPhonePage } from './helpers/phone-page.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const binary = findChromium()
@@ -120,11 +121,12 @@ renderTest('#195 真渲染（PR #15 + PR #17）：桌面 1440 与手机 390 下�
       await new Promise(r => setTimeout(r, 120))
     }
     const goAgentsOverview = async ({ mobile }) => {
-      await openSidebarIfMobile(mobile)
-      await wait('Boolean(document.querySelector(\'.ic-sb-foot [data-brand-icon="agents"]\'))', 'agents nav')
-      await evaluate('document.querySelector(\'.ic-sb-foot [data-brand-icon="agents"]\').closest("button").click(); true')
+      if (mobile) await openPhonePage({ evaluate, wait }, 'agents')
+      else {
+        await wait('Boolean(document.querySelector(\'.ic-sb-foot [data-brand-icon="agents"]\'))', 'agents nav')
+        await evaluate('document.querySelector(\'.ic-sb-foot [data-brand-icon="agents"]\').closest("button").click(); true')
+      }
       await wait('Boolean(document.querySelector("[data-testid=agents-overview]"))', 'agents overview')
-      if (mobile) await wait('!document.querySelector(".ic-sidebar.open")', 'sidebar closed')
     }
     const openAgentDetail = async agentId => {
       const sel = `[data-testid="agent-list-item-${agentId}"]`

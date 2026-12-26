@@ -28,6 +28,7 @@ import {
   waitFor,
 } from './helpers/real-render.mjs'
 import { waitUntil } from './helpers/deterministic.mjs'
+import { openPhonePage } from './helpers/phone-page.mjs'
 import { makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -264,15 +265,12 @@ renderTest('k160 真渲染：桌面与窄屏抽屉子页签、顶层视图统一
       `(() => { const els = [...document.querySelectorAll(${JSON.stringify(selector)})]; return els.length > 0 && els.every(el => { const cs = getComputedStyle(el); return cs.transform === 'none' && cs.opacity === '1' && el.getAnimations().every(a => a.playState !== 'running') }) })()`,
     )
 
-    const navigateTopView = async (label, mobile) => {
-      if (mobile) {
-        // The button renders with the phone layout, a commit after the viewport itself has changed.
-        await wait("Boolean(document.querySelector('.ic-mobile-menu-btn')?.offsetHeight)")
-        await evaluate("document.querySelector('.ic-mobile-menu-btn').click()")
-        await wait("Boolean(document.querySelector('.ic-sidebar.open')) && Math.abs(document.querySelector('.ic-sidebar.open').getBoundingClientRect().left) < 1")
-      }
-      await evaluate(`document.querySelector('.ic-sb-foot [aria-label=${JSON.stringify(label)}]')?.click()`)
-      if (mobile) await wait("!document.querySelector('.ic-sidebar.open')")
+    const navigateTopView = async (id, mobile) => {
+      if (mobile) return openPhonePage({ evaluate, wait }, id === 'workbench' ? 'board' : id)
+      const { label } = VIEW_SEQUENCE.find(v => v.id === id)
+      const button = `document.querySelector('.ic-sb-foot [aria-label=${JSON.stringify(label)}]')`
+      await wait(`Boolean(${button})`) // after a phone width the desktop navigation is back a commit later
+      await evaluate(`${button}.click()`)
     }
 
     const report = {
@@ -309,7 +307,7 @@ renderTest('k160 真渲染：桌面与窄屏抽屉子页签、顶层视图统一
       // --- A. Top-level view transitions across all 6 views ---
       for (const v of VIEW_SEQUENCE) {
         await evaluate('window.__k160AnimStarts.length = 0')
-        await navigateTopView(v.label, vp.mobile)
+        await navigateTopView(v.id, vp.mobile)
         await wait(`document.querySelector('[data-view-panel]')?.dataset?.viewPanel === ${JSON.stringify(v.id)} && (${v.readyExpr})`)
         await wait("window.__k160AnimStarts.some(e => e.name === 'ic-panel-fade' && e.viewPanel === " + JSON.stringify(v.id) + ')')
         const immediate = await evaluate(`(() => {
@@ -575,7 +573,7 @@ renderTest('k160 真渲染：桌面与窄屏抽屉子页签、顶层视图统一
       await evaluate('window.__k160AnimStarts.length = 0')
 
       // View switches & settings sub-tab switch under reduced-motion
-      await navigateTopView('设置', vp.mobile)
+      await navigateTopView('settings', vp.mobile)
       await wait("document.querySelector('[data-view-panel]')?.dataset?.viewPanel === 'settings'")
       await evaluate("document.querySelector('[data-testid=settings-tab-projects]')?.click()")
       await wait("Boolean(document.querySelector('[data-settings-panel=projects].ic-tab-panel-anim'))")
@@ -600,7 +598,7 @@ renderTest('k160 真渲染：桌面与窄屏抽屉子页签、顶层视图统一
       assert.equal(rmSettings.innerTransform, 'none')
       assert.equal(rmSettings.docOverflowX, 0)
 
-      await navigateTopView('工作台', vp.mobile)
+      await navigateTopView('workbench', vp.mobile)
       await wait("document.querySelector('[data-view-panel]')?.dataset?.viewPanel === 'workbench' && Boolean(document.querySelector('[data-testid=kanban-grid]'))")
 
       // Drawer sub-tab switches under reduced-motion

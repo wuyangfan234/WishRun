@@ -28,6 +28,8 @@ import {
 import { NoSchedulesIllustration } from './BrandIllustrations.jsx'
 import { useConfirm } from './ConfirmDialog.jsx'
 import { usePresence } from '../lib/motion.js'
+import { LAYER } from '../lib/phone-nav.js'
+import useBackLayer from './useBackLayer.js'
 import { topicDisplayTitle } from '../lib/topic-locator.js'
 
 const FREQ_LABELS = {
@@ -57,6 +59,7 @@ export default function SchedulesView({ state, notify }) {
   const [agentId, setAgentId] = useState('')
   const [note, setNote] = useState('')
   const [saving, setSaving] = useState(false)
+  useBackLayer(modalOpen, LAYER.dialog, () => { if (!saving) setModalOpen(false) })
   // Edit-session target facts: stale (original target archived / gone → placeholder),
   // extra (live target outside the loaded page), previousName, reenableOffer; plus the "save and re-enable" tick.
   const [targetEdit, setTargetEdit] = useState(null)

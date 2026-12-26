@@ -88,6 +88,12 @@ if (versionFile) { try { fileVersion = (/version:\s*(\S+)/.exec(readFileSync(ver
 const declaredVersion = fileVersion || process.env.FAKE_ACP_VERSION || ''
 const logFile = process.env.FAKE_ACP_LOG || ''
 const busyFile = process.env.FAKE_ACP_BUSY_FILE || ''
+// Renamed into place, so whoever sees the file also finds the session in it (#436).
+const markBusy = text => {
+  const tmp = `${busyFile}.${process.pid}.tmp`
+  writeFileSync(tmp, text)
+  renameSync(tmp, busyFile)
+}
 const busyState = () => (busyFile && existsSync(busyFile) ? readFileSync(busyFile, 'utf8') : '').split(':')
 const isBusy = sid => Boolean(sid) && busyState()[0] === sid
 const gatewayMode = process.env.FAKE_ACP_GATEWAY === '1'
@@ -307,7 +313,7 @@ rl.on('line', line => {
         if (rejectMatch) {
           const left = Number(rejectMatch[1])
           if (left <= 1) rmSync(busyFile, { force: true })
-          else writeFileSync(busyFile, `${f.params.sessionId}:reject=${left - 1}`)
+          else markBusy(`${f.params.sessionId}:reject=${left - 1}`)
         }
         return send({ jsonrpc: '2.0', id: f.id, error: { code: -32603, message: 'Internal error', data: { details: 'session_busy' } } })
       }
@@ -328,7 +334,7 @@ rl.on('line', line => {
       if (gatewayMode && !held.has(f.params.sessionId)) return
       if (isBusy(f.params.sessionId)) {
         const rejectCount = Number(process.env.FAKE_ACP_BUSY_REJECT_COUNT || '0')
-        if (Number.isInteger(rejectCount) && rejectCount > 0) writeFileSync(busyFile, `${f.params.sessionId}:reject=${rejectCount}`)
+        if (Number.isInteger(rejectCount) && rejectCount > 0) markBusy(`${f.params.sessionId}:reject=${rejectCount}`)
         else setTimeout(() => rmSync(busyFile, { force: true }), 300) // settles a moment later
       }
       const id = held.get(f.params.sessionId)
@@ -366,7 +372,7 @@ rl.on('line', line => {
       }
       const hangBusy = () => {
         held.set(sid, f.id)
-        if (busyFile) writeFileSync(busyFile, process.env.FAKE_ACP_HANG_STATE ? `${sid}:${process.env.FAKE_ACP_HANG_STATE}` : sid)
+        if (busyFile) markBusy(process.env.FAKE_ACP_HANG_STATE ? `${sid}:${process.env.FAKE_ACP_HANG_STATE}` : sid)
       }
       if (process.env.FAKE_ACP_HANG_SLASH_MODEL === '1' && /^\/model(?:\s|$)/.test(t.trim())) return hangBusy()
       if (process.env.FAKE_ACP_SLASH_MODEL === '1' && /^\/model(?:\s|$)/.test(t.trim())) {
@@ -424,7 +430,7 @@ rl.on('line', line => {
         rmSync(answerFile, { force: true })
         const rpcError = details => send({ jsonrpc: '2.0', id: f.id, error: { code: -32603, message: 'Internal error', data: { details } } })
         if (answer === 'admitted-turn-failed') return rpcError('admitted_turn_failed')
-        if (busyFile) writeFileSync(busyFile, process.env.FAKE_ACP_HANG_STATE ? `${sid}:${process.env.FAKE_ACP_HANG_STATE}` : sid)
+        if (busyFile) markBusy(process.env.FAKE_ACP_HANG_STATE ? `${sid}:${process.env.FAKE_ACP_HANG_STATE}` : sid)
         text(sid, 'working on it')
         if (answer === 'no-stop-reason') return reply({})
         return rpcError('unknown_execution: do not resend accepted input; a turn in this session was lost when the gateway restarted and its outcome is unknown')
@@ -435,7 +441,7 @@ rl.on('line', line => {
       }
       if (t.includes('hang') || (process.env.FAKE_ACP_HANG_FILE && existsSync(process.env.FAKE_ACP_HANG_FILE))) {
         held.set(sid, f.id)
-        if (busyFile) writeFileSync(busyFile, process.env.FAKE_ACP_HANG_STATE ? `${sid}:${process.env.FAKE_ACP_HANG_STATE}` : sid)
+        if (busyFile) markBusy(process.env.FAKE_ACP_HANG_STATE ? `${sid}:${process.env.FAKE_ACP_HANG_STATE}` : sid)
         text(sid, 'working on it')
         return
       }

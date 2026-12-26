@@ -48,6 +48,9 @@ import {
 import { AgentAvatar, AvatarPicker } from './AgentAvatar.jsx'
 import { effortOptionsForModel } from '../lib/model-picker.js'
 import ModelCombobox from './ModelCombobox.jsx'
+import useBackLayer from './useBackLayer.js'
+import { agentStatus } from '../lib/agent-status.js'
+import { LAYER } from '../lib/phone-nav.js'
 import { defaultAgentHarness, harnessState, splitHarnessesByInstall, statusMeta } from '../lib/harness-matrix.js'
 
 function filterModelsForHarness(models = [], harnessId = '') {
@@ -160,7 +163,16 @@ function buildDraftFromAgent(agent, defaultHarness) {
   }
 }
 
-export default function AgentsView({ state, catalogRevision = 0, onStateUpdated, onDirtyChange, notify }) {
+/** Phones: running / engine fault / cooling / idle at the end of an Agent's card. */
+function AgentStatus({ agent, state }) {
+  const { kind, count, engine } = agentStatus(agent, state)
+  const text = kind === 'running' ? translate('mobile.agentRunning', { count })
+    : kind === 'fault' ? statusMeta(engine).label
+      : translate(kind === 'cooling' ? 'agents.coolingDown' : 'mobile.agentIdle')
+  return <span className={`ic-agent-status is-${kind}`} data-testid={`agent-status-${agent.id}`}>{text}</span>
+}
+
+export default function AgentsView({ state, phone = false, catalogRevision = 0, onStateUpdated, onDirtyChange, notify }) {
   const [catalog, setCatalog] = useState({ harnesses: [], models: [], modelWindows: {} })
   const [refreshingHarness, setRefreshingHarness] = useState('')
   const [selectedId, setSelectedId] = useState('')
@@ -306,6 +318,7 @@ export default function AgentsView({ state, catalogRevision = 0, onStateUpdated,
     setExpandedAdvanced({})
     setViewMode('overview')
   }, [dirty])
+  useBackLayer(viewMode === 'detail', LAYER.detail, () => returnToOverview(false))
 
   useEffect(() => {
     if (viewMode !== 'detail') return undefined
@@ -618,14 +631,17 @@ export default function AgentsView({ state, catalogRevision = 0, onStateUpdated,
                             <OrbitAgentsIcon size={11} />
                             <span>{translate('agents.chiefPlatformRole')}</span>
                           </span>
-                          {agCooling.length > 0 && (
+                          {!phone && agCooling.length > 0 && (
                             <span className="ic-badge warn">
                               <Snowflake size={10} />
                               {translate('agents.coolingDown')}
                             </span>
                           )}
                         </div>
-                        <div className="ic-agent-tile-sub ic-mono">{renderChiefMeta(chiefAgent)}</div>
+                        <div className="ic-agent-tile-foot">
+                          <div className="ic-agent-tile-sub ic-mono">{renderChiefMeta(chiefAgent)}</div>
+                          {phone && <AgentStatus agent={chiefAgent} state={state} />}
+                        </div>
                       </div>
                       <ChevronRight size={17} className="ic-agent-tile-arrow" aria-hidden="true" />
                     </button>
@@ -665,9 +681,10 @@ export default function AgentsView({ state, catalogRevision = 0, onStateUpdated,
                             <span className="ic-agent-tile-name">{ag.name}</span>
                             <span className="ic-agent-tile-sub">
                               {roleLabel}
-                              {agCooling.length > 0 ? translate('agents.coolingDown2') : ''}
+                              {!phone && agCooling.length > 0 ? translate('agents.coolingDown2') : ''}
                             </span>
                           </div>
+                          {phone && <AgentStatus agent={ag} state={state} />}
                           <ChevronRight size={15} className="ic-agent-tile-arrow" aria-hidden="true" />
                         </button>
                       )

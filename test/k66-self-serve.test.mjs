@@ -244,7 +244,7 @@ test('#66 workspace project end-to-end: card A writes memory + inbox skill + too
   mkdirSync(plain, { recursive: true })
   const engine = createCoreEngine({ dataDir, workspaceDir: join(root, 'ws'), runtime, adapters: new Map(), defaultHarness: 'hermes-acp', log: quiet })
   try {
-    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 52, 'expected native MCP tool count')
+    assert.equal(NATIVE_MCP_TOOL_NAMES.length, 53, 'expected native MCP tool count')
     engine.db.updateSettings({ maxConcurrentBuilds: 5 })
     const { project } = await engine.dispatchRpc('add-project', { name: 'plain', repoPath: plain, ownerAgentId: 'agent-builder' })
     const { todo: a } = await engine.orchestrator.createTodo({ projectId: project.id, title: 'A', kind: 'code', spec: 'A' })

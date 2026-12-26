@@ -316,8 +316,8 @@ renderTest('#188 真渲染：密集事件只发增量；通知 / 活动 / 删除
     await capture('mobile-chat')
     // The board panel of the phone layout follows the same deltas.
     await page.evaluate("document.querySelector('[data-testid=chat-back]').click()")
-    await wait("!!document.querySelector('[data-testid=phone-board]')")
-    await page.evaluate("document.querySelector('[data-testid=phone-board]').click(); for (const close of document.querySelectorAll('.ic-toast button')) close.click()")
+    await wait("!!document.querySelector('[data-testid=mobile-tab-board]')")
+    await page.evaluate("document.querySelector('[data-testid=mobile-tab-board]').click(); for (const close of document.querySelectorAll('.ic-toast button')) close.click()")
     db.updateTodo(building, { title: '导入观测点 手机看板实时' })
     frame('core.todo.updated', { todoId: building })
     await wait(`cardText(${q(building)}).includes('手机看板实时')`)

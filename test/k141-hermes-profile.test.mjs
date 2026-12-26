@@ -34,6 +34,7 @@ import zh from '../frontend/src/lib/i18n/zh.js'
 import en from '../frontend/src/lib/i18n/en.js'
 import { tempDir, makeTempRoot, removeTempRoot } from './helpers/temp-dir.mjs'
 import { fetchBounded, findChromium, freePorts, killOnAbort, launchChromium, openPage, renderTest, rpc, startKernel, stop, waitFor } from './helpers/real-render.mjs'
+import { openPhonePage } from './helpers/phone-page.mjs'
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} }
 const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url))
@@ -852,19 +853,16 @@ renderTest('#141e 真渲染：Agent 配置页中英文明暗主题清晰显示 h
       await send('Page.navigate', { url: `${kernel.base}/?theme=${theme}&welcome=0` })
       await waitFor(() => evaluate(`Boolean(document.querySelector('header.ic-topbar')) && document.documentElement.lang.startsWith(${JSON.stringify(locale)})`), `locale ${locale} ready`)
 
-      if (width <= 860) {
-        await evaluate(`(() => {
-          const btn = document.querySelector('header.ic-topbar button[aria-label]')
-          btn?.click()
-        })()`)
+      if (width <= 860) await openPhonePage({ evaluate, wait: expr => waitFor(() => evaluate(expr), expr) }, 'agents')
+      else {
+        await waitFor(() => evaluate(`(() => {
+          const btns = [...document.querySelectorAll('.ic-rail-btn')]
+          const target = btns.find(b => /Agent|团队/i.test(b.getAttribute('aria-label') || b.textContent || ''))
+          if (!target) return false
+          target.click()
+          return true
+        })()`), 'open agents view')
       }
-      await waitFor(() => evaluate(`(() => {
-        const btns = [...document.querySelectorAll('.ic-rail-btn')]
-        const target = btns.find(b => /Agent|团队/i.test(b.getAttribute('aria-label') || b.textContent || ''))
-        if (!target) return false
-        target.click()
-        return true
-      })()`), 'open agents view')
       await waitFor(() => evaluate(`document.body.textContent.includes('Hermes Isolated')`), 'agents view loaded')
 
       await evaluate(`(() => {

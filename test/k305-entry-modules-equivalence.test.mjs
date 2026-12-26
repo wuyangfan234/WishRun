@@ -344,7 +344,7 @@ test('#305 每日维护：一次维护的记录、24 小时节流、话题自动
   const first = await ctx.o.tickMaintenance(T0)
   assert.equal(first.ran, true)
   assert.equal(first.at, T0)
-  assert.deepEqual(Object.keys(first).sort(), ['at', 'hygiene', 'logs', 'memoryGovernance', 'ms', 'ran', 'retention', 'topicArchive'])
+  assert.deepEqual(Object.keys(first).sort(), ['at', 'hygiene', 'kernelRetention', 'logs', 'memoryGovernance', 'ms', 'ran', 'retention', 'topicArchive'])
   assert.deepEqual(first.topicArchive, { enabled: false, days: ctx.db.getSettings().topicAutoArchiveDays, dryRun: false, candidates: 0, archived: 0 })
   assert.equal(first.hygiene.reason, 'daily')
   const { ran: _ran, ...stored } = first
