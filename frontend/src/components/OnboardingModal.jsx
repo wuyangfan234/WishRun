@@ -1,3 +1,4 @@
+import { Choice, EngineChoice } from './FormChoice.jsx'
 import Migration from './Migration.jsx'
 import { t as translate } from '../lib/i18n/index.js'
 import React, { useEffect, useRef, useState } from 'react'
@@ -528,27 +529,21 @@ export default function OnboardingModal({
                 <div className="ic-guide-inset">
                   <div className="ic-field">
                     <label className="ic-label" htmlFor="ic-guide-harness">{translate('guide.acpEngineHarness')}</label>
-                    <select
-                      id="ic-guide-harness"
-                      className="ic-select"
-                      value={chiefHarness}
-                      onChange={e => {
+                    <EngineChoice id="ic-guide-harness" data-testid="guide-harness-select"
+                      aria-label={translate('guide.acpEngineHarness')} value={chiefHarness}
+                      engines={harnessOptions} selectable={() => true}
+                      onChange={id => {
                         harnessTouchedRef.current = true
-                        setChiefHarness(e.target.value)
-                      }}
-                      data-testid="guide-harness-select"
-                    >
-                      {harnessOptions.map(h => <option key={h.id} value={h.id}>{h.name || h.id}</option>)}
-                    </select>
+                        setChiefHarness(id)
+                      }} />
                     {diagReady && chiefHarness && !selectedUsable && (
                       <span className="ic-hint" data-testid="guide-harness-unusable">{translate('guide.selectedEngineNotReady')}</span>
                     )}
                   </div>
                   <div className="ic-field">
                     <label className="ic-label" htmlFor="ic-guide-auth">{translate('guide.authenticationAuthmode')}</label>
-                    <select id="ic-guide-auth" className="ic-select" value={chiefAuthMode} onChange={e => setChiefAuthMode(e.target.value)}>
-                      {AUTH_MODE_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
-                    </select>
+                    <Choice id="ic-guide-auth" aria-label={translate('guide.authenticationAuthmode')}
+                      value={chiefAuthMode} onChange={setChiefAuthMode} options={AUTH_MODE_OPTIONS} />
                   </div>
                   <div className="ic-field">
                     <label className="ic-label" htmlFor="ic-guide-model">{translate('guide.modelIdOptional')}</label>

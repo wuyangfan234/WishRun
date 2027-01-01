@@ -43,7 +43,7 @@ import {
   clampTimeline,
 } from './diff-budget.mjs'
 import { ARTIFACT_SCHEMA_SQL, createArtifactRows } from './artifact-store.mjs'
-import { RUN_LOG_SCHEMA_SQL, RUN_LOG_TABLE, createRunLogStore, isRunRow, mergeBuildChat, migrateRunLogRows } from './run-log-store.mjs'
+import { RUN_LOG_SCHEMA_SQL, RUN_LOG_SEQ_KV_PREFIX, RUN_LOG_TABLE, createRunLogStore, isRunRow, mergeBuildChat, migrateRunLogRows, runLogSeqKvKey } from './run-log-store.mjs'
 import {
   CARD_SCHEMA_VERSION,
   CARD_TERMINAL_STATUSES,
@@ -66,6 +66,11 @@ import { createTidyStore } from './memory-tidy-store.mjs'
 import { memoryInScope } from './knowledge-scope.mjs'
 import { buildMemoryHome, projectConvention } from './memory-home.mjs'
 import { createMemoryFts, memoryFtsTables, memoryRelevanceEnabled } from './memory-fts.mjs'
+import {
+  ATTACHMENT_REF_SCOPED_TABLES,
+  attachmentRefTables,
+  createAttachmentRefIndex,
+} from './attachment-refs.mjs'
 import { normalizeTodoKind } from './text-deliverable.mjs'
 import { ensureAdhocWorkspace, normalizeProjectMode } from './project-setup.mjs'
 import {
@@ -183,6 +188,8 @@ function genId(prefix) {
 const DEFAULT_STALL_WARN_MS = 10 * 60 * 1000
 const DEFAULT_STALL_HEAL_MS = 30 * 60 * 1000
 const DEFAULT_STALL_COOLDOWN_MS = 5 * 60 * 1000
+export const DEFAULT_STALL_TOOL_NO_PROGRESS_MS = 15 * 60 * 1000
+export const DEFAULT_STALL_TOOL_MAX_MS = 4 * 60 * 60 * 1000
 
 export const DEFAULT_TOPIC_AUTO_ARCHIVE_DAYS = 30
 const clampArchiveDays = (v, fallback = DEFAULT_TOPIC_AUTO_ARCHIVE_DAYS) => {
@@ -977,6 +984,12 @@ function initSchema(db) {
     ensureColumn(db, table, 'account_id', "TEXT NOT NULL DEFAULT ''")
     db.exec(`CREATE INDEX IF NOT EXISTS idx_${table}_account ON ${table}(account_id) WHERE account_id <> ''`)
   }
+  // #613: long-running tool watchdog thresholds (appended at end of initSchema).
+  ensureColumn(db, 'settings', 'build_stall_tool_no_progress_ms', `INTEGER NOT NULL DEFAULT ${DEFAULT_STALL_TOOL_NO_PROGRESS_MS}`)
+  ensureColumn(db, 'settings', 'build_stall_tool_max_ms', `INTEGER NOT NULL DEFAULT ${DEFAULT_STALL_TOOL_MAX_MS}`)
+  // #623: auto-review after S1 gate & auto-rework on CHANGES_REQUESTED (nullable so existing rows inherit auto_dispatch).
+  ensureColumn(db, 'projects', 'auto_review_after_gate', 'INTEGER')
+  ensureColumn(db, 'projects', 'auto_rework_on_changes_requested', 'INTEGER')
 }
 
 // Both DB-only boot and a kernel supplied with an already open DB need this cwd.
@@ -1128,6 +1141,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     buildStallWarnMs: Number(row.build_stall_warn_ms || DEFAULT_STALL_WARN_MS),
     buildStallHealMs: Number(row.build_stall_heal_ms || DEFAULT_STALL_HEAL_MS),
     buildStallCooldownMs: Number(row.build_stall_cooldown_ms || DEFAULT_STALL_COOLDOWN_MS),
+    buildStallToolNoProgressMs: Number(row.build_stall_tool_no_progress_ms || DEFAULT_STALL_TOOL_NO_PROGRESS_MS),
+    buildStallToolMaxMs: Number(row.build_stall_tool_max_ms || DEFAULT_STALL_TOOL_MAX_MS),
     contextWarnPercent: normalizeContextWarnPercent(row.context_warn_percent, DEFAULT_CONTEXT_WARN_PERCENT),
     chiefReplyMaxChars: normalizeChiefReplyMaxChars(row.chief_reply_max_chars, DEFAULT_CHIEF_REPLY_MAX_CHARS),
     quotaFailLimit: clampQuotaFailLimit(row.quota_fail_limit, DEFAULT_QUOTA_FAIL_LIMIT),
@@ -1184,6 +1199,12 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     reviewerAgentId: row.reviewer_agent_id || '',
     autoDispatch: Boolean(row.auto_dispatch),
     autoAnswerRoutine: Boolean(row.auto_answer_routine),
+    autoReviewAfterGate: row.auto_review_after_gate === undefined || row.auto_review_after_gate === null
+      ? Boolean(row.auto_dispatch)
+      : Boolean(row.auto_review_after_gate),
+    autoReworkOnChangesRequested: row.auto_rework_on_changes_requested === undefined || row.auto_rework_on_changes_requested === null
+      ? Boolean(row.auto_dispatch)
+      : Boolean(row.auto_rework_on_changes_requested),
     autoMergeAfterReview: Boolean(row.auto_merge_after_review),
     requireHumanForDeploy: row.require_human_for_deploy === undefined || row.require_human_for_deploy === null
       ? true
@@ -1537,6 +1558,13 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     const nextHealRaw = patch.buildStallHealMs !== undefined
       ? clampWatchdogMs(patch.buildStallHealMs, 2000, 43200000, cur.buildStallHealMs || DEFAULT_STALL_HEAL_MS)
       : (cur.buildStallHealMs || DEFAULT_STALL_HEAL_MS)
+    const nextHeal = Math.max(nextHealRaw, nextWarn + 1000)
+    const nextToolNoProgress = patch.buildStallToolNoProgressMs !== undefined
+      ? clampWatchdogMs(patch.buildStallToolNoProgressMs, 1000, 14400000, cur.buildStallToolNoProgressMs || DEFAULT_STALL_TOOL_NO_PROGRESS_MS)
+      : (cur.buildStallToolNoProgressMs || DEFAULT_STALL_TOOL_NO_PROGRESS_MS)
+    const nextToolMax = patch.buildStallToolMaxMs !== undefined
+      ? clampWatchdogMs(patch.buildStallToolMaxMs, 2000, 86400000, cur.buildStallToolMaxMs || DEFAULT_STALL_TOOL_MAX_MS)
+      : (cur.buildStallToolMaxMs || DEFAULT_STALL_TOOL_MAX_MS)
     const next = {
       chiefAgentId: patch.chiefAgentId !== undefined ? String(patch.chiefAgentId || 'agent-chief') : cur.chiefAgentId,
       maxConcurrentBuilds: patch.maxConcurrentBuilds !== undefined ? Math.max(1, Math.min(16, Number(patch.maxConcurrentBuilds) || 2)) : cur.maxConcurrentBuilds,
@@ -1551,10 +1579,12 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       confirmUnreviewedMerge: patch.confirmUnreviewedMerge !== undefined ? Boolean(patch.confirmUnreviewedMerge) : cur.confirmUnreviewedMerge,
       buildStallWatchdog: patch.buildStallWatchdog !== undefined ? Boolean(patch.buildStallWatchdog) : cur.buildStallWatchdog,
       buildStallWarnMs: nextWarn,
-      buildStallHealMs: Math.max(nextHealRaw, nextWarn + 1000),
+      buildStallHealMs: nextHeal,
       buildStallCooldownMs: patch.buildStallCooldownMs !== undefined
         ? clampWatchdogMs(patch.buildStallCooldownMs, 1000, 3600000, cur.buildStallCooldownMs || 300000)
         : (cur.buildStallCooldownMs || 300000),
+      buildStallToolNoProgressMs: nextToolNoProgress,
+      buildStallToolMaxMs: nextToolMax,
       contextWarnPercent: patch.contextWarnPercent !== undefined
         ? normalizeContextWarnPercent(patch.contextWarnPercent, cur.contextWarnPercent || DEFAULT_CONTEXT_WARN_PERCENT)
         : (cur.contextWarnPercent || DEFAULT_CONTEXT_WARN_PERCENT),
@@ -1586,7 +1616,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       UPDATE settings SET chief_agent_id = ?, max_concurrent_builds = ?, default_harness = ?,
         default_clone_root = ?, charter = ?, memory_enabled = ?, onboarding_completed = ?, retention_days = ?,
         confirm_unreviewed_merge = ?, build_stall_watchdog = ?, build_stall_warn_ms = ?,
-        build_stall_heal_ms = ?, build_stall_cooldown_ms = ?, context_warn_percent = ?, chief_reply_max_chars = ?,
+        build_stall_heal_ms = ?, build_stall_cooldown_ms = ?, build_stall_tool_no_progress_ms = ?, build_stall_tool_max_ms = ?,
+        context_warn_percent = ?, chief_reply_max_chars = ?,
         quota_fail_limit = ?, quota_auto_resume = ?, quota_probe_interval_ms = ?, quota_auto_refresh_min = ?, new_topic_autopilot_default = ?, chief_visual_blocks_enabled = ?, update_check_enabled = ?, allowed_hosts = ?,
         notify_popup = ?, notify_sound = ?, notify_browser = ?, topic_auto_archive = ?, topic_auto_archive_days = ?, max_auto_reworks = ?, test_gate_timeout_sec = ?, updated_at = ?
       WHERE id = 1
@@ -1596,6 +1627,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       next.onboardingCompleted ? 1 : 0, next.retentionDays,
       next.confirmUnreviewedMerge ? 1 : 0, next.buildStallWatchdog ? 1 : 0,
       next.buildStallWarnMs, next.buildStallHealMs, next.buildStallCooldownMs,
+      next.buildStallToolNoProgressMs, next.buildStallToolMaxMs,
       next.contextWarnPercent, next.chiefReplyMaxChars,
       next.quotaFailLimit, next.quotaAutoResume ? 1 : 0, next.quotaProbeIntervalMs, next.quotaAutoRefreshMin,
       next.newTopicAutopilotDefault ? 1 : 0, next.chiefVisualBlocksEnabled ? 1 : 0, next.updateCheckEnabled ? 1 : 0, next.allowedHosts,
@@ -1668,13 +1700,20 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     const testTimeoutSec = clampProjectTimeoutSec(input.testTimeoutSec, 0)
     const description = clampText(String(input.description || '').trim(), PROJECT_TEXT_LIMITS.description)
     const mode = normalizeProjectMode(input.mode)
+    const autoReviewAfterGate = input.autoReviewAfterGate !== undefined && input.autoReviewAfterGate !== null
+      ? (input.autoReviewAfterGate ? 1 : 0)
+      : null
+    const autoReworkOnChangesRequested = input.autoReworkOnChangesRequested !== undefined && input.autoReworkOnChangesRequested !== null
+      ? (input.autoReworkOnChangesRequested ? 1 : 0)
+      : null
     const t = nowMs()
     db.prepare(`
       INSERT INTO projects (
         id, name, display_name, accent, description, repo_path, github_repo, remote_url,
         default_branch, test_command, test_timeout_sec, owner_agent_id, reviewer_agent_id,
-        auto_dispatch, auto_answer_routine, auto_merge_after_review, require_human_for_deploy, require_ui_confirm, created_at, updated_at, mode, account_id
-      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        auto_dispatch, auto_answer_routine, auto_merge_after_review, require_human_for_deploy, require_ui_confirm,
+        auto_review_after_gate, auto_rework_on_changes_requested, created_at, updated_at, mode, account_id
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(
       id, name, displayName, String(input.accent || '#3b82f6'), description, repoPath, githubRepo, remoteUrl,
       defaultBranch, testCommand, testTimeoutSec, String(input.ownerAgentId || ''), String(input.reviewerAgentId || ''),
@@ -1683,6 +1722,8 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       input.autoMergeAfterReview ? 1 : 0,
       input.requireHumanForDeploy === false ? 0 : 1,
       input.requireUiConfirm ? 1 : 0,
+      autoReviewAfterGate,
+      autoReworkOnChangesRequested,
       t, t, mode, String(input.accountId || ''),
     )
     return getProject(id)
@@ -1697,6 +1738,13 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     if (patch.mode !== undefined && normalizeProjectMode(patch.mode, cur.mode) !== cur.mode) {
       throw new Error(`项目模式创建后不可修改（当前为 ${cur.mode}）`)
     }
+    const rawAuto = db.prepare('SELECT auto_review_after_gate, auto_rework_on_changes_requested FROM projects WHERE id = ?').get(cur.id)
+    const nextAutoReviewCol = patch.autoReviewAfterGate !== undefined
+      ? (patch.autoReviewAfterGate === null ? null : (patch.autoReviewAfterGate ? 1 : 0))
+      : (rawAuto?.auto_review_after_gate ?? null)
+    const nextAutoReworkCol = patch.autoReworkOnChangesRequested !== undefined
+      ? (patch.autoReworkOnChangesRequested === null ? null : (patch.autoReworkOnChangesRequested ? 1 : 0))
+      : (rawAuto?.auto_rework_on_changes_requested ?? null)
     const next = {
       name: patch.name !== undefined ? clampText(String(patch.name || '').trim() || cur.name, PROJECT_TEXT_LIMITS.name) : cur.name,
       displayName: patch.displayName !== undefined ? clampText(String(patch.displayName || '').trim() || cur.displayName, PROJECT_TEXT_LIMITS.displayName) : cur.displayName,
@@ -1720,13 +1768,15 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     db.prepare(`
       UPDATE projects SET name = ?, display_name = ?, accent = ?, description = ?, repo_path = ?, github_repo = ?,
         remote_url = ?, default_branch = ?, test_command = ?, test_timeout_sec = ?, owner_agent_id = ?, reviewer_agent_id = ?,
-        auto_dispatch = ?, auto_answer_routine = ?, auto_merge_after_review = ?, require_human_for_deploy = ?, require_ui_confirm = ?, updated_at = ?
+        auto_dispatch = ?, auto_answer_routine = ?, auto_merge_after_review = ?, require_human_for_deploy = ?, require_ui_confirm = ?,
+        auto_review_after_gate = ?, auto_rework_on_changes_requested = ?, updated_at = ?
       WHERE id = ?
     `).run(
       next.name, next.displayName, next.accent, next.description, next.repoPath, next.githubRepo,
       next.remoteUrl, next.defaultBranch, next.testCommand, next.testTimeoutSec, next.ownerAgentId, next.reviewerAgentId,
       next.autoDispatch ? 1 : 0, next.autoAnswerRoutine ? 1 : 0, next.autoMergeAfterReview ? 1 : 0,
       next.requireHumanForDeploy ? 1 : 0, next.requireUiConfirm ? 1 : 0,
+      nextAutoReviewCol, nextAutoReworkCol,
       next.updatedAt, cur.id,
     )
     // Follow settings only while this is still the untouched generated draft.
@@ -1818,6 +1868,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       for (const [t, where] of Object.entries(PROJECT_CHILD_SQL)) {
         children[t] = Number(db.prepare(`DELETE FROM ${t} WHERE ${where}`).run(...childParams(t, pid)).changes || 0)
       }
+      db.prepare('DELETE FROM kv_state WHERE key IN (SELECT ? || id FROM todos WHERE project_id = ?)').run(RUN_LOG_SEQ_KV_PREFIX, pid)
       for (const t of PROJECT_CASCADE_TABLES) {
         cascade[t] = Number(db.prepare(`DELETE FROM ${t} WHERE project_id = ?`).run(pid).changes || 0)
       }
@@ -4147,6 +4198,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     )
     if (!chatRows) {
       writeRow()
+      if (next.phase === 'closed' && cur.phase !== 'closed') pruneTerminalTodoWatchForTodo(cur.id)
       const row = readTodoRow(cur.id)
       if (row) row.buildChat = cur.buildChat
       return row
@@ -4156,6 +4208,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       runLog.write(cur.id, chatRows, { replace: replaceChat })
       if (!replaceChat) runLog.trim(cur.id)
     })
+    if (next.phase === 'closed' && cur.phase !== 'closed') pruneTerminalTodoWatchForTodo(cur.id)
     return getTodo(cur.id)
   }
 
@@ -4193,11 +4246,20 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return runLog.appendRuns(id, stored)
   }
 
+  function getRunLogSeqFloor(todoId) {
+    return runLog.seqFloor(String(todoId || ''))
+  }
+
   // Single-table delete of the todo row only. Kept for internal/test use; the todo-action delete RPC goes
   // through deleteTodoCascade so no queue item, schedule, watch or token is left pointing at a missing card.
   function deleteTodo(id) {
-    const res = db.prepare('DELETE FROM todos WHERE id = ?').run(String(id || ''))
-    return { deleted: Number(res.changes || 0) > 0 }
+    const tid = String(id || '')
+    const deleted = atomic('delete_todo', () => {
+      const res = db.prepare('DELETE FROM todos WHERE id = ?').run(tid)
+      if (Number(res.changes || 0) > 0) db.prepare('DELETE FROM kv_state WHERE key = ?').run(runLogSeqKvKey(tid))
+      return Number(res.changes || 0) > 0
+    })
+    return { deleted }
   }
 
   // Every table carrying the card id (no REFERENCES besides todo_watches / todo_queue, so nothing else cascades
@@ -4292,6 +4354,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
         }
       }
       deleted = Number(db.prepare('DELETE FROM todos WHERE id = ?').run(tid).changes || 0) > 0
+      if (deleted) db.prepare('DELETE FROM kv_state WHERE key = ?').run(runLogSeqKvKey(tid))
 
       cascade.attachments = 0
       for (const id of candidates) {
@@ -4334,12 +4397,96 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return mapWatch(db.prepare('SELECT * FROM todo_watches WHERE todo_id = ?').get(String(todoId || '')))
   }
 
-  function listTodoWatches(topicId = '', { accountId } = {}) {
+  function listTodoWatches(topicId = '', { accountId, activeOnly = false } = {}) {
+    const activeGuard = activeOnly
+      ? "EXISTS (SELECT 1 FROM todos d WHERE d.id = todo_watches.todo_id AND d.phase NOT IN ('done', 'closed'))"
+      : ''
     if (topicId) {
-      return db.prepare('SELECT * FROM todo_watches WHERE topic_id = ? ORDER BY updated_at DESC').all(String(topicId)).map(mapWatch)
+      const where = activeGuard ? `WHERE topic_id = ? AND ${activeGuard}` : 'WHERE topic_id = ?'
+      return db.prepare(`SELECT * FROM todo_watches ${where} ORDER BY updated_at DESC`).all(String(topicId)).map(mapWatch)
     }
     const own = accountFilter(accountId, { topic: 'topic_id' })
-    return db.prepare(`SELECT * FROM todo_watches ${own ? `WHERE ${own.sql}` : ''} ORDER BY updated_at DESC`).all(...(own?.params || [])).map(mapWatch)
+    const clauses = [own?.sql, activeGuard].filter(Boolean)
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
+    return db.prepare(`SELECT * FROM todo_watches ${where} ORDER BY updated_at DESC`).all(...(own?.params || [])).map(mapWatch)
+  }
+
+  // #612 Clean up watches whose card is gone or already terminal (done / closed) with no unsettled wake pending delivery.
+  function pruneTerminalTodoWatchForTodo(todoId) {
+    const tid = String(todoId || '').trim()
+    if (!tid) return 0
+    const res = db.prepare(`
+      DELETE FROM todo_watches
+      WHERE todo_id = ?
+        AND (
+          NOT EXISTS (SELECT 1 FROM todos d WHERE d.id = todo_watches.todo_id)
+          OR (
+            EXISTS (SELECT 1 FROM todos d WHERE d.id = todo_watches.todo_id AND d.phase IN ('done', 'closed'))
+            AND NOT EXISTS (
+              SELECT 1 FROM wake_log w
+              WHERE w.todo_id = todo_watches.todo_id AND w.status IN ('pending', 'delivered')
+            )
+          )
+        )
+    `).run(tid)
+    return Number(res.changes || 0)
+  }
+
+  function pruneTerminalTodoWatches() {
+    const res = db.prepare(`
+      DELETE FROM todo_watches
+      WHERE NOT EXISTS (SELECT 1 FROM todos d WHERE d.id = todo_watches.todo_id)
+         OR (
+           EXISTS (SELECT 1 FROM todos d WHERE d.id = todo_watches.todo_id AND d.phase IN ('done', 'closed'))
+           AND NOT EXISTS (
+             SELECT 1 FROM wake_log w
+             WHERE w.todo_id = todo_watches.todo_id AND w.status IN ('pending', 'delivered')
+           )
+         )
+    `).run()
+    return Number(res.changes || 0)
+  }
+
+  // #612 Active (non-terminal) kernel session IDs protected from kernel.sqlite messages compaction:
+  // all build/review sessions of non-terminal todos + all chief/executor sessions of non-archived topics.
+  function listActiveSessionIds() {
+    const ids = new Set()
+    for (const row of iterateRows(db.prepare("SELECT session_id, review_session_id FROM todos WHERE phase NOT IN ('done', 'closed')"))) {
+      if (row.session_id) ids.add(String(row.session_id))
+      if (row.review_session_id) ids.add(String(row.review_session_id))
+    }
+    for (const row of iterateRows(db.prepare('SELECT session_id, executor_sessions_json FROM topics WHERE archived = 0'))) {
+      if (row.session_id) ids.add(String(row.session_id))
+      const execMap = safeParseJson(row.executor_sessions_json, null)
+      if (execMap && typeof execMap === 'object') {
+        for (const sid of Object.values(execMap)) {
+          if (sid) ids.add(String(sid))
+        }
+      }
+    }
+    return [...ids]
+  }
+
+  // #612 Positive terminal session evidence in infinite-code.sqlite: build/review sessions of done/closed todos
+  // and chief/executor sessions of archived topics, excluding any ID still referenced by an active todo or live topic.
+  // Standalone/custom sessions without terminal evidence are never included here (fail-closed default keep).
+  function listTerminalSessionIds() {
+    const active = new Set(listActiveSessionIds())
+    const terminal = new Set()
+    for (const row of iterateRows(db.prepare("SELECT session_id, review_session_id FROM todos WHERE phase IN ('done', 'closed')"))) {
+      if (row.session_id && !active.has(String(row.session_id))) terminal.add(String(row.session_id))
+      if (row.review_session_id && !active.has(String(row.review_session_id))) terminal.add(String(row.review_session_id))
+    }
+    for (const row of iterateRows(db.prepare('SELECT session_id, executor_sessions_json FROM topics WHERE archived = 1'))) {
+      if (row.session_id && !active.has(String(row.session_id))) terminal.add(String(row.session_id))
+      const execMap = safeParseJson(row.executor_sessions_json, null)
+      if (execMap && typeof execMap === 'object') {
+        for (const sid of Object.values(execMap)) {
+          if (sid && !active.has(String(sid))) terminal.add(String(sid))
+        }
+      }
+    }
+    return [...terminal]
   }
 
   function setTodoWatch({ todoId, topicId, reason = '', takeOver = false }) {
@@ -5263,7 +5410,12 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     const fromList = (Array.isArray(from) ? from : (from ? [from] : [])).map(String)
     const guard = fromList.length ? ` AND status IN (${fromList.map(() => '?').join(', ')})` : ''
     const res = db.prepare(`UPDATE wake_log SET ${sets.join(', ')} WHERE id = ?${guard}`).run(...params, String(id || ''), ...fromList)
-    return Number(res.changes || 0) > 0
+    const changed = Number(res.changes || 0) > 0
+    if (changed && (status === 'settled' || status === 'dropped')) {
+      const wakeRow = db.prepare('SELECT todo_id FROM wake_log WHERE id = ?').get(String(id || ''))
+      if (wakeRow?.todo_id) pruneTerminalTodoWatchForTodo(wakeRow.todo_id)
+    }
+    return changed
   }
 
   // Any row (any status) ever written with this key: a time-bucketed resweep key fires at most once.
@@ -5349,11 +5501,24 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return /TEXT|CHAR|CLOB|JSON|STR|ANY/.test(t)
   }
 
-  // Schema-driven discovery of every table/text column in SQLite (excluding attachments itself; memory_history stays in: an undoable edit restores its image link)
-  function listAttachmentReferenceColumns({ tables = null } = {}) {
-    // #298: the memory FTS index only repeats tokens of rows already scanned in «memories». Skipped by exact
-    // name and only while the tables verifiably are that index: any other table is scanned like before.
-    const derived = new Set(memoryFtsTables(db))
+  function isInTransaction(conn) {
+    if (typeof conn.isTransaction === 'boolean') return conn.isTransaction
+    try {
+      conn.exec('BEGIN DEFERRED; ROLLBACK;')
+      return false
+    } catch {
+      return true
+    }
+  }
+
+  // Fresh, cache-free schema-driven discovery of every table/text column in SQLite
+  // (excluding attachments itself; memory_history stays in: an undoable edit restores its image link).
+  // Used directly by all safety/deletion paths (`isAttachmentReferenced`, `referencedAttachmentIds`,
+  // cleanup previews, and cascade deletion) and whenever a transaction is active so JS-side cache
+  // state can never diverge from SQLite across rollbacks or dynamic non-TEXT writes.
+  function discoverAttachmentReferenceColumns({ tables = null } = {}) {
+    // #298 + #610: skip verified derived index tables (memory FTS + attachment owner-ref index).
+    const derived = new Set([...memoryFtsTables(db), ...attachmentRefTables(db)])
     const allTables = db
       .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC`)
       .all()
@@ -5372,16 +5537,22 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     for (const table of targetTables) {
       const cols = db.prepare(`PRAGMA table_info("${table}")`).all()
       const textCols = []
+      const nonTextCols = []
       for (const col of cols) {
         const colName = String(col.name || '')
         if (!SAFE_SQL_IDENT_RE.test(colName)) continue
-        if (isTextDeclaredType(col.type)) {
-          textCols.push(colName)
-          continue
+        if (isTextDeclaredType(col.type)) textCols.push(colName)
+        else nonTextCols.push(colName)
+      }
+      if (nonTextCols.length > 0) {
+        const anyWhere = nonTextCols.map(c => `typeof("${c}") = 'text'`).join(' OR ')
+        if (db.prepare(`SELECT 1 AS hit FROM "${table}" WHERE ${anyWhere} LIMIT 1`).get()) {
+          for (const colName of nonTextCols) {
+            if (db.prepare(`SELECT 1 AS hit FROM "${table}" WHERE typeof("${colName}") = 'text' LIMIT 1`).get()) {
+              textCols.push(colName)
+            }
+          }
         }
-        // Also cover non-TEXT declared columns that actually store string values
-        const hasStr = db.prepare(`SELECT 1 AS hit FROM "${table}" WHERE typeof("${colName}") = 'text' LIMIT 1`).get()
-        if (hasStr) textCols.push(colName)
       }
       if (textCols.length > 0) {
         discovered.push({ table, columns: textCols })
@@ -5390,14 +5561,106 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return discovered
   }
 
-  // Check whether an attachment ID is referenced anywhere across all discovered DB text columns
+  // #610: Trigger-free, rollback-safe cache for `listAttachmentReferenceColumns`.
+  // - Never reads or mutates shared cache inside an uncommitted transaction; after any observed
+  //   transaction commits or rolls back, the next autocommit call forces a full re-check.
+  // - Schema metadata (`sqlite_master` + `PRAGMA table_info`) is invalidated on schema_version /
+  //   data_version changes; same-connection DML (`total_changes()`) invalidates dynamic non-TEXT
+  //   probes and derived-table ownership checks while reusing declared table_info.
+  const refColVersionStmt = db.prepare(`
+    SELECT total_changes() AS tc,
+           (SELECT schema_version FROM pragma_schema_version) AS sv,
+           (SELECT data_version FROM pragma_data_version) AS dv
+  `)
+  let refColSv = -1
+  let refColDv = -1
+  let refColTc = -1
+  let refColSawTx = false
+  let refColAllTables = [] // string[]
+  let refColDerived = new Set()
+  const refColSchemaCache = new Map() // table -> { declaredText: string[], nonText: string[] }
+  const refColResolvedCache = new Map() // table -> string[]
+
+  function listAttachmentReferenceColumns({ tables = null } = {}) {
+    if (isInTransaction(db)) {
+      refColSawTx = true
+      return discoverAttachmentReferenceColumns({ tables })
+    }
+    const { tc, sv, dv } = refColVersionStmt.get()
+    if (refColSawTx || sv !== refColSv || dv !== refColDv) {
+      refColSawTx = false
+      refColSchemaCache.clear()
+      refColResolvedCache.clear()
+      refColAllTables = db
+        .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC`)
+        .all()
+        .map(r => String(r.name || ''))
+        .filter(name => name !== 'attachments' && SAFE_SQL_IDENT_RE.test(name))
+      refColDerived = new Set([...memoryFtsTables(db), ...attachmentRefTables(db)])
+      refColSv = sv
+      refColDv = dv
+      refColTc = tc
+    } else if (tc !== refColTc) {
+      refColDerived = new Set([...memoryFtsTables(db), ...attachmentRefTables(db)])
+      refColResolvedCache.clear()
+      refColTc = tc
+    }
+
+    const activeTables = refColAllTables.filter(name => !refColDerived.has(name))
+    let targetTables = activeTables
+    if (Array.isArray(tables)) {
+      const allowed = new Set(activeTables)
+      targetTables = tables
+        .map(t => String(t || '').trim())
+        .filter(t => SAFE_SQL_IDENT_RE.test(t) && allowed.has(t))
+    }
+
+    const discovered = []
+    for (const table of targetTables) {
+      let cols = refColResolvedCache.get(table)
+      if (!cols) {
+        let meta = refColSchemaCache.get(table)
+        if (!meta) {
+          const declaredText = []
+          const nonText = []
+          for (const col of db.prepare(`PRAGMA table_info("${table}")`).all()) {
+            const colName = String(col.name || '')
+            if (!SAFE_SQL_IDENT_RE.test(colName)) continue
+            if (isTextDeclaredType(col.type)) declaredText.push(colName)
+            else nonText.push(colName)
+          }
+          meta = { declaredText, nonText }
+          refColSchemaCache.set(table, meta)
+        }
+        cols = [...meta.declaredText]
+        if (meta.nonText.length > 0) {
+          const anyWhere = meta.nonText.map(c => `typeof("${c}") = 'text'`).join(' OR ')
+          if (db.prepare(`SELECT 1 AS hit FROM "${table}" WHERE ${anyWhere} LIMIT 1`).get()) {
+            for (const colName of meta.nonText) {
+              if (db.prepare(`SELECT 1 AS hit FROM "${table}" WHERE typeof("${colName}") = 'text' LIMIT 1`).get()) {
+                cols.push(colName)
+              }
+            }
+          }
+        }
+        refColResolvedCache.set(table, cols)
+      }
+      if (cols.length > 0) {
+        discovered.push({ table, columns: [...cols] })
+      }
+    }
+    return discovered
+  }
+
+  // Check whether an attachment ID is referenced anywhere across all freshly discovered DB text columns.
+  // Safety path (deletion protection): intentionally bypasses JS column cache and total_changes inference.
   function isAttachmentReferenced(id, { tables = null } = {}) {
     const target = String(id || '').trim()
     if (!target) return false
     const esc = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     const idRe = new RegExp(`(?<![A-Za-z0-9_-])${esc}(?![A-Za-z0-9_-])`)
 
-    const targets = listAttachmentReferenceColumns({ tables })
+    const targets = discoverAttachmentReferenceColumns({ tables })
     for (const { table, columns } of targets) {
       const selectList = columns.map(c => `"${c}"`).join(', ')
       const whereClause = columns.map(c => `instr("${c}", ?) > 0`).join(' OR ')
@@ -5416,11 +5679,12 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
 
   // #59: the same reference test for many ids in one pass per chunk (one scan per 40 ids instead of one per id:
   // a 186 MB database took ~190 ms per expired attachment, i.e. ~19 s of blocked event loop for 100).
+  // Safety path (cleanup preview & retention deletion): uses fresh column discovery directly.
   function referencedAttachmentIds(ids = [], { tables = null } = {}) {
     const list = [...new Set((ids || []).map(x => String(x || '').trim()).filter(Boolean))]
     const found = new Set()
     if (!list.length) return found
-    const targets = listAttachmentReferenceColumns({ tables })
+    const targets = discoverAttachmentReferenceColumns({ tables })
     for (let i = 0; i < list.length; i += 40) {
       const chunk = list.slice(i, i + 40).filter(id => !found.has(id))
       if (!chunk.length) continue
@@ -5744,9 +6008,28 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return cleanupAttachments({ cutoff, now, dryRun: true })
   }
 
+  // #615 Bounded, batched todo_run_log retention cleanup (terminal cards only; active cards untouched).
+  function pruneRunLogs({ now = nowMs(), env = process.env, fallbackDays = null, ...opts } = {}) {
+    const res = runLog.prune({ ...opts, now, env, fallbackDays })
+    if (res.rowsDeleted > 0) sizesCache = null
+    return res
+  }
+
   // Retention cleanup
-  function runRetentionCleanup({ retentionDays = getSettings().retentionDays, now = nowMs() } = {}) {
-    const cutoff = now - Math.max(1, Number(retentionDays || 30)) * 24 * 60 * 60 * 1000
+  function runRetentionCleanup({
+    retentionDays = getSettings().retentionDays,
+    now = nowMs(),
+    runLogRetention,
+    runLogRetentionEnabled,
+    runLogRetentionDays,
+    runLogMaxRowsPerCard,
+    runLogMaxBytesPerCard,
+    runLogBatchRows,
+    runLogMaxBatches,
+    env = process.env,
+  } = {}) {
+    const effectiveRetentionDays = Math.max(1, Number(retentionDays || 30))
+    const cutoff = now - effectiveRetentionDays * 24 * 60 * 60 * 1000
     const wakeDeleted = Number(db.prepare('DELETE FROM wake_log WHERE created_at < ?').run(cutoff).changes || 0)
     db.prepare(`DELETE FROM notification_deliveries WHERE at < ?
       AND id NOT IN (SELECT id FROM notification_deliveries ORDER BY id DESC LIMIT 20)
@@ -5755,6 +6038,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     const archivedTodos = Number(db.prepare(`
       UPDATE todos SET archived = 1 WHERE archived = 0 AND phase IN ('done', 'closed') AND updated_at < ?
     `).run(cutoff).changes || 0)
+    const watchesDeleted = pruneTerminalTodoWatches()
     const cardsArchived = archiveClosedCards({ cutoff, at: now })
 
     const {
@@ -5764,16 +6048,34 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
       documentsSkippedReasons,
     } = cleanupExpiredDocuments({ cutoff })
 
+    const runLogOpts = runLogRetention === false
+      ? { enabled: false }
+      : {
+          ...(runLogRetention && typeof runLogRetention === 'object' ? runLogRetention : {}),
+          ...(runLogRetentionEnabled !== undefined ? { enabled: runLogRetentionEnabled } : {}),
+          ...(runLogRetentionDays !== undefined ? { days: runLogRetentionDays } : {}),
+          ...(runLogMaxRowsPerCard !== undefined ? { maxRowsPerCard: runLogMaxRowsPerCard } : {}),
+          ...(runLogMaxBytesPerCard !== undefined ? { maxBytesPerCard: runLogMaxBytesPerCard } : {}),
+          ...(runLogBatchRows !== undefined ? { batchRows: runLogBatchRows } : {}),
+          ...(runLogMaxBatches !== undefined ? { maxBatches: runLogMaxBatches } : {}),
+        }
+    const runLogResult = pruneRunLogs({ ...runLogOpts, now, env, fallbackDays: retentionDays })
+
     return {
       cutoff,
       wakeDeleted,
       tokensDeleted,
       archivedTodos,
+      watchesDeleted,
       cardsArchived,
       documentsDeleted,
       documentsBytesFreed,
       documentsSkipped,
       documentsSkippedReasons,
+      runLogRowsDeleted: runLogResult.rowsDeleted,
+      runLogBytesFreed: runLogResult.bytesFreed,
+      runLogCardsPruned: runLogResult.cardsPruned,
+      runLogRetention: runLogResult,
       ...cleanupAttachments({ cutoff, now }),
     }
   }
@@ -6164,11 +6466,17 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
 
   // Consume the queue row only after runtime admission. Keep just the execution constraints
   // on the card, never the generated worker prompt, and leave the queue free for later notes.
-  function acceptTodoBuild(todoId, { withPlan, instructions, dispatchId }, sourceId = dispatchId) {
+  function acceptTodoBuild(todoId, { withPlan, instructions, dispatchId, autoRework = false, autoReworkMeta = null }, sourceId = dispatchId) {
     db.exec('SAVEPOINT accept_build')
     try {
       db.prepare('UPDATE todos SET build_intent_json = ? WHERE id = ?')
-        .run(JSON.stringify({ withPlan, instructions, dispatchId }), todoId)
+        .run(JSON.stringify({
+          withPlan,
+          instructions,
+          dispatchId,
+          ...(autoRework ? { autoRework: true } : {}),
+          ...(autoRework && autoReworkMeta ? { autoReworkMeta } : {}),
+        }), todoId)
       db.prepare('DELETE FROM todo_queue WHERE todo_id = ? AND dispatch_id = ?').run(todoId, sourceId)
       db.exec('RELEASE accept_build')
     } catch (err) {
@@ -6755,33 +7063,39 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     return out
   }
 
-  // #248: Discover project/topic/todo owner scopes that reference each attachment ID across all
-  // scoped DB tables (schema-driven text column discovery, no hardcoded field allowlist).
+  // #610: Indexed owner-scope lookup across the 6 scoped tables (initialized at the end of openCoreDb).
+  const attachmentRefs = createAttachmentRefIndex(db, { listAttachmentReferenceColumns, log })
+
+  // #248 + #610: Discover project/topic/todo owner scopes that reference each attachment ID across all
+  // scoped DB tables via the incrementally maintained index (covering both `att-...` and legacy IDs).
+  // Falls back to a read-only scoped scan ONLY when the index is disabled due to a foreign table name conflict.
   function getAttachmentOwnerScopes(ids = [], { excludeCardId = '' } = {}) {
     const unique = [...new Set((ids || []).map(x => String(x || '').trim()).filter(Boolean))]
     const out = new Map(unique.map(id => [id, []]))
     if (!unique.length) return out
     const skipCard = String(excludeCardId || '').trim()
-    const scopedTables = ['documents', 'todos', 'topics', 'topic_messages', 'cards', 'memories']
-    const targets = listAttachmentReferenceColumns({ tables: scopedTables })
+
+    if (attachmentRefs.lookupIndexedScopes(unique, out, { excludeCardId: skipCard })) {
+      return out
+    }
+
+    const targets = listAttachmentReferenceColumns({ tables: [...ATTACHMENT_REF_SCOPED_TABLES] })
     const patterns = unique.map(id => [
       id,
       new RegExp(`(?<![A-Za-z0-9_-])${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_-])`),
     ])
 
-    const recordMatches = (row, cols, ref) => {
-      for (const [id, re] of patterns) {
-        for (const col of cols) {
-          const val = row[col]
-          if (typeof val === 'string' && val.includes(id) && re.test(val)) {
-            out.get(id).push(ref)
-            break
-          }
+    const recordMatches = (row, cols, ref, targetId, targetRe) => {
+      for (const col of cols) {
+        const val = row[col]
+        if (typeof val === 'string' && val.includes(targetId) && targetRe.test(val)) {
+          out.get(targetId).push(ref)
+          break
         }
       }
     }
 
-    for (const [id] of patterns) {
+    for (const [id, re] of patterns) {
       for (const { table, columns } of targets) {
         if (!columns.length) continue
         if (table === 'topic_messages') {
@@ -6789,7 +7103,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
           const where = columns.map(c => `instr(tm."${c}", ?) > 0`).join(' OR ')
           const sql = `SELECT tm.topic_id AS _tid, COALESCE(t.project_id, '') AS _pid, ${sel} FROM "topic_messages" tm LEFT JOIN "topics" t ON t.id = tm.topic_id WHERE ${where}`
           for (const row of iterateRows(db.prepare(sql), ...columns.map(() => id))) {
-            recordMatches(row, columns, { projectId: String(row._pid || ''), topicId: String(row._tid || ''), todoId: '' })
+            recordMatches(row, columns, { projectId: String(row._pid || ''), topicId: String(row._tid || ''), todoId: '' }, id, re)
           }
           continue
         }
@@ -6798,15 +7112,15 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
         const params = columns.map(() => id)
         if (table === 'documents') {
           for (const row of iterateRows(db.prepare(`SELECT project_id AS _pid, topic_id AS _tid, todo_id AS _cid, ${sel} FROM "documents" WHERE ${where}`), ...params)) {
-            recordMatches(row, columns, { projectId: String(row._pid || ''), topicId: String(row._tid || ''), todoId: String(row._cid || '') })
+            recordMatches(row, columns, { projectId: String(row._pid || ''), topicId: String(row._tid || ''), todoId: String(row._cid || '') }, id, re)
           }
         } else if (table === 'todos') {
           for (const row of iterateRows(db.prepare(`SELECT id AS _cid, project_id AS _pid, topic_id AS _tid, ${sel} FROM "todos" WHERE ${where}`), ...params)) {
-            recordMatches(row, columns, { projectId: String(row._pid || ''), topicId: String(row._tid || ''), todoId: String(row._cid || '') })
+            recordMatches(row, columns, { projectId: String(row._pid || ''), topicId: String(row._tid || ''), todoId: String(row._cid || '') }, id, re)
           }
         } else if (table === 'topics') {
           for (const row of iterateRows(db.prepare(`SELECT id AS _tid, project_id AS _pid, ${sel} FROM "topics" WHERE ${where}`), ...params)) {
-            recordMatches(row, columns, { projectId: String(row._pid || ''), topicId: String(row._tid || ''), todoId: '' })
+            recordMatches(row, columns, { projectId: String(row._pid || ''), topicId: String(row._tid || ''), todoId: '' }, id, re)
           }
         } else if (table === 'cards') {
           const sql = skipCard
@@ -6814,12 +7128,12 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
             : `SELECT project_id AS _pid, topic_id AS _tid, todo_id AS _cid, ${sel} FROM "cards" WHERE ${where}`
           const cardParams = skipCard ? [skipCard, ...params] : params
           for (const row of iterateRows(db.prepare(sql), ...cardParams)) {
-            recordMatches(row, columns, { projectId: String(row._pid || ''), topicId: String(row._tid || ''), todoId: String(row._cid || '') })
+            recordMatches(row, columns, { projectId: String(row._pid || ''), topicId: String(row._tid || ''), todoId: String(row._cid || '') }, id, re)
           }
         } else if (table === 'memories') {
           for (const row of iterateRows(db.prepare(`SELECT scope AS _mscope, scope_id AS _mscope_id, source_topic_id AS _tid, source_todo_id AS _cid, ${sel} FROM "memories" WHERE ${where}`), ...params)) {
             if (String(row._mscope || '') === 'project' && String(row._mscope_id || '')) {
-              recordMatches(row, columns, { projectId: String(row._mscope_id), topicId: String(row._tid || ''), todoId: String(row._cid || '') })
+              recordMatches(row, columns, { projectId: String(row._mscope_id), topicId: String(row._tid || ''), todoId: String(row._cid || '') }, id, re)
             }
           }
         }
@@ -6886,12 +7200,16 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     if (topicId) { clauses.push('topic_id = ?'); params.push(String(topicId)) }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
     const lim = Math.max(1, Math.min(500, Math.floor(Number(limit)) || 50))
-    return db.prepare(`SELECT * FROM applied_settlements ${where} ORDER BY applied_at DESC, rowid DESC LIMIT ?`).all(...params, lim).map(mapAppliedSettlement)
+    // Append-only ledger: order by rowid DESC (not wall-clock applied_at) so a backward NTP/VM
+    // clock step between two settlements cannot invert recency (#605); applied_at stays for display/retention.
+    return db.prepare(`SELECT * FROM applied_settlements ${where} ORDER BY rowid DESC LIMIT ?`).all(...params, lim).map(mapAppliedSettlement)
   }
 
   // #298: every memory in force is in the index from here on (rows seeded, migrated or imported before this
   // open included). Switched off, an index that already exists is still kept up to date, none is created.
   memoryFts.start({ create: memoryRelevanceEnabled() })
+  // #610: maintain indexed attachment owner-scopes across the 6 scoped tables.
+  attachmentRefs.start()
 
   return {
     db,
@@ -7003,6 +7321,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     appendTodoChat,
     appendTodoChatEntries,
     appendTodoRunLog,
+    getRunLogSeqFloor,
     runLogMigration,
     deleteTodo,
     deleteTodoCascade,
@@ -7012,6 +7331,9 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     listTodoWatches,
     setTodoWatch,
     removeTodoWatch,
+    pruneTerminalTodoWatches,
+    listActiveSessionIds,
+    listTerminalSessionIds,
     enqueueTodoBuild,
     prepareTodoBuild,
     acceptTodoBuild,
@@ -7069,6 +7391,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     getAttachment,
     getAttachmentsByIds,
     getAttachmentOwnerScopes,
+    rebuildAttachmentOwnerRefs: () => attachmentRefs.rebuild(),
     getAttachmentBySha256,
     incrementAttachmentReuse,
     countAttachments,
@@ -7080,6 +7403,7 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     isAttachmentReferenced,
     referencedAttachmentIds,
     runRetentionCleanup,
+    pruneRunLogs,
     previewAttachmentCleanup,
     pruneAppliedSettlements,
     storageStats,
@@ -7122,7 +7446,10 @@ export function openCoreDb({ dataDir, workspaceDir = '', defaultHarness = 'herme
     listCardObservations,
     recordCardObservation,
     artifacts,
-    close() { try { db.close(); return true } catch { return false } },
+    close() {
+      try { if (attachmentRefs.isAvailable()) attachmentRefs.flush({ updateState: true }) } catch {}
+      try { db.close(); return true } catch { return false }
+    },
   }
 }
 

@@ -1,4 +1,4 @@
-// The one centred model dialog: the topic picker (ModelPicker) and the agent form (ModelCombobox) both render it, so
+// Shared model dialog (a sheet on mobile): the topic picker (ModelPicker) and the agent form (ModelCombobox) both render it, so
 // search, provider chips, keyboard handling and visibility management are the same.
 //
 // Two modes. Selecting filters the catalog, keeping presets and the current / queued model even when hidden.
@@ -8,11 +8,16 @@ import React, { useEffect, useId, useMemo, useRef, useState, useSyncExternalStor
 import { createPortal } from 'react-dom'
 import { Check, Eye, EyeOff, RefreshCw, Search, X } from 'lucide-react'
 import ModelProviderSelect from './ModelProviderSelect.jsx'
+import { AgentAvatar } from './AgentAvatar.jsx'
+import EngineLogo from './EngineLogo.jsx'
+import { IconButton } from './affectui/icon-button-clean.tsx'
+import { EffortMeter } from './EffortSlider.jsx'
 import useBackLayer from './useBackLayer.js'
 import useDialogFocus from './useDialogFocus.js'
+import useBackdropDismiss from './useBackdropDismiss.js'
 import { formatContextWindowLabel } from '../lib/api.js'
 import { isImeComposing } from '../lib/ime.js'
-import { flattenPickerItems, movePickerIndex } from '../lib/model-picker.js'
+import { effortOptionsForModel, flattenPickerItems, movePickerIndex } from '../lib/model-picker.js'
 import { filterPickerProviders, providerChoices } from '../lib/model-providers.js'
 import { hiddenModels, manageableModelGroups, selectableModelGroups } from '../lib/model-visibility.js'
 import { LAYER } from '../lib/phone-nav.js'
@@ -23,6 +28,7 @@ import { LAYER } from '../lib/phone-nav.js'
  */
 export default function ModelSelectModal({
   testId,
+  agent = null,
   title,
   subtitle = '',
   label,
@@ -52,6 +58,13 @@ export default function ModelSelectModal({
 
   const typed = query.trim()
   const allGroups = useMemo(() => getGroups(''), [localeTag(), getGroups])
+  // Size from the whole catalog. Filtering, hiding models and managing them
+  // must not move the search field while the user is typing.
+  const catalogRows = useMemo(() => {
+    const rows = flattenPickerItems(allGroups)
+    const providers = new Set(rows.map(item => item.providerLabel).filter(Boolean))
+    return rows.length + allGroups.length + Number(providers.size > 1)
+  }, [allGroups])
   const matches = useMemo(() => (typed ? getGroups(typed) : allGroups), [getGroups, typed, allGroups])
   const everything = useMemo(() => manageableModelGroups(allGroups, hidden), [allGroups, hidden])
   const listed = useMemo(
@@ -86,8 +99,9 @@ export default function ModelSelectModal({
     searchRef.current?.focus({ preventScroll: true })
   }
   const onDismiss = managing ? finishManaging : close
+  const backdrop = useBackdropDismiss(onDismiss)
   // The shared focus hook also fits the backdrop above the phone keyboard.
-  useDialogFocus(dialogRef, { open: !closing, onEscape: onDismiss })
+  useDialogFocus(dialogRef, { open: !closing, onEscape: onDismiss, cycleTab: true })
   useBackLayer(!closing, LAYER.dialog, close)
   useBackLayer(!closing && managing, LAYER.dialog, finishManaging)
   useEffect(() => { if (provider && !selected) setProvider('') }, [provider, selected])
@@ -134,7 +148,10 @@ export default function ModelSelectModal({
     const context = item.contextWindow ? formatContextWindowLabel(item.contextWindow) : ''
     const main = (
       <span className="ic-model-option-main">
-        <span className="ic-model-option-name">{item.short}</span>
+        <span className="ic-model-option-name">
+          {item.short}
+          {item.effort && <EffortMeter options={effortOptionsForModel(item)} value={item.effort} />}
+        </span>
         {item.sub && <span className="ic-model-option-sub">{item.sub}</span>}
       </span>
     )
@@ -199,14 +216,12 @@ export default function ModelSelectModal({
       data-testid={`${testId}-backdrop`}
       data-presence={closing ? 'closing' : 'open'}
       inert={closing ? true : undefined}
-      onClick={e => {
-        e.stopPropagation() // React events cross the portal: the page underneath must not see them
-        if (e.target === e.currentTarget) onDismiss()
-      }}
+      {...backdrop}
     >
       <div
         ref={dialogRef}
         className={`ic-modal ic-model-select${closing ? ' is-closing' : ''}`}
+        style={{ '--model-catalog-rows': catalogRows }}
         role="dialog"
         aria-modal="true"
         aria-label={managing ? translate('modelSelect.manageDialogTitle') : label || title}
@@ -217,6 +232,9 @@ export default function ModelSelectModal({
         onKeyDown={onKeyDown}
       >
         <div className="ic-modal-head">
+          {agent && !managing && (
+            <span className="ic-model-owner" aria-hidden="true"><AgentAvatar agent={agent} size={34} /></span>
+          )}
           <div className="ic-model-picker-title">
             <strong>{managing ? translate('modelSelect.manageDialogTitle') : title}</strong>
             {managing
@@ -224,35 +242,32 @@ export default function ModelSelectModal({
               : subtitle && <span className="ic-hint">{subtitle}</span>}
           </div>
           {onRefresh && (
-            <button
-              type="button"
-              className="ic-btn icon sm ghost"
+            <IconButton
+              className="ic-model-head-action"
               disabled={refreshing || refreshDisabled}
               onClick={() => onRefresh()}
-              aria-label={translate('models.refreshModels')}
+              label={translate('models.refreshModels')}
               title={translate('models.refreshModelsForInstalledEngines')}
               data-testid={`${testId}-refresh`}
-            >
-              <RefreshCw size={14} className={refreshing ? 'ic-spin' : ''} />
-            </button>
+              icon={<RefreshCw size={16} className={refreshing ? 'ic-spin' : ''} />}
+            />
           )}
-          <button
-            type="button"
-            className="ic-btn icon sm ghost"
+          <IconButton
+            className="ic-model-head-action"
             onClick={onDismiss}
-            aria-label={managing ? translate('modelSelect.done') : translate('common.close')}
+            label={managing ? translate('modelSelect.done') : translate('common.close')}
             title={managing ? translate('modelSelect.done') : translate('models.closeEsc')}
             data-testid={`${testId}-close`}
-          >
-            <X size={14} />
-          </button>
+            icon={managing ? <Check size={16} /> : <X size={16} />}
+          />
         </div>
         <div className="ic-modal-body">
           <div className="ic-model-filters">
-            <label className="ic-model-picker-search">
-              <Search size={14} aria-hidden="true" />
+            <div className="ic-model-picker-search">
+              <label htmlFor={listId + '-search'}><Search size={15} aria-hidden="true" /></label>
               <input
                 ref={searchRef}
+                id={listId + '-search'}
                 type="search"
                 data-autofocus
                 value={query}
@@ -264,7 +279,20 @@ export default function ModelSelectModal({
                 autoComplete="off"
                 data-testid={`${testId}-search`}
               />
-            </label>
+              {query && (
+                <IconButton
+                  className="ic-model-clear-action"
+                  label={translate('models.clearSearch')}
+                  data-testid={`${testId}-clear-search`}
+                  onMouseDown={e => e.preventDefault()}
+                  onClick={() => {
+                    setQuery('')
+                    searchRef.current?.focus({ preventScroll: true })
+                  }}
+                  icon={<X size={13} />}
+                />
+              )}
+            </div>
             <button
               type="button"
               className={`ic-chip-btn ic-model-select-manage${managing ? ' active' : ''}`}
@@ -299,8 +327,13 @@ export default function ModelSelectModal({
                 <div key={group.harness} className="ic-model-picker-group" role="group" aria-label={group.label} data-testid={`${testId}-group`}>
                   {group.label && (
                     <div className="ic-model-picker-group-label">
-                      {group.state && <span className={`ic-engine-dot is-${group.state}`} aria-hidden="true" />}
+                      {group.harness && (
+                        <span className="ic-model-engine" aria-hidden="true">
+                          <EngineLogo harnessId={group.harness} name={group.label} size={21} testId="model-group-logo" />
+                        </span>
+                      )}
                       <span>{group.label}</span>
+                      {group.state && <span className={`ic-engine-dot is-${group.state}`} aria-hidden="true" />}
                       <span className="ic-model-picker-group-count">{group.items.length}</span>
                     </div>
                   )}

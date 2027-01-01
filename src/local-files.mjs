@@ -374,18 +374,36 @@ export function resolveSafeLocalFile({
       const bst = fstatPathNoFollow(baseReal)
       if (bst && !bst.isDirectory()) baseDirReal = dirname(baseReal)
     } catch {}
-    // Keep relative links in nested Markdown previews inside the original card or topic.
+    // Keep relative links in nested Markdown previews inside the original card or topic
+    // (both admin `<workspace>/adhoc/<key>` and per-account `<workspace>/accounts/<accountId>/adhoc/<key>`).
     const workspace = workspaceDir || db?.getAdhocProject?.()?.repoPath
     const root = workspace && tryRealpath(workspace)
-    const adhoc = workspace && [workspace, root].filter(Boolean).map(dir => resolve(dir, 'adhoc'))
-      .find(dir => normFs(baseExpanded).startsWith(normFs(dir) + sep))
-    const subdir = adhoc && relative(adhoc, baseExpanded)
+    let adhocScope = null
+    if (workspace) {
+      const normBase = normFs(baseExpanded)
+      for (const dir of [workspace, root].filter(Boolean)) {
+        const direct = resolve(dir, 'adhoc')
+        if (normBase.startsWith(normFs(direct) + sep)) {
+          adhocScope = { base: direct, prefix: ['adhoc'] }
+          break
+        }
+        const accountsDir = resolve(dir, 'accounts')
+        if (normBase.startsWith(normFs(accountsDir) + sep)) {
+          const rest = relative(accountsDir, baseExpanded).split(sep)
+          if (rest.length >= 3 && ADHOC_WORKSPACE_KEY_RE.test(rest[0]) && rest[1] === 'adhoc') {
+            adhocScope = { base: resolve(accountsDir, rest[0], 'adhoc'), prefix: ['accounts', rest[0], 'adhoc'] }
+            break
+          }
+        }
+      }
+    }
+    const subdir = adhocScope && relative(adhocScope.base, baseExpanded)
     const key = subdir && subdir.split(sep)[0]
     if (key && ADHOC_WORKSPACE_KEY_RE.test(key)) {
-      if (!root || normFs(baseReal) !== normFs(join(root, 'adhoc', subdir)) || baseDirReal !== baseReal || reqPath.split('/').includes('..')) {
+      if (!root || normFs(baseReal) !== normFs(join(root, ...adhocScope.prefix, subdir)) || baseDirReal !== baseReal || reqPath.split('/').includes('..')) {
         throw makeFileError('临时任务相对路径越界或目录无效', { status: 403, reason: 'outside_root' })
       }
-      pinnedProjectRoot = join(root, 'adhoc', key)
+      pinnedProjectRoot = join(root, ...adhocScope.prefix, key)
     }
     candidate = resolve(baseDirReal, reqPath)
   } else if (projectId) {

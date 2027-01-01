@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react'
+import { Choice } from './FormChoice.jsx'
 import { ArrowUpRight, CheckCircle2, Cloud, Globe, Link2, Network, Power, QrCode, RefreshCw, ShieldCheck, ShieldAlert, Trash2 } from 'lucide-react'
 import { copyTextSafe, remoteAccess } from '../lib/api.js'
 import { t } from '../lib/i18n/index.js'
@@ -78,18 +79,14 @@ function BoardSettings({ data, run, busy }) {
           <a className="ic-mono" data-testid="remote-origin" href={data.board.origin} {...outside}>{data.board.origin}</a>
           {data.board.fallback && <small>{t('remote.fallback')}</small>}
         </div>
-        <select className="ic-input" value={mode} aria-label={t('remote.board')} data-testid="remote-mode"
-          onChange={e => edit({ mode: e.target.value })}>
-          {['follow', 'selected', 'manual'].map(key => <option key={key} value={key}>{t('remote.mode.' + key)}</option>)}
-        </select>
+        <Choice value={mode} aria-label={t('remote.board')} data-testid="remote-mode"
+          onChange={mode => edit({ mode })} options={['follow', 'selected', 'manual'].map(value => ({ value, label: t('remote.mode.' + value) }))} />
       </div>
       {mode === 'manual' && <input className="ic-input" data-testid="remote-manual" type="url" value={manual} onChange={e => edit({ manual: e.target.value })}
         aria-label={t('remote.mode.manual')} placeholder="https://desk.example.org" />}
       {mode === 'selected' && (
-        <select className="ic-input" aria-label={t('remote.mode.selected')} value={selected} onChange={e => edit({ selected: e.target.value })}>
-          <option value="">{t('remote.choose')}</option>
-          {data.entries.map(e => <option key={e.id} value={e.id}>{e.origin}</option>)}
-        </select>
+        <Choice aria-label={t('remote.mode.selected')} value={selected} onChange={selected => edit({ selected })}
+          options={[{ value: '', label: t('remote.choose') }, ...data.entries.map(e => ({ value: e.id, label: e.origin }))]} />
       )}
       {draft && <div className="ic-ra-line">
         {stale && <small role="alert">{reason('stale')}</small>}
@@ -117,7 +114,9 @@ export default function RemoteAccessSettings({ Switch, notify, onSecurity, hosts
   const [error, setError] = useState('')
   const tunnel = data?.tunnel
   const selection = tunnel?.selection
-  useHoldPage('settings-remote', Boolean(token || external || domain || (prefix && prefix !== selection?.prefix)))
+  // A failed check keeps its address editable, but it has already been submitted.
+  // Typing again clears the result and protects the new draft.
+  useHoldPage('settings-remote', Boolean(token || (external && !rejected) || domain || (prefix && prefix !== selection?.prefix)))
   useEffect(() => {
     if (!selection) return
     setPrefix(selection.prefix)
@@ -224,13 +223,16 @@ export default function RemoteAccessSettings({ Switch, notify, onSecurity, hosts
           </div>
           <small>{t('remote.scopes')} <a {...outside} href="https://dash.cloudflare.com/profile/api-tokens">{t('remote.create')}</a></small>
           <div className="ic-ra-grid">
-            <label>{t('remote.domain')}
-              <select className="ic-input" disabled={!zones.length || !!busy} value={choice} data-testid="remote-zone" onChange={e => inspect(e.target.value)}>
-                <option value="">{zones.length ? t('remote.chooseZone') : t('remote.awaitZone')}</option>
-                {!listed && zoneName && <option value={choice} disabled>{zoneName}</option>}
-                {zones.map(z => <option key={z.id} value={z.id}>{z.name}{z.active ? '' : t('remote.pending')}</option>)}
-              </select>
-            </label>
+            <div className="ic-ra-zone">
+              <label htmlFor="remote-zone">{t('remote.domain')}</label>
+              <Choice id="remote-zone" disabled={!zones.length || !!busy} value={choice} data-testid="remote-zone"
+                aria-label={t('remote.domain')} onChange={id => inspect(id)}
+                options={[
+                  { value: '', label: zones.length ? t('remote.chooseZone') : t('remote.awaitZone') },
+                  ...(!listed && choice && zoneName ? [{ value: choice, label: zoneName, disabled: true }] : []),
+                  ...zones.map(z => ({ value: z.id, label: z.name + (z.active ? '' : t('remote.pending')) })),
+                ]} />
+            </div>
             <label>{t('remote.prefix')}
               <input className="ic-input" value={prefix} data-testid="remote-prefix" disabled={!choice} placeholder="desk"
                 onChange={e => setPrefix(e.target.value)} />
@@ -299,14 +301,12 @@ customDomains = ["desk.example.org"]`}</pre>
             <Switch checked={data.lan.enabled} testId="remote-lan" disabled={!!busy} label={t('remote.lanSwitch')} onChange={lan => prefs({ lan }, 'lan')} />
           </div>
           {data.lan.errors.length > 0 && <small role="alert">{reason('lan')} {data.lan.errors.join(', ')}</small>}
-          <label className="ic-ra-line">
-            <strong className="ic-ra-grow">{t('remote.routing')}</strong>
-            <select className="ic-input" value={data.preference} disabled={!!busy} data-testid="remote-preference"
-              onChange={e => prefs({ preference: e.target.value }, 'route')}>
-              <option value="lan_first">{t('remote.lanFirst')}</option>
-              <option value="always_public">{t('remote.public')}</option>
-            </select>
-          </label>
+          <div className="ic-ra-line">
+            <strong className="ic-ra-grow"><label htmlFor="remote-preference">{t('remote.routing')}</label></strong>
+            <Choice id="remote-preference" value={data.preference} disabled={!!busy} data-testid="remote-preference"
+              aria-label={t('remote.routing')} onChange={preference => prefs({ preference }, 'route')}
+              options={[{ value: 'lan_first', label: t('remote.lanFirst') }, { value: 'always_public', label: t('remote.public') }]} />
+          </div>
           <small>{data.preference === 'lan_first' ? t('remote.handoff') : t('remote.publicOnly')}</small>
         </div>
         {data.lan.urls.map(url => <Address key={url} url={url} notify={notify} />)}

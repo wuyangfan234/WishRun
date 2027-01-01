@@ -21,3 +21,7 @@ frontend/node_modules/
 # frontend build output: never committed, rebuilt by main.mjs before listening and by `npm test` (pretest)
 # (scripts/ensure-web-dist.mjs). Brand assets such as web/logo.svg stay in the repo.
 web/dist/
+
+# 官网源码 website/：依赖单独安装（npm ci --prefix website），本机密钥只放 .env.local，都不入库
+website/node_modules/
+.env.local

@@ -4,6 +4,7 @@ import { createQuotaAutoRefresh, mergeQuotaRows } from './lib/quota-auto-refresh
 import {
   ChevronLeft,
   FolderPlus,
+  GitBranch,
   Keyboard,
   LogOut,
   Menu,
@@ -66,6 +67,7 @@ import { changesDeckCards, countPendingCardsByTopic, fetchDeckCards, findPending
 import { withTopicParam } from './lib/topic-locator.js'
 import { installGlobalImeGuard } from './lib/ime.js'
 import { applyPalette, readStoredPalette } from './lib/theme.js'
+import { applyUiScale, readUiScale, showUiScale } from './lib/ui-scale.js'
 import { runThemeTransition } from './lib/theme-transition.js'
 import { isReducedMotion } from './lib/motion.js'
 import { LAYER, PHONE_TABS, countLabel, createPhoneHistory, initialPhoneState, phoneLayers, phoneTabOf, tapPhoneTab } from './lib/phone-nav.js'
@@ -85,6 +87,7 @@ import { assignTopicPayload, isTopicRunning, readTopicScope, topicStats, writeTo
 import {
   TOPIC_READ_CURSORS_KEY,
   latestTopicReply,
+  markAllTopicsRead,
   markTopicRead,
   mergeTopicReadCursors,
   newerReply,
@@ -96,6 +99,7 @@ import {
   writeTopicReadCursors,
 } from './lib/topic-unread.js'
 import { newTopicPayload, shouldFollowTopicProject, topicProject } from './lib/topic-ownership.js'
+import { topicArchiveConfirm } from './lib/topic-archive-guard.js'
 import { createNotificationCenter, executeNotificationPlan, installAudioUnlock } from './lib/notifications.js'
 import {
   BrandHeroIllustration,
@@ -126,10 +130,11 @@ import { QUOTA_VIEW_ID } from './lib/quota-view.js'
 import SchedulesView from './components/SchedulesView.jsx'
 import SettingsView from './components/SettingsView.jsx'
 import { ACCOUNT_STORAGE_KEY, accountSwitched, isForeignSnapshot, isMember } from './lib/account.js'
-import { sidebarUpdate, useSelfUpdate } from './lib/self-update.js'
+import { reloadAfterUpdate, sidebarUpdate, useSelfUpdate } from './lib/self-update.js'
 import { normalizeSettingsTab, settingsTabLabel } from './lib/settings-view.js'
 import ShortcutsDialog from './components/ShortcutsDialog.jsx'
 import PaneResizeHandle from './components/PaneResizeHandle.jsx'
+import RunningTasksPill from './components/RunningTasksPill.jsx'
 import Sidebar from './components/Sidebar.jsx'
 import ToastStack, { useToasts } from './components/ToastStack.jsx'
 import TodoDetailDrawer from './components/TodoDetailDrawer.jsx'
@@ -295,7 +300,11 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   // still name a card that was closed since.
   const [resumed] = useState(() => takeResume())
   const [view, setView] = useState(resumed.view || 'workbench')
+  const [boardRevealSeq, setBoardRevealSeq] = useState(0)
+  const consumeBoardReveal = useCallback(() => setBoardRevealSeq(0), [])
   const [selectedAgentId, setSelectedAgentId] = useState('')
+  const [createTarget, setCreateTarget] = useState('')
+  const consumeCreate = useCallback(() => setCreateTarget(''), [])
   const [knowledgeTab, setKnowledgeTab] = useState('memories')
   const [tidyOwner, setTidyOwner] = useState(null)
   const [knowledgeFocus, setKnowledgeFocus] = useState(null) // { tab, id, seq }
@@ -303,8 +312,10 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   const [settingsTab, setSettingsTab] = useState(() => normalizeSettingsTab(resumed.settingsTab, member))
   const [settingsFocus, setSettingsFocus] = useState(null) // { id } of the section to scroll to, new for every request
   const viewDirtyRef = useRef(false)
-  const handleViewDirtyChange = useCallback(isDirty => {
+  const settingsEditorRef = useRef(false)
+  const handleViewDirtyChange = useCallback((isDirty, editing = false) => {
     viewDirtyRef.current = Boolean(isDirty)
+    settingsEditorRef.current = editing
     holdPage('view', isDirty, { settles: '.ic-view-panel' })
   }, [])
   const [refreshingQuotas, setRefreshingQuotas] = useState(false)
@@ -414,10 +425,12 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   }, [])
   // Keep the sidebar and its gesture outside the keyed panel across view switches.
   const bodyRef = useRef(null)
+  const [uiScale, setUiScale] = useState(() => showUiScale(readUiScale()))
+  const handleUiScaleChange = useCallback(next => setUiScale(applyUiScale(next)), [])
   const sidebar = useSidebarMotion(bodyRef, isMobile, sidebarRail, next => {
     setSidebarRail(next)
     writeSidebarRail(next)
-  })
+  }, isMobile ? 1 : uiScale / 100)
   const sidebarWidth = sidebar.width
   const toggleRef = useRef(sidebar.toggle)
   toggleRef.current = sidebar.toggle
@@ -963,6 +976,15 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
       cursors: topicReadCursors, replies: topicReplies, runningOf: tp => isTopicRunning(tp, stats.get(tp.id)),
     })
   }, [isMobile, topics, todos, state?.todoCounts, topicReadCursors, topicReplies, readingTopicId])
+  const handleMarkAllTopicsRead = useCallback(() => {
+    if (!topicReadCursors) return
+    const stats = topicStats(todos, state?.todoCounts?.byTopic)
+    const next = markAllTopicsRead(topicReadCursors, listedTopics(topics), {
+      replies: topicReplies,
+      runningOf: tp => isTopicRunning(tp, stats.get(tp.id)),
+    })
+    if (next !== topicReadCursors) setTopicReadCursors(writeTopicReadCursors(next))
+  }, [topicReadCursors, topics, todos, state?.todoCounts, topicReplies])
 
   // #80 Ownership is written through the existing update-topic RPC (projectId '' = unassigned).
   const handleAssignTopic = useCallback(async (topic, projectId) => {
@@ -1004,8 +1026,20 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   }, [applySnapshot, refreshState, notify])
 
   // #59 Archive / restore (audited by the kernel; an archived topic is never woken). Restoring clears the idle clock.
+  const stateRef = useRef(state)
+  stateRef.current = state
+  const archivingTopicsRef = useRef(new Set())
   const handleArchiveTopic = useCallback(async (topic, archived) => {
+    if (archivingTopicsRef.current.has(topic.id)) return
+    archivingTopicsRef.current.add(topic.id)
     try {
+      if (archived) {
+        // A rule may have changed in another tab. Read the latest snapshot only after the request settles.
+        const live = await rpc('list-schedules', { enabled: true, withRuns: false }, { signal: AbortSignal.timeout(5000) }).catch(() => null)
+        const snap = stateRef.current
+        const ask = topicArchiveConfirm(topic, live?.schedules ?? snap?.schedules, snap?.todos)
+        if (ask && !await confirm({ ...ask, detail: ask.lines.map((line, i) => <div key={i}>{line}</div>) })) return
+      }
       const res = await rpc('archive-topic', { topicId: topic.id, archived: Boolean(archived) })
       if (res?.state) applySnapshot(res.state)
       else await refreshState()
@@ -1014,8 +1048,10 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
         : translate('topic.restored', { title: topic.title }), 'success')
     } catch (err) {
       notify(String(err?.message || err), 'error')
+    } finally {
+      archivingTopicsRef.current.delete(topic.id)
     }
-  }, [applySnapshot, refreshState, notify])
+  }, [applySnapshot, confirm, refreshState, notify])
 
   // Address bar follows the active topic (?topic=<id>) through replaceState: no history entry, every other parameter
   // (?todo= …) and the hash kept, and the view is never touched. A reload lands on the same topic through the
@@ -1098,6 +1134,13 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     testId: 'confirm-leave-dirty-view',
   }), [confirm])
 
+  const confirmSectionChange = useCallback(() => confirm({
+    title: translate('app.unsavedChanges'),
+    message: translate('settings.discardEditor'),
+    confirmLabel: translate('app.discardAndLeave'),
+    testId: 'confirm-leave-dirty-view',
+  }), [confirm])
+
   // Runs `go` now, or after 「discard」 when the current page has unsaved edits and `targetView` is another page.
   const leaveFor = async (targetView, go) => {
     if (viewDirtyRef.current && targetView !== view) {
@@ -1108,7 +1151,16 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   }
   leaveForRef.current = leaveFor
 
-  const handleNavigate = (targetView, opts = {}) => leaveFor(targetView === 'diagnostics' ? 'settings' : targetView, () => {
+  const handleNavigate = (targetView, opts = {}) => leaveFor(targetView === 'diagnostics' ? 'settings' : targetView, async () => {
+    // Replacing an Agent draft from the sidebar stays on the same page,
+    // so leaveFor's cross-page guard would not run.
+    if (opts.create && targetView === view && viewDirtyRef.current && !await confirmLeave()) return
+    // Global search and deep links can also change the currently visible settings section.
+    if (view === 'settings' && settingsEditorRef.current && (targetView === 'settings' || targetView === 'diagnostics')) {
+      const nextTab = normalizeSettingsTab(targetView === 'diagnostics' ? 'diagnostics' : opts.tab, member)
+      if (nextTab !== settingsTab && !await confirmSectionChange()) return
+    }
+    setCreateTarget(opts.create ? targetView : '')
     if (opts.fromMore && targetView !== view) {
       const source = view === 'workbench' ? { view, panel: phone.panel, chat: phoneChat ? phone.chat : '' } : { view }
       if (view === 'settings') source.tab = settingsTab
@@ -1119,7 +1171,10 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
     if (targetView === 'agents' && view !== 'agents' && opts.backTo === undefined) setSelectedAgentId('')
     setSelectedTodoId('')
     // On a phone 「workbench」 is the topic list, unless a tab names the page. Other pages keep the open chat for later.
-    if (targetView === 'workbench') setPhone(prev => (opts.panel ? { ...prev, panel: opts.panel } : { panel: 'topics', chat: '' }))
+    if (targetView === 'workbench') {
+      setPhone(prev => (opts.panel ? { ...prev, panel: opts.panel } : { panel: 'topics', chat: '' }))
+      if (opts.panel === 'board' && !isMobileRef.current) setBoardRevealSeq(n => n + 1)
+    }
     if (targetView === 'diagnostics') {
       setView('settings')
       setSettingsTab(normalizeSettingsTab('diagnostics', member))
@@ -1156,7 +1211,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
   // #377 One click starts the update; the settings show how it goes, and ask when tasks are running.
   const handleUpdate = action => {
     if (action === 'reload') {
-      window.location.reload()
+      reloadAfterUpdate(selfUpdate.status)
       return
     }
     if (action === 'start') void selfUpdate.start()
@@ -1365,7 +1420,10 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
             {view === 'workbench' && activeProject?.mode === 'workspace' ? (
               <span className="ic-badge info" title={translate('app.folderWorkspaceWithoutGitWorktreesBranches')} data-testid="topbar-workspace-badge">{translate('project.folderWorkspace')}</span>
             ) : view === 'workbench' && activeProject?.defaultBranch && (
-              <span className="ic-badge ic-mono">{activeProject.defaultBranch}</span>
+              <span className="ic-badge ic-mono" title={activeProject.defaultBranch}>
+                <GitBranch size={12} aria-hidden="true" />
+                <span className="ic-badge-ellipsis">{activeProject.defaultBranch}</span>
+              </span>
             )}
           </div>
           </>}
@@ -1373,19 +1431,18 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
 
         <div className="ic-topbar-right">
           {/* A phone shows running work on the team's and the board's cards, not as a number to deal with. */}
-          {!isMobile && state?.activeBuilds?.length > 0 && (
-            <span className="ic-badge accent" role="status"
-              title={`${translate('phase.building')} ${state.activeBuilds.length}`}
-              aria-label={`${translate('phase.building')} ${state.activeBuilds.length}`}>
-              <span className="ic-activity-label">{translate('phase.building')}</span> {state.activeBuilds.length}
-            </span>
-          )}
-          {!isMobile && state?.activeReviews?.length > 0 && (
-            <span className="ic-badge info" role="status"
-              title={`${translate('phase.reviewing')} ${state.activeReviews.length}`}
-              aria-label={`${translate('phase.reviewing')} ${state.activeReviews.length}`}>
-              <span className="ic-activity-label">{translate('phase.reviewing')}</span> {state.activeReviews.length}
-            </span>
+          {!isMobile && (
+            <RunningTasksPill
+              activeBuilds={state?.activeBuilds || []}
+              activeReviews={state?.activeReviews || []}
+              todos={todos}
+              projects={projects}
+              align="end"
+              triggerTestId="topbar-running-now"
+              panelTestId="topbar-running-now-panel"
+              onOpenTodo={id => leaveFor('workbench', () => openTodo(id))}
+              onOpenBoard={() => handleNavigate('workbench', { panel: 'board' })}
+            />
           )}
 
           {/* A phone keeps the desk in 更多 and shows it here only while something waits. */}
@@ -1494,6 +1551,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
           activeTopicId={isMobile && !phoneChat ? '' : activeTopic?.id || ''}
           readCursors={topicReadCursors}
           topicReplies={topicReplies}
+          onMarkAllTopicsRead={handleMarkAllTopicsRead}
           rail={sidebarRail}
           isMobile={isMobile}
           mobileOpen={sidebarOpen}
@@ -1513,8 +1571,8 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
           onOpenCreateTodo={() => setCreateTodoOpen(true)}
           onAddProject={() => setProjectModal({ open: true, project: null })}
           onEditProject={p => setProjectModal({ open: true, project: p })}
-          onCreateAgent={() => handleNavigate('agents')}
-          onCreateSchedule={() => handleNavigate('schedules')}
+          onCreateAgent={member ? undefined : () => handleNavigate('agents', { create: true })}
+          onCreateSchedule={() => handleNavigate('schedules', { create: true })}
           onDeleteTopic={handleDeleteTopic}
           onOpenSearch={() => {
             setSidebarOpen(false)
@@ -1623,6 +1681,8 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
                         catalogRevision={catalogRevision}
                         incomingCardRef={incomingCardRef}
                         onConsumeIncomingCard={() => setIncomingCardRef(null)}
+                        boardRevealRequest={boardRevealSeq}
+                        onConsumeBoardReveal={consumeBoardReveal}
                         onSelectTodo={openTodo}
                         onSelectTopic={handleJumpToTopic}
                         onOpenCreateTodo={openCreateTodo}
@@ -1640,13 +1700,18 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
                             projects={projects}
                             topics={topics}
                             todos={todos}
+                            activeBuilds={state?.activeBuilds || []}
+                            activeReviews={state?.activeReviews || []}
                             topicPage={state?.page?.topics || null}
                             todoCounts={state?.todoCounts || null}
                             pendingByTopic={pendingCardsByTopic}
                             unreadTopics={phoneUnreadTopics}
+                            onMarkAllTopicsRead={handleMarkAllTopicsRead}
                             shown={phoneTab === 'topics' && !phoneChat}
                             memory={topicListRef.current}
                             onSelectTopic={openTopic}
+                            onSelectTodo={openTodo}
+                            onOpenBoard={() => handleNavigate('workbench', { panel: 'board' })}
                             onLoadMoreTopics={loadMoreTopics}
                           />
                         )}
@@ -1672,11 +1737,13 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
                     )}
                   </div>
                 ) : view === 'agents' ? (
-                  <AgentsView state={state} readOnly={member} several={several && !member} phone={isMobile} catalogRevision={catalogRevision} onStateUpdated={applySnapshot}
+                  <AgentsView createRequested={createTarget === 'agents'} onCreateHandled={consumeCreate}
+                    state={state} readOnly={member} several={several && !member} phone={isMobile} catalogRevision={catalogRevision} onStateUpdated={applySnapshot}
                     selectedId={selectedAgentId} setSelectedId={setSelectedAgentId} onDirtyChange={handleViewDirtyChange}
                     onConfirmLeave={confirmLeave} notify={notify} />
                 ) : view === 'schedules' ? (
-                  <SchedulesView phone={isMobile} state={state} notify={notify} />
+                  <SchedulesView phone={isMobile} state={state} notify={notify}
+                    createRequested={createTarget === 'schedules'} onCreateHandled={consumeCreate} />
                 ) : view === 'knowledge' ? (
                   <DocsMemoriesView phone={isMobile} state={state} activeProject={activeProject} tidyScope={tidyScope} initialTab={knowledgeTab} initialFocus={knowledgeFocus}
                     onChangeTab={isMobile ? setKnowledgeTab : undefined} artifactRevision={artifactRevision} notify={notify} onStateUpdated={applySnapshot} />
@@ -1697,9 +1764,12 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
                     sidebarMotion={sidebar.settings}
                     activeTab={settingsTab}
                     onChangeTab={setSettingsTab}
+                    onConfirmSectionChange={confirmSectionChange}
                     onChangeTheme={handleThemeChange}
                     palette={palette}
                     onChangePalette={handlePaletteChange}
+                    uiScale={uiScale}
+                    onChangeUiScale={handleUiScaleChange}
                     onStateUpdated={applySnapshot}
                     onAddProject={() => setProjectModal({ open: true, project: null })}
                     onEditProject={p => setProjectModal({ open: true, project: p })}
@@ -1833,6 +1903,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
         harnesses={state?.harnesses || []}
         resolvedTheme={resolvedTheme}
         palette={palette}
+        uiScale={uiScale}
         onClose={() => setCmdOpen(false)}
         onSelectTodo={openTodo}
         onSelectTopic={openChat}
@@ -1847,6 +1918,7 @@ function Workbench({ auth, onAuthChanged, onLogout }) {
           handlePaletteChange(id)
           if (label) notify(translate('app.switchedPaletteTo', { label }), 'success')
         }}
+        onChangeUiScale={handleUiScaleChange}
         onRefreshHarnesses={handleRefreshHarnesses}
         onNavigate={handleNavigate}
       />

@@ -905,7 +905,6 @@ export default function DocsMemoriesView({ state, phone = false, activeProject, 
       <div className="ic-page-inner">
         <header className="ic-kb-header" data-testid="kb-header">
           <div className="ic-kb-title-block ic-page-head-text">
-            <div className="ic-eyebrow">KNOWLEDGE BASE</div>
             <h1 className="ic-page-title">{translate('nav.knowledge')}</h1>
           </div>
 

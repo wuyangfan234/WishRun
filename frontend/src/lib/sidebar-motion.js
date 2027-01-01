@@ -1,4 +1,3 @@
-import { SIDEBAR_RAIL_WIDTH } from './sidebar.js'
 import { SIDEBAR_WIDTH_MIN } from './pane-resize.js'
 
 // The ten visual stops are workspace, new, projects, topics and six navigation rows.
@@ -39,19 +38,19 @@ function curve(time, x1, x2) {
   return smooth((low + high) / 2)
 }
 
-// A row value of 1 means hidden, `main` is the left edge of the main area. The panel always
-// follows the pointer. Past the expanded stop the main area waits at the minimum until release,
-// and Ease out leaves its fade to the release animation.
+// Only freeze the navigation rows below their minimum. The outer edge is shared with
+// the workspace, including while the button is held. A row value of 1 means hidden.
 export function dragFrame(pointer, style, { expanded = false } = {}) {
-  const main = expanded ? Math.max(SIDEBAR_WIDTH_MIN, pointer) : pointer
-  const p = unit((SIDEBAR_WIDTH_MIN - (style === 'ease' ? main : pointer)) / 70)
-  return { width: pointer, main, hidden: rows(i => style === 'cascade' ? cascade(p, i) : p) }
+  const inner = expanded ? Math.max(SIDEBAR_WIDTH_MIN, pointer) : pointer
+  const p = unit((SIDEBAR_WIDTH_MIN - pointer) / 70)
+  const fade = style === 'ease' ? out(p) : p
+  return { width: pointer, inner, hidden: rows(i => style === 'cascade' ? cascade(p, i) : fade) }
 }
 
 // Sample from the last painted frame, including partial rows when the direction reverses.
 // The button has its own clock. Cascade gives the labels a head start before the edge accelerates.
 export function sidebarFrame(from, target, ms, style, { reduced = false, release = false, detach = false } = {}) {
-  const closing = target === SIDEBAR_RAIL_WIDTH
+  const closing = target < SIDEBAR_WIDTH_MIN
   const duration = reduced ? 100 : release ? 180 : closing ? 400 : style === 'cascade' ? 450 : 400
   const t = unit(ms / duration)
   let progress
@@ -61,7 +60,7 @@ export function sidebarFrame(from, target, ms, style, { reduced = false, release
   else if (style === 'scrub') progress = 1 - (1 - t) ** 5
   else progress = curve(t, closing ? (detach ? 0.32 : 0.36) : 0.26, 0.14)
   const width = mix(from.width, target, progress)
-  const main = mix(from.main, target, progress)
+  const inner = mix(from.inner, target, progress)
   const hidden = rows(i => {
     const start = from.hidden[i]
     if (reduced) return mix(start, Number(closing), t)
@@ -72,5 +71,5 @@ export function sidebarFrame(from, target, ms, style, { reduced = false, release
     if (closing) return mix(start, 1, 1 - (1 - unit(ms / (detach ? 160 : 130))) ** 2)
     return start * (1 - unit((ms - (style === 'ease' ? 100 : 0)) / 100))
   })
-  return { width, main, hidden, done: t === 1 }
+  return { width, inner, hidden, done: t === 1 }
 }

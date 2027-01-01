@@ -6,6 +6,7 @@ import { LAYER } from '../lib/phone-nav.js'
 import BusyButton from './BusyButton.jsx'
 import useBackLayer from './useBackLayer.js'
 import useDialogFocus from './useDialogFocus.js'
+import useBackdropDismiss from './useBackdropDismiss.js'
 
 /**
  * Shared confirmation dialog for irreversible actions (delete card / schedule / topic …).
@@ -60,7 +61,8 @@ export default function ConfirmDialog({
     }
   }, [open]) // Only then: a parent that renders again or turns busy must not take the focus off the pressed button.
   // Tab stays in here and the dialog below keeps still. Focus in and out is the effect above.
-  useDialogFocus(dialogRef, { open, restoreFocus: false })
+  useDialogFocus(dialogRef, { open, restoreFocus: false, cycleTab: true })
+  const backdrop = useBackdropDismiss(dismiss)
 
   if (!mounted) return null
   return (
@@ -68,11 +70,7 @@ export default function ConfirmDialog({
       className={`ic-backdrop ic-confirm-backdrop${closing ? ' is-closing' : ''}`}
       data-presence={closing ? 'closing' : 'open'}
       inert={closing ? true : undefined}
-      onClick={e => {
-        // Stop here: the dialog may be rendered inside a drawer backdrop that closes on click.
-        e.stopPropagation()
-        dismiss()
-      }}
+      {...backdrop}
     >
       <div
         ref={dialogRef}
@@ -84,7 +82,6 @@ export default function ConfirmDialog({
         data-testid={display.testId}
         data-presence={closing ? 'closing' : 'open'}
         onAnimationEnd={onAnimationEnd}
-        onClick={e => e.stopPropagation()}
       >
         <div className="ic-confirm-body">
           <span className={`ic-confirm-icon ${display.tone}`} aria-hidden="true">

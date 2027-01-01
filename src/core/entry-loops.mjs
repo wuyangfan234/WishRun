@@ -377,8 +377,15 @@ export function createAutonomyLoops({
 
   // ---- heal reopen ----
   // Called by the watchdog's hard heal (returns todoId so the call sits in its `healed.push`).
-  function noteHealedForReopen(todoId, from, now) {
-    if (loopOn('healReopen')) pendingReopens.set(String(todoId), { from: from === 'reviewing' ? 'reviewing' : 'building', healedAt: now })
+  function noteHealedForReopen(todoId, from, now, meta = null) {
+    if (loopOn('healReopen')) {
+      pendingReopens.set(String(todoId), {
+        from: from === 'reviewing' ? 'reviewing' : 'building',
+        healedAt: now,
+        ...(meta?.autoReview ? { autoReview: true } : {}),
+        ...(meta?.autoRework ? { autoRework: true, ...(meta.autoReworkMeta ? { autoReworkMeta: meta.autoReworkMeta } : {}) } : {}),
+      })
+    }
     return todoId
   }
 
@@ -421,20 +428,25 @@ export function createAutonomyLoops({
       const handle = newLaunchHandle()
       noteCard(todoId, `停滞自愈后自动重开（第 ${n}/${a.healReopenMax} 次，新句柄 ${handle.id}）：${p.from === 'reviewing' ? '重新发起独立审查' : (n === 1 ? '沿用原会话继续' : '新会话重跑')}`, { kind: 'autonomy.heal_reopen', handleId: handle.id })
       try {
+        let reopenRes = null
         if (p.from === 'reviewing') {
-          await runIndependentReview({ todoId })
+          reopenRes = await runIndependentReview({
+            todoId,
+            ...(p.autoReview ? { caller: 'kernel', autoReview: true, autoReviewRecovery: 'heal_reopen' } : {}),
+          })
         } else {
-          await startBuild({
+          reopenRes = await startBuild({
             todoId,
             fresh: n > 1 || isSessionUnsettled(t.sessionId),
             caller: 'kernel',
             auto: true,
             extraPrompt: '[自动重开] 上一轮执行会话长时间静默，已被停滞看门狗停止。请先检查工作树当前状态，再继续完成任务；不要重复已完成的步骤。',
+            ...(p.autoRework ? { autoRework: true, autoReworkMeta: p.autoReworkMeta || null, autoReworkRecovery: 'heal_reopen' } : {}),
           })
         }
         if (isStopping()) break
         pendingReopens.delete(todoId)
-        reopened += 1
+        if (!reopenRes?.guardBlocked) reopened += 1
       } catch (err) {
         if (isStopping()) break
         const msg = clampText(String(err?.message || err), 300)
@@ -481,7 +493,27 @@ export function createAutonomyLoops({
     }
     const interruptedPhase = entry.interruptedPhase
       || (String(entry.error || '').includes('中断于独立审查阶段') ? 'reviewing' : 'building')
-    restartResumes.set(todo.id, { interruptedAt: at, error: entry.error, interruptedPhase, attempt, dueAt: at + attempt * a.restartResumeBaseMs })
+    let autoReview = Boolean(entry.autoReview)
+    if (!autoReview && interruptedPhase === 'reviewing') {
+      const tl = todo.timeline || []
+      for (let i = index - 1; i >= 0; i -= 1) {
+        if (tl[i]?.kind === 'review.start') {
+          autoReview = Boolean(tl[i].autoReview)
+          break
+        }
+      }
+    }
+    const autoRework = interruptedPhase === 'building' && Boolean(entry.autoRework)
+    const autoReworkMeta = autoRework ? (entry.autoReworkMeta || null) : null
+    restartResumes.set(todo.id, {
+      interruptedAt: at,
+      error: entry.error,
+      interruptedPhase,
+      attempt,
+      dueAt: at + attempt * a.restartResumeBaseMs,
+      ...(autoReview ? { autoReview: true } : {}),
+      ...(autoRework ? { autoRework: true, ...(autoReworkMeta ? { autoReworkMeta } : {}) } : {}),
+    })
     return 'scheduled'
   }
 
@@ -504,14 +536,15 @@ export function createAutonomyLoops({
       if (s.interruptedPhase === 'reviewing') {
         noteCard(todoId, `内核重启后自动续审（第 ${s.attempt}/${a.restartResumeMax} 次，退避 ${Math.round(s.attempt * a.restartResumeBaseMs / 1000)} 秒，新句柄 ${handle.id}）：重新发起独立审查`, { kind: 'autonomy.restart_resume', handleId: handle.id })
         try {
-          await runIndependentReview({
+          const revRes = await runIndependentReview({
             todoId,
             reviewerAgentId: t.reviewerAgentId || '',
             caller: 'kernel',
+            ...(s.autoReview ? { autoReview: true, autoReviewRecovery: 'restart_resume' } : {}),
           })
           if (isStopping()) break
           restartResumes.delete(todoId)
-          resumed += 1
+          if (!revRes?.guardBlocked) resumed += 1
         } catch (err) {
           if (isStopping()) break
           const msg = clampText(String(err?.message || err), 300)
@@ -525,16 +558,17 @@ export function createAutonomyLoops({
       }
       noteCard(todoId, `内核重启后自动续跑（第 ${s.attempt}/${a.restartResumeMax} 次，退避 ${Math.round(s.attempt * a.restartResumeBaseMs / 1000)} 秒，新句柄 ${handle.id}）：沿用原会话 / 工作树 / 分支继续`, { kind: 'autonomy.restart_resume', handleId: handle.id })
       try {
-        await startBuild({
+        const buildRes = await startBuild({
           todoId,
           fresh: false,
           caller: 'kernel',
           auto: true,
           restart: true,
+          ...(s.autoRework ? { autoRework: true, autoReworkMeta: s.autoReworkMeta || null, autoReworkRecovery: 'restart_resume' } : {}),
         })
         if (isStopping()) break
         restartResumes.delete(todoId)
-        resumed += 1
+        if (!buildRes?.guardBlocked) resumed += 1
       } catch (err) {
         if (isStopping()) break
         const msg = clampText(String(err?.message || err), 300)
@@ -667,10 +701,36 @@ const HYGIENE_STARTUP_MIN_GAP_MS = 60 * 60 * 1000
 // #439 How long the settled past of a run is kept. The kernel side goes first and well before its receipt.
 const KERNEL_RETENTION_MS = 14 * 24 * 60 * 60 * 1000
 const RECEIPT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
+// #612 Terminal-session messages compaction retention (default 7 days; 0/off = rollback switch disabled).
+export const DEFAULT_KERNEL_MESSAGE_RETENTION_DAYS = 7
+const DISABLE_SENTINELS = new Set(['0', 'off', 'false', 'none', 'null'])
+
+export function resolveKernelMessageRetentionDays(env = process.env, explicit = undefined) {
+  const raw = explicit !== undefined ? explicit : env?.INFINITE_CODE_KERNEL_MESSAGE_RETENTION_DAYS
+  if (raw === false || raw === 0) return 0
+  if (raw === undefined || raw === null) return DEFAULT_KERNEL_MESSAGE_RETENTION_DAYS
+  const text = String(raw).trim().toLowerCase()
+  if (!text) return DEFAULT_KERNEL_MESSAGE_RETENTION_DAYS
+  if (DISABLE_SENTINELS.has(text)) return 0
+  const n = Math.floor(Number(text))
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_KERNEL_MESSAGE_RETENTION_DAYS
+  return Math.max(1, Math.min(365, n))
+}
+
+export function resolveKernelVacuumMode(env = process.env, explicit = undefined) {
+  const raw = explicit !== undefined ? explicit : env?.INFINITE_CODE_KERNEL_VACUUM
+  if (raw === false || raw === 0) return 'off'
+  if (raw === undefined || raw === null) return 'auto'
+  const text = String(raw).trim().toLowerCase()
+  if (!text || text === '1' || text === 'true' || text === 'auto') return 'auto'
+  if (DISABLE_SENTINELS.has(text)) return 'off'
+  if (text === 'incremental' || text === 'full') return text
+  return 'auto'
+}
 
 export function createDailyMaintenance({
   db, runtime, clock, wallClock, setTimeout, clearTimeout, emit, log, isStopping, hygiene, hygieneService, activeTopicRuns,
-  syncWorkJournal,
+  syncWorkJournal, runLogRetention, env = process.env, kernelMessageRetentionDays, kernelVacuumMode,
 }) {
   let maintenanceInFlight = false
 
@@ -794,6 +854,55 @@ export function createDailyMaintenance({
     } else {
       report.receiptsSkipped = 'kernel-side-failed'
     }
+    // #612 Step 4: compact oversized fields in messages of demonstrably terminal sessions (>7–14d, rollbackable).
+    // Runs after clearOldRunInputs so user messages keep matching runs.input until run inputs are cleared, and after
+    // receiptsDeleted so any error here never disturbs the #439 outbox-before-receipts invariant.
+    if (
+      typeof runtime?.compactOldMessages === 'function'
+      && typeof db?.listTerminalSessionIds === 'function'
+      && typeof db?.listActiveSessionIds === 'function'
+      && !errors.runInputsCleared
+    ) {
+      const msgDays = resolveKernelMessageRetentionDays(env, kernelMessageRetentionDays)
+      if (msgDays === 0) {
+        report.messagesRetentionDisabled = true
+      } else {
+        try {
+          const terminalSessionIds = db.listTerminalSessionIds()
+          const protectedSessionIds = db.listActiveSessionIds()
+          const res = runtime.compactOldMessages({
+            olderThanMs: msgDays * 24 * 60 * 60 * 1000,
+            now,
+            terminalSessionIds,
+            protectedSessionIds,
+          })
+          if (res && (res.compacted > 0 || res.bytesFreed > 0)) {
+            report.messagesCompacted = res.compacted
+            report.messagesBytesFreed = res.bytesFreed
+          }
+        } catch (err) {
+          errors.messagesCompacted = String(err?.message || err).slice(0, 200)
+        }
+      }
+    }
+    // #612 Step 5: incremental page reclamation (or guarded one-time upgrade VACUUM on legacy auto_vacuum=0 DBs).
+    if (typeof runtime?.reclaimSpace === 'function') {
+      const vacMode = resolveKernelVacuumMode(env, kernelVacuumMode)
+      if (vacMode === 'off') {
+        report.vacuumDisabled = true
+      } else {
+        try {
+          const vac = runtime.reclaimSpace({ mode: vacMode })
+          if (vac && vac.pagesReclaimed > 0) {
+            report.vacuumMode = vac.mode
+            report.vacuumPagesReclaimed = vac.pagesReclaimed
+            report.vacuumBytesReclaimed = vac.bytesReclaimed
+          }
+        } catch (err) {
+          errors.vacuum = String(err?.message || err).slice(0, 200)
+        }
+      }
+    }
     if (Object.keys(errors).length) report.errors = errors
     log?.[report.errors ? 'warn' : 'info']?.('[core] kernel retention', report)
     return report
@@ -821,10 +930,27 @@ export function createDailyMaintenance({
         topicArchive = { error: String(err?.message || err) }
       }
       // The settings page has always promised a daily run of the retention cleanup (done cards past retentionDays →
-      // archived, expired wake_log / memory tokens, unreferenced expired attachments); it rides the same tick.
+      // archived, expired wake_log / memory tokens / documents / todo_run_log, unreferenced expired attachments);
+      // it rides the same tick.
       let retention
       try {
-        retention = db.runRetentionCleanup({ now })
+        retention = db.runRetentionCleanup(runLogRetention === undefined ? { now } : { now, runLogRetention })
+        if (retention?.runLogRetention && (retention.runLogRetention.rowsDeleted > 0 || retention.runLogRetention.capped || retention.runLogRetention.skipped)) {
+          const r = retention.runLogRetention
+          log?.info?.('[core] todo_run_log retention', {
+            enabled: r.enabled,
+            ...(r.skipped ? { skipped: r.skipped } : {}),
+            retentionDays: r.retentionDays,
+            maxRowsPerCard: r.maxRowsPerCard,
+            maxBytesPerCard: r.maxBytesPerCard,
+            batches: r.batches,
+            cardsPruned: r.cardsPruned,
+            cardsEmptied: r.cardsEmptied,
+            rowsDeleted: r.rowsDeleted,
+            bytesFreed: r.bytesFreed,
+            capped: r.capped,
+          })
+        }
       } catch (err) {
         retention = { error: String(err?.message || err) }
       }

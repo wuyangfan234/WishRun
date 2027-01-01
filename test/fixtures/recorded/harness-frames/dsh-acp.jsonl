@@ -1,4 +1,0 @@
-{"dir":"agent->client","at":"2026-12-13T04:02:04.833Z","frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"probe","update":{"sessionUpdate":"tool_call","kind":"other","status":"in_progress","toolCallId":"call-1","title":"probe_value"}}}}
-{"dir":"agent->client","at":"2026-12-13T04:02:04.848Z","frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"probe","update":{"sessionUpdate":"tool_call_update","status":"completed","toolCallId":"call-1"}}}}
-{"dir":"agent->client","at":"2026-12-13T04:02:05.144Z","frame":{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}}
-{"dir":"agent->client","at":"2026-12-13T04:02:05.642Z","frame":{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}}

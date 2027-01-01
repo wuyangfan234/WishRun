@@ -10,7 +10,7 @@ import { runningCommit } from '../../release-meta.mjs'
 import { generateAuthSecret } from '../../auth.mjs'
 import { safeRemove } from '../../shared/safe-remove.mjs'
 import { createBackup, BACKUP_DATABASES } from '../backup.mjs'
-import { verifyBackupGroup } from '../backup-restore.mjs'
+import { restoreToDirectory } from '../backup-restore.mjs'
 import { sha256File, syncFile, checkDatabaseFile } from '../backup-worker.mjs'
 import { MIGRATION_MARKER, migrationTrial, restorePending } from '../restore-marker.mjs'
 import { privateDir } from '../remote-access/common.mjs'
@@ -129,9 +129,8 @@ async function createPoint(data,id) {
   const copy = join(p,'data')
   mkdirSync(copy,{mode:0o700})
   const {path} = await createBackup({dataDir:data,outDir:join(p,'db-sets'),kind:'restore'})
-  const verified = verifyBackupGroup(path)
+  const verified = restoreToDirectory({group:path,to:copy})
   check(!verified.settlements?.orphaned?.length,'settlements')
-  inventory(path,BACKUP_DATABASES,copy)
   inventory(data,assets,copy)
   save(data,join(p,'verified.json'),{id, ...inventory(copy,roots)})
   sync(home(data))

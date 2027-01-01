@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react'
+import { Choice, projectOption } from './FormChoice.jsx'
 import { BookOpen, Plus, RefreshCw } from 'lucide-react'
 import { useMemoryTidy } from './MemoryTidy.jsx'
 import MemoryProposals from './MemoryProposals.jsx'
@@ -33,9 +34,8 @@ function Editor({ initial, onSave, cancel, busy }) {
     <form className="ic-set-list ic-memory-editor" onSubmit={e => { e.preventDefault(); onSave(form) }}>
       <div className="ic-memory-tools">
         <input className="ic-input" aria-label={t('knowledge.title')} placeholder={t('knowledge.title')} required maxLength={160} {...field('title')} />
-        <select className="ic-select" aria-label={t('knowledge.category')} {...field('category')}>
-          {Object.entries(MEMORY_CATEGORY_LABEL).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
-        </select>
+        <Choice aria-label={t('knowledge.category')} value={form.category} onChange={category => set({ ...form, category })}
+          options={Object.entries(MEMORY_CATEGORY_LABEL).map(([value, label]) => ({ value, label }))} />
       </div>
       <textarea className="ic-textarea" aria-label={t('knowledge.content')} placeholder={t('knowledge.content')} required rows={6} maxLength={limit} {...field('content')} />
       <div className="ic-memory-tools">
@@ -131,11 +131,16 @@ export default function MemorySettings({ state, activeProject, tidyScope, onOpen
       <section className="ic-set-list ic-memory-budget">
         <div className="ic-memory-tools">
           <BookOpen size={16} /><strong>{t('memory.budget')}</strong>
-          <select className="ic-select" aria-label={t('memory.budget')} value={projectId} disabled={!!editing}
-            onChange={e => { setData(null); setProject(e.target.value) }}>
-            <option value="">{t('memory.globalOnly')}</option>
-            {projects.map(p => <option key={p.id} value={p.id}>{p.displayName || p.name}</option>)}
-          </select>
+          <Choice aria-label={t('memory.budget')} value={projectId} disabled={!!editing}
+            onChange={id => {
+              // Categories depend on the selected project. A hidden filter from
+              // a different project can otherwise make the new list look empty.
+              setCategory('')
+              setPage(1)
+              setData(null)
+              setProject(id)
+            }}
+            options={[{ value: '', label: t('memory.globalOnly') }, ...projects.map(projectOption)]} />
           <span>{t('memory.used', { used: stats.totalChars, max })}</span>
         </div>
         <progress aria-label={t('memory.budget')} value={Math.min(stats.totalChars, max)} max={max} className={warning ? 'warn' : ''} />
@@ -165,15 +170,12 @@ export default function MemorySettings({ state, activeProject, tidyScope, onOpen
         {history.map(item => <Digest key={item.id} item={item} />)}
       </details>}
       {editing && !editing.id && <Editor initial={editing} busy={busy} cancel={() => setEditing(null)} onSave={write} />}
-      <div className="ic-memory-tools">
+      <div className="ic-memory-tools ic-memory-filters">
         <input className="ic-input" type="search" disabled={!!editing} aria-label={t('memory.search')} placeholder={t('memory.search')} value={query} onChange={e => setQuery(e.target.value)} />
-        <select className="ic-select" disabled={!!editing} aria-label={t('knowledge.category')} value={category} onChange={e => setCategory(e.target.value)}>
-          {memoryCategoryOptions(memories).map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
-        </select>
-        <select className="ic-select" disabled={!!editing} aria-label={t('memory.status')} value={status} onChange={e => setStatus(e.target.value)}>
-          <option value="">{t('memory.status')}</option>
-          {Object.entries(statuses).map(([k, label]) => <option key={k} value={k}>{t(label)}</option>)}
-        </select>
+        <Choice disabled={!!editing} aria-label={t('knowledge.category')} value={category}
+          onChange={setCategory} options={memoryCategoryOptions(memories)} />
+        <Choice disabled={!!editing} aria-label={t('memory.status')} value={status} onChange={setStatus}
+          options={[{ value: '', label: t('memory.status') }, ...Object.entries(statuses).map(([value, key]) => ({ value, label: t(key) }))]} />
       </div>
       {!filtered.length && <div className="ic-inline-empty">{t('memory.empty')}</div>}
       {[...groups].map(([key, rows]) => (

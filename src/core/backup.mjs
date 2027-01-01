@@ -1,8 +1,8 @@
-// #355 Backups of the two kernel databases, always taken, checked and published as one group:
+// #355 / #614 Backups of the two kernel databases, always taken, checked and published as one group:
 //
 //   <outDir>/<kind>-<UTC stamp>-<random>/   0700
-//     kernel.sqlite, infinite-code.sqlite   0600, VACUUM INTO + quick_check + sha256 in a Worker (backup-worker.mjs)
-//     manifest.json                         0600, kind, times, app version, size and sha256 of both files
+//     kernel.sqlite.<zst|gz>, infinite-code.sqlite.<zst|gz>   0600, VACUUM INTO + quick_check + zstd/gzip + sha256 in a Worker
+//     manifest.json                                           0600, format 2 (compressed) or legacy format 1 (uncompressed)
 //
 // A group is built in <outDir>/.tmp-<name> and renamed into place once both databases are checked, so a directory
 // with a group name is always complete. One backup at a time per outDir (.backup.lock): whoever holds the lock knows
@@ -20,19 +20,24 @@
 // Backups stay on this machine: nothing here copies them to a NAS or any other place (they contain API keys).
 import { randomBytes } from 'node:crypto'
 import {
-  chmodSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync,
+  chmodSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync,
   statSync, statfsSync, writeFileSync,
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { KERNEL_HOME } from '../config.mjs'
 import { acquireDataDirLock, isProcessAlive, readLockFile } from '../lock.mjs'
+import { COMMIT_SHA, readReleaseMeta, runningCommit } from '../release-meta.mjs'
 import { BRAND_NAME } from '../shared/brand.mjs'
 import { safeRemove } from '../shared/safe-remove.mjs'
 import { canonicalPath } from '../shared/temp-registry.mjs'
 import { VERSION } from '../shared/version.mjs'
-import { syncFile } from './backup-worker.mjs'
+import {
+  assertCompressionSupported, BACKUP_COMPRESSIONS, COMPRESSION_EXTENSIONS, DEFAULT_BACKUP_COMPRESSION, syncFile, ZSTD_SUPPORTED,
+} from './backup-worker.mjs'
 import { assertNoPendingRestore } from './restore-marker.mjs'
+
+export { BACKUP_COMPRESSIONS, COMPRESSION_EXTENSIONS, DEFAULT_BACKUP_COMPRESSION, ZSTD_SUPPORTED }
 
 const MINUTE = 60 * 1000
 const HOUR = 60 * MINUTE
@@ -43,8 +48,17 @@ const WORKER_URL = new URL('./backup-worker.mjs', import.meta.url)
 export const BACKUP_DATABASES = Object.freeze(['kernel.sqlite', 'infinite-code.sqlite'])
 /** daily: the kernel's timer; deploy: before an upgrade; manual: by hand; restore: taken by an in-place restore. */
 export const BACKUP_KINDS = Object.freeze(['daily', 'deploy', 'manual', 'restore'])
-/** Newest groups kept per kind. A kind only ever evicts its own groups: manual ones never push out a deploy backup. */
-export const BACKUP_KEEP = Object.freeze({ daily: 3, deploy: 3, manual: 3, restore: 2 })
+/** Kinds that share one rolling retention pool (#614). `restore` keeps its own safety pool. */
+export const BACKUP_SHARED_KINDS = Object.freeze(['daily', 'deploy', 'manual'])
+export const BACKUP_KEEP_ENV = 'INFINITE_CODE_BACKUP_KEEP'
+export const BACKUP_KEEP_LIMITS = Object.freeze({ min: 1, max: 100 })
+/**
+ * Default retention counts (#614):
+ *  - `shared`: daily + deploy + manual share one configurable pool (default 5), always pinning the current group
+ *    and the newest group from the immediately previous version/commit;
+ *  - `restore`: safety backups taken by an in-place restore stay in their own pool (default 2).
+ */
+export const BACKUP_KEEP = Object.freeze({ shared: 5, restore: 2 })
 export const BACKUP_SETS_DIRNAME = 'db-sets'
 export const BACKUP_MANIFEST = 'manifest.json'
 export const BACKUP_LOCK = '.backup.lock'
@@ -153,15 +167,196 @@ export async function sweepBackupTemps({ dir, dryRun = false, protect, budget, l
 
 // ---- groups --------------------------------------------------------------------------------------------------
 
-/** Whether `list` describes exactly the two databases, in order. */
+const clampKeep = value => {
+  const n = Math.floor(Number(value))
+  if (!Number.isFinite(n) || n < BACKUP_KEEP_LIMITS.min) return null
+  return Math.min(BACKUP_KEEP_LIMITS.max, n)
+}
+
+/**
+ * Resolves the effective retention limit for `kind`.
+ * Precedence: explicit `keep` option (number, `{ shared, restore }`, or legacy `{ [kind]: n }`) > env
+ * `INFINITE_CODE_BACKUP_KEEP` (for the shared pool) > `BACKUP_KEEP` defaults (shared: 5, restore: 2).
+ */
+export function resolveBackupKeep({ kind = 'manual', keep, env = process.env } = {}) {
+  const shared = BACKUP_SHARED_KINDS.includes(kind)
+  if (typeof keep === 'number') {
+    const n = clampKeep(keep)
+    if (n !== null) return n
+  } else if (keep && typeof keep === 'object') {
+    const raw = shared ? (keep.shared ?? keep[kind]) : keep.restore
+    if (raw !== undefined) {
+      const n = clampKeep(raw)
+      if (n !== null) return n
+    }
+  }
+  if (shared) {
+    const envRaw = env?.[BACKUP_KEEP_ENV]
+    if (envRaw !== undefined && String(envRaw).trim() !== '') {
+      const n = clampKeep(envRaw)
+      if (n !== null) return n
+    }
+    return BACKUP_KEEP.shared
+  }
+  return BACKUP_KEEP.restore
+}
+
+/** On-disk file name inside the group directory for a manifest database entry (legacy format 1 or compressed format 2). */
+export function backupDatabaseFile(entry) {
+  return entry?.compression && entry.compression !== 'none' ? entry.file : entry?.name
+}
+
+/** On-disk byte size of a manifest database entry. */
+export function backupEntryBytes(entry) {
+  return entry?.compression && entry.compression !== 'none' ? entry.compressedBytes : entry?.bytes
+}
+
+/** On-disk sha256 of a manifest database entry. */
+export function backupEntrySha256(entry) {
+  return entry?.compression && entry.compression !== 'none' ? entry.compressedSha256 : entry?.sha256
+}
+
+function installedReleaseInfo(kernelHome) {
+  try {
+    const releases = join(kernelHome, 'releases')
+    const target = readlinkSync(join(releases, 'current'))
+    if (!COMMIT_SHA.test(target)) return null
+    const dir = join(releases, target)
+    if (readReleaseMeta(dir)?.commitSha !== target) return null
+    let version = ''
+    try {
+      const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
+      if (typeof pkg?.version === 'string' && pkg.version.trim()) version = pkg.version.trim()
+    } catch {}
+    return { commit: target, version }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Resolves the commit SHA of the running release for `dataDir`: prefers this process's own release metadata
+ * (`runningCommit()`), and when invoked from a checkout against `<kernelHome>/data` falls back to
+ * `<kernelHome>/releases/current` if it points to a complete release.
+ */
+export function resolveBackupCommit(dataDir, { kernelHome = KERNEL_HOME, env = process.env } = {}) {
+  const active = runningCommit(undefined, env)
+  if (active) return active
+  const home = env?.INFINITE_CODE_HOME || kernelHome
+  if (home && canonicalPath(dataDir) === canonicalPath(join(home, 'data'))) {
+    return installedReleaseInfo(home)?.commit ?? null
+  }
+  return null
+}
+
+/**
+ * Resolves the version & commit identity to stamp on a new backup manifest.
+ * Explicit caller values win; when `commit` falls back to `<home>/releases/current` and `version` was not passed
+ * explicitly, prefer that installed release's `package.json` version (if present) over the checkout's `VERSION`.
+ */
+function resolveBackupStamp(dataDir, { version, commit, kernelHome = KERNEL_HOME, env = process.env } = {}) {
+  const explicitVersion = version !== undefined
+  const explicitCommit = commit !== undefined
+  if (explicitCommit) {
+    const raw = typeof commit === 'string' ? commit.trim() : ''
+    return { version: explicitVersion ? version : VERSION, commit: raw }
+  }
+  const active = runningCommit(undefined, env)
+  if (active) return { version: explicitVersion ? version : VERSION, commit: active }
+  const home = env?.INFINITE_CODE_HOME || kernelHome
+  if (home && canonicalPath(dataDir) === canonicalPath(join(home, 'data'))) {
+    const installed = installedReleaseInfo(home)
+    if (installed) {
+      return {
+        version: explicitVersion ? version : (installed.version || VERSION),
+        commit: installed.commit,
+      }
+    }
+  }
+  return { version: explicitVersion ? version : VERSION, commit: '' }
+}
+
+/**
+ * Single canonical version identity of a backup manifest:
+ *  - `{ kind: 'commit', value, key: 'commit:<sha>', commit, version }` when a trusted 40/64-hex commit SHA is present;
+ *  - `{ kind: 'version', value, key: 'version:<ver>', commit: '', version }` when commit is absent/untrusted;
+ *  - `{ kind: 'unknown', value: '', key: '', commit: '', version: '' }` when neither is usable.
+ */
+export function backupVersionIdentity(manifest) {
+  const rawCommit = typeof manifest?.commit === 'string' ? manifest.commit.trim().toLowerCase() : ''
+  const commit = COMMIT_SHA.test(rawCommit) ? rawCommit : ''
+  const version = typeof manifest?.version === 'string' ? manifest.version.trim() : ''
+  if (commit) return { kind: 'commit', value: commit, key: `commit:${commit}`, commit, version }
+  if (version) return { kind: 'version', value: version, key: `version:${version}`, commit: '', version }
+  return { kind: 'unknown', value: '', key: '', commit: '', version: '' }
+}
+
+/**
+ * Unified version comparison shared across all backup retention and previous-version protection paths:
+ *  1. When BOTH manifests carry a trusted commit SHA, compare commit SHAs ONLY (the same commit is never split into
+ *     two versions just because a checkout CLI stamped a different semver string).
+ *  2. Otherwise (at least one side lacks a trusted commit), fall back to comparing `version` strings.
+ */
+export function isDifferentBackupVersion(a, b) {
+  const idA = a && typeof a === 'object' && 'kind' in a && 'key' in a ? a : backupVersionIdentity(a)
+  const idB = b && typeof b === 'object' && 'kind' in b && 'key' in b ? b : backupVersionIdentity(b)
+  if (idA.kind === 'commit' && idB.kind === 'commit') return idA.value !== idB.value
+  if (idA.version && idB.version) return idA.version !== idB.version
+  return false
+}
+
+/**
+ * Picks the single "previous version" rollback group to pin in the shared pool (newest-first `pool`), using
+ * `backupVersionIdentity` and `isDifferentBackupVersion` as the sole version-identity contract:
+ *  - When `currentGroup` has a trusted commit SHA, anchor directly on its identity.
+ *  - When `currentGroup` lacks a trusted commit SHA, inherit the active commit from the newest same-semver group that
+ *    carries one so an earlier commit on the same semver stays protected; if only one confirmed commit exists on that
+ *    semver (no older version behind it), conservatively pin that group as the rollback point.
+ */
+export function selectPreviousVersionGroup(pool, currentGroup) {
+  if (!currentGroup) return null
+  const currentId = backupVersionIdentity(currentGroup.manifest)
+  let anchor = currentId
+  let inferredFrom = null
+  if (currentId.kind === 'version') {
+    inferredFrom = pool.find(g => {
+      if (g.name === currentGroup.name) return false
+      const gId = backupVersionIdentity(g.manifest)
+      return gId.kind === 'commit' && gId.version === currentId.version
+    }) ?? null
+    if (inferredFrom) anchor = backupVersionIdentity(inferredFrom.manifest)
+  }
+  const previous = pool.find(g => g.name !== currentGroup.name && isDifferentBackupVersion(anchor, g.manifest))
+  if (previous) return previous
+  return inferredFrom
+}
+
+/** Whether `list` describes exactly the two uncompressed databases, in order (also used by restore-in-progress.json). */
 export const describesDatabases = list => Array.isArray(list) && list.length === BACKUP_DATABASES.length
   && list.every((d, i) => d?.name === BACKUP_DATABASES[i] && Number.isSafeInteger(d.bytes) && d.bytes > 0 && /^[0-9a-f]{64}$/.test(d.sha256))
+
+function describesCompressedDatabases(list, compression) {
+  const ext = COMPRESSION_EXTENSIONS[compression]
+  if (!ext) return false
+  return list.every(d => d.compression === compression
+    && d.file === d.name + ext
+    && Number.isSafeInteger(d.compressedBytes) && d.compressedBytes > 0
+    && /^[0-9a-f]{64}$/.test(d.compressedSha256)
+    && (d.userVersion === undefined || (Number.isInteger(d.userVersion) && d.userVersion >= 0)))
+}
+
+function describesLegacyDatabases(list) {
+  return list.every(d => (d.compression === undefined || d.compression === 'none')
+    && (d.file === undefined || d.file === d.name))
+}
 
 /** The manifest of a group, validated; throws when it is missing or does not describe exactly the two databases. */
 export function readBackupManifest(groupDir) {
   const m = JSON.parse(readFileSync(join(groupDir, BACKUP_MANIFEST), 'utf8'))
-  const ok = m?.format === 1 && BACKUP_KINDS.includes(m.kind) && Number.isFinite(Date.parse(m.createdAt)) && describesDatabases(m.databases)
-  if (!ok) throw new Error(`备份清单不完整或格式不认识：${join(groupDir, BACKUP_MANIFEST)}`)
+  const base = BACKUP_KINDS.includes(m?.kind) && Number.isFinite(Date.parse(m?.createdAt)) && describesDatabases(m?.databases)
+  const legacyOk = m?.format === 1 && (m.compression === undefined || m.compression === 'none') && describesLegacyDatabases(m.databases)
+  const compressedOk = m?.format === 2 && (m.compression === 'gzip' || m.compression === 'zstd') && describesCompressedDatabases(m.databases, m.compression)
+  if (!base || (!legacyOk && !compressedOk)) throw new Error(`备份清单不完整或格式不认识：${join(groupDir, BACKUP_MANIFEST)}`)
   return m
 }
 
@@ -184,13 +379,32 @@ export function listBackupGroups(dir) {
   return groups.sort((a, b) => b.createdAt - a.createdAt || (a.name < b.name ? 1 : -1))
 }
 
-// Under the lock. `current` was just published and always stays, even if the clock was set back since the others.
-async function pruneGroups(dir, { kind, keep, current, spare }) {
-  const limit = Math.max(1, Math.floor(Number(keep?.[kind])) || BACKUP_KEEP[kind])
+// Under the lock.
+// - `daily`, `deploy` and `manual` share one configurable pool (default 5), pinning `current` (even on a clock step
+//   back) AND the newest group from the immediately previous version/commit so an upgrade rollback target is never
+//   pushed out by subsequent backups of the current version.
+// - `restore` keeps its own pool (default 2) and never evicts or gets evicted by the shared pool.
+// - `spare` (a group currently being restored) is never deleted and does not consume a quota slot.
+async function pruneGroups(dir, { kind, keep, current, spare, env }) {
+  const limit = resolveBackupKeep({ kind, keep, env })
+  const shared = BACKUP_SHARED_KINDS.includes(kind)
+  const pool = listBackupGroups(dir).filter(x => (shared ? BACKUP_SHARED_KINDS.includes(x.kind) : x.kind === kind))
+  const pinned = new Set([current])
+  if (shared) {
+    const currentGroup = pool.find(g => g.name === current)
+    const previousVersion = selectPreviousVersionGroup(pool, currentGroup)
+    if (previousVersion) pinned.add(previousVersion.name)
+  }
+  const kept = new Set(pinned)
+  for (const g of pool) {
+    if (g.path === spare) continue
+    if (kept.size >= limit) break
+    kept.add(g.name)
+  }
   const pruned = []
   const errors = []
-  for (const g of listBackupGroups(dir).filter(x => x.kind === kind && x.name !== current).slice(limit - 1)) {
-    if (g.path === spare) continue
+  for (const g of pool) {
+    if (kept.has(g.name) || g.path === spare) continue
     // Renamed first: a removal cut short leaves an orphan the next run clears, never half a group.
     const doomed = join(dir, `.tmp-${g.name}`)
     try {
@@ -239,17 +453,19 @@ function freeBytes(dir) {
 }
 
 /**
- * Take one backup group of the databases in `dataDir` and apply the retention of its kind. The kernel may be running
+ * Take one backup group of the databases in `dataDir` and apply the retention rules. The kernel may be running
  * and writing. Rejects without publishing anything when a database is missing or fails its check, another backup is
  * running, the disk is too full, or a restore is unfinished or replaced a database meanwhile (the two snapshots would
  * not belong together). Without `outDir` the group goes to ownBackupDir(). `onDatabase({ name })` is awaited after each
  * database. `spare` is a group path the retention must leave alone (the group an in-place restore is reading).
  */
 export async function createBackup({
-  dataDir, outDir, kind = 'manual', keep = BACKUP_KEEP, timeoutMs = BACKUP_TIMEOUT_MS,
+  dataDir, outDir, kind = 'manual', keep, compression = DEFAULT_BACKUP_COMPRESSION,
+  version, commit, env = process.env, timeoutMs = BACKUP_TIMEOUT_MS,
   signal, onDatabase, spare = '', now = () => Date.now(), free = freeBytes,
 } = {}) {
   if (!BACKUP_KINDS.includes(kind)) throw new Error(`未知的备份类别：${kind}（可用：${BACKUP_KINDS.join('、')}）`)
+  assertCompressionSupported(compression)
   const sources = BACKUP_DATABASES.map(name => ({ name, path: join(resolve(dataDir), name) }))
   for (const s of sources) {
     if (!statSync(s.path, { throwIfNoEntry: false })?.isFile()) throw new Error(`找不到数据库文件：${s.path}`)
@@ -270,6 +486,7 @@ export async function createBackup({
     const name = backupEntryName(kind, startedAt)
     const temp = join(dir, `.tmp-${name}`)
     const path = join(dir, name)
+    const ext = COMPRESSION_EXTENSIONS[compression]
     let manifest
     mkdirSync(temp, { mode: 0o700 })
     try {
@@ -277,15 +494,24 @@ export async function createBackup({
       for (const s of sources) {
         signal?.throwIfAborted()
         const from = now()
-        const snapshot = await runSnapshotWorker({ source: s.path, target: join(temp, s.name) }, { timeoutMs, signal })
+        const snapshot = await runSnapshotWorker({ source: s.path, target: join(temp, s.name + ext), compression }, { timeoutMs, signal })
         databases.push({ name: s.name, ...snapshot, startedAt: new Date(from).toISOString(), finishedAt: new Date(now()).toISOString() })
         await onDatabase?.({ name: s.name })
       }
       signal?.throwIfAborted()
       if (sources.some((s, i) => fileId(s.path) !== ids[i])) throw new Error('备份期间数据库被替换，两份快照不属于同一组，已放弃')
+      const stamp = resolveBackupStamp(dataDir, { version, commit, env })
       manifest = {
-        format: 1, kind, createdAt: new Date(startedAt).toISOString(), finishedAt: new Date(now()).toISOString(),
-        app: BRAND_NAME, version: VERSION, node: process.versions.node, databases,
+        format: compression === 'none' ? 1 : 2,
+        ...(compression !== 'none' ? { compression } : {}),
+        kind,
+        createdAt: new Date(startedAt).toISOString(),
+        finishedAt: new Date(now()).toISOString(),
+        app: BRAND_NAME,
+        version: stamp.version,
+        ...(stamp.commit ? { commit: stamp.commit } : {}),
+        node: process.versions.node,
+        databases,
       }
       const file = join(temp, BACKUP_MANIFEST)
       writeFileSync(file, JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
@@ -297,8 +523,10 @@ export async function createBackup({
       rmSync(temp, { recursive: true, force: true, maxRetries: 2 })
       throw err
     }
-    const { pruned, errors } = await pruneGroups(dir, { kind, keep, current: name, spare })
-    return { name, path, kind, manifest, bytes: manifest.databases.reduce((n, d) => n + d.bytes, 0), ms: now() - startedAt, pruned, pruneErrors: errors }
+    const { pruned, errors } = await pruneGroups(dir, { kind, keep, current: name, spare, env })
+    const bytes = manifest.databases.reduce((n, d) => n + backupEntryBytes(d), 0)
+    const rawBytes = manifest.databases.reduce((n, d) => n + d.bytes, 0)
+    return { name, path, kind, compression, manifest, bytes, rawBytes, ms: now() - startedAt, pruned, pruneErrors: errors }
   } finally {
     lock.release()
   }
@@ -313,7 +541,7 @@ export async function createBackup({
  * checkMs (a machine that slept catches up within the hour); a failed backup is logged and tried again after checkMs.
  */
 export function createBackupService({
-  dataDir, outDir, log, now = () => Date.now(), clock = globalThis, backup = createBackup,
+  dataDir, outDir, keep, log, now = () => Date.now(), clock = globalThis, backup = createBackup,
   startupDelayMs = 5 * MINUTE, checkMs = HOUR,
 } = {}) {
   const stopping = new AbortController()
@@ -339,8 +567,9 @@ export function createBackupService({
       if (wait > 0) {
         next = Math.min(checkMs, wait)
       } else {
-        const r = await backup({ dataDir, outDir, kind: 'daily', signal: stopping.signal, now })
-        log?.info?.(`[core] daily backup ${r.name}: ${r.bytes}B in ${r.ms}ms, pruned=${r.pruned.length}`)
+        const r = await backup({ dataDir, outDir, kind: 'daily', ...(keep !== undefined ? { keep } : {}), signal: stopping.signal, now })
+        const rawNote = r.rawBytes && r.rawBytes !== r.bytes ? ` (raw ${r.rawBytes}B)` : ''
+        log?.info?.(`[core] daily backup ${r.name}: ${r.bytes}B${rawNote} in ${r.ms}ms, pruned=${r.pruned.length}`)
         if (r.pruneErrors.length) log?.warn?.('[core] old backups not removed', { errors: r.pruneErrors })
       }
     } catch (err) {

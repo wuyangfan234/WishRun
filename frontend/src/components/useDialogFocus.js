@@ -1,8 +1,9 @@
 // One focus hook shared by the form modals and the approval inbox popover.
-//   useDialogFocus(ref, { open, onEscape, trap, restoreFocus, bodySelector, behind, fallback })
+//   useDialogFocus(ref, { open, onEscape, trap, cycleTab, restoreFocus, bodySelector, behind, fallback })
 //   - on open, focus moves into the dialog: an element that already holds focus inside it (React autoFocus) is kept,
 //     otherwise [data-autofocus] / the first body field / the first tabbable / the container itself;
 //   - trap=true keeps Tab / Shift+Tab cycling inside the dialog (only the topmost hooked dialog reacts);
+//   - cycleTab=true moves to each control, even on systems that skip buttons during native Tab navigation;
 //   - onEscape (optional) is called for Esc on the topmost dialog; IME composition and handled events are ignored.
 //     Dialogs that already own their Esc handling simply leave it out;
 //   - on close, focus returns to whatever had it before the dialog opened (the trigger), when it would otherwise be
@@ -21,6 +22,7 @@ export default function useDialogFocus(ref, {
   open,
   onEscape = null,
   trap = true,
+  cycleTab = false,
   restoreFocus = true,
   bodySelector = '.ic-modal-body',
   behind = '',
@@ -65,14 +67,14 @@ export default function useDialogFocus(ref, {
         escRef.current(e)
         return
       }
-      if (e.key !== 'Tab' || !trap) return
+      if (e.key !== 'Tab' || !trap || e.defaultPrevented || e.ctrlKey || e.metaKey) return
       const root = ref.current
       if (!root) return
       const active = document.activeElement
       // A confirm stacked on top that does not use this hook owns its own Tab order.
       const other = active?.closest?.('[aria-modal="true"],[role="alertdialog"]')
       if (other && other !== root && !root.contains(other)) return
-      const target = wrapFocusTarget(focusableWithin(root), root.contains(active) ? active : null, e.shiftKey)
+      const target = wrapFocusTarget(focusableWithin(root), root.contains(active) ? active : null, e.shiftKey, cycleTab)
       if (target === 'container') {
         e.preventDefault()
         if (!root.hasAttribute('tabindex')) root.setAttribute('tabindex', '-1')
@@ -103,5 +105,5 @@ export default function useDialogFocus(ref, {
       const target = [trigger, fallbackRef.current?.()].find(el => shouldRestoreFocus({ ...lost, trigger: el }))
       target?.focus({ preventScroll: true })
     }
-  }, [open, trap, restoreFocus, bodySelector, behind, ref])
+  }, [open, trap, cycleTab, restoreFocus, bodySelector, behind, ref])
 }

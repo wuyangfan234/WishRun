@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from 'react'
+import { Choice } from './FormChoice.jsx'
+import NumberField from './NumberField.jsx'
 import { BellOff, CheckCircle2, RefreshCw, Send } from 'lucide-react'
 import { formatShanghaiTime, rpc } from '../lib/api.js'
 import { useRemoteStatus } from './useRemoteStatus.js'
@@ -59,16 +61,15 @@ function ServerChan({ config, legacy, ...props }) {
       <Field label={t('push.serverchanKey')} aria-label={t('push.serverchanKey')} data-testid="push-key-serverchan"
         {...privateField} type={masked ? 'text' : 'password'} value={config.key} required={config.enabled}
         placeholder="SCT…" change={key => props.patch({ key })} />
-      <label className="ic-push-field">
-        {t('push.serverchanChannel')}
-        <select className="ic-select" data-testid="push-channel-serverchan-select" value={config.channel}
-          onChange={e => props.patch({ channel: e.target.value })}>
-          {SERVERCHAN_CHANNELS.map(value => (
-            <option key={value} value={value}>{t('push.serverchanChannel' + (value || 'Default'))}</option>
-          ))}
-          {!known && <option value={config.channel}>{config.channel}</option>}
-        </select>
-      </label>
+      <div className="ic-push-field">
+        <label htmlFor="push-serverchan-channel">{t('push.serverchanChannel')}</label>
+        <Choice id="push-serverchan-channel" data-testid="push-channel-serverchan-select" value={config.channel}
+          aria-label={t('push.serverchanChannel')} onChange={channel => props.patch({ channel })}
+          options={[
+            ...SERVERCHAN_CHANNELS.map(value => ({ value, label: t('push.serverchanChannel' + (value || 'Default')) })),
+            ...(!known ? [{ value: config.channel, label: config.channel }] : []),
+          ]} />
+      </div>
       <div className="ic-set-section-desc">
         {t('push.serverchanHint')}{' '}
         <a href={SERVERCHAN_SIGNUP} target="_blank" rel="noopener noreferrer" data-testid="push-serverchan-signup">
@@ -195,7 +196,7 @@ export default function NotificationSettings({ Switch, notify, onDirtyChange, on
         <section className="ic-set-section">
           <h2 className="ic-set-section-title">{t('push.frequency')}</h2>
           <div className="ic-set-list ic-push-options">
-            <div className="ic-push-line">
+            <div className="ic-push-line" data-testid="push-quiet">
               <span className="ic-set-row-title">{t('push.quiet')}</span>
               <Switch label={t('push.quiet')} checked={draft.quiet.enabled} onChange={enabled => patch('quiet', { enabled })} />
             </div>
@@ -205,8 +206,12 @@ export default function NotificationSettings({ Switch, notify, onDirtyChange, on
                   value={draft.quiet[key]} change={v => patch('quiet', { [key]: v })} />
               ))}
               {['windowMinutes', 'minIntervalSec'].map(key => (
-                <Field key={key} type="number" required min={key === 'windowMinutes' ? 1 : 0} max={key === 'windowMinutes' ? 1440 : 3600}
-                  label={t('push.' + key)} value={draft[key]} change={v => setDraft({ ...draft, [key]: v })} />
+                <div key={key} className="ic-push-field">
+                  <label htmlFor={`push-${key}`}>{t('push.' + key)}</label>
+                  <NumberField id={`push-${key}`} asNumber required size="lg" value={draft[key]}
+                    min={key === 'windowMinutes' ? 1 : 0} max={key === 'windowMinutes' ? 1440 : 3600}
+                    onChange={v => setDraft(prev => ({ ...prev, [key]: v }))} />
+                </div>
               ))}
             </div>
             <div className="ic-push-field">

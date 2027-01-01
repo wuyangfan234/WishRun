@@ -1,8 +1,11 @@
 import { t as translate } from '../lib/i18n/index.js'
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Check, ChevronDown, ChevronRight, CircleDot, FileText, Loader2, MessageSquare, RefreshCw, Wrench, X } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, CircleDot, FileText, Loader2, MessageSquare, RefreshCw, X } from 'lucide-react'
 import CopyMark, { useCopied } from './CopyMark.jsx'
 import { OrbitThinkingIcon } from './Icons.jsx'
+import { ToolGlyph } from './ToolVisual.jsx'
+import { LoadingState } from './LoadState.jsx'
+import { ThinkingLoader } from './affectui/thinking-loader-clean.tsx'
 import { copyText, formatShanghaiTime, openWorkbenchStream, rpc } from '../lib/api.js'
 import useLiveRefresh from './useLiveRefresh.js'
 import { LoadingOrbitalIllustration, NoLogsIllustration } from './BrandIllustrations.jsx'
@@ -127,6 +130,7 @@ function ToolRow({ row, now, live }) {
       </span>
       <div className="ic-runlog-main">
         <div className="ic-runlog-tool-line">
+          <ToolGlyph name={row.name} />
           <span className="ic-runlog-tool-name ic-mono" title={row.name}>{row.name}</span>
           {row.args && <span className="ic-runlog-tool-args ic-mono" title={row.args}>{row.args}</span>}
         </div>
@@ -286,10 +290,7 @@ export default function RunLogPanel({ todo, running, builder = null, reviewer = 
         </button>
       </div>
       {transcriptLoading && !transcript ? (
-        <div className="ic-runlog-empty">
-          <LoadingOrbitalIllustration size={46} />
-          <span>{translate('run.loadingCompleteSessionHistory')}</span>
-        </div>
+        <LoadingState variant="transcript" label={translate('run.loadingCompleteSessionHistory')} />
       ) : !activeTranscriptMessages.length && !activeTranscriptLive?.text && !activeTranscriptLive?.reasoning ? (
         <div className="ic-runlog-empty">
           <NoLogsIllustration size={56} />
@@ -420,20 +421,16 @@ export default function RunLogPanel({ todo, running, builder = null, reviewer = 
               const liveCmd = String(act?.currentCommand ?? act?.toolTarget ?? '').trim()
               const liveStage = String(act?.stage ?? act?.status ?? '').trim()
               const liveThinking = Boolean(act?.thinking || liveStage === 'thinking')
+              const liveText = liveStage === 'gate'
+                ? translate('run.runningTests', { value: liveCmd ? ` · ${liveCmd}` : '' })
+                : liveTool
+                  ? translate('run.running', { liveTool, second: liveCmd ? ` · ${liveCmd}` : '' })
+                  : liveThinking
+                    ? translate('run.reasoning')
+                    : translate('run.streaming')
               return (
-                <div className="ic-runlog-live" aria-live="polite" data-testid="runlog-live-status">
-                  {liveThinking
-                    ? <OrbitThinkingIcon size={12} aria-hidden="true" />
-                    : <Wrench size={12} aria-hidden="true" />}
-                  <span>
-                    {liveStage === 'gate'
-                      ? translate('run.runningTests', { value: liveCmd ? ` · ${liveCmd}` : '' })
-                      : liveTool
-                        ? translate('run.running', { liveTool, second: liveCmd ? ` · ${liveCmd}` : '' })
-                        : liveThinking
-                          ? translate('run.reasoning')
-                          : translate('run.streaming')}
-                  </span>
+                <div className="ic-runlog-live is-thinking-pill" data-testid="runlog-live-status">
+                  <ThinkingLoader size="sm" variant="pill" phases={[liveText]} />
                 </div>
               )
             })()}

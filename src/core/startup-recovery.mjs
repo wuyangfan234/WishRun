@@ -135,13 +135,26 @@ export function createStartupRecovery({
     const message = rejectedDeliverable ? `${reason}（${rejectedNote}）` : `${reason}（中断于${stage}阶段）`
     const failure = classifyHarnessFailure({ code, message })
     const storedError = clampText(message, MAX_LAST_ERROR_CHARS)
-    if (fromPhase === 'building') holdBuildForRetry(cur, db.getBuildIntent(cur.id))
+    const buildIntent = fromPhase === 'building' ? db.getBuildIntent(cur.id) : null
+    if (fromPhase === 'building') holdBuildForRetry(cur, buildIntent)
     if (fromPhase === 'reviewing') {
       // An older nudge could change the dispatch ID. Never let pending instructions
       // bypass the interrupted review, even when its two recorded IDs disagree.
       const queued = db.getTodoQueueItem(cur.id)
       if (queued?.resume?.keepPhase) holdBuildForRetry(cur, { dispatchId: reviewDispatchId(cur) })
     }
+    let interruptedAutoReview = false
+    if (fromPhase === 'reviewing') {
+      const tl = cur.timeline || []
+      for (let i = tl.length - 1; i >= 0; i -= 1) {
+        if (tl[i]?.kind === 'review.start') {
+          interruptedAutoReview = Boolean(tl[i].autoReview)
+          break
+        }
+      }
+    }
+    const interruptedAutoRework = fromPhase === 'building' && Boolean(buildIntent?.autoRework)
+    const interruptedAutoReworkMeta = interruptedAutoRework ? (buildIntent?.autoReworkMeta || null) : null
     activeBuilds.delete(cur.id)
     activeReviews.delete(cur.id)
     inFlightMerges.delete(cur.id)
@@ -158,6 +171,8 @@ export function createStartupRecovery({
       remedy: failure.remedy,
       matchedRuleId: failure.matchedRuleId,
       interruptedPhase: fromPhase,
+      ...(interruptedAutoReview ? { autoReview: true } : {}),
+      ...(interruptedAutoRework ? { autoRework: true, ...(interruptedAutoReworkMeta ? { autoReworkMeta: interruptedAutoReworkMeta } : {}) } : {}),
     }]
     if (cur.worktreePath || cur.branchName) {
       timeline.push({ at, event: `工作树与分支已保留，未删除：${[cur.worktreePath, cur.branchName].filter(Boolean).join(' / ')}` })

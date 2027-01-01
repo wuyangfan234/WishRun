@@ -482,6 +482,7 @@ export function createFollowingAcpAdapter({ createInstance, resolveManifest, ins
     // was just replaced has none (it is restored on the new one), unless its turn is still running on the old one.
     hasSession(sessionId) { checkInstall(); return ownerOf(sessionId).adapter.hasSession(sessionId) },
     getSessionLastActivity: sessionId => ownerOf(sessionId).adapter.getSessionLastActivity(sessionId),
+    getSessionProcessInfo: sessionId => ownerOf(sessionId).adapter.getSessionProcessInfo?.(sessionId) ?? null,
     getSessionModel: sessionId => ownerOf(sessionId).adapter.getSessionModel(sessionId),
     getSessionUsageContext: sessionId => ownerOf(sessionId).adapter.getSessionUsageContext(sessionId),
     checkKernelMcp: () => current.adapter.checkKernelMcp(),

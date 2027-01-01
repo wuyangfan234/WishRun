@@ -1,6 +1,0 @@
-{"dir":"agent->client","at":"2026-12-13T04:00:47.161Z","frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"probe","update":{"sessionUpdate":"tool_call","kind":"other","status":"pending","toolCallId":"call-1","title":"probe_value"}}}}
-{"dir":"agent->client","at":"2026-12-13T04:00:47.226Z","frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"probe","update":{"sessionUpdate":"tool_call_update","status":"in_progress","toolCallId":"call-1"}}}}
-{"dir":"agent->client","at":"2026-12-13T04:00:47.336Z","frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"probe","update":{"sessionUpdate":"tool_call_update","kind":"other","status":"in_progress","toolCallId":"call-1","title":"probe_value"}}}}
-{"dir":"agent->client","at":"2026-12-13T04:00:47.343Z","frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"probe","update":{"sessionUpdate":"tool_call_update","status":"completed","toolCallId":"call-1"}}}}
-{"dir":"agent->client","at":"2026-12-13T04:00:49.947Z","frame":{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}}
-{"dir":"agent->client","at":"2026-12-13T04:00:52.772Z","frame":{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn"}}}

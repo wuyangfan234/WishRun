@@ -20,6 +20,7 @@ import { appendFileSync, existsSync, mkdirSync, rmSync } from 'node:fs'
 import { basename, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { compileRedactPatterns, redactText } from '../../shared/redact.mjs'
+import { monotonicNowMs } from '../../shared/monotonic-clock.mjs'
 import { effortFailure } from '../../shared/reasoning-effort.mjs'
 import { USAGE_SCOPES } from '../../shared/usage-accounting.mjs'
 import { evaluatePermissionPolicy, isReadOnlySession, PERMISSION_POLICIES } from '../acp/adapter.mjs'
@@ -257,8 +258,9 @@ export function createPiRpcAdapter({
     await start()
     if (disposed || entry.discarded || entry.openCancelled) throw rpcError(`${m.id}: session ${entry.kernelId} was closed while it was opening`)
     const l = launch()
-    const since = Date.now()
+    const since = monotonicNowMs()
     entry.gateReady = false
+    entry.spawnedIdentity = l.identity
     entry.spawnedWith = spawnSettings(entry, l)
     let proc
     try {
@@ -329,8 +331,10 @@ export function createPiRpcAdapter({
     Object.assign(entry, { cwd: sessionCwd || cwd, servers, sessionRole, readOnly: isReadOnlySession(sessionRole, modelConfig, readOnly) })
     if (entry.ready && !entry.turn) {
       const l = launch()
-      // No identity = the binary is missing or being replaced right now; the running one goes on.
-      if (l.identity && spawnSettings(entry, l) !== entry.spawnedWith) await closeProcess(entry)
+      // No identity = follow-local disabled, or the binary is missing/being replaced right now;
+      // keep the running binary in that case, but still restart when cwd or MCP servers changed.
+      const effectiveIdentity = l.identity || entry.spawnedIdentity || ''
+      if (spawnSettings(entry, { identity: effectiveIdentity }) !== entry.spawnedWith) await closeProcess(entry)
     }
     await ensureOpen(entry)
     return { sessionId: kernelId, models: entry.models, currentModelId: entry.model, currentEffort: entry.effort, contextWindow: entry.contextWindow }
@@ -646,6 +650,20 @@ export function createPiRpcAdapter({
       return entry ? { currentModelId: entry.model, currentEffort: entry.effort, models: entry.models, contextWindow: entry.contextWindow } : null
     },
     getSessionLastActivity: sessionId => sessions.get(String(sessionId))?.lastUpdateAt || 0,
+    getSessionProcessInfo(sessionId) {
+      const entry = sessions.get(String(sessionId))
+      if (!entry?.proc) return null
+      return {
+        pid: entry.proc.ownPid ?? null,
+        includeRoot: false,
+        cwd: entry.cwd || '',
+        shared: false,
+        otherCwds: [],
+        beforeKeys: null,
+        sessionEngineKeys: null,
+        ioBytes: typeof entry.proc.ioBytes === 'number' ? entry.proc.ioBytes : null,
+      }
+    },
     prompt,
     compact,
     checkKernelMcp() {

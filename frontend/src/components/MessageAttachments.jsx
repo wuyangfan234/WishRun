@@ -46,7 +46,9 @@ export function AttachmentTypeIcon({ icon, size = 18 }) {
 }
 
 function imageMeta(att) {
-  const dims = att.width && att.height ? `${att.width}×${att.height}` : ''
+  const isSvg = /^image\/svg(?:\+xml)?(?:[;\s]|$)/i.test(String(att?.mime || '').trim())
+    || /\.svg(?:[?#]|$)/i.test(String(att?.originalName || ''))
+  const dims = !isSvg && att.width && att.height ? `${att.width}×${att.height}` : ''
   return [dims, att.size ? formatFileSize(att.size) : ''].filter(Boolean).join(' · ')
 }
 
@@ -300,6 +302,7 @@ export default function MessageAttachments({ attachments, notify }) {
         src={current ? attachmentHref(current) : ''}
         alt={current ? (current.originalName || current.id) : ''}
         metaText={current ? imageMeta(current) : ''}
+        mime={current?.mime || ''}
         onClose={closeLightbox}
         notify={notify}
         gallery={gallery}

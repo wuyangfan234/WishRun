@@ -1,7 +1,30 @@
 import React, { useLayoutEffect, useRef, useState } from 'react'
 import { t as translate } from '../lib/i18n/index.js'
 import { INSET, keyLevel, levelAt, levelPosition, pointerPosition } from '../lib/effort-slider.js'
+import { EffortSegments } from './affectui/model-picker-clean.tsx'
 import { mountEffortDrawing } from '../lib/effort-drawing.js'
+
+// Only hints are localized. The visible levels match the active engine's IDs.
+const effortGuides = new Map([
+  ['', 'models.guideDefault'], ['off', 'models.guideOff'], ['none', 'models.guideOff'],
+  ['minimal', 'models.guideMinimal'], ['low', 'models.guideLow'], ['medium', 'models.guideMedium'],
+  ['high', 'models.guideHigh'], ['xhigh', 'models.guideExtra'], ['max', 'models.guideMax'],
+  ['ultra', 'models.guideMax'], ['persistent', 'models.guidePersistent'],
+])
+
+export function EffortMeter({ options, value }) {
+  const rank = options.findIndex(option => option.value === value)
+  if (options.length < 2 || rank < 0) return null
+  const total = Math.min(6, options.length - 1)
+  const active = Math.ceil(rank * total / (options.length - 1))
+  return (
+    <span className="ic-effort-meter" aria-hidden="true">
+      {Array.from({ length: total }, (_, i) => (
+        <i key={i} className={i < active ? 'is-on' : ''} style={{ '--height': (4 + i * 8 / Math.max(total - 1, 1)) + 'px' }} />
+      ))}
+    </span>
+  )
+}
 
 export function UnlistedEffort({ effort, onReset, disabled = false }) {
   return (
@@ -36,7 +59,9 @@ export default function EffortSlider({ id, testId, label, options, value, onChan
   // commits on release (or a key press), keeping the preview until the reply arrives.
   const [preview, setPreview] = useState(null)
   const last = options.length - 1
-  const index = Math.max(0, options.findIndex(option => option.value === (preview ?? value)))
+  const selected = options.findIndex(option => option.value === (preview ?? value))
+  const index = Math.max(0, selected)
+  const guide = onCommit && selected >= 0 && effortGuides.get(options[index].value)
   const text = options[index].optionText
   const track = useRef(null)
   const drawing = useRef(null)
@@ -111,7 +136,11 @@ export default function EffortSlider({ id, testId, label, options, value, onChan
     <>
       <div className="ic-label-row">
         <label className="ic-label" id={`${id}-label`} htmlFor={id} onClick={() => track.current.focus()}>{label}</label>
-        {last > 0 && <LevelName text={text} />}
+        {last > 0 && guide && (
+          <span className="ic-effort-guide" key={guide} id={`${id}-guide`}>{translate(guide)}</span>
+        )}
+        {last > 0 && <LevelName text={selected < 0 ? value : text} />}
+        {last > 0 && <EffortMeter options={options} value={options[index].value} />}
       </div>
       <div
         ref={track}
@@ -125,7 +154,8 @@ export default function EffortSlider({ id, testId, label, options, value, onChan
         aria-valuemin={0}
         aria-valuemax={last}
         aria-valuenow={index}
-        aria-valuetext={text}
+        aria-valuetext={selected < 0 ? value : text}
+        aria-describedby={last > 0 && guide ? `${id}-guide` : undefined}
         aria-disabled={disabled || !last}
         onFocus={onRefresh}
         onKeyDown={event => {
@@ -159,8 +189,20 @@ export default function EffortSlider({ id, testId, label, options, value, onChan
             </span>
             <canvas aria-hidden="true" />
           </>
-        ) : <span className="ic-effort-single" data-level={options[index].value} title={text}>{text}</span>}
+        ) : <span className="ic-effort-single" data-level={options[index].value} title={text}>{options[index].value || 'default'}</span>}
       </div>
+      {last > 0 && (
+        <EffortSegments label={label} options={options} index={selected} disabled={disabled}
+          onSelect={i => {
+            if (drag.current || disabled) return
+            track.current.focus({ preventScroll: true })
+            if (selected === -1 && !onCommit && i === 0) onChange(options[i].value)
+            else {
+              choose(i)
+              void commit()
+            }
+          }} />
+      )}
     </>
   )
 }

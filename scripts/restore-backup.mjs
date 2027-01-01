@@ -20,7 +20,7 @@ import { restoreInPlace, restoreToDirectory, settleRestore, verifyBackupGroup } 
 import { defaultBackupDir } from '../src/core/backup.mjs'
 
 const USAGE = `用法：
-  node scripts/restore-backup.mjs --group <备份组目录>                    只校验，不写任何文件
+  node scripts/restore-backup.mjs --group <备份组目录>                    只校验，不改动原库与备份（压缩组会在临时目录解压校验并自清）
   node scripts/restore-backup.mjs --group <备份组目录> --to <空目录>       解出双库，不碰原库
   node scripts/restore-backup.mjs --group <备份组目录> --in-place --confirm-restore [--db-dir <数据目录>] [--out-dir <备份目录>] [--port <端口>]
                                                                          替换已停止内核的双库，替换前先备份现库
@@ -77,7 +77,7 @@ function report(r) {
     lines.push(`已恢复 ${r.dataDir} 的双库，可以启动内核`)
     if (r.safety.type === 'backup') lines.push(`恢复前的双库备份在 ${r.safety.path}`)
     if (r.safety.type === 'raw') lines.push(`恢复前的双库无法通过校验（${r.safety.reason}），已原样复制到 ${r.safety.path}，不会自动清理`)
-  } else lines.push('仅校验，未写入任何文件')
+  } else lines.push(r.manifest.format === 2 ? '仅校验，未改动原库与备份（已在临时目录解压复核并清理）' : '仅校验，未写入任何文件')
   return lines.map(line => `[restore-backup] ${line}`).join('\n')
 }
 

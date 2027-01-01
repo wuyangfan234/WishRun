@@ -113,10 +113,16 @@ export function createRuntimeEventHandlers({
       for (const [watchTodoId, entry] of stallWatch.entries()) {
         if (entry.sessionId !== sessionId) continue
         const wasSuspicious = Boolean(entry.suspicious)
-        entry.lastActivityAt = clock()
+        const nowTs = clock()
+        entry.lastActivityAt = nowTs
         entry.suspicious = false
         entry.unknownSince = 0
+        if (entry.toolProbe) entry.toolProbe.lastProgressAt = Math.max(entry.toolProbe.lastProgressAt || 0, nowTs)
         if (type === 'chat.tool.started' || type === 'tool.started') {
+          if (entry.openTools === 0) {
+            entry.toolWindowStartedAt = nowTs
+            entry.toolProbe = null
+          }
           entry.openTools += 1
           const toolName = String(data.tool || data.name || data.toolName || '').trim()
           if (toolName) {
@@ -126,6 +132,10 @@ export function createRuntimeEventHandlers({
           }
         } else if (type === 'chat.tool.completed' || type === 'chat.tool.failed' || type === 'tool.completed' || type === 'tool.failed') {
           entry.openTools = Math.max(0, entry.openTools - 1)
+          if (entry.openTools === 0) {
+            entry.toolWindowStartedAt = null
+            entry.toolProbe = null
+          }
           if (Array.isArray(entry.activeTools) && entry.activeTools.length) {
             const toolName = String(data.tool || data.name || data.toolName || '').trim()
             const idx = toolName ? entry.activeTools.lastIndexOf(toolName) : -1
@@ -297,7 +307,7 @@ export function createRuntimeEventHandlers({
             runId,
             topicId: topic?.id || executor?.id || '',
             todoId: todo?.id || '',
-            projectId: topic?.projectId || todo?.projectId || '',
+            projectId: topic?.projectId || executor?.projectId || todo?.projectId || '',
             agentId: agent?.id || '',
             harness: agent?.harness || '',
             provider: agent?.provider || '',

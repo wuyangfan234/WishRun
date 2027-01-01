@@ -7,9 +7,9 @@
 #   --keep         不删除临时目录（排查用）
 #   --logs <dir>   把每步日志复制到 <dir>（必须在仓库外；默认复制到 $TMPDIR/ic-public-tree-logs/<短 SHA>）
 #
-# 不联网、不 push、不改远端；前端依赖软链开发树的 frontend/node_modules（等价于 CI 的 npm ci）。
+# 不联网、不 push、不改远端。用开发树已安装的前端依赖代替 CI 的 npm ci。
 # 可选：PRIVACY_DENYLIST=<仓库外文件> 让 privacy-scan 步骤额外加载本机 denylist。该变量只传给 privacy-scan 一步，
-# 其余步骤（含 npm test 里的公开面门禁用例）一律不带 denylist，与 CI 口径一致。denylist 是否加载写进 00-denylist 日志。
+# 其余步骤一律不带 denylist。denylist 是否加载写进 00-denylist 日志。
 # 每一步都不带 Agent 会话注入的变量（见 clear_session_env）。出错或被中断时也会删除临时目录，--keep 除外。
 # 退出码：0 全绿；1 有一步失败（看 SUMMARY）；2 用法或环境错误。
 set -u
@@ -30,7 +30,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-for bin in git node npm gitleaks; do
+for bin in git node gitleaks; do
   command -v "$bin" > /dev/null 2>&1 || { echo "missing: $bin" >&2; exit 2; }
 done
 NM="$REPO/frontend/node_modules"
@@ -70,8 +70,7 @@ printf 'step\texit\tseconds\tlog\n' > "$SUMMARY"
 FAILED=0
 N=0
 
-# An agent session exports its own CLI path, endpoint and token. Tests that probe engines would pick them up, and CI has
-# none of them.
+# CI has none of the agent session's CLI paths or endpoints.
 clear_session_env() { unset ${!CLAUDE@} ${!ANTHROPIC@} CODEX_PATH; }
 
 # step <name> <command...>: run inside the export tree, full output to logs/NN-name.log.
@@ -111,22 +110,23 @@ whitespace() {
   return $rc
 }
 
-# gitleaks_canary: plant a generic-api-key in every allowlisted file of .gitleaks.toml; gitleaks must report each one.
-# Proves the allowlists are value-scoped (condition AND + targetRules), not whole-file skips. Restores via git checkout.
+# Exercise every allowlist at its exact path, including excluded test fixtures. Only synthetic files enter the probe.
 gitleaks_canary() {
-  local files key out rc=0
+  local files key out f rc=0 probe="$WORK/canary"
+  mkdir "$probe" && cp .gitleaks.toml "$probe/" || return 1
   files=$(grep -oE "\(\^\|/\)[^']+\\\$" .gitleaks.toml | sed -E 's/^\(\^\|\/\)//; s/\$$//; s/\\\././g')
   # built from fragments so this script itself never matches; random-looking, not a real key
   key="apiKey: '""Zq8L""w2Xr5T""n7Mb4K""c9Vh3J""d6Pf1Gs0""'"
   for f in $files; do
-    [ -f "$f" ] || { echo "allowlisted file missing: $f"; rc=1; continue; }
-    printf '\nconst canary = { %s }\n' "$key" >> "$f"
+    case "/$f/" in *"/../"*|//* ) echo "invalid allowlist path: $f"; return 1 ;; esac
+    git -C "$REPO" cat-file -e "$SHA:$f" || { echo "allowlisted file missing: $f"; return 1; }
+    mkdir -p "$probe/$(dirname "$f")" || return 1
+    printf 'const canary = { %s }\n' "$key" > "$probe/$f" || return 1
   done
-  out=$(gitleaks dir . --no-banner --redact -v 2>&1)
+  out=$(cd "$probe" && gitleaks dir . --no-banner --redact -v 2>&1)
   for f in $files; do
     if printf '%s\n' "$out" | grep -q "^File: *$f\$"; then echo "caught  $f"; else echo "MISSED  $f"; rc=1; fi
   done
-  git checkout -q -- $files
   [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "tree not restored"; rc=1; }
   return $rc
 }
@@ -162,25 +162,28 @@ step git-log git log --format='%H %an <%ae> %s' --name-only -1 --stat=200
 step manifest-verify node scripts/export-public-tree.mjs --verify . --repo "$REPO"
 step blob-count /bin/sh -c 'echo "git ls-tree blobs: $(git ls-tree -r HEAD | grep -c " blob ")"; echo "find files: $(find . -path ./.git -prune -o -type f -print | wc -l | tr -d " ")"'
 # site/ and the site-only tooling (#152) and the release tooling (#383) stay in the dev repo, like the internal files.
-step internal-absent assert_absent evidence .local docs/evidence-redaction-report.md docs/oss-pre-public-audit.md docs/public-export.md .privacy-denylist site test/site.test.mjs test/site-render.test.mjs scripts/site-assets.mjs scripts/site-assets.json .agents/skills/site-assets .agents/tools/site-perf-probe scripts/publish-public-release.mjs test/audit-c-publish-safety.test.mjs test/public-release-gate.test.mjs
-step link-node-modules ln -s "$NM" frontend/node_modules
-# .github/workflows/ci.yml order: node --version, node --check main.mjs, npm ci (symlink above), build, npm test.
+step internal-absent assert_absent evidence .local docs/evidence-redaction-report.md docs/oss-pre-public-audit.md docs/public-export.md .privacy-denylist site website test/site.test.mjs test/site-render.test.mjs scripts/site-assets.mjs scripts/site-assets.json .agents/skills/site-assets .agents/tools/site-perf-probe scripts/publish-public-release.mjs test/audit-c-publish-safety.test.mjs test/public-release-gate.test.mjs
+step dev-tests-absent assert_absent test \
+  scripts/run-tests.mjs scripts/run-with-temp.mjs scripts/test-affected.mjs scripts/test-areas.mjs \
+  scripts/test-tiers.mjs scripts/test-tracks.mjs scripts/test-cache.mjs scripts/test-cache-trace.mjs \
+  scripts/test-graph.mjs scripts/test-profile.mjs scripts/test-profile-reporter.mjs \
+  scripts/test-gate-progress-reporter.mjs scripts/mutate-runner.mjs scripts/export-fixture.mjs \
+  scripts/audit-i18n-shared-keys.mjs
+# .github/workflows/ci.yml order, using the preinstalled dependencies for this offline check.
 step node-version node --version
 step syntax-check node --check main.mjs
+step link-node-modules ln -s "$NM" frontend/node_modules
 step build node frontend/build.mjs
-step npm-test npm test
 step gitleaks-dir gitleaks dir . --no-banner --redact -v
 step gitleaks-git gitleaks git . --no-banner --redact -v
 step gitleaks-canary gitleaks_canary
 step whitespace whitespace
 step privacy-scan privacy_scan
 step privacy-scan-shape-only node scripts/privacy-scan.mjs --all --no-denylist
-step redact-evidence-src node scripts/redact-evidence.mjs --dir test/fixtures/recorded
 step git-status git status --short --untracked-files=all
 
 echo
 column -t -s "$(printf '\t')" "$SUMMARY"
-grep -E '^# (tests|pass|fail|cancelled|skipped|todo) ' "$LOG"/*-npm-test.log
 
 mkdir -p "$LOGS" && cp "$LOG"/* "$LOGS"/ && echo "logs copied to $LOGS"
 

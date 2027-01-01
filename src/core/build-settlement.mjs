@@ -29,6 +29,8 @@ export function resolveBuildActive({ runId = '', sessionId = '', active = null, 
     withPlan: Boolean(active?.withPlan ?? payload.withPlan ?? false),
     instructions: String(active?.instructions || payload.instructions || ''),
     dispatchId: String(active?.dispatchId || payload.dispatchId || ''),
+    autoRework: Boolean(active?.autoRework ?? payload.autoRework ?? false),
+    autoReworkMeta: active?.autoReworkMeta || payload.autoReworkMeta || null,
   }
 }
 
@@ -53,13 +55,96 @@ export function textDeliverableWake(kind) {
 }
 
 // Wake text for a completed code build: repository code waits for an independent review, or for the UI card first.
-export function codeBuildWake({ hasRepoCode = false, uiConfirmAutoCard = false, todo = null } = {}) {
+export function codeBuildWake({ hasRepoCode = false, uiConfirmAutoCard = false, autoReviewLaunched = false, autoReviewHeld = false, todo = null } = {}) {
   if (!hasRepoCode) return '构建完成，请验收'
   const note = affectedGateNote(todo?.testGate)
+  if (autoReviewHeld) {
+    return '构建与测试门禁已完成，内核已登记自动送审（因当前内存压力排队等待，待内存恢复后自动启动独立审查）'
+      + (note ? `。${note}` : '')
+  }
+  if (autoReviewLaunched) {
+    return '构建与测试门禁已完成，内核已自动派发独立审查（跳过总管中转，可随时查看或介入）'
+      + (note ? `。${note}` : '')
+  }
   return (uiConfirmAutoCard
     ? '构建与测试门禁已完成，该项目已开启 UI 人工确认且检测到 UI 源码改动，已生成待拍板交付卡，待用户确认后再送独立审查'
     : '构建与测试门禁已完成，已停靠待处理，请核验变更并调用 run_review 派发独立审查')
     + (note ? `。${note}` : '')
+}
+
+// #623: project-level autoReviewAfterGate defaults to project.autoDispatch when not explicitly overridden.
+export function isAutoReviewAfterGateEnabled(project) {
+  if (!project) return false
+  if (project.autoReviewAfterGate !== undefined && project.autoReviewAfterGate !== null) {
+    return Boolean(project.autoReviewAfterGate)
+  }
+  return Boolean(project.autoDispatch)
+}
+
+// Shared base safety guard for both autoReviewAfterGate and autoReworkOnChangesRequested (#623).
+// Enforces allowed phases, runtime availability, queued follow-ups, deploy redline, uiConfirmPending,
+// authoritative delivery snapshot availability, testGate.passed === true, and pending human decisions/plans.
+export function evaluateAutoDispatchBaseGuard({
+  todo,
+  project,
+  snapshot = null,
+  uiConfirmPending = false,
+  hasOpenDecisionCard = false,
+  hasQueuedFollowUp = false,
+  hasRuntime = false,
+  allowedPhases = null,
+} = {}) {
+  if (Array.isArray(allowedPhases) && !allowedPhases.includes(todo?.phase)) return { eligible: false, reason: 'phase_changed' }
+  if (!hasRuntime) return { eligible: false, reason: 'no_runtime' }
+  if (hasQueuedFollowUp) return { eligible: false, reason: 'queued_followup' }
+  const deployPending = Boolean(
+    snapshot?.deliveryState?.deployPending
+    || (isDeployKind(todo?.kind) && project?.requireHumanForDeploy !== false && !todo?.deployApprovedAt),
+  )
+  if (deployPending) return { eligible: false, reason: 'deploy_pending' }
+  const isUiConfirmPending = Boolean(
+    uiConfirmPending
+    || snapshot?.deliveryState?.uiConfirmPending
+    || (!snapshot && project?.requireUiConfirm),
+  )
+  if (isUiConfirmPending) return { eligible: false, reason: 'ui_confirm_pending' }
+  if (!snapshot) return { eligible: false, reason: 'snapshot_unavailable' }
+  if (snapshot.testGate?.passed !== true) return { eligible: false, reason: 'gate_not_passed' }
+  const hasPendingDecision = Boolean(
+    (todo?.question && !todo.question.answeredAt)
+    || todo?.unreviewedMergeAskSha
+    || hasOpenDecisionCard,
+  )
+  if (hasPendingDecision) return { eligible: false, reason: 'pending_decision' }
+  return { eligible: true, reason: '' }
+}
+
+// Pure decision gate for post-S1 automatic review dispatch (#623). Never bypasses deploy redline,
+// uiConfirmPending, open human decision/plan cards, unanswered questions, testGate.passed, or queued follow-ups.
+export function evaluateAutoReviewEligibility({
+  todo,
+  project,
+  hasRepoCode = false,
+  confirmed = false,
+  readySnap = null,
+  hasOpenDecisionCard = false,
+  hasQueuedFollowUp = false,
+  hasRuntime = false,
+  allowedPhases = null,
+} = {}) {
+  if (Array.isArray(allowedPhases) && !allowedPhases.includes(todo?.phase)) return { eligible: false, reason: 'phase_changed' }
+  if (!hasRepoCode) return { eligible: false, reason: 'not_repo_code' }
+  if (confirmed) return { eligible: false, reason: 'ui_reused' }
+  if (!isAutoReviewAfterGateEnabled(project)) return { eligible: false, reason: 'disabled' }
+  return evaluateAutoDispatchBaseGuard({
+    todo,
+    project,
+    snapshot: readySnap,
+    hasOpenDecisionCard,
+    hasQueuedFollowUp,
+    hasRuntime,
+    allowedPhases,
+  })
 }
 
 export function createBuildSettlement({
@@ -67,7 +152,8 @@ export function createBuildSettlement({
   git, runTrackedTestGate,
   activeBuilds, activeReviews, parkedRuns, settledRuns, settlingRuns, settlingBuildMeta, pendingBuildGateCache,
   readRunSettlement, stampSettlement, scheduleOutboxRetry, emitCollectedEvents, serializeTodoSettlement,
-  wakeManagingTopic, drainTodoQueue, startBuild, reviewConfirmedUi,
+  wakeManagingTopic, drainTodoQueue, startBuild, reviewConfirmedUi, runIndependentReview, pickReviewerForAutoReview,
+  checkAutoReviewGuard,
   executionProject, ensureWorktreeDeps, readTodoBaseDrift, mergeDiffStatWithDrift, gateOwnerFor,
   materializeRunText, materializeMarkdown, readLastAssistantReply, readLastTurnToolCalls,
   buildHostDeliverySnapshotSync, syncTodoDeliveryCardWithSnapshot, syncTodoPlanCardSync,
@@ -77,6 +163,18 @@ export function createBuildSettlement({
   assertAdhocAgentUnchanged, requireAdhocAgent, recordTodoJournal, forgetStall, clearLiveActivity,
 }) {
   const { commitWorktreeChanges, captureWorktreeSnapshot, readReviewBinding } = git
+
+  const hasActiveDecisionOrPlanCard = todoId => {
+    if (typeof db.findActiveCard === 'function') {
+      return Boolean(db.findActiveCard({ todoId, kind: 'decision' }) || db.findActiveCard({ todoId, kind: 'plan' }))
+    }
+    return Boolean(
+      db.listCards?.({ todoId, kind: 'decision', status: 'open', limit: 1 })?.cards?.length
+      || db.listCards?.({ todoId, kind: 'decision', status: 'put_aside', limit: 1 })?.cards?.length
+      || db.listCards?.({ todoId, kind: 'plan', status: 'open', limit: 1 })?.cards?.length
+      || db.listCards?.({ todoId, kind: 'plan', status: 'put_aside', limit: 1 })?.cards?.length,
+    )
+  }
 
   // Apply one build terminal outbox settlement atomically to infinite-code.sqlite with run_id idempotency.
   // Async Git / test-gate work executes before the single infinite-code.sqlite transaction so a transient lock
@@ -559,7 +657,7 @@ export function createBuildSettlement({
           if (gateArtifact.kind === 'workspace') {
             const { snap, gate } = gateArtifact
             const evidenceLine = describeWorkspaceDelivery(snap.diffStat)
-            if (gate.executed && gate.exitCode !== 0) {
+            if (gate.exitCode !== 0) {
               const failedPhase = canTransition(cur.phase, 'BUILD_FAILED') ? transitionPhase(cur.phase, 'BUILD_FAILED') : 'failed'
               const failedTodo = db.updateTodo(todoId, {
                 phase: failedPhase,
@@ -692,8 +790,9 @@ export function createBuildSettlement({
               payload: { todo: ready, headSha: confirmed.headSha, source: 'ask_user', cardId: confirmed.cardId },
             })
             let uiConfirmAutoCard = false
+            let readySnap = null
             try {
-              const readySnap = buildHostDeliverySnapshotSync(ready, { liveBinding: readyLiveBinding, baseDrift: postGateDrift })
+              readySnap = buildHostDeliverySnapshotSync(ready, { liveBinding: readyLiveBinding, baseDrift: postGateDrift })
               if (readySnap.deliveryState.deployPending || readySnap.deliveryState.uiConfirmPending) {
                 const synced = syncTodoDeliveryCardWithSnapshot(ready, project, readySnap, {
                   trigger: readySnap.deliveryState.deployPending ? 'build_completed_deploy_redline' : 'build_completed_ui_confirm',
@@ -707,13 +806,51 @@ export function createBuildSettlement({
               if (isSqliteLockError(dlvErr)) throw dlvErr
               log?.warn?.('[core] build_completed delivery card sync skipped', { todoId: ready.id, error: String(dlvErr?.message || dlvErr) })
             }
+            const autoReviewCheck = evaluateAutoReviewEligibility({
+              todo: ready,
+              project,
+              hasRepoCode: true,
+              confirmed: Boolean(confirmed),
+              readySnap,
+              hasOpenDecisionCard: hasActiveDecisionOrPlanCard(ready.id),
+              hasQueuedFollowUp: Boolean(db.getTodoQueueItem?.(ready.id)),
+              hasRuntime: Boolean(runtime && typeof runIndependentReview === 'function'),
+            })
+            const canAutoReview = Boolean(autoReviewCheck.eligible && !fromBoot)
+            const finalReady = canAutoReview
+              ? db.appendTodoTimeline(todoId, '门禁通过且无红线/待拍板阻塞，已触发自动派发独立审查（跳过总管中转）', {
+                  at: appliedAt,
+                  kind: 'review.auto_queued',
+                  headSha: gateArtifact.headSha || '',
+                })
+              : ready
             if (rid) {
               db.recordAppliedSettlement({
-                runId: rid, sessionId: sid, topicId: ready.topicId || '', todoId, terminalKind: 'completed',
-                result: { stage: 'build', outcome: 'completed', phase: reviewPhase, headSha: gateArtifact.headSha || '' }, appliedAt,
+                runId: rid, sessionId: sid, topicId: finalReady.topicId || '', todoId, terminalKind: 'completed',
+                result: {
+                  stage: 'build',
+                  outcome: 'completed',
+                  phase: reviewPhase,
+                  headSha: gateArtifact.headSha || '',
+                  ...(canAutoReview ? { canAutoReview: true } : {}),
+                },
+                appliedAt,
               })
             }
-            return { applied: true, outcome: 'completed', todo: ready, staleMid, hasRepoCode: true, uiConfirmAutoCard, uiReused: Boolean(confirmed), baseDrift: postGateDrift, appliedAt }
+            return {
+              applied: true,
+              outcome: 'completed',
+              todo: finalReady,
+              staleMid,
+              hasRepoCode: true,
+              uiConfirmAutoCard,
+              uiReused: Boolean(confirmed),
+              canAutoReview,
+              baseDrift: postGateDrift,
+              liveBinding: readyLiveBinding,
+              headSha: gateArtifact.headSha || '',
+              appliedAt,
+            }
           }
 
           // Plain build completion (code kind without repo/worktree)
@@ -765,6 +902,20 @@ export function createBuildSettlement({
               db.appendTodoTimeline(todoId, `UI 已确认，自动送审未启动：${err.message}`)
               await wakeManagingTopic(current, 'ui_confirmed', '用户已确认 UI，自动送审未启动，请调用 run_review 发起独立审查')
             }
+          }
+        } else if (txResult.canAutoReview && !fromBoot) {
+          return {
+            ...txResult,
+            terminalKind: 'completed',
+            autoReviewPlan: {
+              todoId,
+              project,
+              ready: txResult.todo,
+              baseDrift: txResult.baseDrift,
+              liveBinding: txResult.liveBinding || null,
+              staleMid: txResult.staleMid,
+              headSha: txResult.headSha || '',
+            },
           }
         } else {
           const baseWake = codeBuildWake(txResult)
@@ -876,6 +1027,12 @@ export function createBuildSettlement({
             retryOf: effectiveActive,
             fresh: true,
             auto: true,
+            ...(effectiveActive.autoRework ? {
+              caller: 'kernel',
+              autoRework: true,
+              autoReworkMeta: effectiveActive.autoReworkMeta || null,
+              autoReworkRecovery: 'failover',
+            } : {}),
           })
           return { applied: true, failover: true, terminalKind: 'failed' }
         }
@@ -1062,10 +1219,130 @@ export function createBuildSettlement({
     return { ...txResult, terminalKind: 'stopped' }
   }
 
+  // #623: Dispatch independent review right after S1 gate settlement releases the per-card lock
+  // (mirroring executeApprovedAutoMerge). Re-verifies every safety invariant before launching, notifies
+  // the managing topic asynchronously (notifyOnly: true, zero Chief LLM round-trip), and falls back to
+  // a normal build_completed wake if auto-review cannot start.
+  async function executeAutoReviewAfterGate({ todoId, project, ready, baseDrift = null, liveBinding = null, staleMid = null, headSha = '' }) {
+    if (isStopping() || isDisposed()) return null
+    const cur = db.getTodo(todoId)
+    if (!cur || cur.phase !== 'review' || activeBuilds.has(todoId) || activeReviews.has(todoId)) return null
+    const curProject = db.getProject(cur.projectId) || project
+    const fallbackWake = async (todoRow, reason = '') => {
+      if (isStopping() || isDisposed()) return null
+      const latest = db.getTodo(todoId) || todoRow
+      if (!latest || latest.phase !== 'review') return null
+      if (reason) db.appendTodoTimeline(todoId, `门禁通过，自动送审未启动（${clampText(reason, 200)}），已停靠待处理并唤醒总管`)
+      const baseWake = codeBuildWake({ hasRepoCode: true, todo: latest })
+      const suffix = [reason ? `（自动送审未启动：${clampText(reason, 160)}）` : '', staleMid?.wakeNote || ''].filter(Boolean).join('\n')
+      await wakeManagingTopic(
+        latest,
+        'build_completed',
+        suffix ? `${baseWake}\n${suffix}` : baseWake,
+        baseDrift ? { baseDrift } : undefined,
+      )
+      return null
+    }
+    if (!isAutoReviewAfterGateEnabled(curProject)) return fallbackWake(cur)
+    if (db.getTodoQueueItem?.(todoId)) return null
+    let recheck
+    if (typeof checkAutoReviewGuard === 'function') {
+      recheck = await checkAutoReviewGuard({
+        todoId,
+        project: curProject,
+        liveBinding,
+        baseDrift,
+        allowedPhases: ['review'],
+      })
+      if (isStopping() || isDisposed()) return null
+    } else {
+      let effectiveBinding = liveBinding || null
+      const isRepoCode = Boolean(cur.worktreePath && !isWorkspaceProject(curProject))
+      if (isRepoCode) {
+        try {
+          const freshBinding = await readReviewBinding(cur.worktreePath, { repoPath: curProject.repoPath })
+          if (isStopping() || isDisposed()) return null
+          if (
+            freshBinding
+            && liveBinding
+            && freshBinding.headSha === liveBinding.headSha
+            && Boolean(freshBinding.clean) === Boolean(liveBinding.clean)
+            && typeof liveBinding.uiChangedSinceConfirm === 'boolean'
+          ) {
+            effectiveBinding = { ...freshBinding, uiChangedSinceConfirm: liveBinding.uiChangedSinceConfirm }
+          } else if (freshBinding) {
+            effectiveBinding = await attachUiChangeSinceConfirm(cur, curProject, freshBinding)
+            if (isStopping() || isDisposed()) return null
+          } else {
+            effectiveBinding = null
+          }
+        } catch {
+          effectiveBinding = null
+        }
+      }
+      let freshSnap = null
+      try {
+        freshSnap = buildHostDeliverySnapshotSync(cur, { liveBinding: effectiveBinding, baseDrift })
+      } catch {
+        freshSnap = null
+      }
+      recheck = evaluateAutoReviewEligibility({
+        todo: cur,
+        project: curProject,
+        hasRepoCode: isRepoCode,
+        confirmed: false,
+        readySnap: freshSnap,
+        hasOpenDecisionCard: hasActiveDecisionOrPlanCard(todoId),
+        hasQueuedFollowUp: Boolean(db.getTodoQueueItem?.(todoId)),
+        hasRuntime: Boolean(runtime && typeof runIndependentReview === 'function'),
+        allowedPhases: ['review'],
+      })
+    }
+    if (!recheck.eligible) {
+      if (recheck.reason === 'queued_followup') return null
+      return fallbackWake(cur, recheck.reason === 'no_runtime' ? '运行时未就绪' : '')
+    }
+    const reviewer = typeof pickReviewerForAutoReview === 'function' ? pickReviewerForAutoReview(cur, curProject) : null
+    if (!reviewer || reviewer.role !== 'reviewer' || (cur.agentId && reviewer.id === cur.agentId)) {
+      return fallbackWake(cur, '未找到可用的独立审查官')
+    }
+    try {
+      const res = await runIndependentReview({
+        todoId: cur.id,
+        reviewerAgentId: reviewer.id,
+        caller: 'kernel',
+        autoReview: true,
+      })
+      if (isStopping() || isDisposed() || res?.cancelled) return null
+      const latest = db.getTodo(todoId) || res?.todo || cur
+      const memoryHeld = Boolean(res?.memoryHeld)
+      const baseNotify = codeBuildWake({
+        hasRepoCode: true,
+        autoReviewLaunched: !memoryHeld,
+        autoReviewHeld: memoryHeld,
+        todo: latest,
+      })
+      const detail = staleMid ? `${baseNotify}\n${staleMid.wakeNote}` : baseNotify
+      await wakeManagingTopic(latest, 'build_completed', detail, {
+        ...(baseDrift ? { baseDrift } : {}),
+        notifyOnly: true,
+      })
+      return res
+    } catch (err) {
+      if (isStopping() || isDisposed()) return null
+      const errMsg = String(err?.message || err)
+      log?.warn?.('[core] autoReviewAfterGate failed', { todoId, headSha, error: errMsg })
+      const afterFail = db.getTodo(todoId)
+      if (afterFail?.phase === 'review') return fallbackWake(afterFail, errMsg)
+      return null
+    }
+  }
+
   // A live terminal event of the current build run. The card moves from activeBuilds to settlingRuns before any
   // await, so the watchdog never mistakes the commit, snapshot and test gate for an orphaned run.
   async function settleLiveBuildRun({ todoId, active, runId: effectiveRunId, sessionId, liveEvent }) {
     let buildDeferred = false
+    let autoReviewPlan = null
     await serializeTodoSettlement(todoId, async () => {
       if (activeBuilds.get(todoId) !== active) return
       if (effectiveRunId && (settledRuns.has(effectiveRunId) || db.hasAppliedSettlement(effectiveRunId))) return
@@ -1083,6 +1360,7 @@ export function createBuildSettlement({
           fromBoot: false,
         })
         buildDeferred = Boolean(res?.deferred)
+        if (res?.autoReviewPlan) autoReviewPlan = res.autoReviewPlan
       } catch (err) {
         if (isDisposed()) return
         const msg = clampText(String(err?.message || err || '构建收尾异常'), MAX_LAST_ERROR_CHARS)
@@ -1105,8 +1383,15 @@ export function createBuildSettlement({
         settlingRuns.delete(todoId)
       }
     })
-    if (!buildDeferred && !isStopping() && db.listTodoQueue().length > 0) await drainTodoQueue().catch(() => {})
+    // #623: dispatch auto-review immediately (sub-100ms) without waiting on queued builds from other cards.
+    try {
+      if (autoReviewPlan && !isStopping()) {
+        await executeAutoReviewAfterGate(autoReviewPlan)
+      }
+    } finally {
+      if (!buildDeferred && !isStopping() && db.listTodoQueue().length > 0) await drainTodoQueue().catch(() => {})
+    }
   }
 
-  return { consumeBuildSettlement, settleLiveBuildRun }
+  return { consumeBuildSettlement, executeAutoReviewAfterGate, settleLiveBuildRun }
 }

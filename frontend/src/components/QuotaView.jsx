@@ -939,7 +939,6 @@ export default function QuotaView({ state, readOnly = false, phone = false, focu
         <div className="ic-between ic-quota-page-head">
           <div>
             <div className="ic-page-head-text">
-              <div className="ic-eyebrow">QUOTA &amp; USAGE</div>
               <h1 className="ic-page-title">{translate('nav.quota')}</h1>
               <div className="ic-hint">{translate('quota.manageCredentialsRefreshQuotaChecksReview')}</div>
             </div>

@@ -23,7 +23,7 @@ import { homedir, tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { killTree, pathDirs, windowsShell } from '../harness/cli-process.mjs'
 import { killRemainingGroup } from '../harness/process-tree.mjs'
-import { openRunManifest } from './run-manifest.mjs'
+import { matchGlobalInfraFailure, openRunManifest } from './run-manifest.mjs'
 import { limitNodeTestArgs, manifestDigest } from './test-admission.mjs'
 import { DEFAULT_TEST_GATE_TIMEOUT_MS } from '../shared/limits.mjs'
 import {
@@ -190,10 +190,11 @@ export async function resolveGateNode(cwd, { env = process.env, timeoutMs = NODE
 }
 
 function createFailureCollector() {
-  let pending = ''
+  const pending = { out: '', err: '' }
   const seen = new Set()
   const failures = []
   let failureCount = 0
+  let infraFailure = ''
 
   const record = rawName => {
     const clean = clipChars(String(rawName || '').trim().replace(/\s+/g, ' '), MAX_FAILURE_NAME_CHARS)
@@ -206,6 +207,10 @@ function createFailureCollector() {
   const parseLine = line => {
     const trimmed = line.trim()
     if (!trimmed) return
+    if (!infraFailure) {
+      const hit = matchGlobalInfraFailure(trimmed)
+      if (hit) infraFailure = clipChars(hit.trim().replace(/\s+/g, ' '), MAX_FAILURE_NAME_CHARS)
+    }
     // node:test TAP: "not ok 3 - foo bar"
     let m = trimmed.match(/^not ok \d+\s*-\s*(.+)$/)
     if (m) { record(m[1]); return }
@@ -221,16 +226,19 @@ function createFailureCollector() {
   }
 
   return {
-    push(chunk) {
-      pending += chunk
-      const parts = pending.split(/\r?\n/)
-      pending = parts.pop() || ''
+    push(chunk, stream = 'out') {
+      const key = stream === 'err' ? 'err' : 'out'
+      pending[key] += chunk
+      const parts = pending[key].split(/\r?\n/)
+      pending[key] = parts.pop() || ''
       for (const line of parts) parseLine(line)
     },
     end() {
-      if (pending) parseLine(pending)
-      pending = ''
-      return { failures, failureCount }
+      for (const key of ['out', 'err']) {
+        if (pending[key]) parseLine(pending[key])
+        pending[key] = ''
+      }
+      return { failures, failureCount, infraFailure }
     },
   }
 }
@@ -534,9 +542,9 @@ export async function runDeterministicTestGate({
     if (shimDir) registerTemp({ path: shimDir, kind: 'gate-shim', holders: gateHolders, worktree: cwd, todoId: cleanTodoId })
     if (gateTempDir) registerTemp({ path: gateTempDir, kind: 'test-temp', holders: gateHolders, worktree: cwd, todoId: cleanTodoId })
 
-    const append = chunk => {
+    const append = (chunk, stream = 'out') => {
       const text = chunk.toString('utf8')
-      collector.push(text)
+      collector.push(text, stream)
       buf += text
       if (buf.length > MAX_CAPTURE_BYTES) buf = buf.slice(-MAX_CAPTURE_BYTES)
     }
@@ -588,6 +596,7 @@ export async function runDeterministicTestGate({
       const collected = collector.end()
       const failures = exitCode === 0 ? [] : collected.failures
       const failureCount = exitCode === 0 ? 0 : collected.failureCount
+      const infraFailure = exitCode === 0 ? '' : collected.infraFailure
       const shown = failures.slice(0, SUMMARY_FAILURE_NAMES).map(n => clipChars(n, SUMMARY_FAILURE_NAME_CHARS))
       const more = failureCount - shown.length
       const failureNote = failureCount
@@ -613,6 +622,7 @@ export async function runDeterministicTestGate({
         outputTail: buf.slice(-3000),
         failures,
         failureCount,
+        ...(infraFailure ? { infraFailure } : {}),
         ...(maxStdoutBytes ? { stdout: stdoutBytes <= maxStdoutBytes ? Buffer.concat(stdoutChunks).toString('utf8') : '' } : {}),
         ...readCoverage(childEnv.IC_GATE_COVERAGE_FILE),
         // Raw, for proveFullRun() in two-stage-gate.mjs. It is not part of the gate record.
@@ -642,14 +652,14 @@ export async function runDeterministicTestGate({
       signal?.addEventListener?.('abort', onAbort, { once: true })
     }
 
-    child.stdout?.on('data', append)
+    child.stdout?.on('data', chunk => append(chunk, 'out'))
     if (maxStdoutBytes) {
       child.stdout?.on('data', chunk => {
         stdoutBytes += chunk.length
         if (stdoutBytes <= maxStdoutBytes) stdoutChunks.push(chunk)
       })
     }
-    child.stderr?.on('data', append)
+    child.stderr?.on('data', chunk => append(chunk, 'err'))
 
     const effectiveTimeout = Math.max(200, Number(timeoutMs) || DEFAULT_TEST_GATE_TIMEOUT_MS)
     // #365: time the test runner spent queueing for another full run is not test time. The timeout is moved back by it.

@@ -375,13 +375,19 @@ export function writeSplitChatWidth(width, s) {
   return n
 }
 
+/** How narrow and how wide the chat can be in a workbench of this width. 0 has not been measured yet. */
+export function splitChatBounds(containerWidth = 0) {
+  const total = Number(containerWidth) || 0
+  const max = total > 0 ? Math.max(SPLIT_CHAT_MIN, Math.floor(total) - BOARD_WIDTH_MIN - SPLIT_HANDLE_WIDTH) : Infinity
+  return { min: SPLIT_CHAT_MIN, max }
+}
+
 /** Clamp a dragged chat width so both the chat (≥360px) and the board (≥280px) stay usable. */
 export function clampSplitChatWidth(width, containerWidth = 0) {
+  const { min, max } = splitChatBounds(containerWidth)
   const n = Number(width)
-  if (!Number.isFinite(n)) return SPLIT_CHAT_MIN
-  const total = Number(containerWidth) || 0
-  const max = total > 0 ? total - BOARD_WIDTH_MIN - SPLIT_HANDLE_WIDTH : Infinity
-  return Math.round(Math.max(SPLIT_CHAT_MIN, Math.min(max, n)))
+  if (!Number.isFinite(n)) return min
+  return Math.round(Math.max(min, Math.min(max, n)))
 }
 
 export function boardHeadNarrow(prevNarrow, width, threshold = BOARD_HEAD_NARROW_WIDTH) {

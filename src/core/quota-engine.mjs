@@ -946,13 +946,14 @@ function extractSecretFromFile(filePath, provider) {
     if (provider === 'grok') {
       const entries = Object.values(d).filter(v => v && typeof v === 'object' && v.key)
       if (entries.length > 0) {
-        entries.sort((a, b) => Date.parse(b.expires_at || b.create_time || 0) - Date.parse(a.expires_at || a.create_time || 0))
+        const entryMs = e => parseUsageTimestamp(e.expires_at) || parseUsageTimestamp(e.create_time)
+        entries.sort((a, b) => entryMs(b) - entryMs(a))
         const pick = entries[0]
-        const expiresMs = Date.parse(pick.expires_at || '')
+        const expiresMs = parseUsageTimestamp(pick.expires_at)
         return {
           secret: String(pick.key || '').trim(),
           email: String(pick.email || '').trim(),
-          expired: Number.isFinite(expiresMs) && expiresMs > 0 && expiresMs < Date.now(),
+          expired: expiresMs > 0 && expiresMs < Date.now(),
           file: filePath,
           meta,
         }
@@ -1068,10 +1069,11 @@ function discoverGrokLocalAuth(over) {
     const parsed = hit.data
     const entries = Object.values(parsed || {}).filter(v => v && typeof v === 'object' && v.key)
     if (entries.length > 0) {
-      entries.sort((a, b) => Date.parse(b.expires_at || b.create_time || 0) - Date.parse(a.expires_at || a.create_time || 0))
+      const entryMs = e => parseUsageTimestamp(e.expires_at) || parseUsageTimestamp(e.create_time)
+      entries.sort((a, b) => entryMs(b) - entryMs(a))
       const pick = entries[0]
-      const expiresMs = Date.parse(pick.expires_at || '')
-      const expired = Number.isFinite(expiresMs) && expiresMs > 0 && expiresMs < Date.now()
+      const expiresMs = parseUsageTimestamp(pick.expires_at)
+      const expired = expiresMs > 0 && expiresMs < Date.now()
       return {
         secret: String(pick.key || '').trim(),
         email: String(pick.email || '').trim(),

@@ -107,7 +107,8 @@ export default function ToastStack({ toasts, phone = false, deskOpen = false, on
     if (!phone || deskOpen || !toasts.length) return
     const stack = ref.current
     const shell = stack.closest('.ic-shell')
-    const heads = shell.querySelectorAll('.ic-topbar, .ic-chat-header, .ic-quota-pause, .ic-quota-strip, .ic-board-pane > .ic-subtabs, .ic-lane-switch, .ic-modal:has(#ic-card-kind) > .ic-modal-head')
+    const heads = shell.querySelectorAll('.ic-topbar, .ic-chat-header, .ic-quota-pause, .ic-quota-strip, .ic-board-pane > .ic-subtabs, .ic-lane-switch, .ic-modal:has(#ic-card-kind) > .ic-modal-head, .ic-settings-nav-dock, .ic-adv-nav')
+    const advanced = shell.querySelector('.ic-adv-scroll')
     const place = () => {
       const origin = shell.getBoundingClientRect().top
       const end = Math.ceil(Math.max(0, ...Array.from(heads, el => el.getBoundingClientRect().bottom - origin)))
@@ -121,7 +122,12 @@ export default function ToastStack({ toasts, phone = false, deskOpen = false, on
     place()
     const sizes = new ResizeObserver(place)
     for (const el of heads) sizes.observe(el)
-    return () => sizes.disconnect()
+    // The advanced section links scroll up to the top before sticking there.
+    advanced?.addEventListener('scroll', place, { passive: true })
+    return () => {
+      sizes.disconnect()
+      advanced?.removeEventListener('scroll', place)
+    }
   })
 
   const handleGone = useCallback(id => {

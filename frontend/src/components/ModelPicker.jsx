@@ -54,6 +54,7 @@ export default function ModelPicker({
   return (
     <ModelSelectModal
       testId="model-picker"
+      agent={agent}
       title={translate('models.changeModel')}
       subtitle={translate('models.thisTopicOnly')}
       label={translate('models.changeModelForThisTopic')}

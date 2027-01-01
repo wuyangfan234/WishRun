@@ -40,7 +40,7 @@ The workbench is not a SaaS. It offers no cloud multi-user collaboration and bun
 | --- | --- | --- |
 | Four-lane board | Track cards across "To do", "In progress", "Attention" and "Done". The board shows one lane at a time on phones and when the desktop board is narrower than 420px. Use the buttons at the top to switch lanes. Phones open on "Attention" when it has cards. Cards fly between columns or fade in with reduced motion. Hover over the "Board" tab or tap it on a phone for a summary. | [Light board](docs/assets/readme/board-light.png) |
 | Task cards | New cards can be code `code`, Q&A `question`, writing `content` or deploy `deploy`. The kernel also accepts research `research` and ops `ops`. | [New card](frontend/src/components/CreateTodoModal.jsx) · [Kind definitions](src/core/text-deliverable.mjs) |
-| Wish Desk | Click "Pending" in the top bar or press `⌘⇧D` to open it directly. If you open it over a task drawer, you can still answer with keyboard shortcuts and press Esc to return to the drawer. Pick a card from the list on the left, then answer questions, review plans, accept deliveries, add notes or put cards aside on the right. | [Wish Desk](frontend/src/components/CardDeckStage.jsx) · [Image comparison](frontend/src/components/CardDeckMedia.jsx) |
+| Wish Desk | Click "Pending" in the top bar or press `⌘⇧D` to open it directly. If you open it over a task drawer, you can still answer with keyboard shortcuts and press Esc to return to the drawer. Pick a card from the list on the left, then answer questions, review plans, accept deliveries, add notes or put cards aside on the right. On desktop, drag the title bar to move the window. | [Wish Desk](frontend/src/components/CardDeckStage.jsx) · [Image comparison](frontend/src/components/CardDeckMedia.jsx) |
 | Dependencies and concurrency | Name prerequisite cards with `dependsOn` in RPC or `depends_on` in MCP. A build is dispatched only after its prerequisites finish and a slot is free. | [Orchestrator](src/core/orchestrator.mjs) |
 | Isolated Git worktree | In `repo` mode every code card has its own branch and working directory, and changes can be inspected file by file. | [Diff tab](docs/assets/readme/card-diff.png) |
 | Deterministic test gate | A code card runs the project's configured test command in its own worktree or the chosen folder, and records the exit code, duration and an output summary. | [Gate runner](src/core/gate-runner.mjs) |
@@ -48,7 +48,7 @@ The workbench is not a SaaS. It offers no cloud multi-user collaboration and bun
 | Auto-merge | `repo` projects can merge automatically after approval. Merges into the same repository queue in order, and cards waiting together share one full test run. Deployments that require human approval still need confirmation. | [Merge logic](src/core/orchestrator.mjs) |
 | Multiple engines | Harness manifests connect three families of command-line engines: ACP, stream-json and Pi RPC. Check for CLI updates under "Settings → Agents & engines". Supported installations offer a one-click update followed by an automatic preflight check. Other installations show manual update instructions. | [Engine list](harnesses/README.md) · [Update options](src/harness/update-specs.mjs) |
 | Agent team and models | Configure preferred and fallback models for the Lead, Developer and Reviewer. A slider sets the reasoning level, and the available levels depend on the model. Each Codex route offers "Follow default", Fast, Ultrafast or "Standard speed". | [Model picker](frontend/src/components/ModelSelectModal.jsx) · [Speed](frontend/src/components/AgentsView.jsx) |
-| Topics and the Lead | Each topic keeps its conversation, brief and linked tasks. With AUTO on, phase changes, questions and failures on linked cards can wake the Lead. The Lead can draw bar charts, line charts and step flows in its replies. | [Lead workspace](frontend/src/components/WorkbenchView.jsx) · [Visual blocks](frontend/src/components/VisualBlock.jsx) |
+| Topics and the Lead | Each topic keeps its conversation, brief and linked tasks. With AUTO on, phase changes, questions and failures on linked cards can wake the Lead. The Lead can draw bar charts, line charts and step flows in its replies. Click a task number in a reply to open that card from the current topic. Numbers that could be color values, such as three-digit ones, need a prefix as in "task #123". | [Lead workspace](frontend/src/components/WorkbenchView.jsx) · [Visual blocks](frontend/src/components/VisualBlock.jsx) |
 | Shared knowledge base | With memory enabled, a new session loads the active global, current-project and current-Agent memories within a budget. You can read the source text. When you clean up memories, you check the reason and evidence for each suggestion, nothing is archived until you confirm, and you can undo the whole batch. The overview and "All" both count only unarchived memories. | [Knowledge base](frontend/src/components/DocsMemoriesView.jsx) · [Memory home](src/core/memory-home.mjs) |
 | External notifications | Under "Settings → Notifications", enable the Feishu custom bot or ServerChan (enter a SendKey to push to WeChat). Both channels share event switches. Cards that need action use "Decision needed" or "Deployment approval". You can also subscribe to build, gate and merge failures and successful merges. | [Notifications and dedup](docs/ARCHITECTURE.md#外部通知) · [ServerChan channel](docs/notifications-serverchan.md) |
 | Schedules | Under "Schedules", set one-off, hourly, daily or weekly triggers in Beijing time. A trigger can start a task card or send a wake-up message to a topic. When a topic has AUTO off, the message is only recorded. | [Schedule form](frontend/src/components/SchedulesView.jsx) · [Schedule engine](src/core/schedule-engine.mjs) |
@@ -57,7 +57,9 @@ The workbench is not a SaaS. It offers no cloud multi-user collaboration and bun
 
 ## Task acceptance
 
-During a build, the board shows a short progress update from the Agent. Open task details for the full update and its timestamp. When the Agent lists its steps, the card also shows how many are complete, the total and the current step. If the test command reports progress, the card shows how many tests have passed and how many files have finished running.
+Select "Building" or "Reviewing" in the desktop top bar or the topic list on your phone to see background tasks and open a card. On the board, titles and progress updates adapt to the lane width. Open task details for the full update and its timestamp.
+
+When the Agent lists its plan, each step gets a marker on the progress bar. The marker for the current step pulses gently. The card names that step and shows how many steps are complete out of the total. If the test command reports progress, the card shows how many tests have passed and how many files have finished running.
 
 When a decision needs your input, open **Wish Desk** to compare options, trade-offs and evidence. The pending decision summary in chat starts expanded. Collapsing it keeps the link to Wish Desk and the pending count. If a deployment still needs approval and has a question for you, **submitting your answer in Wish Desk also approves the deployment**. The task drawer flags this before you answer.
 
@@ -81,9 +83,9 @@ Switch to "Diff" to compare the implementation and tests for the same card. When
 
 ## Switching models in a topic
 
-Click the model name in the Lead's input box to open the same centered dialog used on the "Agent team" page. Search for a model, select a provider to filter the list or use "Visibility" to hide catalog models in bulk. The setting stays in this browser and applies across tabs and in the command palette. Presets, the current model and the model queued for the next turn stay visible.
+Click the model name in the Lead's input box to open the model picker shared with the "Agent team" page. It sits in the center on larger screens and near the bottom on narrow phones. Search for a model, select a provider to filter the list or use "Visibility" to hide catalog models in bulk. The setting stays in this browser and applies across tabs and in the command palette. Presets, the current model and the model queued for the next turn stay visible.
 
-If the results include the current model, it and its engine group appear first. The Agent's fallback order stays the same. Switching models takes effect on the next turn without interrupting the current session. Adjust the reasoning level with the slider in the composer. It switches when you release. The levels use the engine's English labels. Switching back to `default` returns control to the engine when the session supports a reset.
+If the results include the current model, it and its engine group appear first. The Agent's fallback order stays the same. Switching models takes effect on the next turn without interrupting the current session. Adjust the reasoning level with the slider in the composer. It switches when you release, or you can click a level name below the slider. Both the slider and the buttons show the engine's own values, such as `high` and `xhigh`. Switching back to `default` returns control to the engine when the session supports a reset.
 
 For a Codex route on the "Agent team" page, "Follow default" keeps the speed from your Codex configuration or the current session. "Standard speed" turns off acceleration. Fast and Ultrafast require model support and use more quota. The board shows Fast or Ultra only after the session confirms the tier.
 
@@ -168,19 +170,19 @@ The 17 manifests in the registry describe the engines that can be plugged in; ac
 | Store | Contents | Role |
 | --- | --- | --- |
 | `infinite-code.sqlite` | Projects, Agents, topics and messages, task cards, dependencies and queues, schedules, memories, knowledge base documents, quota and settings | The single source of truth for orchestration; board snapshots and MCP tools read and write it |
-| `todo_run_log` | Run-log rows of each task card, append-only in card order | Stored apart from the card rows and deleted with the card. Older databases are migrated automatically at startup, and reads return the same content as before |
-| `kernel.sqlite` | Sessions, messages and run records | Owned by the session runtime; holds runtime state such as serial queues, final run states and unconfirmed stops |
+| `todo_run_log` | Run logs in order within each card | Deleted with the card. For completed or closed cards, cleanup removes logs older than 14 days by default. If a card exceeds 80 entries or 64 KiB, the oldest entries go first |
+| `kernel.sqlite` | Sessions, messages and run records | Stores serial queues, final run states and unconfirmed stops. In finished or archived sessions, daily maintenance keeps only the start of long messages older than 7 days by default. It also trims lengthy reasoning and tool details in those messages |
 | `settlement_outbox` and `applied_settlements` | Pending results in the runtime database and a record of processed results in the orchestration database | At startup the kernel verifies ownership and uses run IDs to apply outstanding results for topic turns, builds, reviews and merges. [Check Git manually](docs/known-limitations.md) if the process stopped after a merge but before the runtime recorded it |
 | `<data-dir>/worktrees/` | Isolated worktrees of `repo` code cards | One per task branch; discarding or deleting a card reclaims only worktrees inside this directory |
 
-`infinite-code.sqlite` runs in WAL mode and its connection uses `synchronous=NORMAL`. A process crash or kill loses no committed data; after a power cut or an operating-system crash the last few commits not yet synced can be missing, and the database reopens at a slightly earlier consistent state. Each data directory is limited to a single instance by `kernel.lock`. The kernel backs up both databases every day and keeps the latest 3 sets on this machine. To move to another machine, export an encrypted backup in "Settings → Advanced & diagnostics", then check and restore it on the new one. Repositories, worktrees and external engine logins must be set up separately. For upgrade migration, backup and restore, see [LaunchAgent operations](docs/local-launchd-ops.md).
+`infinite-code.sqlite` runs in WAL mode and its connection uses `synchronous=NORMAL`. A process crash or kill loses no committed data; after a power cut or an operating-system crash the last few commits not yet synced can be missing, and the database reopens at a slightly earlier consistent state. Each data directory is limited to a single instance by `kernel.lock`. The kernel backs up both databases with compression every day, and daily, deploy and manual backups share one local retention quota (default 5 latest sets, always retaining the current and previous versions). To move to another machine, export an encrypted backup in "Settings → Advanced & diagnostics", then check and restore it on the new one. Repositories, worktrees and external engine logins must be set up separately. For upgrade migration, backup and restore, see [LaunchAgent operations](docs/local-launchd-ops.md).
 
 ### Task card pipeline
 
 1. **Dispatch**: a card leaves the queue once all its prerequisites are done and a build slot is free, and goes to its executing Agent; project tasks default to the project's dedicated Developer. A `repo` code card gets its own branch and worktree, while `workspace` mode works directly in the project directory.
 2. **Build**: the Developer implements the change in that working directory. When it lacks the information to decide, it can call `ask_user` to pause until the Lead or the user answers.
 3. **Test gate**: the project test command runs in the same working directory, recording the exit code, duration, an output summary and the HEAD it ran on. In a Git project that provides a `test:affected` script, only the affected tests run before the review, and passing them does not count as a full pass. For a project with a test command, merging requires a full test run on the merged result that exited with 0; the kernel runs it first if there is no such result yet. Without a test command the gate is recorded as `Skipped`, which means skipped, not passed.
-4. **Independent review**: the Reviewer checks the change read-only in a separate session, and the verdict is bound to a commit SHA. Once the worktree has uncommitted changes or HEAD moves, a regular merge cannot reuse that verdict. When the review asks for changes, the card goes back to the Developer automatically; after more consecutive reworks than the limit (3 by default) it waits for a decision.
+4. **Independent review** — Git projects have separate switches to request review after the gate passes and to send required fixes back to the original Developer when the Reviewer requests changes. Both require a gate that ran and passed, with no pending decisions or approvals. Automatic rework pauses on the third consecutive request for changes. Beyond the rework limit (3 by default), the card waits for a decision. The Reviewer checks the changes in a separate read-only session. The verdict is bound to a commit SHA. A regular merge cannot reuse it if the worktree has uncommitted changes or HEAD moves.
 5. **Merge**: after approval, the kernel merges automatically (a project switch, off by default), the Lead calls `merge_build`, or the user approves. Merges into the same repository queue in order. Cards waiting together travel as one group that shares a full test run and merges at once. If the run fails, the group is split and tested again until only the faulty card is held back; it can be sent back for review with `retry_merge` and merged again. When a project turns on `require_human_for_deploy`, deploy cards can only be released by the user; the Lead cannot merge them or mark them done.
 
 | Invariant | Constraint |
@@ -196,10 +198,10 @@ The project test gate is timed separately: 300 seconds by default, configurable 
 
 ### Global scheduling
 
-- **Dependencies and concurrency**: `depends_on` forms the task dependency graph. Cards with unfinished prerequisites wait in the build queue and unlock automatically once the prerequisites are done. The global build concurrency limit defaults to 2, and slots are reserved synchronously before dispatch; one dedicated Developer can work on several cards at once. Test gates run one at a time. They wait while the CPU stays busy and continue once it settles.
+- **Dependencies and concurrency** — `depends_on` forms the task dependency graph. Cards with unfinished prerequisites wait in the build queue and unlock automatically once the prerequisites are done. The global build concurrency limit defaults to 2, and slots are reserved synchronously before dispatch. One dedicated Developer can work on several cards at once. Test gates queue according to system load. They wait while the CPU stays busy and continue once it settles.
 - **Isolation**: every `repo` code card has its own branch and worktree, and cards never share a working directory. A project's dedicated Developer cannot be dispatched to another project.
 - **Auto wake-up**: with AUTO on in a topic, phase changes, questions and failures of its cards wake the Lead to keep going, and each wake-up is recorded in the wake log.
-- **Watchdog and stall self-healing**: stalls are detected from session heartbeats and tool activity. A silent build session is stopped and the card returns to To do with its worktree and branch kept; a silent review returns to awaiting review; a model route that produced no output is also put on cooldown.
+- **Watchdog and stall recovery** — If a conversation goes quiet but a tool is still computing or producing output, the watchdog issues a warning and waits up to 4 hours by default. A build stopped for stalling returns to To do with its worktree and branch intact. A stalled review returns to awaiting review. A model route that produced no output also enters a cooldown.
 - **Model selection and repeat reviews** — If a recent quota snapshot shows the preferred model is out of quota, the scheduler favors an available fallback before starting. It honors explicitly pinned configurations. By default, the scheduler prefers a review model from a different family than the build model. You can turn off "Cross-family review" in the Reviewer's settings. After rework, the Reviewer receives the last verdict and a summary of changes and still checks the full diff.
 - **Failover and cooldown**: model failures are classified to decide whether switching helps. If so, the Agent moves to the next configuration in its fallback chain (up to 8 per Agent). A failed route cools down for 60 minutes by default, or 360 minutes when quota is spent.
 - **Quota gate**: quota probes refresh usage periodically. A quota pause stops dispatching and is recorded in the pause history; the queue resumes after recovery.
@@ -224,24 +226,32 @@ The project test gate is timed separately: 300 seconds by default, configurable 
 
 - **Network**: HTTP listens only on `127.0.0.1` by default. LAN access must be turned on explicitly and still validates Host and Origin. The MCP bridge always listens on the loopback address only, and login can be enabled.
 - **Cross-project isolation**: a dedicated Developer serves only its own project, and memory writes and document reads are narrowed to the project.
-- **Public surface**: the [privacy scan](scripts/privacy-scan.mjs) guards the public surface of committed files; the public export tree reads only committed content and leaves out evidence and internal audit files.
+- **Public surface**: the [privacy scan](scripts/privacy-scan.mjs) checks committed files. The public tree includes only committed content and leaves out evidence, internal audits and the project's own tests.
 - **Residency and self-check**: on macOS a LaunchAgent can keep the kernel resident. `scripts/deploy-release.mjs` builds a chosen commit into its own release directory before switching, and goes back to the previous version when the new one does not keep answering. `--doctor` checks Node.js, the build output, the data directory, the registry and the engine CLIs read-only; see [LaunchAgent operations](docs/local-launchd-ops.md).
 
 ### Workbench frontend
 
-The workbench is a React 19 single-page app that receives kernel events over SSE and requests incremental board and topic updates through `get-state` using digests of the snapshot it holds, falling back to full snapshots on initial load, reconnect, view changes, errors and periodic reconciliation. On desktop, the sidebar width, composer height and task-card drawer width can be resized with pointer drag or the keyboard (clamped to the viewport and persisted locally); dragging the sidebar past its minimum and releasing collapses it to an icon rail, with the animation chosen in "Settings → General"; the sidebar keeps topic numbers `T-xx` quiet until hovered, focused or opened in the context menu alongside warning icons for errors, unread-reply dots and a "Needs a look" filter, while the chat header leads with the topic title (with ownership assignment consolidated in the sidebar context menu) and offers one-click diagnostic copy. Task details include overview and checks, a diff tab and the conversation; the diff tab offers line numbers, an added/removed column and a wrap toggle. The quota page warns when consumption runs ahead of pace, projects bound to a GitHub repository show a GitHub badge with an external link, and the role picker in Agent settings can show custom roles. Dialogs such as new card, new project, the folder picker and Wish Desk share one focus manager, and all pages share the same Markdown renderer. Screens up to 860px wide use a phone layout. The buttons at the bottom are Topics, Board, Team, Quota and More, and More holds Schedules, Knowledge, Settings, search and Wish Desk. A topic chat keeps the bottom buttons, so you can switch straight to another page. Each press of the back key closes the top layer, and in a chat it returns to the topic list. The number on Topics counts topics with unread replies, and the number on Board counts decisions waiting for you.
+The workbench is a React 19 single-page app that receives kernel events over SSE and requests incremental board and topic updates through `get-state` using digests of the snapshot it holds, falling back to full snapshots on initial load, reconnect, view changes, errors and periodic reconciliation. On desktop, the sidebar width, composer height and task-card drawer width can be resized with pointer drag or the keyboard (clamped to the viewport and persisted locally); dragging the sidebar past its minimum and releasing collapses it to an icon rail, with the animation chosen in "Settings → General"; press `/` in Settings to search, and dots mark sections with unsaved changes; the sidebar keeps topic numbers `T-xx` quiet until hovered, focused or opened in the context menu alongside warning icons for errors, unread-reply dots and a "Needs a look" filter, while the chat header leads with the topic title (with ownership assignment consolidated in the sidebar context menu) and offers one-click diagnostic copy. Task details include overview and checks, a diff tab and the conversation; the diff tab offers line numbers, an added/removed column and a wrap toggle. The quota page warns when consumption runs ahead of pace, projects bound to a GitHub repository show a GitHub badge with an external link, and the role picker in Agent settings can show custom roles. Dialogs such as new card, new project, the folder picker and Wish Desk share one focus manager, and all pages share the same Markdown renderer. Screens up to 860px wide use a phone layout. The buttons at the bottom are Topics, Board, Team, Quota and More, and More holds Schedules, Knowledge, Settings, search and Wish Desk. A topic chat keeps the bottom buttons, so you can switch straight to another page. Each press of the back key closes the top layer, and in a chat it returns to the topic list. The number on Topics counts topics with unread replies, and the number on Board counts decisions waiting for you.
 
 ### Version history
 
-| Common tasks | 0.2.15 (2026-12-27) | 0.2.16 (2026-12-30) |
+| Common tasks | 0.2.16 (2026-12-30) | 0.2.17 (2026-12-31) |
 | --- | --- | --- |
-| Share one computer | A single login shows everyone the same content | An admin can add accounts, and each one sees only its own projects, topics and cards. This separates the interface and is not a permission boundary |
-| Open the workbench away from home | Set up a tunnel yourself, add the domain to the allowlist and restart | Connect a fixed Cloudflare tunnel or your own tunnel address in "Settings → Remote access". Verified domains take effect at once |
-| Move to another computer | No migration wizard | Export an encrypted backup, check and restore it on the new machine, then enable Agents and tasks one by one |
-| Clean up memories | No progress, no way to stop, and entries are undone one at a time | See progress, stop at any time, check the reason and evidence for each suggestion, and undo a whole batch |
-| Adjust reasoning effort | Choose from a menu | Use a slider in the Lead composer and in Agent team |
-| View chat and board side by side | Chat is at most 720px wide and the board at least 420px | Chat can go wider and the board can shrink to 280px. Below 420px the board shows one lane at a time |
-| Run tests for several cards | CPU load is ignored, so tests can saturate the processor | Tests run one at a time and wait while the CPU stays busy. The card shows its place in the queue and the reason |
+| Open a task from a reply | Note the number, then find it on the board | Click a task number in a reply to open that card from the current topic |
+| Check the Lead's tool calls | The task panel stays open if a call fails or a result is missing | The panel collapses when the turn ends. The header still flags failed calls or missing results |
+| Clear unread markers | Open each topic | Select "Mark all read" in the desktop sidebar or the topic list on your phone. Pending decisions and errors stay visible |
+| Archive a topic with active schedules | Archive immediately | Confirm first. Topic schedules turn off and must be re-enabled after restoring the topic. Card schedules still run, but their results won't wake the archived topic |
+| Inspect a tall screenshot | Preview up to 980px wide and zoom with the plus and minus buttons | The desktop viewer fills the window. Press `1` for actual size or `0` to fit. Hold Ctrl or ⌘ and scroll to zoom, then drag to pan |
+| Resize the desktop interface | Browser zoom also resizes pictures | Choose 75%–125% under "Settings → General → Display scale". Pictures and the phone layout keep their size |
+| Find a setting | Look through each section | Press `/` in Settings to search, then jump to the result |
+| Switch sections while editing settings | Unsaved input in forms such as projects and accounts is lost | A dot marks sections with unsaved changes, and you are asked before a form is discarded |
+| Use Wish Desk | Fixed in the center on desktop, full screen on phones | Drag it on desktop. On phones it keeps a margin on every side |
+| Choose who to chat with | A system drop-down with only names and engines | A list with avatars, roles, engines and models, with search for more than 6 entries |
+| Change reasoning effort in the composer | Drag the slider or use the keyboard | You can also click a level by name |
+| Pick a project and Agent for a new card | System drop-downs. Changing the project keeps the previous Agent | Options show avatars, with search for more than 6 entries. Changing the project fills in its default Agent |
+| Set a project avatar | Upload an image, or see the first letter | You can also pick one of 8 built-in icons. Without an upload, one is shown automatically |
+| Change the palette | Moon, Iris, Clay, Graphite, Tide | Celadon, Wisteria, Apricot Tea, Monochrome, Tide. Your current choice carries over |
+| Narrow the sidebar | Dragging below 160px opens a gap beside the workspace | The workspace stays against the sidebar |
 
 See [CHANGELOG.md](CHANGELOG.md) for the full list of changes.
 
@@ -255,15 +265,15 @@ The [star-ring logo](web/logo.svg) comes with its own light backing plate. Use i
 
 | Brand design reference | Usage |
 | --- | --- |
-| Moon (default): silver `#F8FBFA` × ink teal `#136F62` | Silver covers large backgrounds. User messages and the selected circle in the phone tab bar use ink teal with light text or icons in `#F5FFFC`. Primary buttons have their own color pair. |
-| Text | In Moon light mode, body text uses `#172725`. Secondary text and input placeholders use `#526462`. |
-| Dark mode | In Moon dark mode, the background is `#12181C`, card surfaces are `#1C252B` and body text is `#E8EEED`. The accent becomes light teal `#96DECF`, with dark text `#0A2B28` on top. |
-| Four other palettes | Iris: slate × iris `#5B5BD6`. Clay: sand × brown `#815E46`. Graphite: black, white and gray with a `#18181B` accent. Tide: sky × charcoal blue `#00668C`. Values are from each palette's light mode. |
+| Celadon (default) · porcelain `#F6FAF7` × pine `#176349` | Porcelain covers large backgrounds. User messages and the selected circle in the phone tab bar use pine with light text or icons in `#F4FFF8`. Primary buttons have their own color pair. |
+| Text | In Celadon light mode, body text uses `#172A21`. Secondary text and input placeholders use `#485E52`. |
+| Dark mode | In Celadon dark mode, the background is `#121B18`, card surfaces are `#1B2722` and body text is `#E3F0E8`. The accent becomes light jade `#91DBB7`, with dark text `#082D20` on top. |
+| Four other palettes | Wisteria uses mauve and purple `#8145B5`. Apricot Tea pairs oat with soft brown `#815E46`. Monochrome pairs paper white with ink black `#171717`. Tide keeps its sky and charcoal blue `#00668C`. Values are from each palette's light mode. |
 | [Typography and space](docs/design-system.md) | Page titles and the new topic greeting use a serif face. Navigation, forms and chat use a sans-serif face. Desktop and phone share six sizes starting at 12px. Record cards have a 12px radius and groups use 16px. Spacing and thin rules separate list items. Overlays use shadows. |
 
 The brand name exists only in English, `WishRun`, and all UI copy comes from the i18n `brand.*` keys. The package name, repository directory, MCP server name, the `INFINITE_CODE_*` environment variable prefix and the `~/.infinite-code` data directory keep the original identifier `infinite-code`, so the rename does not affect existing data or scripts.
 
-The UI uses the [Moon palette](frontend/src/lib/theme.js) by default. All five palettes have light and dark modes, and you can switch between them under "Appearance" in Settings. The first screenshot and the one below show Moon's light and dark themes; the actual colors are defined in the [theme styles](frontend/src/styles/tokens.css).
+The UI uses the [Celadon palette](frontend/src/lib/theme.js) by default. All five palettes have light and dark modes, and you can switch between them under "Appearance" in Settings. The screenshots illustrate the two modes. See the current colors in the [theme styles](frontend/src/styles/tokens.css).
 
 ![Dark board with the Star Atlas favorites conversation and four-lane task progress on one screen](docs/assets/readme/board-dark.png)
 
@@ -298,41 +308,15 @@ The UI uses the [Moon palette](frontend/src/lib/theme.js) by default. All five p
 | `INFINITE_CODE_ACP_IDLE_CLOSE_ENGINES` | empty | Comma-separated Harness IDs or engine names whose idle ACP sessions are closed as well. The engine must advertise both closing and restoring sessions; does not apply to Hermes |
 | `INFINITE_CODE_HOST_PRESSURE_GUARD=0` | on | Turn off memory protection. By default, when macOS runs short of memory, idle sessions close earlier (after 1 minute unused); when it is critically short, new builds, independent reviews and test gates wait and continue on their own once memory recovers. Running work is not affected. Inactive on other systems; takes effect after a restart |
 
-## Development and testing
+## Development and builds
 
 ```bash
+node --check main.mjs
 npm ci --prefix frontend
 npm run build:web
-node --check main.mjs
-npm test
-node scripts/redact-evidence.mjs
 ```
 
-`web/dist/` is not committed. The [build check](scripts/ensure-web-dist.mjs) runs before the kernel starts listening and in the `pretest` step of `npm test`. When `index.html`, `app.js` or `app.css` is missing, empty, or older than the frontend sources, the build config, the lockfile or `src/shared/`, the check rebuilds synchronously with the current Node.js and exits on failure. One-off CLI commands do not trigger a build.
-
-`npm test` runs the full suite. The first line of each test file, `// @tier unit`, `// @tier integration` or `// @tier render`, says whether it is a unit, integration or render test. The three tracks run at the same time and cover every file exactly once. To run a single track, use `npm run test:unit`, `npm run test:integration` or `npm run test:render`. If the line is missing or wrong, the [track check](scripts/test-tiers.mjs) fails and says what to write.
-
-`npm run test:smoke` covers a small set of core paths in about 20 seconds, handy while you are still changing code. Passing the smoke tests is not a full pass and cannot replace the full run before a merge.
-
-`npm run test:cached` is a full run as well, but unit and integration tests whose inputs have not changed keep their last passing result. Render tests always run. The [result cache](scripts/test-cache.mjs) is off by default, and the last line of the output says how many files ran and how many kept a result.
-
-Use `npm run test:affected -- --list` to preview the test files affected by your Git changes and `npm run test:affected` to run them. By default, the comparison starts at the common ancestor of the current commit and `main` and includes untracked files in the worktree. Code changes always bring the smoke tests along. When a change reaches too many tests, only the closest render tests run, and `strategy` in the `--json` report says which range was chosen. If the impact is unclear, the full suite runs. An empty selection exits with code 2 in execution mode.
-
-Run `npm run test:profile` for a [timing profile](scripts/test-profile.mjs). It lists the 20 slowest files with pass, fail and skip counts and saves the full JSON report in the system temp directory by default. File times include the wait for a render slot and overlap when files run concurrently. Use `npm run test:profile -- --suite render --top 10 --out render.json` to profile just the render suite and choose the report path. You can also specify test files, as in `npm run test:profile -- test/readme.test.mjs`.
-
-### Reproducing the README screenshots
-
-After installing the frontend dependencies, you need a local Chromium or Chrome, Chinese fonts, and Python 3 with Pillow. Pillow is used only for PNG palette compression. If no browser is detected, set `INFINITE_CODE_CHROMIUM` to the absolute path of the executable.
-
-```bash
-node scripts/readme-shots.mjs
-```
-
-The [screenshot script](scripts/readme-shots.mjs) uses a random loopback port, a fresh browser profile, a temporary `--data-dir` and `--no-engine`. It first checks the database path the kernel reports, then configures 3 sample Agents over HTTP RPC and creates 1 project, 2 topics and 6 task cards. The card phases, conversations and review examples needed for the offline demo are written only to the temporary database, and no model is called. The Git diffs and test output come from the temporary project.
-
-The script drives the real UI at 1440×900 with 2× scaling and checks page text, dimensions and file sizes. The 5 PNGs are first written to a temporary directory on the same file system, and only after all pass do they replace [docs/assets/readme/](docs/assets/readme/) in one step. Updating an existing gallery requires a macOS or Linux file system that supports atomic directory exchange. The target directory is re-checked before the exchange, and if the old directory turns out to contain unexpected files afterwards, the script first tries to roll back. If the new images are published but cleaning up the old ones fails, the script reports the path of the full backup.
-
-Times, commit hashes and font rendering may vary with the environment. By default the redaction script scans only text in `evidence/`; check every image by hand before committing.
+Public CI uses Node.js 22 to check the entry point syntax and build the frontend. `web/dist/` is not committed. The [build check](scripts/ensure-web-dist.mjs) runs before the kernel starts listening. When `index.html`, `app.js` or `app.css` is missing, empty, or older than the frontend sources, the build config, the lockfile or `src/shared/`, the check rebuilds synchronously with the current Node.js and exits on failure. One-off CLI commands do not trigger a build.
 
 The existing [general rendering check](scripts/a3-screenshot.py) uses Python Playwright and can be run on its own with `python3 scripts/a3-screenshot.py --spawn --themes light,dark --out-dir /tmp/ic-ui`.
 
@@ -351,7 +335,7 @@ The existing [general rendering check](scripts/a3-screenshot.py) uses Python Pla
 | Document | What to look up |
 | --- | --- |
 | [CHANGELOG.md](CHANGELOG.md) | Recent changes and past versions |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Development environment, build, tests and commit requirements |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Development environment, build and commit requirements |
 | [CONTRIBUTORS.md](CONTRIBUTORS.md) | Public repository contributors and acknowledgments |
 | [SECURITY.md](SECURITY.md) | Network boundary, credential handling and private reporting channel |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Runtime invariants, kernel modules, tools, knowledge base and notifications |
@@ -376,4 +360,4 @@ The existing [general rendering check](scripts/a3-screenshot.py) uses Python Pla
 
 ## License
 
-[Apache-2.0](LICENSE). For the sources and redaction scope of historical evidence, see the [security policy](SECURITY.md).
+[Apache-2.0](LICENSE), except for frontend files that start with an affectUI Pro notice. Those are covered by the [affectUI license](https://www.affectui.com/license). For the sources and redaction scope of historical evidence, see the [security policy](SECURITY.md).

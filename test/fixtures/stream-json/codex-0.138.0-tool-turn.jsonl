@@ -1,7 +1,0 @@
-{"type": "thread.started", "thread_id": "01a261a6-d078-79a3-b285-0de4321f0c25"}
-{"type": "item.completed", "item": {"id": "item_0", "type": "error", "message": "`[features].codex_hooks` is deprecated. Use `[features].hooks` instead. (Enable it with `--enable hooks` or `[features].hooks` in config.toml. See https://developers.openai.com/codex/config-basic#feature-flags for details.)"}}
-{"type": "turn.started"}
-{"type": "item.started", "item": {"id": "item_1", "type": "command_execution", "command": "/bin/zsh -lc 'echo hello-k65'", "aggregated_output": "", "exit_code": null, "status": "in_progress"}}
-{"type": "item.completed", "item": {"id": "item_1", "type": "command_execution", "command": "/bin/zsh -lc 'echo hello-k65'", "aggregated_output": "hello-k65\n", "exit_code": 0, "status": "completed"}}
-{"type": "item.completed", "item": {"id": "item_2", "type": "agent_message", "text": "DONE"}}
-{"type": "turn.completed", "usage": {"input_tokens": 31195, "cached_input_tokens": 0, "output_tokens": 8, "reasoning_output_tokens": 0}}

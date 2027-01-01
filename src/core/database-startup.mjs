@@ -5,8 +5,11 @@ import {
 } from 'node:fs'
 import { join, relative } from 'node:path'
 import { runningCommit } from '../release-meta.mjs'
-import { BACKUP_DATABASES, BACKUP_SETS_DIRNAME, listBackupGroups, ownBackupDir, syncDir } from './backup.mjs'
-import { sha256File } from './backup-worker.mjs'
+import {
+  BACKUP_DATABASES, BACKUP_SETS_DIRNAME, backupDatabaseFile, backupEntryBytes, backupEntrySha256, listBackupGroups,
+  ownBackupDir, syncDir,
+} from './backup.mjs'
+import { readSqliteHeader, sha256File } from './backup-worker.mjs'
 import { DatabaseFailure, MAX_USER_VERSION, classifyDatabaseError, openSupportedDatabase } from './database-failure.mjs'
 import { assertNoPendingRestore } from './restore-marker.mjs'
 
@@ -35,12 +38,16 @@ function suggestedBackup(dataDir) {
       try {
         const entries = group.manifest.databases
         const complete = entries.every(entry => {
-          const path = join(group.path, entry.name)
+          const path = join(group.path, backupDatabaseFile(entry))
           const st = lstatSync(path)
           // VACUUM INTO produces a standalone file. The header holds user_version at offset 60.
-          return st.isFile() && st.size === entry.bytes && readHeader(path).readUInt32BE(60) <= MAX_USER_VERSION
+          if (!st.isFile() || st.size !== backupEntryBytes(entry)) return false
+          const header = entry.compression && entry.compression !== 'none'
+            ? readSqliteHeader(path, { compression: entry.compression })
+            : readHeader(path)
+          return header.readUInt32BE(60) <= MAX_USER_VERSION
         })
-        if (!complete || !entries.every(e => sha256File(join(group.path, e.name)) === e.sha256)) continue
+        if (!complete || !entries.every(e => sha256File(join(group.path, backupDatabaseFile(e))) === backupEntrySha256(e))) continue
         const path = relative(dataDir, group.path)
         const suffix = join('backups', BACKUP_SETS_DIRNAME, group.name)
         // An alias of the default data directory can be far from home. Do not expose its real ancestors.

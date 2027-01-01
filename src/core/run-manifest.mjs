@@ -6,6 +6,7 @@
 // edited, or left behind by another run, does not open. It does not guard against a candidate that rewrites the runner to
 // lie, which is why the gate takes the list of files, the commit and the exit code from its own reading.
 import { createHmac } from 'node:crypto'
+import { stripVTControlCharacters } from 'node:util'
 
 export const RUN_MANIFEST_VERSION = 1
 // A tree with both files answers to this protocol. Every other project keeps its testCommand as it is.
@@ -18,6 +19,20 @@ export const KNOWN_SKIPS_FILE = 'test/known-skips.json'
 export const DEFAULT_TEST_FILE_RE = /^test\/(?:contracts\/)?[^/]+\.test\.mjs$/
 // Node can report every file as passed even when a filter left some files with no matching tests.
 export const TEST_FILTER_FLAG_RE = /^--test-(?:name-pattern|skip-pattern|shard|only)(?:=|$)/
+// #624 Shared global infrastructure failure markers detected both while streaming stdout/stderr (gate-runner.mjs)
+// and in the test runner manifest (scripts/run-tests.mjs), so long test outputs never evict an early host fault.
+export const GLOBAL_INFRA_FAILURE_RE = new RegExp([
+  '(?:FATAL ERROR:.*(?:Allocation failed|JavaScript heap out of memory)|Allocation failed - JavaScript heap out of memory|\\bERR_WORKER_OUT_OF_MEMORY\\b)',
+  '\\b(?:ENOSPC|ENOMEM|EMFILE|ENFILE)\\b.*(?:no space left|not enough memory|cannot allocate memory|out of memory|too many open files|file table overflow)',
+  '\\[run-tests\\] (?:failed to spawn|关闭共享浏览器失败|测试进程组 \\d+ 未退出|等待同仓的另一场全量测试超过|预选清单已变化)',
+  '测试进程组登记失败',
+].join('|'), 'i')
+
+export function matchGlobalInfraFailure(text) {
+  const clean = stripVTControlCharacters(String(text || ''))
+  const m = GLOBAL_INFRA_FAILURE_RE.exec(clean)
+  return m ? m[0] : ''
+}
 
 const seal = (text, key) => createHmac('sha256', String(key)).update(text).digest('hex')
 
@@ -57,6 +72,12 @@ export function openRunManifest(text, key) {
   let manifest
   try { manifest = JSON.parse(body) } catch { return { problem: '清单无法解析' } }
   const missing = Object.keys(SHAPE).filter(key => !SHAPE[key](manifest?.[key]))
+  if (manifest && typeof manifest === 'object' && 'failedFiles' in manifest && manifest.failedFiles !== undefined && !texts(manifest.failedFiles)) {
+    missing.push('failedFiles')
+  }
+  if (manifest && typeof manifest === 'object' && 'infraFailure' in manifest && manifest.infraFailure !== undefined && !isText(manifest.infraFailure)) {
+    missing.push('infraFailure')
+  }
   return missing.length ? { problem: `清单缺项或格式不符：${missing.join('、')}` } : { manifest }
 }
 

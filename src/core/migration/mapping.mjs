@@ -160,6 +160,12 @@ export function applyMapping(db, input, style, env, dataDir) {
     if (git) check(existsSync(resolve(real,'.git')), 'path')
     return real
   }
+  const projectCols = new Set(db.prepare('PRAGMA table_info(projects)').all().map(c => c.name))
+  const projectAutoCols = [
+    ...(projectCols.has('auto_review_after_gate') ? ['auto_review_after_gate=0'] : []),
+    ...(projectCols.has('auto_rework_on_changes_requested') ? ['auto_rework_on_changes_requested=0'] : []),
+  ]
+  const resetProjectSql = `UPDATE projects SET repo_path=?,auto_dispatch=0,auto_merge_after_review=0,auto_answer_routine=0${projectAutoCols.length ? ',' + projectAutoCols.join(',') : ''},remote_url='' WHERE id=?`
   for (const p of projects) {
     const dir = p.system_key ? '' : target(p.repo_path,p.mode !== 'workspace')
     if (dir) {
@@ -167,7 +173,7 @@ export function applyMapping(db, input, style, env, dataDir) {
       check(!bound.has(key),'path')
       bound.add(key)
     }
-    db.prepare("UPDATE projects SET repo_path=?,auto_dispatch=0,auto_merge_after_review=0,auto_answer_routine=0,remote_url='' WHERE id=?").run(dir,p.id)
+    db.prepare(resetProjectSql).run(dir,p.id)
   }
   const original = db.prepare('SELECT default_clone_root path FROM settings').get().path
   db.prepare('UPDATE settings SET default_clone_root=?').run(target(original))

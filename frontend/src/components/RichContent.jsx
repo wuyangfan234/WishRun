@@ -1,6 +1,6 @@
 import { kernelText } from '../lib/i18n/kernel.js'
 import { t as translate } from '../lib/i18n/index.js'
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   ChevronLeft,
@@ -14,6 +14,7 @@ import {
   Globe,
   Image as ImageIcon,
   Link2,
+  Minimize2,
   Music,
   RefreshCw,
   X,
@@ -23,8 +24,10 @@ import {
 import { copyImage, copyImageLink, copyText } from '../lib/api.js'
 import { isShortInlineCode, parseBlocks, parseInlineTokens, resolveImageSrc, resolveLinkTarget } from '../lib/markdown.js'
 import { parseDocumentHref } from '../lib/doc-ref.js'
+import { ACTUAL, SVG_MIN_HEIGHT, fitScale, imageSize, isSvgSource, lightboxMetaLine, stepZoom, wheelZoom, zoomFactor } from '../lib/lightbox-zoom.js'
 import { fileBasename, normalizeKernelApiUrl } from '../../../src/shared/local-file-kinds.mjs'
 import CopyMark, { useCopied } from './CopyMark.jsx'
+import { CodeBlock as AffectCodeBlock } from './affectui/code-block-clean.tsx'
 import DocRefCard from './DocRefCard.jsx'
 import FilePreviewDrawer from './FilePreviewDrawer.jsx'
 import VisualBlock from './VisualBlock.jsx'
@@ -58,14 +61,17 @@ function FileLinkIcon({ kind }) {
   return <FileDown size={12} aria-hidden="true" />
 }
 
+const shareOf = (at, start, length) => (length > 0 ? Math.min(1, Math.max(0, (at - start) / length)) : 0)
+
 /**
  * Image lightbox rendered via Portal so enclosing drawers never trap it. #71: optional `gallery`
  * ({ index, count, onPrev, onNext }) pages through the other images of the same message with ←/→.
+ * Zooming changes the layout size of the picture (lib/lightbox-zoom.js); `.ic-lightbox-scroll` scrolls it.
  */
-export function ImageLightbox({ open, src = '', alt = '', metaText = '', downloadUrl = '', external = false, onClose, notify, gallery = null }) {
+export function ImageLightbox({ open, src = '', alt = '', metaText = '', mime = '', downloadUrl = '', external = false, onClose, notify, gallery = null }) {
   const isOpen = open !== undefined ? Boolean(open && src) : Boolean(src)
   const { mounted, closing, onAnimationEnd } = usePresence(isOpen, 150, 'ic-modal-exit')
-  const shown = useRetainedValue({ src, alt, metaText, downloadUrl, external, gallery }, isOpen)
+  const shown = useRetainedValue({ src, alt, metaText, mime, downloadUrl, external, gallery }, isOpen)
   useBackLayer(isOpen, LAYER.dialog, () => onClose?.())
   const dialogRef = useRef(null)
   useDialogFocus(dialogRef, { open: isOpen, bodySelector: '' })
@@ -74,15 +80,99 @@ export function ImageLightbox({ open, src = '', alt = '', metaText = '', downloa
   const [linkCopied, markLinkCopied] = useCopied()
   const [failed, setFailed] = useState(false)
   const [retryKey, setRetryKey] = useState(0)
+  const [loaded, setLoaded] = useState(null)
+  const [room, setRoom] = useState(null)
+  const frameRef = useRef(null)
+  const barRef = useRef(null)
+  const stageRef = useRef(null)
+  const viewRef = useRef(null)
+  const imgRef = useRef(null)
+  const holdRef = useRef(null)
+  const panRef = useRef(null)
+  const pannedRef = useRef(false)
+  const controlRef = useRef(null)
 
   const activeSrc = shown?.src || ''
   const activeAlt = shown?.alt || ''
   const activeMeta = shown?.metaText || ''
+  const activeMime = shown?.mime || ''
   const activeDownload = shown?.downloadUrl || ''
   const activeExternal = Boolean(shown?.external)
   const activeGallery = shown?.gallery || null
   const canPage = Boolean(activeGallery && activeGallery.count > 1)
   const dlUrl = deriveDownloadUrl(activeSrc, activeDownload, activeExternal)
+
+  const isSvg = isSvgSource(activeSrc, activeMeta, activeMime)
+  // Keyed by source: while the next picture of a gallery loads, it must not take the size of the last one.
+  const natural = !failed && loaded?.src === activeSrc ? loaded : null
+  const fit = natural && room ? fitScale(natural, room, isSvg ? SVG_MIN_HEIGHT : 0) : 1
+  const size = natural && room ? imageSize(natural, fit, zoom) : null
+  const actual = Boolean(size) && zoom === ACTUAL
+  const pannable = Boolean(size) && (size.width > room.width || size.height > room.height)
+  const metaLine = lightboxMetaLine({ natural, isSvg, metaText: activeMeta })
+
+  // Room for the picture. The height comes from the limit of the frame, not from the stage: on phones the stage is only
+  // as tall as the picture, and measuring it would feed the result back into itself.
+  const measure = useCallback(() => {
+    const frame = frameRef.current, stage = stageRef.current, view = viewRef.current
+    if (!frame || !stage || !view) return
+    const pad = getComputedStyle(view)
+    const sides = stage.clientWidth - parseFloat(pad.paddingLeft) - parseFloat(pad.paddingRight)
+    const chrome = frame.offsetHeight - stage.offsetHeight + parseFloat(pad.paddingTop) + parseFloat(pad.paddingBottom)
+    const width = Math.max(1, Math.floor(sides))
+    const height = Math.max(1, Math.floor(parseFloat(getComputedStyle(frame).maxHeight) - chrome))
+    setRoom(prev => (prev?.width === width && prev?.height === height ? prev : { width, height }))
+  }, [])
+
+  // The toolbar can gain a line when the picture has loaded, so measure again before that frame is painted.
+  useLayoutEffect(measure, [measure, mounted, natural])
+
+  useEffect(() => {
+    const dialog = dialogRef.current
+    if (!mounted || !dialog) return undefined
+    const sizes = new ResizeObserver(measure)
+    sizes.observe(dialog)
+    if (barRef.current) sizes.observe(barRef.current)
+    // React listens for wheel passively. Ctrl/Cmd + wheel, which is also what a trackpad pinch sends, must not zoom the page.
+    const onWheel = e => {
+      if (!e.ctrlKey && !e.metaKey) return
+      e.preventDefault()
+      controlRef.current.wheel(e)
+    }
+    dialog.addEventListener('wheel', onWheel, { passive: false })
+    return () => {
+      sizes.disconnect()
+      dialog.removeEventListener('wheel', onWheel)
+    }
+  }, [mounted, measure])
+
+  // Zooming keeps one point of the picture where it is: the one under the pointer, or the middle of the view.
+  const zoomTo = (next, point) => {
+    const view = viewRef.current?.getBoundingClientRect()
+    const img = imgRef.current?.getBoundingClientRect()
+    if (view && img) {
+      const x = point?.x ?? view.x + view.width / 2
+      const y = point?.y ?? view.y + view.height / 2
+      holdRef.current = { x, y, fit, across: shareOf(x, img.x, img.width), down: shareOf(y, img.y, img.height) }
+    }
+    setZoom(next)
+  }
+  const step = direction => zoomTo(z => stepZoom(z, fit, direction))
+  controlRef.current = {
+    step,
+    actual: () => { if (!failed) zoomTo(ACTUAL) },
+    fit: () => zoomTo(1),
+    wheel: e => zoomTo(z => wheelZoom(z, fit, e), { x: e.clientX, y: e.clientY }),
+  }
+
+  useLayoutEffect(() => {
+    const hold = holdRef.current, view = viewRef.current, img = imgRef.current?.getBoundingClientRect()
+    holdRef.current = null
+    // A zoom that is at its limit changes nothing and leaves its point behind. The next change of size is then one of the window.
+    if (!hold || hold.fit !== fit || !view || !img) return
+    view.scrollLeft += img.x + hold.across * img.width - hold.x
+    view.scrollTop += img.y + hold.down * img.height - hold.y
+  }, [size?.width, size?.height])
 
   useEffect(() => {
     if (!isOpen) return
@@ -101,9 +191,10 @@ export function ImageLightbox({ open, src = '', alt = '', metaText = '', downloa
         onClose?.()
       } else if (e.key === 'ArrowLeft' && canPage) { e.preventDefault(); activeGallery.onPrev?.() }
       else if (e.key === 'ArrowRight' && canPage) { e.preventDefault(); activeGallery.onNext?.() }
-      else if (e.key === '+' || e.key === '=') setZoom(z => Math.min(3, +(z + 0.25).toFixed(2)))
-      else if (e.key === '-') setZoom(z => Math.max(0.5, +(z - 0.25).toFixed(2)))
-      else if (e.key === '0') setZoom(1)
+      else if (e.key === '+' || e.key === '=') controlRef.current.step(1)
+      else if (e.key === '-') controlRef.current.step(-1)
+      else if (e.key === '0') controlRef.current.fit()
+      else if (e.key === '1' && !e.ctrlKey && !e.metaKey && !e.altKey) controlRef.current.actual()
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
@@ -135,6 +226,24 @@ export function ImageLightbox({ open, src = '', alt = '', metaText = '', downloa
     }
   }
 
+  // Mouse only: touch already scrolls the view natively. The capture keeps a drag that leaves the frame on the picture.
+  const startPan = e => {
+    if (e.pointerType !== 'mouse' || e.button !== 0 || !pannable) return
+    const { scrollLeft, scrollTop } = viewRef.current
+    panRef.current = { x: e.clientX, y: e.clientY, scrollLeft, scrollTop }
+    e.currentTarget.setPointerCapture(e.pointerId)
+  }
+  const movePan = e => {
+    const from = panRef.current
+    if (!from || !(e.buttons & 1)) return
+    const dx = e.clientX - from.x, dy = e.clientY - from.y
+    if (Math.abs(dx) + Math.abs(dy) > 3) pannedRef.current = true
+    viewRef.current.scrollLeft = from.scrollLeft - dx
+    viewRef.current.scrollTop = from.scrollTop - dy
+  }
+  // The end of a drag is not a click on what lies under the pointer.
+  const closeUnlessPanned = () => { if (!pannedRef.current) onClose?.() }
+
   const node = (
     <div
       ref={dialogRef}
@@ -145,22 +254,24 @@ export function ImageLightbox({ open, src = '', alt = '', metaText = '', downloa
       data-testid="image-lightbox"
       data-presence={closing ? 'closing' : 'open'}
       inert={closing ? true : undefined}
-      onClick={onClose}
+      onPointerDownCapture={() => { pannedRef.current = false }}
+      onClick={closeUnlessPanned}
     >
       <div
+        ref={frameRef}
         className={`ic-lightbox-frame${closing ? ' is-closing' : ''}`}
         data-presence={closing ? 'closing' : 'open'}
         onAnimationEnd={onAnimationEnd}
         onClick={e => e.stopPropagation()}
       >
-        <div className="ic-lightbox-bar">
+        <div ref={barRef} className="ic-lightbox-bar">
           <div style={{ minWidth: 0, flex: 1 }}>
             <span className="ic-lightbox-caption" title={activeAlt || activeSrc}>{activeAlt || translate('content.imagePreview')}</span>
-            {(activeMeta || canPage) && (
+            {(metaLine || canPage) && (
               <div className="ic-hint ic-mono">
                 {canPage && <span data-testid="lightbox-counter">{activeGallery.index + 1} / {activeGallery.count}</span>}
-                {canPage && activeMeta ? ' · ' : ''}
-                {activeMeta}
+                {canPage && metaLine ? ' · ' : ''}
+                {metaLine}
               </div>
             )}
           </div>
@@ -168,7 +279,7 @@ export function ImageLightbox({ open, src = '', alt = '', metaText = '', downloa
             <button
               type="button"
               className="ic-btn sm"
-              onClick={() => setZoom(z => Math.max(0.5, +(z - 0.25).toFixed(2)))}
+              onClick={() => step(-1)}
               aria-label={translate('content.zoomOut')}
               title={translate('content.zoomOut2')}
             >
@@ -177,20 +288,31 @@ export function ImageLightbox({ open, src = '', alt = '', metaText = '', downloa
             <button
               type="button"
               className="ic-lightbox-zoom"
-              onClick={() => setZoom(1)}
+              onClick={() => zoomTo(1)}
               title={translate('content.resetTo1000')}
               aria-label={translate('content.resetZoom')}
             >
-              {Math.round(zoom * 100)}%
+              {Math.round(zoomFactor(zoom, fit) * 100)}%
             </button>
             <button
               type="button"
               className="ic-btn sm"
-              onClick={() => setZoom(z => Math.min(3, +(z + 0.25).toFixed(2)))}
+              onClick={() => step(1)}
               aria-label={translate('content.zoomIn')}
               title={translate('content.zoomIn2')}
             >
               <ZoomIn size={14} />
+            </button>
+            <button
+              type="button"
+              className="ic-btn sm ic-lightbox-fit"
+              onClick={() => zoomTo(actual ? 1 : ACTUAL)}
+              disabled={failed}
+              aria-label={translate(actual ? 'content.fitToWindow' : 'content.actualPixels')}
+              title={translate(actual ? 'content.fitToWindow2' : 'content.actualPixels2')}
+              data-testid="lightbox-fit"
+            >
+              {actual ? <><Minimize2 size={14} /><span>{translate('content.fitToWindow')}</span></> : '1:1'}
             </button>
             <button type="button" className="ic-btn sm" onClick={handleCopyLink} title={translate('content.copyImageLink')}>
               <CopyMark copied={linkCopied} size={14} icon={Link2} label={translate('content.copyLink')} />
@@ -221,7 +343,7 @@ export function ImageLightbox({ open, src = '', alt = '', metaText = '', downloa
             </button>
           </div>
         </div>
-        <div className="ic-lightbox-stage">
+        <div ref={stageRef} className="ic-lightbox-stage">
           {canPage && (
             <button
               type="button"
@@ -246,36 +368,53 @@ export function ImageLightbox({ open, src = '', alt = '', metaText = '', downloa
               <ChevronRight size={20} />
             </button>
           )}
-          {failed ? (
-            <div className="ic-media-broken">
-              <ImageIcon size={22} />
-              <div className="ic-media-broken-text">
-                <strong>{translate('content.fullImageFailedToLoad')}</strong>
-                <span className="ic-hint ic-mono ic-break-url" title={activeMeta || activeSrc}>{compactDisplayUrl(activeMeta || activeSrc)}</span>
+          {/* The empty part of the stage closes the viewer like the backdrop, which the large frame leaves little of. */}
+          <div
+            ref={viewRef}
+            className="ic-lightbox-scroll"
+            onClick={e => { if (e.target === e.currentTarget && !window.matchMedia('(max-width: 860px)').matches) closeUnlessPanned() }}
+          >
+            {failed ? (
+              <div className="ic-media-broken">
+                <ImageIcon size={22} />
+                <div className="ic-media-broken-text">
+                  <strong>{translate('content.fullImageFailedToLoad')}</strong>
+                  <span className="ic-hint ic-mono ic-break-url" title={activeMeta || activeSrc}>{compactDisplayUrl(activeMeta || activeSrc)}</span>
+                </div>
+                <button
+                  type="button"
+                  className="ic-btn sm"
+                  onClick={() => {
+                    setFailed(false)
+                    setRetryKey(k => k + 1)
+                  }}
+                >
+                  <RefreshCw size={13} />
+                  {translate('preview.retry')}
+                </button>
               </div>
-              <button
-                type="button"
-                className="ic-btn sm"
-                onClick={() => {
-                  setFailed(false)
-                  setRetryKey(k => k + 1)
+            ) : (
+              <img
+                ref={imgRef}
+                key={`${activeSrc}#${retryKey}`}
+                src={shownSrc}
+                alt={activeAlt || translate('content.previewImage')}
+                referrerPolicy={activeExternal ? 'no-referrer' : undefined}
+                className={`ic-lightbox-img${isSvg ? ' is-svg' : ''}${size ? ' is-sized' : ''}${pannable ? ' is-pannable' : ''}`}
+                style={size || undefined}
+                draggable={false}
+                onLoad={e => {
+                  const { naturalWidth, naturalHeight, offsetWidth, offsetHeight } = e.currentTarget
+                  // An SVG without a size of its own can report 0.
+                  setLoaded({ src: activeSrc, width: naturalWidth || offsetWidth || 1, height: naturalHeight || offsetHeight || 1 })
                 }}
-              >
-                <RefreshCw size={13} />
-                {translate('preview.retry')}
-              </button>
-            </div>
-          ) : (
-            <img
-              key={`${activeSrc}#${retryKey}`}
-              src={shownSrc}
-              alt={activeAlt || translate('content.previewImage')}
-              referrerPolicy={activeExternal ? 'no-referrer' : undefined}
-              className={`ic-lightbox-img ${/\.svg(?:[?#]|$)/i.test(activeSrc) || /\.svg(?:[?#]|$)/i.test(activeMeta) || activeSrc.includes('image/svg') ? 'is-svg' : ''}`}
-              style={{ transform: `scale(${zoom})` }}
-              onError={() => setFailed(true)}
-            />
-          )}
+                onError={() => setFailed(true)}
+                onPointerDown={startPan}
+                onPointerMove={movePan}
+                onLostPointerCapture={() => { panRef.current = null }}
+              />
+            )}
+          </div>
         </div>
       </div>
     </div>
@@ -486,13 +625,14 @@ export function MediaImage({ src, alt = '', projectId = '', baseDir = '', repoBa
 // A CSS mask lets touches pass straight to the scrollport. Only change it at an edge.
 // Observe the contents too, since a streaming reply can grow without resizing the bubble.
 function watchRightEdge(el) {
+  if (!el) return undefined
   const update = () => {
     const more = el.scrollWidth - el.clientWidth - el.scrollLeft > 1
     if (more !== el.hasAttribute('data-more-right')) el.toggleAttribute('data-more-right', more)
   }
   const sizes = new ResizeObserver(update)
   sizes.observe(el)
-  sizes.observe(el.firstElementChild)
+  if (el.firstElementChild) sizes.observe(el.firstElementChild)
   el.addEventListener('scroll', update, { passive: true })
   return () => {
     sizes.disconnect()
@@ -502,6 +642,7 @@ function watchRightEdge(el) {
 
 function CodeBlock({ lang, code, notify }) {
   const [copied, markCopied] = useCopied()
+  const lineCount = useMemo(() => String(code || '').replace(/\r\n?/g, '\n').replace(/\n$/, '').split('\n').length, [code])
 
   const handleCopy = async () => {
     const ok = await copyText(code)
@@ -514,17 +655,24 @@ function CodeBlock({ lang, code, notify }) {
   }
 
   return (
-    <div className="ic-md-codeblock">
-      <div className="ic-md-codeblock-head">
-        <span className="ic-mono">{lang || 'code'}</span>
+    <AffectCodeBlock
+      code={code}
+      language={lang}
+      showLineNumbers={lineCount >= 3}
+      className="ic-md-codeblock"
+      headClassName="ic-md-codeblock-head"
+      preClassName="ic-code-pre ic-md-codeblock-pre"
+      preRef={watchRightEdge}
+      labels={{
+        codeFallback: translate('codeBlock.fallback'),
+        codeRegion: label => translate('codeBlock.region', { label }),
+      }}
+      copySlot={(
         <button type="button" className="ic-btn sm ghost" onClick={handleCopy}>
           <CopyMark copied={copied} label={translate('common.copy')} />
         </button>
-      </div>
-      <pre ref={watchRightEdge} className="ic-code-pre ic-md-codeblock-pre">
-        <code>{code}</code>
-      </pre>
-    </div>
+      )}
+    />
   )
 }
 
@@ -540,7 +688,7 @@ function renderInlineTokens(tokens, keyPrefix, ctx) {
   const inner = (tok, key) => (Array.isArray(tok.children) ? renderInlineTokens(tok.children, key, ctx) : tok.value)
   return tokens.map((tok, idx) => {
     const key = `${keyPrefix}-${idx}`
-    if (tok.type === 'text') return <React.Fragment key={key}>{tok.value}</React.Fragment>
+    if (tok.type === 'text') return <React.Fragment key={key}>{ctx.renderText ? ctx.renderText(tok.value) : tok.value}</React.Fragment>
     if (tok.type === 'code') return <code key={key} className={`ic-md-inline-code${isShortInlineCode(tok.value) ? ' is-short' : ''}`}>{tok.value}</code>
     if (tok.type === 'bold') return <strong key={key}>{inner(tok, key)}</strong>
     if (tok.type === 'italic') return <em key={key}>{inner(tok, key)}</em>
@@ -614,7 +762,7 @@ function renderInlineTokens(tokens, keyPrefix, ctx) {
  * XSS-safe, zero-dependency Markdown + Image + CodeBlock + cross-network FilePreviewDrawer renderer.
  * Never uses dangerouslySetInnerHTML; renders pure React elements.
  */
-export default function RichContent({ content, projectId = '', baseDir = '', repoBaseDir = '', onOpenFile = null, notify, className = '' }) {
+export default function RichContent({ content, projectId = '', baseDir = '', repoBaseDir = '', onOpenFile = null, notify, className = '', renderText }) {
   const blocks = useMemo(() => parseBlocks(content), [content])
   const [previewFile, setPreviewFile] = useState(null)
   const [previewImage, setPreviewImage] = useState(null)
@@ -629,6 +777,7 @@ export default function RichContent({ content, projectId = '', baseDir = '', rep
   }
 
   const inlineCtx = {
+    renderText,
     notify,
     projectId,
     baseDir,

@@ -6,6 +6,8 @@ import MemorySettings from './MemorySettings.jsx'
 import RemoteAccessSettings from './RemoteAccessSettings.jsx'
 import NotificationSettings from './NotificationSettings.jsx'
 import LanguageSwitch from './LanguageSwitch.jsx'
+import SettingsFinder, { SettingsFindButton, useSettingsJump } from './SettingsFinder.jsx'
+import { useSelectionGlide } from './useSelectionGlide.js'
 import { WORKBENCH_NAME } from '../lib/brand.js'
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -24,6 +26,7 @@ import {
   Globe,
   Info,
   LogOut,
+  Minus,
   Monitor,
   Plus,
   RefreshCw,
@@ -38,7 +41,7 @@ import { isReducedMotion, usePresence } from '../lib/motion.js'
 import { SIDEBAR_STYLES } from '../lib/sidebar-motion.js'
 import { LAYER } from '../lib/phone-nav.js'
 import useBackLayer from './useBackLayer.js'
-import useHoldPage, { isChanged } from './useHoldPage.js'
+import useHoldPage, { DraftCount, isChanged } from './useHoldPage.js'
 import useSavebarRoom from './useSavebarRoom.js'
 import { copyTextSafe, formatShanghaiTime, logoutAllSessions, resetProjectAvatar, rpc, saveAuthSettings, uploadProjectAvatar } from '../lib/api.js'
 import { authDraftFrom, buildAuthPatch, hasAuthDraftChanges } from '../lib/auth-settings.js'
@@ -47,6 +50,7 @@ import ProjectAvatar from './ProjectAvatar.jsx'
 import ProjectAvatarPicker from './ProjectAvatarPicker.jsx'
 import ProjectGithubBadge from './ProjectGithubBadge.jsx'
 import { PALETTES, normalizePalette } from '../lib/theme.js'
+import { UI_SCALE_DEFAULT, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_PRESETS, UI_SCALE_STEP } from '../lib/ui-scale.js'
 import { MAX_CHIEF_REPLY_MAX_CHARS, MIN_CHIEF_REPLY_MAX_CHARS } from '../../../src/shared/reply-length.mjs'
 import {
   ADV_JUMP_FLIGHT_MS,
@@ -58,7 +62,9 @@ import {
   computeAdvNavEdges,
   computeAdvNavScrollLeft,
   diffDraftKeys,
+  draftTab,
   draftsFromSettings,
+  savedDraftKeys,
   rollbackDrafts,
   stepAdvJump,
   syncDraftsAfterSave,
@@ -87,6 +93,9 @@ import DiagnosticsView from './DiagnosticsView.jsx'
 import { QUOTA_VIEW_ID, quotaOverviewText, summarizeQuotaOverview } from '../lib/quota-view.js'
 import DirectoryPickerModal from './DirectoryPickerModal.jsx'
 import EngineLogo from './EngineLogo.jsx'
+import { AgentChoice, EngineChoice } from './FormChoice.jsx'
+import NumberField from './NumberField.jsx'
+import { Switch as ControlSwitch } from './affectui/switch-clean.tsx'
 import { formatBytes, loadMapsSummary, logFileRows, storageRows } from '../lib/storage-view.js'
 import HarnessMatrix from './HarnessMatrix.jsx'
 import MaintenanceStopNotice from './MaintenanceStopNotice.jsx'
@@ -114,21 +123,23 @@ const TAB_ICONS = {
   diagnostics: SlidersHorizontal,
 }
 
-/** Accessible on/off switch (single clean control instead of raw checkbox). */
+// Native checkbox semantics for Space, plus the old button's Enter shortcut.
 export function Switch({ checked, onChange, disabled = false, label, testId }) {
   return (
-    <button
-      type="button"
-      role="switch"
+    <ControlSwitch
+      checked={Boolean(checked)}
       aria-checked={Boolean(checked)}
       aria-label={label}
       disabled={disabled}
-      className={`ic-switch-btn ${checked ? 'is-on' : ''}`}
-      onClick={() => onChange?.(!checked)}
+      onChange={e => onChange?.(e.target.checked)}
+      onKeyDown={e => {
+        if (e.key === 'Enter') {
+          e.preventDefault()
+          if (!e.repeat) e.currentTarget.click()
+        }
+      }}
       data-testid={testId}
-    >
-      <span className="ic-switch-thumb" aria-hidden="true" />
-    </button>
+    />
   )
 }
 
@@ -174,6 +185,67 @@ function FieldHint({ text, label = translate('common.description') }) {
         </span>
       )}
     </span>
+  )
+}
+
+// This lives below the radio so that its local palette cannot recolor the label or focus ring.
+function PalettePreview({ id }) {
+  return (
+    <svg className="ic-palette-preview" data-sample={id} viewBox="0 0 140 64" fill="none" aria-hidden="true">
+      <rect width="140" height="64" fill="var(--surface-base)" />
+      <path d="M0 0h38v64H0z" fill="var(--surface-panel)" />
+      <rect x="6" y="8" width="8" height="8" rx="3" fill="var(--accent-block)" />
+      <rect x="17" y="10" width="14" height="4" rx="2" fill="var(--text-heading)" opacity=".72" />
+      <rect x="5" y="22" width="28" height="10" rx="3" fill="var(--accent-soft)" />
+      <path d="M10 27h16" stroke="var(--text-accent)" strokeWidth="3" strokeLinecap="round" />
+      <path d="M10 39h13m-13 8h18" stroke="var(--text-secondary)" strokeWidth="3" strokeLinecap="round" opacity=".45" />
+      <rect x="48" y="10" width="32" height="5" rx="2.5" fill="var(--text-heading)" />
+      <rect x="100" y="8" width="30" height="10" rx="4" fill="var(--accent-block)" />
+      {[48, 92].map(x => (
+        <g key={x} transform={`translate(${x} 25)`}>
+          <rect width="38" height="30" rx="5" fill="var(--surface-raised)" stroke="var(--border-default)" />
+          <rect x="5" y="6" width="14" height="5" rx="2" fill="var(--accent-block)" opacity={x === 48 ? 0.9 : 0.32} />
+          <path d="M6 17h24M6 23h15" stroke="var(--text-secondary)" strokeWidth="3" strokeLinecap="round" opacity=".4" />
+        </g>
+      ))}
+    </svg>
+  )
+}
+
+function moveSelection(event) {
+  if (event.altKey || event.ctrlKey || event.metaKey) return
+  const items = Array.from(event.currentTarget.querySelectorAll('[role="radio"], [role="tab"], [aria-pressed]'))
+  const index = items.indexOf(event.target)
+  if (index < 0) return
+  const steps = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }
+  const step = steps[event.key]
+  if (!step && event.key !== 'Home' && event.key !== 'End') return
+  event.preventDefault()
+  const next = event.key === 'Home' ? items[0] : event.key === 'End' ? items.at(-1)
+    : items[(index + step + items.length) % items.length]
+  next.focus({ preventScroll: true })
+  next.click()
+}
+
+function SidebarStyles({ motion }) {
+  const ink = useSelectionGlide(motion.style)
+  const labels = {
+    ease: translate('settings.easeLabel'),
+    cascade: translate('settings.cascadeLabel'),
+    scrub: translate('settings.scrubLabel'),
+  }
+  return (
+    <div className="ic-tab-group ic-set-motion" role="group" aria-label={translate('settings.sidebarMotion')} onKeyDown={moveSelection}>
+      {SIDEBAR_STYLES.map(id => (
+        <button key={id} type="button" aria-pressed={motion.style === id} data-preview={id}
+          className={`ic-tab-btn${motion.style === id ? ' active' : ''}`}
+          onClick={() => motion.select(id)}>
+          {motion.style === id && <span ref={ink} className="ic-active-surface" aria-hidden="true" />}
+          <span className="ic-set-motion-preview" aria-hidden="true"><i /><i /><i /></span>
+          {labels[id]}
+        </button>
+      ))}
+    </div>
   )
 }
 
@@ -234,25 +306,6 @@ function Row({ title, desc, hint, children, stacked = false, testId }) {
       </div>
       <div className="ic-set-row-control">{children}</div>
     </div>
-  )
-}
-
-function NumberField({ value, onChange, min, max, unit, label, testId }) {
-  return (
-    <label className="ic-num-field">
-      <input
-        type="number"
-        inputMode="numeric"
-        className="ic-num-input"
-        min={min}
-        max={max}
-        value={value}
-        onChange={e => onChange?.(e.target.value)}
-        aria-label={label}
-        data-testid={testId}
-      />
-      {unit && <span className="ic-num-unit">{unit}</span>}
-    </label>
   )
 }
 
@@ -435,7 +488,7 @@ function StorageSection({ notify }) {
   )
 }
 
-function NotificationsSection({ settings, savingKey, saveNow, notify }) {
+function NotificationsSection({ settings, savingKeys, saveNow, notify }) {
   const [permission, setPermission] = useState(() => getBrowserNotificationPermission())
   const [audio, setAudio] = useState(() => getAudioStatus())
   const [requesting, setRequesting] = useState(false)
@@ -486,7 +539,7 @@ function NotificationsSection({ settings, savingKey, saveNow, notify }) {
       <Row title={translate('settings.inAppAlerts')} desc={translate('settings.showAlertsInTheLowerRight')}>
         <Switch
           checked={settings.notifyPopup !== false}
-          disabled={savingKey === 'notifyPopup'}
+          disabled={savingKeys.has('notifyPopup')}
           onChange={v => saveNow({ notifyPopup: v }, v ? translate('settings.inAppAlertsOn') : translate('settings.inAppAlertsOff'))}
           label={translate('settings.inAppAlerts2')}
           testId="switch-notify-popup"
@@ -502,7 +555,7 @@ function NotificationsSection({ settings, savingKey, saveNow, notify }) {
           <button type="button" className="ic-btn ghost sm" onClick={handlePreview} data-testid="notify-sound-preview">{translate('settings.preview')}</button>
           <Switch
             checked={settings.notifySound !== false}
-            disabled={savingKey === 'notifySound'}
+            disabled={savingKeys.has('notifySound')}
             onChange={v => saveNow({ notifySound: v }, v ? translate('settings.soundOn') : translate('settings.soundOff'))}
             label={translate('settings.sound')}
             testId="switch-notify-sound"
@@ -532,7 +585,7 @@ function NotificationsSection({ settings, savingKey, saveNow, notify }) {
           )}
           <Switch
             checked={settings.notifyBrowser === true}
-            disabled={savingKey === 'notifyBrowser' || requesting}
+            disabled={savingKeys.has('notifyBrowser') || requesting}
             onChange={handleBrowserSwitch}
             label={translate('settings.desktopNotifications')}
             testId="switch-notify-browser"
@@ -548,11 +601,20 @@ function AuthSection({ auth, several, onAuthChanged, notify }) {
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
   const [showCreds, setShowCreds] = useState(() => !auth?.hasPassword)
-  const { confirm, dialog: confirmDialog } = useConfirm()
+  const { confirm, confirmDiscard, dialog: confirmDialog } = useConfirm()
   const set = (k, v) => { setDraft(prev => ({ ...prev, [k]: v })); setError('') }
   const enabled = Boolean(auth?.enabled)
   const member = isMember(auth)
   const dirty = hasAuthDraftChanges(draft, auth)
+  const expanded = showCreds || dirty || Boolean(error)
+  const toggleCredentials = async () => {
+    if (expanded) {
+      if (dirty && !await confirmDiscard()) return
+      setDraft(authDraftFrom(auth))
+      setError('')
+    }
+    setShowCreds(!expanded)
+  }
   // #481 On its own: saving the other settings of the page says nothing about this form, nor about ProjectEditor's.
   useHoldPage('settings-auth', dirty)
 
@@ -602,8 +664,8 @@ function AuthSection({ auth, several, onAuthChanged, notify }) {
     <Section
       title={translate(member ? 'account.mine' : 'settings.loginProtection')}
       actions={auth?.hasPassword ? (
-        <button type="button" className="ic-btn ghost sm" onClick={() => setShowCreds(v => !v)}>
-          {translate(showCreds ? 'settings.hideCredentials' : member ? 'account.changePassword' : 'settings.editCredentials')}
+        <button type="button" className="ic-btn ghost sm" disabled={Boolean(busy)} aria-expanded={expanded} onClick={toggleCredentials}>
+          {translate(expanded ? 'settings.hideCredentials' : member ? 'account.changePassword' : 'settings.editCredentials')}
         </button>
       ) : null}
       testId="settings-auth"
@@ -625,12 +687,13 @@ function AuthSection({ auth, several, onAuthChanged, notify }) {
           testId="switch-auth-enabled"
         />
       </Row>}
-      {(showCreds || dirty || Boolean(error)) && (
+      {expanded && (
         <>
           {!member && <Row title={translate('login.username')}>
             <input
               className="ic-input ic-set-input"
               value={draft.username}
+              disabled={Boolean(busy)}
               onChange={e => set('username', e.target.value)}
               autoComplete="username"
               spellCheck={false}
@@ -644,6 +707,7 @@ function AuthSection({ auth, several, onAuthChanged, notify }) {
                 className="ic-input"
                 type="password"
                 value={draft.newPassword}
+                disabled={Boolean(busy)}
                 onChange={e => set('newPassword', e.target.value)}
                 autoComplete="new-password"
                 placeholder={translate('settings.newPassword')}
@@ -654,6 +718,7 @@ function AuthSection({ auth, several, onAuthChanged, notify }) {
                 className="ic-input"
                 type="password"
                 value={draft.confirmPassword}
+                disabled={Boolean(busy)}
                 onChange={e => set('confirmPassword', e.target.value)}
                 autoComplete="new-password"
                 placeholder={translate('settings.confirmPassword')}
@@ -663,7 +728,7 @@ function AuthSection({ auth, several, onAuthChanged, notify }) {
             </div>
           </Row>
           {!member && <Row title={translate('settings.sessionLifetime')}>
-            <NumberField value={draft.sessionDays} onChange={v => set('sessionDays', v)} min={1} max={365} unit={translate('settings.days')} label={translate('settings.sessionLifetime')} testId="input-auth-session-days" />
+            <NumberField value={draft.sessionDays} disabled={Boolean(busy)} onChange={v => set('sessionDays', v)} min={1} max={365} unit={translate('settings.days')} label={translate('settings.sessionLifetime')} testId="input-auth-session-days" />
           </Row>}
           {enabled && (
             <Row title={translate('settings.currentPassword')} desc={member ? '' : translate('settings.requiredToChangeCredentialsOrDisable')}>
@@ -671,6 +736,7 @@ function AuthSection({ auth, several, onAuthChanged, notify }) {
                 className="ic-input ic-set-input"
                 type="password"
                 value={draft.currentPassword}
+                disabled={Boolean(busy)}
                 onChange={e => set('currentPassword', e.target.value)}
                 autoComplete="current-password"
                 aria-label={translate('settings.currentPassword')}
@@ -712,7 +778,7 @@ function AuthSection({ auth, several, onAuthChanged, notify }) {
   )
 }
 
-function AgentsEnginesTab({ state, drafts, setDraft, savingKey, saveNow, onStateUpdated, onNavigate, notify }) {
+function AgentsEnginesTab({ state, drafts, setDraft, savingKeys, saveNow, onStateUpdated, onNavigate, notify }) {
   const agents = state?.agents || []
   const harnesses = state?.harnesses || []
   const [refreshing, setRefreshing] = useState(false)
@@ -810,36 +876,29 @@ function AgentsEnginesTab({ state, drafts, setDraft, savingKey, saveNow, onState
       />
       <Section title={translate('settings.defaults')}>
         <Row title={translate('settings.defaultLead')} desc={translate('settings.coordinatorAssignedToNewTopics')}>
-          <select
-            className="ic-select ic-set-select"
+          <AgentChoice
+            className="ic-set-identity"
+            aria-label={translate('settings.defaultLead')}
+            agents={chiefOptions}
+            harnesses={harnesses}
             value={drafts.chiefAgentId}
-            disabled={savingKey === 'chiefAgentId'}
-            onChange={e => { setDraft('chiefAgentId', e.target.value); saveNow({ chiefAgentId: e.target.value }, translate('settings.defaultLeadUpdated')) }}
+            disabled={savingKeys.has('chiefAgentId')}
+            onChange={id => { setDraft('chiefAgentId', id); saveNow({ chiefAgentId: id }, translate('settings.defaultLeadUpdated')) }}
             data-testid="select-chief-agent"
-          >
-            {chiefOptions.map(a => (
-              <option key={a.id} value={a.id}>{a.name}{a.harness ? ` · ${formatHarnessLabel(a.harness, harnesses)}` : ''}</option>
-            ))}
-          </select>
+          />
         </Row>
         <Row title={translate('settings.defaultEngine')} desc={translate('settings.localCliUsedForNewAgents')}>
-          <select
-            className="ic-select ic-set-select"
+          <EngineChoice
+            className="ic-set-identity"
+            aria-label={translate('settings.defaultEngine')}
             value={drafts.defaultHarness}
-            disabled={savingKey === 'defaultHarness'}
-            onChange={e => { setDraft('defaultHarness', e.target.value); saveNow({ defaultHarness: e.target.value }, translate('settings.defaultEngineUpdated')) }}
+            disabled={savingKeys.has('defaultHarness')}
+            onChange={id => { setDraft('defaultHarness', id); saveNow({ defaultHarness: id }, translate('settings.defaultEngineUpdated')) }}
             data-testid="select-default-harness"
-          >
-            {harnessOptions.map(h => {
-              const st = h.status ? harnessState(h) : ''
-              const tag = st && st !== 'available' ? translate('punctuation.parentheses', { text: statusMeta(st).label }) : ''
-              return (
-                <option key={h.id} value={h.id} disabled={!isHarnessSelectable(h, drafts.defaultHarness)}>
-                  {formatHarnessLabel(h.id, harnessOptions)}{tag}
-                </option>
-              )
-            })}
-          </select>
+            engines={harnessOptions}
+            selectable={h => isHarnessSelectable(h, drafts.defaultHarness)}
+            iconTestId="settings-default-engine-icon"
+          />
         </Row>
         <Row title={translate('settings.rolesModelFallbacks')} desc={translate('settings.editPromptsPrimaryModelsAndFallback')}>
           <button type="button" className="ic-btn sm" onClick={() => onNavigate?.('agents')} data-testid="settings-open-agents">
@@ -1128,7 +1187,6 @@ function ProjectEditor({ project, agents, onSaved, onOpenFullEdit, onCancel, not
       setPendingAvatarReset(false)
       onSaved?.(res)
       notify?.(translate('settings.projectSettingsSaved'), 'success')
-      onCancel?.()
     } catch (err) {
       const msg = String(err?.message || err)
       if (pendingAvatarFile || pendingAvatarReset) setAvatarError(msg)
@@ -1191,7 +1249,7 @@ function ProjectEditor({ project, agents, onSaved, onOpenFullEdit, onCancel, not
         }}
         testIdPrefix={`project-avatar-${project.id}`}
       />
-      <div className="ic-project-editor-grid">
+      <div className="ic-project-editor-grid" inert={saving || removing || undefined}>
         <label className="ic-field">
           <span className="ic-label">{translate('project.displayName')}</span>
           <input className="ic-input" value={draft.displayName} onChange={e => set('displayName', e.target.value)} />
@@ -1209,33 +1267,22 @@ function ProjectEditor({ project, agents, onSaved, onOpenFullEdit, onCancel, not
             placeholder={translate('settings.eGNpmTestBlankTo')}
           />
         </label>
-        <label className="ic-field">
-          <span className="ic-label">{translate('settings.testTimeoutS')}</span>
-          <input
-            type="number"
-            min={30}
-            max={3600}
-            className="ic-input ic-mono"
-            value={draft.testTimeoutSec}
-            onChange={e => set('testTimeoutSec', e.target.value)}
-            placeholder={translate('settings.globalDefaultIfBlank')}
-            data-testid={`project-timeout-${project.id}`}
-          />
-        </label>
-        <label className="ic-field">
-          <span className="ic-label">{translate('settings.owner')}</span>
-          <select className="ic-select" value={draft.ownerAgentId} onChange={e => set('ownerAgentId', e.target.value)}>
-            <option value="">{translate('settings.autoSelect')}</option>
-            {builders.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
-          </select>
-        </label>
-        <label className="ic-field">
-          <span className="ic-label">{translate('settings.reviewer')}</span>
-          <select className="ic-select" value={draft.reviewerAgentId} onChange={e => set('reviewerAgentId', e.target.value)}>
-            <option value="">{translate('settings.autoSelect')}</option>
-            {builders.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
-          </select>
-        </label>
+        <div className="ic-field">
+          <label className="ic-label" htmlFor={`project-timeout-${project.id}`}>{translate('settings.testTimeoutS')}</label>
+          <NumberField id={`project-timeout-${project.id}`} testId={`project-timeout-${project.id}`}
+            size="lg" min={30} max={3600} value={draft.testTimeoutSec} onChange={v => set('testTimeoutSec', v)}
+            placeholder={translate('settings.globalDefaultIfBlank')} allowEmpty />
+        </div>
+        <div className="ic-field">
+          <label className="ic-label" htmlFor={`project-owner-${project.id}`}>{translate('settings.owner')}</label>
+          <AgentChoice id={`project-owner-${project.id}`} agents={builders} auto={translate('settings.autoSelect')}
+            value={draft.ownerAgentId} onChange={id => set('ownerAgentId', id)} aria-label={translate('settings.owner')} />
+        </div>
+        <div className="ic-field">
+          <label className="ic-label" htmlFor={`project-reviewer-${project.id}`}>{translate('settings.reviewer')}</label>
+          <AgentChoice id={`project-reviewer-${project.id}`} agents={builders} auto={translate('settings.autoSelect')}
+            value={draft.reviewerAgentId} onChange={id => set('reviewerAgentId', id)} aria-label={translate('settings.reviewer')} />
+        </div>
       </div>
       <div className="ic-project-editor-foot">
         <button
@@ -1249,10 +1296,10 @@ function ProjectEditor({ project, agents, onSaved, onOpenFullEdit, onCancel, not
           <span>{translate('settings.removeProject')}</span>
         </button>
         <span className="ic-spacer" />
-        <button type="button" className="ic-btn ghost sm" onClick={() => onOpenFullEdit?.(project)}>
+        <button type="button" className="ic-btn ghost sm" disabled={saving || removing} onClick={() => onOpenFullEdit?.(project)}>
           {translate('settings.moreSettings')}
         </button>
-        <button type="button" className="ic-btn sm" onClick={onCancel}>{translate('common.collapse')}</button>
+        <button type="button" className="ic-btn sm" disabled={saving || removing} onClick={onCancel}>{translate('common.collapse')}</button>
         <BusyButton className="primary sm" busy={saving} disabled={removing} icon={Save} label={translate('common.save')} busyLabel={translate('common.saving')} onClick={handleSave} data-testid={`btn-save-project-${project.id}`} />
       </div>
       {confirmDialog}
@@ -1263,31 +1310,39 @@ function ProjectEditor({ project, agents, onSaved, onOpenFullEdit, onCancel, not
 const PROJECT_SWITCHES = [
   { key: 'autoDispatch', get title() { return translate('settings.autoDispatch') }, get desc() { return translate('settings.startNewCardsWhenReady') }, getter: p => p.autoDispatch !== false },
   { key: 'autoAnswerRoutine', get title() { return translate('settings.autoAnswerRoutineQuestions') }, get desc() { return translate('settings.letTheLeadAnswerRoutineRequests') }, getter: p => Boolean(p.autoAnswerRoutine) },
+  { key: 'autoReviewAfterGate', get title() { return translate('settings.autoReviewAfterGate') }, get desc() { return translate('settings.autoReviewAfterGateDesc') }, getter: p => Boolean(p.autoReviewAfterGate) },
+  { key: 'autoReworkOnChangesRequested', get title() { return translate('settings.autoReworkOnChangesRequested') }, get desc() { return translate('settings.autoReworkOnChangesRequestedDesc') }, getter: p => Boolean(p.autoReworkOnChangesRequested) },
   { key: 'autoMergeAfterReview', get title() { return translate('settings.mergeAfterApproval') }, get desc() { return translate('settings.mergeIntoTheDefaultBranchAfter') }, getter: p => Boolean(p.autoMergeAfterReview) },
   { key: 'requireHumanForDeploy', get title() { return translate('settings.manualDeploymentApproval') }, get desc() { return translate('settings.requireYourConfirmationBeforeDeployment') }, getter: p => p.requireHumanForDeploy !== false },
   { key: 'requireUiConfirm', get title() { return translate('settings.requireUiConfirmation') }, get desc() { return translate('settings.requireUiConfirmationDesc') }, getter: p => Boolean(p.requireUiConfirm) },
 ]
 
-function ProjectsTab({ member, state, drafts, setDraft, onOpenPicker, onAddProject, onEditProject, onStateUpdated, notify }) {
+function ProjectsTab({ member, state, drafts, setDraft, onOpenPicker, onAddProject, onEditProject, onStateUpdated, notify, editorDirty }) {
   const projects = state?.projects || []
   const agents = state?.agents || []
   const todos = state?.todos || []
   const [editingId, setEditingId] = useState('')
-  const [busyKey, setBusyKey] = useState('')
+  const [switching, setSwitching] = useState(false)
+  const { confirmDiscard, dialog } = useConfirm()
+  const editProject = async id => {
+    if (editorDirty && !await confirmDiscard()) return
+    setEditingId(id)
+  }
 
   const applyResult = res => {
     if (res?.state) onStateUpdated?.(res.state)
   }
 
   const toggleProject = async (project, key, value) => {
-    setBusyKey(`${project.id}:${key}`)
+    if (switching) return
+    setSwitching(true)
     try {
       const res = await rpc('update-project', { id: project.id, [key]: value })
       applyResult(res)
     } catch (err) {
       notify?.(String(err?.message || err), 'error')
     } finally {
-      setBusyKey('')
+      setSwitching(false)
     }
   }
 
@@ -1346,7 +1401,7 @@ function ProjectsTab({ member, state, drafts, setDraft, onOpenPicker, onAddProje
                 <button
                   type="button"
                   className={`ic-btn sm ${editing ? 'ic-btn-soft-active' : 'ghost'}`}
-                  onClick={() => setEditingId(editing ? '' : p.id)}
+                  onClick={() => editProject(editing ? '' : p.id)}
                   aria-expanded={editing}
                   data-testid={`btn-edit-project-${p.id}`}
                 >
@@ -1365,7 +1420,7 @@ function ProjectsTab({ member, state, drafts, setDraft, onOpenPicker, onAddProje
                         </div>
                         <Switch
                           checked={sw.getter(p)}
-                          disabled={busyKey === `${p.id}:${sw.key}`}
+                          disabled={switching}
                           onChange={v => toggleProject(p, sw.key, v)}
                           label={translate('common.labelValue', { label: p.displayName || p.name, value: sw.title })}
                           testId={`switch-project-${sw.key}-${p.id}`}
@@ -1376,9 +1431,9 @@ function ProjectsTab({ member, state, drafts, setDraft, onOpenPicker, onAddProje
                   <ProjectEditor
                     project={p}
                     agents={agents}
-                    onSaved={applyResult}
+                    onSaved={res => { applyResult(res); setEditingId('') }}
                     onOpenFullEdit={onEditProject}
-                    onCancel={() => setEditingId('')}
+                    onCancel={() => editProject('')}
                     notify={notify}
                   />
                 </div>
@@ -1387,6 +1442,7 @@ function ProjectsTab({ member, state, drafts, setDraft, onOpenPicker, onAddProje
           )
         })}
       </Section>
+      {dialog}
     </>
   )
 }
@@ -1450,9 +1506,12 @@ export default function SettingsView({
   sidebarMotion,
   activeTab: controlledTab,
   onChangeTab,
+  onConfirmSectionChange,
   onChangeTheme,
   palette,
   onChangePalette,
+  uiScale = UI_SCALE_DEFAULT,
+  onChangeUiScale,
   onStateUpdated,
   onAddProject,
   onEditProject,
@@ -1480,28 +1539,35 @@ export default function SettingsView({
   }, [activeTab])
   // On a phone a section that is short, or still loading, must not pull the tabs down from the top of the page.
   const [panelRoom, setPanelRoom] = useState(0)
-  const selectTab = useCallback((next, fromFooter = false) => {
+  const [editorCount, setEditorCount] = useState(0)
+  const editing = editorCount > 0
+  const selectTab = useCallback(async (next, fromFooter = false) => {
     const normalized = normalizeSettingsTab(next, member)
-    if (phone && tabStripRef.current) setPanelRoom(roomUnderStrip(scrollRef.current, tabStripRef.current))
+    if (editing && normalized !== activeTab && !await onConfirmSectionChange()) return false
+    if (phone && tabStripRef.current) setPanelRoom(roomUnderStrip(scrollRef.current, tabStripRef.current.parentElement))
     if (activeTab !== SETTINGS_ADVANCED_TAB.id && normalized === SETTINGS_ADVANCED_TAB.id) {
       setLastPrimaryTab(activeTab)
       openedFromRef.current = { top: scrollRef.current.scrollTop, fromFooter }
     }
     setLocalTab(normalized)
     onChangeTab?.(normalized)
-  }, [activeTab, member, onChangeTab, phone])
+    return true
+  }, [activeTab, member, onChangeTab, onConfirmSectionChange, editing, phone])
   const exitAdvanced = useCallback(() => {
     selectTab(lastPrimaryTab || 'general')
   }, [lastPrimaryTab, selectTab])
 
   const base = useMemo(() => draftsFromSettings(settings), [settings])
   const baseRef = useRef(base)
+  const pendingDraft = useRef(null)
   const [drafts, setDrafts] = useState(base)
   useEffect(() => {
+    const previous = baseRef.current
+    const submitting = pendingDraft.current
     setDrafts(prev => {
       const next = { ...prev }
       for (const k of Object.keys(base)) {
-        if (String(prev[k]) === String(baseRef.current[k])) next[k] = base[k]
+        if (!submitting?.has(k) && String(prev[k]) === String(previous[k])) next[k] = base[k]
       }
       return next
     })
@@ -1514,10 +1580,13 @@ export default function SettingsView({
   }
   const dirtyKeys = diffDraftKeys(drafts, base)
   const [notificationDirty, setNotificationDirty] = useState(false)
-  const hasDirty = dirtyKeys.length > 0 || notificationDirty
-  useEffect(() => {
-    onDirtyChange?.(hasDirty)
-  }, [hasDirty, onDirtyChange])
+  const dirtyTabs = new Set(dirtyKeys.map(draftTab))
+  if (notificationDirty) dirtyTabs.add('notifications')
+  if (editing) dirtyTabs.add(activeTab)
+  const hasDirty = dirtyKeys.length > 0 || notificationDirty || editing
+  useLayoutEffect(() => {
+    onDirtyChange?.(hasDirty, editing)
+  }, [hasDirty, editing, onDirtyChange])
   useEffect(() => () => { onDirtyChange?.(false) }, [onDirtyChange])
   useEffect(() => {
     if (focus) document.querySelector(`[data-testid="${focus.id}"]`)?.scrollIntoView({ block: 'center' })
@@ -1527,7 +1596,9 @@ export default function SettingsView({
   const [manualResult, setManualResult] = useState(null)
   const retentionRequest = useRef(0)
   const [saving, setSaving] = useState(false)
-  const [savingKey, setSavingKey] = useState('')
+  const [savingKeys, setSavingKeys] = useState(() => new Set())
+  const inFlight = useRef(new Set())
+  const writeQueue = useRef(Promise.resolve())
   const [cleaning, setCleaning] = useState(false)
   const [pickerOpen, setPickerOpen] = useState(false)
   const scrollRef = useRef(null)
@@ -1557,6 +1628,25 @@ export default function SettingsView({
 
   // On a phone the section tabs are one strip that stays at the top of the page and scrolls sideways (#472).
   const tabStripRef = useRef(null)
+  const tabInk = useSelectionGlide(activeTab)
+  const themeInk = useSelectionGlide(activeTab === 'general' ? themePref : null)
+  const [finding, setFinding] = useState(false)
+  const markSection = useCallback(target => {
+    const anchor = target?.closest('.ic-adv-group')?.id
+    const section = anchor && SETTINGS_ADV_SECTIONS.find(sec => sec.anchor === anchor)
+    if (section) setActiveAdvSection(section.id)
+  }, [])
+  const jumpToSetting = useSettingsJump(scrollRef, activeTab, markSection)
+  const chooseSetting = async row => {
+    if (!await selectTab(row.tab)) return
+    jumpLockRef.current = null
+    if (row.tab === SETTINGS_ADVANCED_TAB.id) {
+      if (row.target === 'row-harness-matrix') setMatrixOpen(true)
+      else if (row.target === 'settings-storage-group') setStorageOpen(true)
+      else if (row.target?.startsWith('input-') || row.target?.startsWith('switch-')) setThresholdsOpen(true)
+    }
+    jumpToSetting(row)
+  }
   const [tabEdges, setTabEdges] = useState(NO_EDGES)
   const syncTabEdges = () => setTabEdges(prev => stripEdges(prev, tabStripRef.current))
   useEffect(() => {
@@ -1641,6 +1731,8 @@ export default function SettingsView({
     }
     const syncActive = () => {
       if (holdJump()) return
+      // A search result is centered, while a section link aligns to the top.
+      if (scroller.querySelector('[data-setting-found]')) return
       const scrollerRect = scroller.getBoundingClientRect()
       const navBottom = advNavRef.current ? advNavRef.current.getBoundingClientRect().bottom : scrollerRect.top + 56
       const topOffset = navBottom + 40
@@ -1760,37 +1852,52 @@ export default function SettingsView({
     return () => { retentionRequest.current++ }
   }, [activeTab])
 
+  // Each write returns a full state snapshot. Keep the snapshots in user
+  // order, while protecting each pending control independently.
+  const writeSettings = patch => {
+    const request = writeQueue.current.then(() => rpc('save-settings', patch))
+    writeQueue.current = request.catch(() => {})
+    return request
+  }
+
   const saveNow = async (patch, okText) => {
     const key = Object.keys(patch)[0] || ''
-    setSavingKey(key)
+    if (inFlight.current.has(key)) return
+    inFlight.current.add(key)
+    setSavingKeys(new Set(inFlight.current))
     try {
-      const res = await rpc('save-settings', patch)
+      const res = await writeSettings(patch)
       if (res.state) onStateUpdated?.(res.state)
       if (okText) notify?.(okText, 'success')
     } catch (err) {
       setDrafts(prev => rollbackDrafts(prev, patch, baseRef.current))
       notify?.(String(err?.message || err), 'error')
     } finally {
-      setSavingKey('')
+      inFlight.current.delete(key)
+      setSavingKeys(new Set(inFlight.current))
       // The database write can succeed even if the response snapshot fails.
       if (key === 'updateCheckEnabled') await updates.sync()
     }
   }
 
   const handleSaveDrafts = async () => {
-    if (dirtyKeys.length === 0) return
+    if (dirtyKeys.length === 0 || pendingDraft.current) return
+    pendingDraft.current = new Set(savedDraftKeys(dirtyKeys))
     setSaving(true)
     try {
       const patch = buildSettingsPatch(drafts, dirtyKeys)
       if (dirtyKeys.includes('allowedHosts')) patch.expectedAllowedHosts = editedHosts.current ?? base.allowedHosts
-      const res = await rpc('save-settings', patch)
+      const res = await writeSettings(patch)
       if (dirtyKeys.includes('allowedHosts')) editedHosts.current = null
+      const stored = res.state?.settings || res.settings
+      baseRef.current = syncDraftsAfterSave(baseRef.current, dirtyKeys, stored)
       if (res.state) onStateUpdated?.(res.state)
-      setDrafts(prev => syncDraftsAfterSave(prev, dirtyKeys, res.state?.settings || res.settings))
+      setDrafts(prev => syncDraftsAfterSave(prev, dirtyKeys, stored, drafts))
       notify?.(translate('settings.settingsSaved'), 'success')
     } catch (err) {
       notify?.(String(err?.message || err), 'error')
     } finally {
+      pendingDraft.current = null
       setSaving(false)
     }
   }
@@ -1822,7 +1929,7 @@ export default function SettingsView({
     : (tabs.find(t => t.id === activeTab) || tabs[0])
   const prevPrimaryLabel = (tabs.find(t => t.id === lastPrimaryTab) || tabs[0]).label
   const updateSection = (
-    <UpdateSection updates={updates} selfUpdate={selfUpdate} version={state.version} saving={savingKey === 'updateCheckEnabled'}
+    <UpdateSection updates={updates} selfUpdate={selfUpdate} version={state.version} saving={savingKeys.has('updateCheckEnabled')}
       onOpenTopic={onOpenTopic} notify={notify} onChange={value => saveNow({ updateCheckEnabled: value })} />
   )
 
@@ -1856,6 +1963,7 @@ export default function SettingsView({
                   <ChevronRight size={12} aria-hidden="true" />
                   <span aria-current="page">{SETTINGS_ADVANCED_TAB.label}</span>
                 </nav>
+                <SettingsFindButton compact onClick={() => setFinding(true)} />
               </div>
               <h1 className="ic-page-title">{SETTINGS_ADVANCED_TAB.label}</h1>
               <div className="ic-hint">{currentTab.desc}</div>
@@ -1894,49 +2002,62 @@ export default function SettingsView({
         ) : (
           <>
             <div className="ic-settings-head ic-page-head-text">
-              <h1 className="ic-page-title">{translate('nav.settings')}</h1>
-              <div className="ic-hint">{currentTab.desc}</div>
+              <div>
+                <h1 className="ic-page-title">{translate('nav.settings')}</h1>
+                <div className="ic-hint">{currentTab.desc}</div>
+              </div>
+              {!phone && <SettingsFindButton onClick={() => setFinding(true)} />}
             </div>
 
-            <div
-              ref={tabStripRef}
-              className={`ic-settings-nav-bar${tabEdges.left ? ' has-more-left' : ''}${tabEdges.right ? ' has-more-right' : ''}`}
-              onScroll={syncTabEdges}
-              onFocus={e => {
-                // The browser leaves a tab that is cut off at the edge where it is.
-                if (phone && e.target.matches(':focus-visible')) revealInStrip(e.currentTarget, e.target)
-              }}
-            >
-              <div className="ic-tab-group ic-settings-tabs" role="tablist" aria-label={translate('settings.settingsSections')}>
-                {tabs.map(t => {
-                  const Icon = TAB_ICONS[t.id] || Activity
-                  return (
-                    <button
-                      key={t.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={activeTab === t.id}
-                      className={`ic-tab-btn ${activeTab === t.id ? 'active' : ''}`}
-                      onClick={() => selectTab(t.id)}
-                      data-testid={`settings-tab-${t.id}`}
-                    >
-                      <Icon size={14} />
-                      <span>{t.label}</span>
-                    </button>
-                  )
-                })}
-              </div>
-              {!member && <button
-                ref={advancedEntry}
-                type="button"
-                className="ic-btn ghost sm ic-settings-adv-tab"
-                onClick={() => selectTab(SETTINGS_ADVANCED_TAB.id)}
-                data-testid={`settings-tab-${SETTINGS_ADVANCED_TAB.id}`}
+            <div className="ic-settings-nav-dock">
+              {phone && <SettingsFindButton compact onClick={() => setFinding(true)} />}
+              <div
+                ref={tabStripRef}
+                className={`ic-settings-nav-bar${tabEdges.left ? ' has-more-left' : ''}${tabEdges.right ? ' has-more-right' : ''}`}
+                onScroll={syncTabEdges}
+                onFocus={e => {
+                  // The browser leaves a tab that is cut off at the edge where it is.
+                  if (phone && e.target.matches(':focus-visible')) revealInStrip(e.currentTarget, e.target)
+                }}
               >
-                <SlidersHorizontal size={13} />
-                <span>{SETTINGS_ADVANCED_TAB.label}</span>
-                <ChevronRight size={13} aria-hidden="true" />
-              </button>}
+                <div className="ic-tab-group ic-settings-tabs" role="tablist" aria-label={translate('settings.settingsSections')} onKeyDown={moveSelection}>
+                  {tabs.map(t => {
+                    const Icon = TAB_ICONS[t.id] || Activity
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={activeTab === t.id}
+                        tabIndex={activeTab === t.id ? 0 : -1}
+                        aria-controls={activeTab === t.id ? 'settings-panel-' + t.id : undefined}
+                        data-unsaved={dirtyTabs.has(t.id) || undefined}
+                        aria-description={dirtyTabs.has(t.id) ? translate('settings.pendingHere') : undefined}
+                        className={`ic-tab-btn ${activeTab === t.id ? 'active' : ''}`}
+                        onClick={() => selectTab(t.id)}
+                        data-testid={`settings-tab-${t.id}`}
+                      >
+                        {activeTab === t.id && <span ref={tabInk} className="ic-active-surface" aria-hidden="true" />}
+                        <Icon size={14} />
+                        <span>{t.label}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+                {!member && <button
+                  ref={advancedEntry}
+                  type="button"
+                  className="ic-btn ghost sm ic-settings-adv-tab"
+                  data-unsaved={dirtyTabs.has(SETTINGS_ADVANCED_TAB.id) || undefined}
+                  aria-description={dirtyTabs.has(SETTINGS_ADVANCED_TAB.id) ? translate('settings.pendingHere') : undefined}
+                  onClick={() => selectTab(SETTINGS_ADVANCED_TAB.id)}
+                  data-testid={`settings-tab-${SETTINGS_ADVANCED_TAB.id}`}
+                >
+                  <SlidersHorizontal size={13} />
+                  <span>{SETTINGS_ADVANCED_TAB.label}</span>
+                  <ChevronRight size={13} aria-hidden="true" />
+                </button>}
+              </div>
             </div>
           </>
         )}
@@ -1944,13 +2065,16 @@ export default function SettingsView({
         {/* The channel form owns its draft. Keep it outside the keyed panel when editing the linked address. */}
         {(activeTab === 'notifications' || notificationDirty) && (
           <div hidden={activeTab !== 'notifications'} data-settings-panel={activeTab === 'notifications' ? activeTab : undefined}
+            id="settings-panel-notifications" role="tabpanel" aria-label={translate('push.tab')}
             className={activeTab === 'notifications' && settingsTabAnim ? 'ic-tab-panel-anim' : undefined}
             style={phone ? { minHeight: panelRoom } : undefined}>
             <NotificationSettings onRemote={() => selectTab('remote')} Switch={Switch} notify={notify} onDirtyChange={setNotificationDirty} />
           </div>
         )}
 
+        <DraftCount.Provider value={setEditorCount}>
         {activeTab !== 'notifications' && <div key={activeTab} className={settingsTabAnim ? 'ic-tab-panel-anim' : undefined} data-settings-panel={activeTab}
+          id={'settings-panel-' + activeTab} role={isAdvanced ? 'region' : 'tabpanel'} aria-label={currentTab.label}
           style={phone && !isAdvanced ? { minHeight: panelRoom } : undefined}>
         {activeTab === 'general' && (
           <>
@@ -1959,7 +2083,7 @@ export default function SettingsView({
                 <LanguageSwitch />
               </Row>
               <Row title={translate('settings.theme')}>
-                <div className="ic-tab-group" role="radiogroup" aria-label={translate('settings.theme')}>
+                <div className="ic-tab-group ic-set-theme" role="radiogroup" aria-label={translate('settings.theme')} onKeyDown={moveSelection}>
                   {[
                     { id: 'system', label: translate('settings.system'), Icon: Monitor },
                     { id: 'light', label: translate('settings.light'), Icon: LampSunIcon },
@@ -1970,10 +2094,12 @@ export default function SettingsView({
                       type="button"
                       role="radio"
                       aria-checked={themePref === id}
+                      tabIndex={themePref === id ? 0 : -1}
                       className={`ic-tab-btn ${themePref === id ? 'active' : ''}`}
                       onClick={e => onChangeTheme?.(id, e)}
                       data-testid={`theme-${id}`}
                     >
+                      {themePref === id && <span ref={themeInk} className="ic-active-surface" aria-hidden="true" />}
                       <Icon size={13} />
                       <span>{label}</span>
                     </button>
@@ -1987,15 +2113,7 @@ export default function SettingsView({
                     cascade: translate('settings.sidebarCascade'),
                     scrub: translate('settings.sidebarScrub'),
                   }[sidebarMotion.style]}>
-                  <div className="ic-tab-group" role="group" aria-label={translate('settings.sidebarMotion')}>
-                    {SIDEBAR_STYLES.map(id => (
-                      <button key={id} type="button" aria-pressed={sidebarMotion.style === id}
-                        className={`ic-tab-btn${sidebarMotion.style === id ? ' active' : ''}`}
-                        onClick={() => sidebarMotion.select(id)}>
-                        {{ ease: 'Ease out', cascade: 'Cascade', scrub: 'Scrub' }[id]}
-                      </button>
-                    ))}
-                  </div>
+                  <SidebarStyles motion={sidebarMotion} />
                   <button type="button" className="ic-btn sm" disabled={sidebarMotion.isDefault}
                     onClick={sidebarMotion.reset} data-testid="sidebar-width-reset">
                     <Undo2 size={14} aria-hidden="true" />
@@ -2009,7 +2127,7 @@ export default function SettingsView({
                 stacked
                 testId="settings-palette-row"
               >
-                <div className="ic-palette-strip" role="radiogroup" aria-label={translate('settings.colorPalette')}>
+                <div className="ic-palette-strip" role="radiogroup" aria-label={translate('settings.colorPalette')} onKeyDown={moveSelection}>
                   {PALETTES.map(p => {
                     const selected = normalizePalette(palette) === p.id
                     return (
@@ -2018,6 +2136,7 @@ export default function SettingsView({
                         type="button"
                         role="radio"
                         aria-checked={selected}
+                        tabIndex={selected ? 0 : -1}
                         className={`ic-palette-pill ${selected ? 'is-selected' : ''}`}
                         title={`${p.label} · ${p.note || p.source || ''}`}
                         onClick={() => {
@@ -2028,17 +2147,67 @@ export default function SettingsView({
                         data-testid={`palette-${p.id}`}
                         data-palette-id={p.id}
                       >
-                        <span className="ic-palette-dots" aria-hidden="true">
-                          <span className="ic-palette-dot" style={{ background: p.swatches[1] || p.swatches[0] }} data-swatch={p.swatches[1] || p.swatches[0]} />
-                          <span className="ic-palette-dot is-base" style={{ background: p.swatches[0] }} data-swatch={p.swatches[0]} />
+                        <PalettePreview id={p.id} />
+                        <span className="ic-palette-pill-label">
+                          {p.label}
+                          {selected && <Check size={14} strokeWidth={2.5} aria-hidden="true" />}
                         </span>
-                        <span className="ic-palette-pill-label">{p.label}</span>
-                        {selected && <Check size={11} strokeWidth={2.5} aria-hidden="true" />}
                       </button>
                     )
                   })}
                 </div>
               </Row>
+              {!phone && (
+                <Row title={translate('settings.displayScale')} desc={translate('settings.displayScaleDesc')} stacked testId="settings-ui-scale-row">
+                  <div className="ic-scale-controls">
+                    <div className="ic-tab-group" role="radiogroup" aria-label={translate('settings.displayScale')}>
+                      {UI_SCALE_PRESETS.map(({ value, label }) => (
+                        <button
+                          key={value}
+                          type="button"
+                          role="radio"
+                          aria-checked={uiScale === value}
+                          className={`ic-tab-btn ${uiScale === value ? 'active' : ''}`}
+                          onClick={() => onChangeUiScale?.(value)}
+                          data-testid={`ui-scale-${value}`}
+                        >
+                          <span>{translate('settings.displayScalePreset', { value, label })}</span>
+                        </button>
+                      ))}
+                    </div>
+                    <div className="ic-scale-stepper" role="group" aria-label={translate('settings.displayScaleStep', { step: UI_SCALE_STEP })}>
+                      <button
+                        type="button"
+                        className="ic-btn icon sm ghost"
+                        disabled={uiScale <= UI_SCALE_MIN}
+                        onClick={() => onChangeUiScale?.(uiScale - UI_SCALE_STEP)}
+                        aria-label={translate('settings.displayScaleSmaller')}
+                        title={translate('settings.displayScaleSmaller')}
+                        data-testid="ui-scale-down"
+                      >
+                        <Minus size={13} />
+                      </button>
+                      <output className="ic-scale-value" data-testid="ui-scale-value">{uiScale}%</output>
+                      <button
+                        type="button"
+                        className="ic-btn icon sm ghost"
+                        disabled={uiScale >= UI_SCALE_MAX}
+                        onClick={() => onChangeUiScale?.(uiScale + UI_SCALE_STEP)}
+                        aria-label={translate('settings.displayScaleLarger')}
+                        title={translate('settings.displayScaleLarger')}
+                        data-testid="ui-scale-up"
+                      >
+                        <Plus size={13} />
+                      </button>
+                    </div>
+                    {uiScale !== UI_SCALE_DEFAULT && (
+                      <button type="button" className="ic-btn sm ghost" onClick={() => onChangeUiScale?.(UI_SCALE_DEFAULT)} data-testid="ui-scale-reset">
+                        {translate('settings.displayScaleReset', { value: UI_SCALE_DEFAULT })}
+                      </button>
+                    )}
+                  </div>
+                </Row>
+              )}
             </Section>
 
             {!member && <>
@@ -2052,7 +2221,7 @@ export default function SettingsView({
               >
                 <Switch
                   checked={settings.newTopicAutopilotDefault !== false}
-                  disabled={savingKey === 'newTopicAutopilotDefault'}
+                  disabled={savingKeys.has('newTopicAutopilotDefault')}
                   onChange={v => saveNow({ newTopicAutopilotDefault: v }, v ? translate('settings.autoOnForNewTopics') : translate('settings.autoOffForNewTopics'))}
                   label={translate('settings.enableAutoForNewTopics')}
                   testId="switch-new-topic-autopilot-default"
@@ -2065,7 +2234,7 @@ export default function SettingsView({
               >
                 <Switch
                   checked={settings.chiefVisualBlocksEnabled !== false}
-                  disabled={savingKey === 'chiefVisualBlocksEnabled'}
+                  disabled={savingKeys.has('chiefVisualBlocksEnabled')}
                   onChange={v => saveNow({ chiefVisualBlocksEnabled: v }, v ? translate('settings.chiefVisualBlocksOn') : translate('settings.chiefVisualBlocksOff'))}
                   label={translate('settings.chiefVisualBlocks')}
                   testId="switch-chief-visual-blocks"
@@ -2092,7 +2261,7 @@ export default function SettingsView({
               </Row>
             </Section>
 
-            <NotificationsSection settings={settings} savingKey={savingKey} saveNow={saveNow} notify={notify} />
+            <NotificationsSection settings={settings} savingKeys={savingKeys} saveNow={saveNow} notify={notify} />
 
             <div className="ic-settings-footer-link">
               <button
@@ -2116,7 +2285,7 @@ export default function SettingsView({
             state={state}
             drafts={drafts}
             setDraft={setDraft}
-            savingKey={savingKey}
+            savingKeys={savingKeys}
             saveNow={saveNow}
             onStateUpdated={onStateUpdated}
             onNavigate={onNavigate}
@@ -2127,6 +2296,7 @@ export default function SettingsView({
         {activeTab === 'projects' && (
           <ProjectsTab
             member={member}
+            editorDirty={editing}
             state={state}
             drafts={drafts}
             setDraft={setDraft}
@@ -2176,7 +2346,7 @@ export default function SettingsView({
               >
                 <Switch
                   checked={settings.topicAutoArchive !== false}
-                  disabled={savingKey === 'topicAutoArchive'}
+                  disabled={savingKeys.has('topicAutoArchive')}
                   onChange={v => saveNow({ topicAutoArchive: v }, v ? translate('settings.autoArchiveEnabled') : translate('settings.archiveOff'))}
                   label={translate('settings.autoArchiveTopics')}
                   testId="switch-topic-auto-archive"
@@ -2234,7 +2404,7 @@ export default function SettingsView({
                     <Row title={translate('settings.memoryInjection')} desc={translate('settings.includeApprovedProjectMemoriesForThe')}>
                       <Switch
                         checked={settings.memoryEnabled !== false}
-                        disabled={savingKey === 'memoryEnabled'}
+                        disabled={savingKeys.has('memoryEnabled')}
                         onChange={v => saveNow({ memoryEnabled: v }, v ? translate('settings.memoryInjectionEnabled') : translate('settings.memoryInjectionDisabled'))}
                         label={translate('settings.memoryInjection')}
                         testId="switch-memory-enabled"
@@ -2243,7 +2413,7 @@ export default function SettingsView({
                     <Row title={translate('settings.confirmUnreviewedMerges')} desc={translate('settings.codeWithoutIndependentApprovalCannotMerge')}>
                       <Switch
                         checked={settings.confirmUnreviewedMerge !== false}
-                        disabled={savingKey === 'confirmUnreviewedMerge'}
+                        disabled={savingKeys.has('confirmUnreviewedMerge')}
                         onChange={v => saveNow({ confirmUnreviewedMerge: v }, v ? translate('settings.unreviewedMergesRequireConfirmation') : translate('settings.unreviewedMergeConfirmationDisabled'))}
                         label={translate('settings.confirmUnreviewedMerges')}
                         testId="switch-confirm-unreviewed-merge"
@@ -2252,7 +2422,7 @@ export default function SettingsView({
                     <Row title={translate('settings.stallRecovery')} desc={translate('settings.warnAfterInactivityThenStopAnd')}>
                       <Switch
                         checked={settings.buildStallWatchdog !== false}
-                        disabled={savingKey === 'buildStallWatchdog'}
+                        disabled={savingKeys.has('buildStallWatchdog')}
                         onChange={v => saveNow({ buildStallWatchdog: v }, v ? translate('settings.stallRecoveryEnabled') : translate('settings.stallRecoveryDisabled'))}
                         label={translate('settings.enableStallRecovery')}
                         testId="switch-build-stall-watchdog"
@@ -2311,6 +2481,7 @@ export default function SettingsView({
           </div>
         )}
         </div>}
+        </DraftCount.Provider>
 
         {dirtyKeys.length > 0 && (
           <div className="ic-set-savebar" role="status" data-testid="settings-savebar">
@@ -2325,6 +2496,8 @@ export default function SettingsView({
         )}
       </div>
 
+      <SettingsFinder open={finding} setOpen={setFinding} member={member} auth={Boolean(auth)}
+        icons={TAB_ICONS} phone={phone} onChoose={chooseSetting} />
       <DirectoryPickerModal
         open={pickerOpen}
         title={translate('settings.chooseDefaultCloneDirectory')}

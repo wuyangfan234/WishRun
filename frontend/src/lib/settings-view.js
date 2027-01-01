@@ -173,6 +173,14 @@ export function diffDraftKeys(drafts = {}, base = {}) {
   return DRAFT_SAVE_KEYS.filter(k => String(drafts[k] ?? '') !== String(base[k] ?? ''))
 }
 
+export function draftTab(key) {
+  if (key === 'charter') return 'agents'
+  if (key === 'defaultCloneRoot') return 'projects'
+  if (key === 'allowedHosts') return 'remote'
+  if (key === 'retentionDays' || key === 'topicAutoArchiveDays') return 'security'
+  return 'diagnostics'
+}
+
 const STALL_KEYS = ['buildStallWarnMin', 'buildStallHealMin', 'buildStallCooldownMin']
 
 /** Draft keys a save-bar save actually writes (`buildSettingsPatch` writes all three stall fields together). */
@@ -187,11 +195,15 @@ export function savedDraftKeys(keys = []) {
  * (heal ≥ warn + 1, retention ≤ 365, warn % in 10–99), so the stored value can differ from the typed one;
  * without this the save bar would keep counting those fields as unsaved.
  */
-export function syncDraftsAfterSave(drafts = {}, keys = [], savedSettings = null) {
+export function syncDraftsAfterSave(drafts = {}, keys = [], savedSettings = null, submitted = drafts) {
   if (!savedSettings) return drafts
   const stored = draftsFromSettings(savedSettings)
   const next = { ...drafts }
-  for (const k of savedDraftKeys(keys)) if (k in stored) next[k] = stored[k]
+  for (const k of savedDraftKeys(keys)) {
+    // A response acknowledges the submitted revision, including linked fields.
+    // A second edit made while the request was in flight still belongs to the user.
+    if (k in stored && drafts[k] === submitted[k]) next[k] = stored[k]
+  }
   return next
 }
 

@@ -26,7 +26,8 @@
 //   INFINITE_CODE_HARNESS        default harness id or engine (default hermes-acp)
 //   INFINITE_CODE_HERMES_BIN     hermes executable            (default hermes)
 //   INFINITE_CODE_PERMISSION     allow|reject permission mode (default: harness manifest)
-//   INFINITE_CODE_ACP_MODE       ACP session mode override    (default: harness manifest)
+//   INFINITE_CODE_ACP_MODE       ACP session mode override    (default: harness manifest; off|none|null|0 = agent default)
+//   INFINITE_CODE_<ID>_MODE      per-harness ACP mode override, e.g. INFINITE_CODE_CLAUDE_ACP_MODE=off|auto (read-only lock unchanged)
 //   INFINITE_CODE_SKIP_WEB_BUILD 1 = do not (re)build web/dist/ before listening (same as --no-build-web)
 //   INFINITE_CODE_RELEASE_SHA    commit reported by GET /up when the kernel does not run from a built release
 //   INFINITE_CODE_AUTO_COMPACT   1 = opt-in automatic Chief topic compaction at contextWarnPercent (default off)
@@ -140,7 +141,7 @@ const [
   { createCoreEngine, MCP_SERVER_NAME, openCoreDb },
   { createStandaloneServer },
   { runDoctor },
-  { createAcpAdapter },
+  { createAcpAdapter, resolveAcpModeOverride },
   { createStreamJsonAdapter },
   { createPiRpcAdapter },
   { createHermesAcpAdapter },
@@ -310,7 +311,7 @@ const adapters = noEngine
         const common = {
           cwd: workspace,
           permission: process.env.INFINITE_CODE_PERMISSION || undefined,
-          mode: process.env.INFINITE_CODE_ACP_MODE || undefined,
+          mode: resolveAcpModeOverride(m, process.env),
           mcpListed: ({ sessionId, since, waitMs, signal }) => bridge.whenToolsListed(sessionId, since, waitMs, { signal }),
           log,
           frameLog: join(logsDir, m.id === 'hermes-acp' ? 'acp-frames.jsonl' : `acp-frames-${m.id}.jsonl`),

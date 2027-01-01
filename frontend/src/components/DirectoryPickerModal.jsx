@@ -7,6 +7,7 @@ import { usePresence, useRetainedValue } from '../lib/motion.js'
 import { LAYER } from '../lib/phone-nav.js'
 import useBackLayer from './useBackLayer.js'
 import useDialogFocus from './useDialogFocus.js'
+import useBackdropDismiss from './useBackdropDismiss.js'
 
 export default function DirectoryPickerModal({
   open,
@@ -44,7 +45,8 @@ export default function DirectoryPickerModal({
   onCloseRef.current = onClose
   // Focus in on open, Tab trap, focus back to the trigger (e.g. the browse button of the project dialog) on close.
   const dialogRef = useRef(null)
-  useDialogFocus(dialogRef, { open })
+  useDialogFocus(dialogRef, { open, cycleTab: true })
+  const backdrop = useBackdropDismiss(onClose)
   useBackLayer(open, LAYER.dialog, () => onClose?.())
 
   // Directory loading is strictly keyed to [open, initialPath]: parent SSE re-renders that recreate
@@ -79,10 +81,7 @@ export default function DirectoryPickerModal({
       className={`ic-backdrop${closing ? ' is-closing' : ''}`}
       data-presence={closing ? 'closing' : 'open'}
       inert={closing ? true : undefined}
-      onClick={e => {
-        e.stopPropagation()
-        onClose?.()
-      }}
+      {...backdrop}
     >
       <div
         ref={dialogRef}
@@ -93,7 +92,6 @@ export default function DirectoryPickerModal({
         data-testid="directory-picker-modal"
         data-presence={closing ? 'closing' : 'open'}
         onAnimationEnd={onAnimationEnd}
-        onClick={e => e.stopPropagation()}
       >
         <div className="ic-modal-head">
           <div className="ic-modal-title">

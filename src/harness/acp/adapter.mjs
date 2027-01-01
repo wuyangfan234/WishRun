@@ -19,6 +19,7 @@ import { mkdirSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createAcpClient, ACP_PROTOCOL_VERSION } from '../../acp/client.mjs'
 import { parseContextWindow, resolveModelContextWindow } from '../../shared/context-window.mjs'
+import { monotonicNowMs } from '../../shared/monotonic-clock.mjs'
 import { USAGE_SCOPES } from '../../shared/usage-accounting.mjs'
 import { effortFailure, formatEffortLabel, modelEfforts, normalizeEfforts } from '../../shared/reasoning-effort.mjs'
 import { SPEED_TIERS, judgeSpeed, normalizeSpeedMode, readSessionSpeed, readSpeedOptions, speedFailure, speedMismatch } from '../../shared/speed-mode.mjs'
@@ -78,6 +79,27 @@ export const DEFAULT_TIMEOUTS = Object.freeze({
   reattachRetryMs: 1000,
 })
 const META_KEY = 'infinite-code'
+const DISABLED_ACP_MODE_VALUES = new Set(['0', 'false', 'off', 'none', 'null'])
+
+/**
+ * Resolves a non-read-only ACP `session/set_mode` override from environment variables.
+ * Checks per-harness `INFINITE_CODE_<HARNESS_ID>_MODE` (e.g. `INFINITE_CODE_CLAUDE_ACP_MODE`) before global
+ * `INFINITE_CODE_ACP_MODE`. Explicit off values (`0`/`false`/`off`/`none`/`null`) return `null` (disable
+ * `session/set_mode` and inherit the engine default); absent/blank returns `undefined` (use manifest `mode`).
+ * Read-only sessions are unaffected and always apply `readOnlyMode` (fail-closed).
+ */
+export function resolveAcpModeOverride(manifestOrId, env = {}) {
+  if (!env || typeof env !== 'object') return undefined
+  const rawId = typeof manifestOrId === 'string' ? manifestOrId : manifestOrId?.id
+  const normalizedId = String(rawId || '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '')
+  const perHarness = normalizedId ? env[`INFINITE_CODE_${normalizedId}_MODE`] : undefined
+  const raw = typeof perHarness === 'string' && perHarness.trim() ? perHarness : env.INFINITE_CODE_ACP_MODE
+  if (typeof raw !== 'string') return undefined
+  const value = raw.trim()
+  if (!value) return undefined
+  if (DISABLED_ACP_MODE_VALUES.has(value.toLowerCase())) return null
+  return value
+}
 // #417 Engines whose idle sessions are closed: what session/close ends there, session/resume or session/load brings back
 // under the same id. claude-agent-acp runs each session in a process of its own, so closing one frees about 200 MB.
 const SESSION_CLOSE_ENGINES = new Set(['claude-acp'])
@@ -549,7 +571,8 @@ function createSingleAcpAdapter({
   sessionCloseEngines = [], // #417 harness ids or engines the user adds to SESSION_CLOSE_ENGINES
 } = {}) {
   const m = resolveAcpManifest(manifest)
-  const modeId = mode === undefined ? m.mode : (mode || null)
+  const resolvedMode = mode !== undefined ? mode : resolveAcpModeOverride(m, env)
+  const modeId = resolvedMode === undefined ? m.mode : (resolvedMode || null)
   const policy = permission === undefined || permission === null || permission === '' ? m.permission : permission
   if (!PERMISSION_POLICIES.includes(policy)) throw manifestError(m.id, `permission override must be one of ${PERMISSION_POLICIES.join('|')}`)
   const retryDelayMs = normalizeAutoModeRetryDelayMs(autoModeRetryDelayMs)
@@ -909,6 +932,11 @@ function createSingleAcpAdapter({
       // `hermes acp` starts the shared gateway, a daemon other Hermes clients use too, as a child of its own.
       keepDetached: gateway,
       onExit: err => onClientExit(gen, err),
+      onStderrActivity(bytes) {
+        if (gen !== generation || !(bytes > 0) || prompts.size !== 1) return
+        const [only] = prompts
+        if (only?.entry) only.entry.outputBytes = (only.entry.outputBytes || 0) + bytes
+      },
       onNotification(method, params) {
         if (method !== 'session/update' || gen !== generation) return
         activity++
@@ -963,6 +991,25 @@ function createSingleAcpAdapter({
           || kind === 'session_message_chunk'
         )) {
           sess.lastUpdateAt = Date.now()
+        }
+        if (sess) {
+          let chunkBytes = 0
+          if ((kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') && typeof update?.content?.text === 'string' && update.content.text) {
+            chunkBytes = Buffer.byteLength(update.content.text)
+          } else if (kind === 'tool_call_update') {
+            if (Array.isArray(update?.content)) {
+              for (const item of update.content) {
+                const txt = item?.content?.text ?? item?.text
+                if (typeof txt === 'string' && txt) chunkBytes += Buffer.byteLength(txt)
+              }
+            }
+            if (typeof update?.rawOutput === 'string' && update.rawOutput) {
+              chunkBytes += Buffer.byteLength(update.rawOutput)
+            } else if (update?.rawOutput && typeof update.rawOutput === 'object') {
+              try { chunkBytes += Buffer.byteLength(JSON.stringify(update.rawOutput)) } catch {}
+            }
+          }
+          if (chunkBytes > 0) sess.outputBytes = (sess.outputBytes || 0) + chunkBytes
         }
         stoppedWork(sess)?.observe(update)
         if (sess?.reclaimed?.ended && !sess.prompting && (kind === 'agent_thought_chunk' || kind === 'agent_message_chunk' || kind === 'tool_call')) {
@@ -1380,7 +1427,7 @@ function createSingleAcpAdapter({
   }
 
   async function newSession(sessionParams) {
-    const since = Date.now()
+    const since = monotonicNowMs()
     let result
     try {
       result = await requestRpc('session/new', sessionParams, { timeoutMs: m.timeouts.sessionNewMs })
@@ -1593,6 +1640,7 @@ function createSingleAcpAdapter({
         acpSessionId,
         ...(prev?.acpSessionId === acpSessionId ? pinOf(prev) : {}),
         usedAt: Date.now(), // #417 opened, or the end of its last prompt
+        outputBytes: 0,
         processesAtOpen, // #417 before it was opened, and before its first prompt: together they tell its commands apart
         processesAtPrompt: undefined, // null = it was prompted, but they could not be read
       }
@@ -3085,6 +3133,34 @@ function createSingleAcpAdapter({
       return Number(sessions.get(String(sessionId))?.lastUpdateAt || 0)
     },
 
+    getSessionProcessInfo(sessionId) {
+      const entry = sessions.get(String(sessionId))
+      if (!entry || !client) return null
+      const rootPid = client.ownPid ?? null
+      const otherEntries = [...prompts].map(t => t.entry).filter(e => e && e !== entry)
+      const shared = otherEntries.length > 0
+      const beforeKeys = entry.processesBefore?.client === client && entry.processesBefore.before
+        ? new Set(entry.processesBefore.before.keys())
+        : null
+      let sessionEngineKeys = null
+      if (SESSION_CLOSE_ENGINES.has(m.id)
+        && entry.processesAtOpen?.client === client && entry.processesAtOpen.before
+        && entry.processesAtPrompt?.client === client && entry.processesAtPrompt.before) {
+        const own = [...entry.processesAtPrompt.before.keys()].filter(k => !entry.processesAtOpen.before.has(k))
+        if (own.length) sessionEngineKeys = new Set(own)
+      }
+      return {
+        pid: rootPid,
+        includeRoot: false,
+        cwd: entry.cwd || '',
+        shared,
+        otherCwds: shared ? otherEntries.map(e => e.cwd).filter(Boolean) : [],
+        beforeKeys,
+        sessionEngineKeys,
+        ioBytes: Number(entry.outputBytes || 0),
+      }
+    },
+
     getSessionModel(sessionId) {
       const entry = sessions.get(String(sessionId))
       if (!entry) return null
@@ -3739,6 +3815,7 @@ function createHermesProfileRouter(opts) {
     setModel: (sessionId, optsArg) => ownerOf(sessionId).setModel(sessionId, optsArg),
     hasSession: sessionId => ownerOf(sessionId).hasSession(sessionId),
     getSessionLastActivity: sessionId => ownerOf(sessionId).getSessionLastActivity(sessionId),
+    getSessionProcessInfo: sessionId => ownerOf(sessionId).getSessionProcessInfo?.(sessionId) ?? null,
     getSessionModel: sessionId => ownerOf(sessionId).getSessionModel(sessionId),
     compact: (sessionId, optsArg) => ownerOf(sessionId).compact(sessionId, optsArg),
     prompt: (sessionId, text) => ownerOf(sessionId).prompt(sessionId, text),

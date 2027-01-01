@@ -1,3 +1,8 @@
+import { Choice, AgentChoice } from './FormChoice.jsx'
+import { SegmentedControl } from './affectui/segmented-control-clean.tsx'
+import { Switch } from './affectui/switch-clean.tsx'
+import { Checkbox } from './affectui/checkbox-clean.tsx'
+import NumberField from './NumberField.jsx'
 import { weekdays } from '../lib/usage-labels.js'
 import { kernelText, scheduleDetail } from '../lib/i18n/kernel.js'
 import { t as translate } from '../lib/i18n/index.js'
@@ -44,7 +49,7 @@ const FREQ_LABELS = {
 }
 
 
-export default function SchedulesView({ state, notify, phone = false }) {
+export default function SchedulesView({ state, notify, phone = false, createRequested = false, onCreateHandled }) {
   const [expandedId, setExpandedId] = useState('')
   const Target = phone ? 'button' : 'div'
   const [schedules, setSchedules] = useState([])
@@ -82,7 +87,7 @@ export default function SchedulesView({ state, notify, phone = false }) {
   }
   const dialogRef = useRef(null)
   useBackLayer(modalOpen, LAYER.dialog, requestClose)
-  useDialogFocus(dialogRef, { open: modalOpen, onEscape: requestClose })
+  useDialogFocus(dialogRef, { open: modalOpen, onEscape: requestClose, cycleTab: true })
 
   const todos = state?.todos || []
   const agents = state?.agents || []
@@ -140,6 +145,12 @@ export default function SchedulesView({ state, notify, phone = false }) {
     frequency: 'daily', hour: 9, minute: 0, weekday: 1, runAtIso: '',
     agentId: '', note: '', retryMode: '', retryTime: '06:00',
   })
+
+  useEffect(() => {
+    if (!createRequested) return
+    if (!modalOpen) openCreate()
+    onCreateHandled?.()
+  }, [createRequested, onCreateHandled])
 
   const openEdit = sch => {
     const retry = retryFormFromValue(sch.retryAfter)
@@ -251,7 +262,7 @@ export default function SchedulesView({ state, notify, phone = false }) {
     }
   }
 
-  // Target <select> views. A value that is not an option renders as the disabled
+  // Target choices. A value that is not an option renders as the disabled
   // placeholder (value '') instead of letting the browser fake-select option 1; switching target kind blanks a dead id.
   const foldPresets = phone && editingId
   const Presets = foldPresets ? 'details' : 'div'
@@ -270,7 +281,6 @@ export default function SchedulesView({ state, notify, phone = false }) {
       <div className={`ic-page-inner ${schedules.length === 0 ? 'ic-page-fill' : ''}`}>
         <div className="ic-between">
           <div className="ic-page-head-text">
-            <div className="ic-eyebrow">AUTONOMOUS CADENCE</div>
             <h1 className="ic-page-title">{translate('nav.schedules')}</h1>
             <div className="ic-hint">{translate('schedules.buildCardsOrWakeTopicsOn')}</div>
           </div>
@@ -371,10 +381,8 @@ export default function SchedulesView({ state, notify, phone = false }) {
                         {rv.remedy && <div className="ic-hint ic-sched-remedy" title={kernelText(rv.remedy)}>{translate('common.suggestedAction')}{kernelText(rv.remedy)}</div>}
                       </td>
                       <td data-label={translate('common.status')}>
-                        <label className="ic-switch">
-                          <input type="checkbox" checked={Boolean(s.enabled)} onChange={() => toggleEnabled(s)} />
-                          {s.enabled ? translate('schedules.enable') : translate('schedules.disable')}
-                        </label>
+                        <Switch size="sm" checked={Boolean(s.enabled)} onChange={() => toggleEnabled(s)}
+                          label={s.enabled ? translate('schedules.enable') : translate('schedules.disable')} />
                       </td>
                       <td className="ic-sched-actions" data-label={translate('common.actions')}>
                         <div className="ic-row" style={{ gap: '6px' }}>
@@ -499,28 +507,26 @@ export default function SchedulesView({ state, notify, phone = false }) {
 
                 {target === 'card' ? (
                   <div className="ic-field">
-                    <label className="ic-label">{translate('schedules.linkedCard')}</label>
-                    {/* A stale card binds '' + a disabled placeholder, so picking any card fires onChange. */}
-                    <select className="ic-select" value={cardSel.value} onChange={e => setTodoId(e.target.value)} required data-testid="schedule-todo-select">
-                      {cardSel.placeholder && <option value="" disabled data-testid="schedule-todo-placeholder">{translate('schedules.pickCardAgain')}</option>}
-                      {cardSel.options.length === 0 && !cardSel.placeholder && <option value="">{translate('schedules.createACardFirst')}</option>}
-                      {cardSel.options.map(t => (
-                        <option key={t.id} value={t.id}>{t.optionLabel || `#${t.number} ${t.title}`}</option>
-                      ))}
-                    </select>
+                    <label className="ic-label" htmlFor="schedule-todo">{translate('schedules.linkedCard')}</label>
+                    <Choice id="schedule-todo" aria-label={translate('schedules.linkedCard')} required
+                      data-testid="schedule-todo-select" value={cardSel.value} onChange={setTodoId}
+                      placeholder={translate('schedules.createACardFirst')}
+                      options={[
+                        ...(cardSel.placeholder ? [{ value: '', disabled: true, label: translate('schedules.pickCardAgain') }] : []),
+                        ...cardSel.options.map(t => ({ value: t.id, label: t.optionLabel || `#${t.number} ${t.title}` })),
+                      ]} />
                     {targetEdit?.stale?.card && <div className="ic-sched-warn" data-testid="schedule-stale-target-hint">{translate('schedules.previousTargetGone', { name: targetEdit.previousName || '—' })}</div>}
                   </div>
                 ) : (
                   <div className="ic-field">
-                    <label className="ic-label">{translate('schedules.topicToWake')}</label>
-                    {/* An archived / deleted topic binds '' + a disabled placeholder, so picking any topic fires onChange. */}
-                    <select className="ic-select" value={topicSel.value} onChange={e => setTopicId(e.target.value)} required data-testid="schedule-topic-select">
-                      {topicSel.placeholder && <option value="" disabled data-testid="schedule-topic-placeholder">{translate('schedules.pickTopicAgain')}</option>}
-                      {topicSel.options.length === 0 && !topicSel.placeholder && <option value="">{translate('schedules.noUnarchivedTopics')}</option>}
-                      {topicSel.options.map(t => (
-                        <option key={t.id} value={t.id}>{t.optionLabel || topicDisplayTitle(t)}{t.autopilot ? translate('schedules.auto') : ''}</option>
-                      ))}
-                    </select>
+                    <label className="ic-label" htmlFor="schedule-topic">{translate('schedules.topicToWake')}</label>
+                    <Choice id="schedule-topic" aria-label={translate('schedules.topicToWake')} required
+                      data-testid="schedule-topic-select" value={topicSel.value} onChange={setTopicId}
+                      placeholder={translate('schedules.noUnarchivedTopics')}
+                      options={[
+                        ...(topicSel.placeholder ? [{ value: '', disabled: true, label: translate('schedules.pickTopicAgain') }] : []),
+                        ...topicSel.options.map(t => ({ value: t.id, label: (t.optionLabel || topicDisplayTitle(t)) + (t.autopilot ? translate('schedules.auto') : '') })),
+                      ]} />
                     {targetEdit?.stale?.topic && <div className="ic-sched-warn" data-testid="schedule-stale-target-hint">{translate('schedules.previousTargetGone', { name: targetEdit.previousName || '—' })}</div>}
                   </div>
                 )}
@@ -546,21 +552,21 @@ export default function SchedulesView({ state, notify, phone = false }) {
 
                 <div className="ic-grid-2">
                   <div className="ic-field">
-                    <label className="ic-label">{translate('schedules.frequency2')}</label>
-                    <select className="ic-select" value={frequency} onChange={e => setFrequency(e.target.value)}>
-                      <option value="hourly">{translate('schedules.hourly')}</option>
-                      <option value="daily">{translate('schedules.daily')}</option>
-                      <option value="weekly">{translate('schedules.weekly')}</option>
-                      <option value="once">{translate('schedules.once')}</option>
-                    </select>
+                    <label className="ic-label" htmlFor="schedule-freq">{translate('schedules.frequency2')}</label>
+                    <SegmentedControl activeId="schedule-freq" aria-label={translate('schedules.frequency2')}
+                      value={frequency} onChange={setFrequency} variant="tray" size="lg" fullWidth className="ic-schedule-frequency"
+                      options={[
+                        { value: 'hourly', label: translate('schedules.hourly') },
+                        { value: 'daily', label: translate('schedules.daily') },
+                        { value: 'weekly', label: translate('schedules.weekly') },
+                        { value: 'once', label: translate('schedules.once') },
+                      ]} />
                   </div>
                   {target === 'card' ? (
                     <div className="ic-field">
-                      <label className="ic-label">{translate('schedules.agentOverrideOptional')}</label>
-                      <select className="ic-select" value={agentId} onChange={e => setAgentId(e.target.value)}>
-                        <option value="">{translate('schedules.useCardDefault')}</option>
-                        {agents.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
-                      </select>
+                      <label className="ic-label" htmlFor="schedule-agent">{translate('schedules.agentOverrideOptional')}</label>
+                      <AgentChoice id="schedule-agent" agents={agents} auto={translate('schedules.useCardDefault')}
+                        aria-label={translate('schedules.agentOverrideOptional')} value={agentId} onChange={setAgentId} />
                     </div>
                   ) : (
                     <div className="ic-field">
@@ -586,31 +592,31 @@ export default function SchedulesView({ state, notify, phone = false }) {
                   <div className="ic-grid-3">
                     {frequency === 'weekly' && (
                       <div className="ic-field">
-                        <label className="ic-label">{translate('schedules.day')}</label>
-                        <select className="ic-select" value={weekday} onChange={e => setWeekday(e.target.value)}>
-                          {weekdays().map((w, i) => <option key={i} value={i}>{w}</option>)}
-                        </select>
+                        <label className="ic-label" htmlFor="schedule-day">{translate('schedules.day')}</label>
+                        <Choice id="schedule-day" value={String(weekday)} onChange={v => setWeekday(Number(v))} searchable={false}
+                          aria-label={translate('schedules.day')} options={weekdays().map((label, i) => ({ value: String(i), label }))} />
                       </div>
                     )}
                     {frequency !== 'hourly' && (
                       <div className="ic-field">
-                        <label className="ic-label">{translate('schedules.hour023')}</label>
-                        <input type="number" min={0} max={23} className="ic-input" value={hour} onChange={e => setHour(e.target.value)} />
+                        <label className="ic-label" htmlFor="schedule-hour">{translate('schedules.hour023')}</label>
+                        <NumberField id="schedule-hour" asNumber min={0} max={23} value={hour} onChange={setHour}
+                          label={translate('schedules.hour023')} />
                       </div>
                     )}
                     <div className="ic-field">
-                      <label className="ic-label">{translate('schedules.minute059')}</label>
-                      <input type="number" min={0} max={59} className="ic-input" value={minute} onChange={e => setMinute(e.target.value)} />
+                      <label className="ic-label" htmlFor="schedule-minute">{translate('schedules.minute059')}</label>
+                      <NumberField id="schedule-minute" asNumber min={0} max={59} value={minute} onChange={setMinute}
+                        label={translate('schedules.minute059')} />
                     </div>
                   </div>
                 )}
 
                 <div className="ic-grid-2">
                   <div className="ic-field">
-                    <label className="ic-label">{translate('schedules.onQuotaOrRateLimit')}</label>
-                    <select className="ic-select" value={retryMode} onChange={e => setRetryMode(e.target.value)} data-testid="schedule-retry-mode">
-                      {RETRY_MODES.map(m => <option key={m.id || 'none'} value={m.id}>{m.label}</option>)}
-                    </select>
+                    <label className="ic-label" htmlFor="schedule-retry">{translate('schedules.onQuotaOrRateLimit')}</label>
+                    <Choice id="schedule-retry" value={retryMode} onChange={setRetryMode} data-testid="schedule-retry-mode"
+                      aria-label={translate('schedules.onQuotaOrRateLimit')} options={RETRY_MODES.map(m => ({ value: m.id, label: m.label }))} />
                   </div>
                   {retryMode === 'time' && (
                     <div className="ic-field">
@@ -630,17 +636,15 @@ export default function SchedulesView({ state, notify, phone = false }) {
                 {editingId && targetEdit?.reenableOffer && (
                   <div className="ic-field" data-testid="schedule-reenable-field">
                     {/* One-step recovery for a rule auto-disabled because its target went away */}
-                    <label className="ic-switch">
-                      <input type="checkbox" checked={reenable && targetOk} disabled={!targetOk} onChange={e => setReenable(e.target.checked)} data-testid="schedule-reenable" />
-                      {translate('schedules.saveAndReenable')}
-                    </label>
+                    <Checkbox checked={reenable && targetOk} disabled={!targetOk} onChange={e => setReenable(e.target.checked)}
+                      data-testid="schedule-reenable" label={translate('schedules.saveAndReenable')} />
                     <div className="ic-hint">{targetOk ? translate('schedules.saveAndReenableHint') : translate('schedules.saveAndReenablePickFirst')}</div>
                   </div>
                 )}
               </div>
               <div className="ic-modal-foot">
                 <button type="button" className="ic-btn" disabled={saving} onClick={requestClose}>{translate('common.cancel')}</button>
-                <button type="submit" className="ic-btn primary" disabled={saving || (target === 'card' ? cardSel.options.length === 0 : topicSel.options.length === 0)}>{translate('schedules.saveRule')}</button>
+                <button type="submit" className="ic-btn primary" disabled={saving || !targetOk}>{translate('schedules.saveRule')}</button>
               </div>
             </form>
           </div>

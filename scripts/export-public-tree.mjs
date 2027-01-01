@@ -23,18 +23,26 @@ export const MANIFEST = 'PUBLIC-TREE-MANIFEST.json'
 const SCHEMA = 'infinite-code/public-tree-manifest@1'
 
 /**
- * Files that exist only to build, test or measure the official site (site/). They read site/, so they stay in the dev
- * repo with it. An entry ending in `/` is a directory; any other entry matches that path or anything below it.
+ * Files that exist only to build, test or measure the official site (site/). They read or write site/, so they stay in
+ * the dev repo with it. website/ holds the source that site/ is built from. An entry ending in `/` is a directory; any other entry matches that path or anything below it.
  */
 export const SITE_TOOLING = Object.freeze([
   'test/site.test.mjs', 'test/site-render.test.mjs', 'scripts/site-assets.mjs', 'scripts/site-assets.json',
-  '.agents/skills/site-assets/', '.agents/tools/site-perf-probe',
+  '.agents/skills/site-assets/', '.agents/tools/site-perf-probe', 'website/',
 ])
 const underSiteTooling = p => SITE_TOOLING.some(x => (x.endsWith('/') ? p.startsWith(x) : p === x || p.startsWith(`${x}/`)))
 
 /** Release tooling only the maintainer runs (#383), and its tests. They stay in the dev repo. */
 export const RELEASE_TOOLING = Object.freeze([
   'scripts/publish-public-release.mjs', 'test/audit-c-publish-safety.test.mjs', 'test/public-release-gate.test.mjs',
+])
+
+export const DEV_TEST_TOOLING = Object.freeze([
+  'scripts/run-tests.mjs', 'scripts/run-with-temp.mjs', 'scripts/test-affected.mjs', 'scripts/test-areas.mjs',
+  'scripts/test-tiers.mjs', 'scripts/test-tracks.mjs', 'scripts/test-cache.mjs', 'scripts/test-cache-trace.mjs',
+  'scripts/test-graph.mjs', 'scripts/test-profile.mjs', 'scripts/test-profile-reporter.mjs',
+  'scripts/test-gate-progress-reporter.mjs', 'scripts/mutate-runner.mjs', 'scripts/export-fixture.mjs',
+  'scripts/audit-i18n-shared-keys.mjs',
 ])
 
 /**
@@ -56,12 +64,17 @@ export const EXCLUDE_RULES = Object.freeze([
   // #152: the public manifest counts the site's files (and their path-set hash) without naming them.
   { id: 'site', reason: '官网源码只保留本机，不随公开树发布', match: p => p.startsWith('site/'), paths: false, dirs: ['site/'] },
   {
-    id: 'site-tooling', reason: '官网专用测试、素材脚本、技能与性能探针：读取 site/，随官网源码只保留本机',
+    id: 'site-tooling', reason: '官网工程、专用测试、素材脚本、技能与性能探针：读写 site/，随官网源码只保留本机',
     match: underSiteTooling, paths: true, dirs: SITE_TOOLING.filter(x => x.endsWith('/')),
   },
   {
     id: 'release-tooling', reason: '维护者专用的公开发布脚本及其测试，只保留本机',
     match: p => RELEASE_TOOLING.includes(p), paths: true,
+  },
+  { id: 'dev-tests', reason: '本仓自用测试，不随公开树发布', match: p => p.startsWith('test/'), paths: false, dirs: ['test/'] },
+  {
+    id: 'dev-test-tooling', reason: '本仓自用测试脚本，不随公开树发布',
+    match: p => DEV_TEST_TOOLING.includes(p), paths: true,
   },
 ])
 
@@ -221,9 +234,18 @@ export function buildExport(repo, { ref = 'HEAD', extra = [] } = {}) {
   const transforms = []
   const files = exported.map(e => {
     let content = blobs.get(e.sha)
-    if (e.path.endsWith('.md')) {
+    const t = { path: e.path, sourceBlob: e.sha, rules: [] }
+    if (e.path === 'package.json') {
+      const pkg = JSON.parse(content.toString('utf8'))
+      const removed = Object.keys(pkg.scripts ?? {}).filter(name => /^(?:pre)?test(?::|$)/.test(name))
+      if (removed.length) {
+        for (const name of removed) delete pkg.scripts[name]
+        t.rules.push('drop-dev-test-scripts')
+        t.removedScripts = removed
+        content = Buffer.from(JSON.stringify(pkg, null, 2) + '\n')
+      }
+    } else if (e.path.endsWith('.md')) {
       let text = content.toString('utf8')
-      const t = { path: e.path, sourceBlob: e.sha, rules: [] }
       if (TRANSFORM_FILES.includes(e.path)) {
         const r = dropExcludedRows(e.path, text, isExcluded)
         if (r.dropped.length) {
@@ -238,12 +260,19 @@ export function buildExport(repo, { ref = 'HEAD', extra = [] } = {}) {
         t.rules.push('unlink-excluded-targets')
         t.unlinked = u.unlinked
       }
-      if (t.rules.length) {
-        content = Buffer.from(text, 'utf8')
-        transforms.push({ ...t, exportedBlob: blobId(content) })
+      if (TRANSFORM_FILES.includes(e.path) || e.path === 'CONTRIBUTING.md') {
+        const stripped = text.replace(/^<!-- dev-only -->\r?\n[\s\S]*?^<!-- \/dev-only -->\r?\n?/gm, '')
+        if (/^<!-- \/?dev-only -->/m.test(stripped)) throw new Error(`unpaired dev-only marker in ${e.path}`)
+        if (stripped !== text) {
+          text = stripped
+          t.rules.push('drop-dev-only-sections')
+        }
       }
+      if (t.rules.length) content = Buffer.from(text, 'utf8')
     }
-    return { path: e.path, mode: e.mode, blob: blobId(content), content }
+    const blob = blobId(content)
+    if (t.rules.length) transforms.push({ ...t, exportedBlob: blob })
+    return { path: e.path, mode: e.mode, blob, content }
   })
 
   // Links left pointing at excluded paths (reported, not rewritten).

@@ -3,7 +3,7 @@ import { AlertTriangle, CheckCircle2, Copy, Download, RefreshCw, RotateCcw, Send
 import { copyTextSafe } from '../lib/api.js'
 import { t } from '../lib/i18n/index.js'
 import { kernelText } from '../lib/i18n/kernel.js'
-import { UPDATE_STEPS, phaseText, selfUpdateView } from '../lib/self-update.js'
+import { UPDATE_STEPS, phaseText, reloadAfterUpdate, selfUpdateView } from '../lib/self-update.js'
 import { formatBytes } from '../lib/storage-view.js'
 
 // These only look something up. A failure shows the commands that repair something and folds these away with the log.
@@ -108,7 +108,7 @@ function Done({ self, view }) {
       {view.reload && <p>{t('selfUpdate.reloadDesc')}</p>}
       {status.archive && <p className="ic-upd-fine">{t('selfUpdate.checksum', { sha256: status.archive.sha256 })}</p>}
       <div className="ic-upd-actions">
-        {view.reload && <button type="button" className="ic-btn sm primary" onClick={() => window.location.reload()} data-testid="self-update-reload">{t('selfUpdate.reload')}</button>}
+        {view.reload && <button type="button" className="ic-btn sm primary" onClick={() => reloadAfterUpdate(status)} data-testid="self-update-reload">{t('selfUpdate.reload')}</button>}
         <button type="button" className="ic-btn sm ghost" disabled={!!pending} onClick={() => act('dismiss')} data-testid="self-update-dismiss">{t('selfUpdate.dismiss')}</button>
       </div>
     </div>

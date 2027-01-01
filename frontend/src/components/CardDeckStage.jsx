@@ -14,7 +14,7 @@ import {
   ExternalLink,
   FileText,
   History,
-  Layers,
+  GripHorizontal,
   MessageSquare,
   RefreshCw,
   RotateCcw,
@@ -31,11 +31,14 @@ import useBackLayer from './useBackLayer.js'
 import useHoldPage from './useHoldPage.js'
 import useLiveRefresh from './useLiveRefresh.js'
 import useDialogFocus from './useDialogFocus.js'
+import useBackdropDismiss from './useBackdropDismiss.js'
 import useDeckPage from './useDeckPage.js'
 import { useConfirm } from './ConfirmDialog.jsx'
 import CardDeckList, { KIND_LABEL_KEY, REASON_LABEL_KEY } from './CardDeckList.jsx'
 import { DeckSendButton, useDeckReceipts } from './CardDeckSend.jsx'
-import { AllClearIllustration } from './BrandIllustrations.jsx'
+import { AllClearIllustration, BrandMark } from './BrandIllustrations.jsx'
+import { useDeskTurn, useFloatingDesk } from './useFloatingDesk.js'
+import { useSelectionGlide } from './useSelectionGlide.js'
 import { LoadFailed, UNKNOWN_COUNT } from './LoadState.jsx'
 import RichContent, { ImageLightbox } from './RichContent.jsx'
 import DocRefCard from './DocRefCard.jsx'
@@ -168,6 +171,8 @@ export default function CardDeckStage({
 }) {
   const { mounted, closing, onAnimationEnd } = usePresence(open, 160, 'ic-modal-exit')
   const stageRef = useRef(null)
+  const backdrop = useBackdropDismiss(onClose)
+  const floating = useFloatingDesk(stageRef, mounted, phone)
   const noteInputRef = useRef(null)
   const titleRef = useRef(null)
   const cardRef = useRef(null)
@@ -177,11 +182,13 @@ export default function CardDeckStage({
 
   const { view, data, loading, failure, load, ensureLoaded, reset, arrivedCardIds, setArrivedCardIds } = useDeckPage({ open, cards })
   const { tab, archive } = view // tab: 'open' | 'put_aside' | 'closed'
+  const tabInk = useSelectionGlide(mounted ? tab : null)
   const answered = data?.view.tab === tab && data.view.archive === archive ? data : null
   const [pane, setPane] = useState('list') // phones show one at a time: 'list' | 'detail'
   const [metaOpen, setMetaOpen] = useState(false)
 
   const [activeCardId, setActiveCardId] = useState('')
+  useDeskTurn(stageRef, open ? activeCardId : '', phone, pane)
   const prevVisibleRef = useRef([])
   const turnedRef = useRef(false) // the user asked for another page
   const wantedRef = useRef(null) // { id, locating }: a card to open, with the page it is on still to come
@@ -250,6 +257,7 @@ export default function CardDeckStage({
     onEscape: handleEscape,
     trap: true,
     restoreFocus: true,
+    cycleTab: true,
     bodySelector: '.ic-deck-body',
   })
 
@@ -476,12 +484,17 @@ export default function CardDeckStage({
     const tell = () => {
       const back = body.querySelector('.ic-deck-back')
       let end = back?.offsetHeight || 0
-      for (let el = end ? back : body; el; el = el.offsetParent) end += el.offsetTop
+      // offsetTop starts at the padding edge. Include the floating frame's
+      // border, but never the temporary transform of the entry animation.
+      for (let el = end ? back : body; el; el = el.offsetParent) {
+        end += el.offsetTop + (el.offsetParent?.clientTop || 0)
+      }
       shell.style.setProperty('--deck-head-end', `${end}px`)
     }
     tell()
     const sizes = new ResizeObserver(tell)
     sizes.observe(body)
+    sizes.observe(stageRef.current.parentElement)
     return () => {
       sizes.disconnect()
       shell.style.removeProperty('--deck-head-end')
@@ -1195,7 +1208,7 @@ export default function CardDeckStage({
             {translate(REASON_LABEL_KEY[r])}
           </span>
         ))}
-        <span className="ic-badge ic-mono" data-testid="deck-card-revision">r{Number(card.revision || 1)}</span>
+        <span className="ic-badge ic-mono" title={card.offerId} data-testid="deck-card-revision">r{Number(card.revision || 1)}</span>
         {todoNum > 0 && <span className="ic-badge ic-mono">#{todoNum}</span>}
         {proj && <span className="ic-badge">{proj.displayName || proj.name}</span>}
       </div>
@@ -1228,9 +1241,7 @@ export default function CardDeckStage({
       className={`ic-backdrop ic-deck-backdrop${closing ? ' is-closing' : ''}`}
       data-presence={closing ? 'closing' : 'open'}
       inert={closing ? true : undefined}
-      onClick={e => {
-        if (e.target === e.currentTarget) onClose?.()
-      }}
+      {...backdrop}
       data-testid="card-deck-backdrop"
     >
       <div
@@ -1241,17 +1252,17 @@ export default function CardDeckStage({
         aria-label={translate('deck.stageAria')}
         tabIndex={-1}
         data-testid="card-deck-stage"
+        data-quiet={tab === 'open' && tabCounts.open === 0 && tabCounts.notes === 0 && !mountedCard && !activeCardId && !visibleCards.length && !settling || undefined}
         data-deck-tab={tab}
         data-presence={closing ? 'closing' : 'open'}
         onAnimationEnd={onAnimationEnd}
-        onClick={e => e.stopPropagation()}
       >
         {/* Top Stage Header */}
-        <header className="ic-deck-topbar">
+        <header className="ic-deck-topbar" {...floating.header}>
           <div className="ic-deck-topbar-left">
             <div className="ic-deck-brand">
               <span className="ic-deck-brand-icon" aria-hidden="true">
-                <Layers size={15} strokeWidth={1.8} />
+                <BrandMark size={30} />
               </span>
               <h2 className="ic-deck-title">{translate('deck.title')}</h2>
             </div>
@@ -1261,6 +1272,16 @@ export default function CardDeckStage({
               className="ic-deck-tabs"
               role="tablist"
               aria-label={translate('deck.title')}
+              onKeyDown={event => {
+                if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key) || event.metaKey || event.ctrlKey || event.altKey) return
+                const tabs = [...event.currentTarget.querySelectorAll('[role="tab"]')]
+                const index = tabs.indexOf(event.target)
+                const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1
+                  : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length
+                event.preventDefault()
+                tabs[next].focus()
+                tabs[next].click()
+              }}
               onClick={event => event.target.closest('[role="tab"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })}
             >
               <button
@@ -1271,6 +1292,7 @@ export default function CardDeckStage({
                 onClick={() => switchTab('open')}
                 data-testid="deck-tab-open"
               >
+                {tab === 'open' && <span className="ic-active-surface" ref={tabInk} aria-hidden="true" />}
                 <span>{translate('deck.tabOpen')}</span>
                 <span className={`ic-deck-tab-count${tabCounts.open > 0 ? ' is-warn' : ''}`} data-testid="deck-count-open">
                   {countText(tabCounts.open)}
@@ -1287,6 +1309,7 @@ export default function CardDeckStage({
                 onClick={() => switchTab('put_aside')}
                 data-testid="deck-tab-put-aside"
               >
+                {tab === 'put_aside' && <span className="ic-active-surface" ref={tabInk} aria-hidden="true" />}
                 <span>{translate('deck.tabPutAside')}</span>
                 <span className="ic-deck-tab-count" data-testid="deck-count-put-aside">{countText(tabCounts.putAside)}</span>
               </button>
@@ -1298,12 +1321,17 @@ export default function CardDeckStage({
                 onClick={() => switchTab('closed')}
                 data-testid="deck-tab-closed"
               >
+                {tab === 'closed' && <span className="ic-active-surface" ref={tabInk} aria-hidden="true" />}
                 <span>{translate('deck.tabClosed')}</span>
                 <span className="ic-deck-tab-count" data-testid="deck-count-closed">{countText(tabCounts.closed)}</span>
               </button>
             </div>
           </div>
 
+          <button type="button" className="ic-deck-grip" aria-label={translate('deck.move')}
+            title={translate('deck.move')} onClick={floating.recenter}>
+            <GripHorizontal size={18} aria-hidden="true" />
+          </button>
           <div className="ic-deck-topbar-right">
             <button
               type="button"
@@ -1655,7 +1683,7 @@ export default function CardDeckStage({
 
                       {/* Multi-Question Inline Form */}
                       {Array.isArray(mountedCard.questions) && mountedCard.questions.length > 0 && actionable && activeDraft && (
-                        <section className="ic-deck-questions" data-testid="deck-questions-form">
+                        <section className={`ic-deck-questions${mountedCard.questions.length === 1 ? ' is-single' : ''}`} data-testid="deck-questions-form">
                           <div className="ic-deck-section-head" style={{ marginBottom: 0 }}>
                             <span className="ic-hint">{translate('deck.noPreselectHint')}</span>
                             {decisionEval && mountedCard.questions.length > 1 && (
@@ -1673,7 +1701,8 @@ export default function CardDeckStage({
                               <div
                                 key={q.id}
                                 className={`ic-deck-question-block${isFocused ? ' is-focused' : ''}${isMissing ? ' is-missing' : ''}`}
-                                onClick={() => setFocusedQIdx(qIdx)}
+                                onFocus={() => setFocusedQIdx(qIdx)}
+                                onPointerDown={() => setFocusedQIdx(qIdx)}
                                 data-testid={`deck-question-${q.id}`}
                               >
                                 <div className="ic-deck-q-head">
@@ -1808,7 +1837,6 @@ export default function CardDeckStage({
                                         className="ic-textarea ic-deck-custom-input"
                                         rows={2}
                                         value={ans.customText}
-                                        onFocus={() => setFocusedQIdx(qIdx)}
                                         onChange={e => {
                                           const val = e.target.value
                                           updateDraft(mountedCard.id, prev => ({
@@ -2275,7 +2303,6 @@ export default function CardDeckStage({
 
                       <div className="ic-deck-shortcut-foot">
                         <span>{translate('deck.shortcutHint')}</span>
-                        <span className="ic-mono">{mountedCard.offerId}</span>
                       </div>
                     </footer>
                   </article>
@@ -2291,6 +2318,7 @@ export default function CardDeckStage({
         src={lightboxItem?.src || ''}
         alt={lightboxItem?.label || ''}
         metaText={lightboxItem?.caption || ''}
+        mime={lightboxItem?.mime || ''}
         onClose={() => setLightboxIndex(-1)}
         notify={notify}
         gallery={galleryImages.length > 1 ? {

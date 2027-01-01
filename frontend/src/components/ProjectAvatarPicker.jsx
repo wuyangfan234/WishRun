@@ -10,6 +10,7 @@ import {
   projectAvatarRejection,
 } from '../lib/project-avatar.js'
 import ProjectAvatar from './ProjectAvatar.jsx'
+import { ProjectMarkChoices } from './ProjectMarks.jsx'
 
 export default function ProjectAvatarPicker({
   project,
@@ -36,7 +37,7 @@ export default function ProjectAvatarPicker({
     return () => URL.revokeObjectURL(url)
   }, [pendingFile])
 
-  const projectLabel = projectAvatarModel(project, 48).label
+  const model = projectAvatarModel(project, 48)
   const hasSavedAvatar = Boolean(project?.avatarUrl)
   const hasPending = Boolean(pendingFile || pendingReset)
   const showingImage = Boolean(pendingFile ? previewUrl : (hasSavedAvatar && !pendingReset))
@@ -93,7 +94,7 @@ export default function ProjectAvatarPicker({
             disabled={disabled}
             onChange={handleFileChange}
             className="ic-sr-only"
-            aria-label={translate('projectAvatar.chooseFileAria', { name: projectLabel })}
+            aria-label={translate('projectAvatar.chooseFileAria', { name: model.label })}
             data-testid={`${testIdPrefix}-input`}
           />
           <button
@@ -102,8 +103,8 @@ export default function ProjectAvatarPicker({
             disabled={disabled}
             onClick={() => inputRef.current?.click()}
             aria-label={showingImage
-              ? translate('projectAvatar.changeAria', { name: projectLabel })
-              : translate('projectAvatar.uploadAria', { name: projectLabel })}
+              ? translate('projectAvatar.changeAria', { name: model.label })
+              : translate('projectAvatar.uploadAria', { name: model.label })}
             data-testid={`${testIdPrefix}-upload`}
           >
             <Upload size={13} aria-hidden="true" />
@@ -115,7 +116,7 @@ export default function ProjectAvatarPicker({
               className="ic-btn ghost sm"
               disabled={disabled}
               onClick={() => { onError?.(''); onReset?.() }}
-              aria-label={translate('projectAvatar.resetAria', { name: projectLabel })}
+              aria-label={translate('projectAvatar.resetAria', { name: model.label })}
               data-testid={`${testIdPrefix}-reset`}
             >
               <RotateCcw size={13} aria-hidden="true" />
@@ -128,7 +129,7 @@ export default function ProjectAvatarPicker({
               className="ic-btn ghost sm"
               disabled={disabled}
               onClick={() => { onError?.(''); onCancelPending?.() }}
-              aria-label={translate('projectAvatar.cancelAria', { name: projectLabel })}
+              aria-label={translate('projectAvatar.cancelAria', { name: model.label })}
               data-testid={`${testIdPrefix}-cancel`}
             >
               <X size={13} aria-hidden="true" />
@@ -136,6 +137,10 @@ export default function ProjectAvatarPicker({
             </button>
           )}
         </div>
+        <ProjectMarkChoices
+          project={project} model={model} file={pendingFile} reset={pendingReset}
+          disabled={disabled} onPick={onSelectFile} onError={onError}
+        />
         <div className="ic-hint">
           {translate('projectAvatar.hint', { size: formatProjectAvatarLimit(), maxPx: MAX_PROJECT_AVATAR_DIMENSION })}
         </div>

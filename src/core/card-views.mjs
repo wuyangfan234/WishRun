@@ -117,7 +117,8 @@ export function createCardViews({ db, dataDir, clock, readTodoBaseDrift, scripts
     const docScope = cardDocumentScope(scope)
     const attIds = collectCardEvidenceAttachmentIds(list)
     const attById = attIds.length ? db.getAttachmentsByIds(attIds) : new Map()
-    const ownerScopes = attIds.length ? db.getAttachmentOwnerScopes(attIds, { excludeCardId }) : new Map()
+    const existingAttIds = [...attById.keys()]
+    const ownerScopes = existingAttIds.length ? db.getAttachmentOwnerScopes(existingAttIds, { excludeCardId }) : new Map()
 
     const checkImageSubRef = ref => {
       if (!ref || typeof ref !== 'object') return
@@ -204,7 +205,10 @@ export function createCardViews({ db, dataDir, clock, readTodoBaseDrift, scripts
         if (refAtts.length > 0) {
           const uniqueIds = [...new Set(refAtts.map(x => x.id))]
           const attById = db.getAttachmentsByIds(uniqueIds)
-          const ownerScopes = db.getAttachmentOwnerScopes(uniqueIds, { excludeCardId })
+          const imageAttIds = [...attById.values()]
+            .filter(att => ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(String(att.mime || '').split(';')[0].trim().toLowerCase()))
+            .map(att => att.id)
+          const ownerScopes = imageAttIds.length ? db.getAttachmentOwnerScopes(imageAttIds, { excludeCardId }) : new Map()
           for (const { id, docTitle } of refAtts) {
             const att = attById.get(id)
             if (!att) continue
@@ -336,7 +340,8 @@ export function createCardViews({ db, dataDir, clock, readTodoBaseDrift, scripts
     const adhocProjectId = db.adhocProjectId(scope.projectId)
     const attIds = collectCardEvidenceAttachmentIds(rawEv)
     const attById = attIds.length ? db.getAttachmentsByIds(attIds) : new Map()
-    const ownerScopes = attIds.length ? db.getAttachmentOwnerScopes(attIds, { excludeCardId: card.id }) : new Map()
+    const existingAttIds = [...attById.keys()]
+    const ownerScopes = existingAttIds.length ? db.getAttachmentOwnerScopes(existingAttIds, { excludeCardId: card.id }) : new Map()
     let cachedRepoRoots = undefined
     const resolveRepoRoots = () => {
       if (cachedRepoRoots !== undefined) return cachedRepoRoots
@@ -475,7 +480,8 @@ export function createCardViews({ db, dataDir, clock, readTodoBaseDrift, scripts
       : storedCards
     const attIds = collectAttachmentIdsFromDeliverySources({ todo, documents, cards })
     const rawAttachmentsById = attIds.length ? db.getAttachmentsByIds(attIds) : new Map()
-    const ownerScopes = attIds.length ? db.getAttachmentOwnerScopes(attIds) : new Map()
+    const existingAttIds = [...rawAttachmentsById.keys()]
+    const ownerScopes = existingAttIds.length ? db.getAttachmentOwnerScopes(existingAttIds) : new Map()
     const adhocProjectId = db.adhocProjectId(todo.projectId)
     const todoScope = { projectId: todo.projectId || '', topicId: todo.topicId || '', todoId: todo.id }
     const attachmentsById = new Map()

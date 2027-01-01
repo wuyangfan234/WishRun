@@ -10,13 +10,24 @@ export function taskProgress({ reasoning, tools, text }, saved) {
   const states = [thinking, ...calls.map(call => call.status), reply].filter(Boolean)
   const done = states.filter(status => status === 'done').length
   const total = states.length
-  return { thinking, calls, reply, done, total, complete: saved && done === total }
+  const count = status => calls.filter(call => call.status === status).length
+  return { thinking, calls, reply, done, total, failed: count('failed'), unknown: count('unknown'), complete: saved && done === total }
 }
 
 // An explicit choice belongs to this run, including its hand-off to history.
 // Defer a fold above a long reply while the reader is away from the bottom.
-export function taskCollapsed({ manual, total, completed, reading }) {
-  return manual ?? (total === 0 || (completed && !reading))
+// `ended` is the end of the run, not its success: a failed call folds too.
+export function taskCollapsed({ manual, total, ended, reading }) {
+  return manual ?? (total === 0 || (ended && !reading))
+}
+
+// Whether the list still follows its newest row. A row grows after the list was
+// scrolled for it, so a gap at the bottom is no sign of a reader. A move we did not
+// make is, unless the list got shorter and the browser moved it.
+export function followList({ following, top, height }, { scrollTop, scrollHeight, clientHeight }) {
+  const atEnd = scrollHeight - clientHeight - scrollTop < 2
+  const moved = scrollTop !== top && scrollHeight >= height
+  return { following: atEnd || (following && !moved), top: scrollTop, height: scrollHeight }
 }
 
 export const TASK_MOTION = Object.freeze({

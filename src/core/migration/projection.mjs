@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto'
 import { iterateRows } from '../../shared/sqlite-rows.mjs'
 import { createSessionRuntime } from '../../session-runtime.mjs'
 import { openCoreDb } from '../db.mjs'
+import { ATTACHMENT_REF_TABLES, inspectAttachmentRefIndex } from '../attachment-refs.mjs'
 import { ACCOUNT_COLUMNS, handOver } from '../accounts.mjs'
 import { TIDY_TABLES } from '../memory-tidy-store.mjs'
 import { BACKUP_DATABASES } from '../backup.mjs'
@@ -41,7 +42,7 @@ function emptyStores(dir) {
   const db = new DatabaseSync(join(dir, BACKUP_DATABASES[1]))
   try {
     if (!names(db,'notification_deliveries').includes('detail')) db.exec("ALTER TABLE notification_deliveries ADD COLUMN detail TEXT NOT NULL DEFAULT ''")
-    db.exec('DROP TABLE IF EXISTS memories_fts; DROP TABLE IF EXISTS memories_fts_docs')
+    db.exec('DROP TABLE IF EXISTS memories_fts; DROP TABLE IF EXISTS memories_fts_docs; DROP TABLE IF EXISTS attachment_owner_refs; DROP TABLE IF EXISTS attachment_owner_refs_dirty; DROP TABLE IF EXISTS attachment_owner_refs_state')
     db.exec('CREATE TABLE IF NOT EXISTS remote_access (id INTEGER PRIMARY KEY CHECK (id=1), config TEXT NOT NULL)')
   } finally { db.close() }
 }
@@ -60,9 +61,12 @@ function validate(db, target, index, entry) {
   const audited = beforeTidy ? known.filter(t => !TIDY_TABLES.includes(t.tbl_name)) : known
   const expectedSchema = beforeAccounts ? withoutAccounts(audited) : audited
   if (entry) check(schemaHash(db) === entry.schema && digest(JSON.stringify(expectedSchema)) === entry.schema, 'version')
+  const ownedAttachmentRefTables = (!entry && index && inspectAttachmentRefIndex(db).owned)
+    ? new Set(ATTACHMENT_REF_TABLES)
+    : null
   for (const t of schema) {
     check(t.type === 'table' || t.type === 'index')
-    if (!entry && index && derived.test(t.tbl_name)) continue
+    if (!entry && index && (derived.test(t.tbl_name) || ownedAttachmentRefTables?.has(t.tbl_name))) continue
     check(allowed.includes(t.tbl_name) && !/\bvirtual\s+table\b/i.test(t.sql), 'version')
   }
   for (const table of allowed) {

@@ -49,7 +49,7 @@
         "LANG"
       ],
       "permission": "allow",
-      "mode": null,
+      "mode": "bypassPermissions",
       "readOnlyMode": "default",
       "readOnlyWorkerTools": true,
       "readOnlySessionMeta": {

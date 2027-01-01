@@ -591,11 +591,13 @@ export function AgentAvatar({
   const spec = useMemo(() => deriveAvatarSpec(seed), [seed])
   const label = title || agent?.name || name || 'Agent'
 
+  const side = `calc(${size}px * var(--ui-scale))` // the display scale: 1 on phones and at 100%
+
   if (isRaster) {
     return (
       <span
         className={`ic-agent-avatar is-raster ${className}`}
-        style={{ width: size, height: size }}
+        style={{ width: side, height: side }}
         title={label}
         data-testid={testId}
         data-avatar-seed={seed}
@@ -617,7 +619,7 @@ export function AgentAvatar({
   return (
     <span
       className={`ic-agent-avatar ${className}`}
-      style={{ width: size, height: size }}
+      style={{ width: side, height: side }}
       title={label}
       data-testid={testId}
       data-avatar-seed={seed}

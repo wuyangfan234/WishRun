@@ -18,9 +18,6 @@ npm run init                                # 幂等初始化工作台目录（~
 npm run doctor                              # 纯只读环境自检
 node main.mjs                               # 起独立工作台，默认 127.0.0.1:47100
 node main.mjs --no-engine --rpc get-diagnostics  # 单次 RPC，打印 JSON 后退出
-npm test                                    # 全量自动化测试（pretest 先按需构建 web/dist）
-./.agents/tools/run-with-temp -- npm test   # 在带卡号前缀且自动回收的隔离 TMPDIR 下跑测试/命令
-./.agents/tools/mutate <manifest.json>      # 在隔离副本并行跑清单变异验证（首尾基线 + 进程组超时定位）
 bash scripts/evidence.sh                    # 一键取证（默认写入独立临时目录，不触碰 ~/.infinite-code/data）
 ```
 
@@ -28,30 +25,18 @@ bash scripts/evidence.sh                    # 一键取证（默认写入独立�
 
 ## 提交前自检
 
-1. `npm test` 必须全绿（0 fail）。跑测试用 `npm test`：它的 `pretest` 会先确保 `web/dist/` 存在且不落后于源码；直接 `node --test` 不会建产物，读产物的用例会因文件不存在而报错（故意不做「缺失就跳过」）。需要独立 `TMPDIR` 跑测试、变异或构建自检时，**禁止裸跑 `TMPDIR=$(mktemp -d) npm test`**（会向系统临时区遗留无归属 `tmp.*` 目录）；统一使用 `./.agents/tools/run-with-temp -- <命令>`（或 `node scripts/run-with-temp.mjs -- <命令>`），内核门禁也会自动为每轮门禁创建并自删带卡号前缀（`ic-k<N>-gate-*`）的受管临时根。同一仓库的所有工作树同时只跑一场全量，后来的自动排队，日志会写明在等哪个进程；只传入少量测试文件时不排队。
-2. 改了 `.mjs` 入口的，跑一次 `node --check main.mjs`。
-3. 改了 `src/` 错误码或其所在符号名的，同步更新 `src/shared/errors.mjs` 与 `docs/errors.md`（可用 `node scripts/errors-registry.mjs --sync` 同步稳定符号锚点），并确保 `node scripts/errors-registry.mjs --check` 与 `node --test test/errors-registry.test.mjs` 通过（纯源码行移动不再需要重算 `firstSeen`）。
-4. 改了 `frontend/` 的，`web/dist/` 不用提交（也提交不进去）；用 `python3 scripts/a3-screenshot.py --spawn` 做真渲染验收，并按下面的配方核对构建确定性。
-5. 改了 `evidence/` 或录制夹具的，运行 `node scripts/redact-evidence.mjs`（夹具用 `--dir test/fixtures/recorded`）确认 `unredacted: 0`。`evidence/` 只在开发仓里有，公开仓没有这个目录，跳过默认目录这一步。
-6. `git status` 里只出现这次改动应有的文件。`docs/readme-fact-check.md` 的代码依据写 `文件#符号`，不写行号；新增界面文案不用登记到 `test/fixtures/recorded/k36-i18n-shared-keys.json`，跨模块共用的词条只在 `test/helpers/i18n-shared-allowlist.mjs` 审批。
-7. 需要做单点/多点变异红绿验证时，使用 `./.agents/tools/mutate <manifest.json>`（详见 `.agents/tools/README.md` 与 `.agents/skills/mutation-verify/SKILL.md`）：先 `--lint` 校验 schema 与锚点，再在自动创建与回收的隔离副本上并行跑首尾基线与变异。注意 `node --test --test-timeout` 对整个测试文件也生效，且多文件模式会缓冲输出；想实时定位挂死用例，清单应使用 `test.mode: "node-test-files"` 并依赖外层 `execution.timeoutMs` 进程组超时。
-
-向 `main` 推送提交或发起 PR 时，CI（`.github/workflows/ci.yml`）仅在 `ubuntu-26.04` 上运行。测试矩阵覆盖 Node 22.13 和最新 22.x，每组依次运行 `node --check main.mjs`、`npm ci --prefix frontend`、`node frontend/build.mjs` 与 `npm test`。
-
-### 产物一致性校验（构建确定性）
-
-旧配方「与已提交的 `web/dist/` 逐字节比对」已作废（没有已提交产物了）。现在核的是**同一份源码两次构建结果一致**：在仓库根执行
+向 `main` 发起 PR 或向 `main`、`pre-release/**` 推送时，公开仓 CI（`.github/workflows/ci.yml`）在 `ubuntu-26.04` 上用 Node.js 22 运行以下命令。公开仓不包含本仓自用测试。
 
 ```bash
-node scripts/run-with-temp.mjs -- sh -c '
-  git archive HEAD | tar -x -C "$TMPDIR"
-  npm ci --prefix "$TMPDIR/frontend"
-  node "$TMPDIR/frontend/build.mjs"
-  for f in app.js app.css index.html; do cmp -s "$TMPDIR/web/dist/$f" "web/dist/$f" || echo "$f DIFF"; done
-'
+node --version
+node --check main.mjs
+npm ci --prefix frontend
+node frontend/build.mjs
 ```
 
-前提是工作树的 `web/dist/` 是从 `HEAD` 的源码构建的（`npm test` 或重启内核后即是）。没有任何 `DIFF` 输出才算通过。
+1. 改了 `src/` 错误码或其所在符号名的，同步更新 `src/shared/errors.mjs` 与 `docs/errors.md`。用 `node scripts/errors-registry.mjs --sync` 同步稳定符号锚点，再用 `node scripts/errors-registry.mjs --check` 核对。纯源码行移动无需重算 `firstSeen`。
+2. 改了 `frontend/` 的，用 `python3 scripts/a3-screenshot.py --spawn` 做真渲染验收，确认同一份源码两次构建的产物一致。无需提交 `web/dist/`。
+3. `git status` 里只出现这次改动应有的文件。`docs/readme-fact-check.md` 的代码依据写 `文件#符号`，不写行号。
 
 ## 红线
 

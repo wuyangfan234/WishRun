@@ -194,7 +194,9 @@ export function createMemoryHold({
       reviews.delete(todoId)
       const { phase, ...request } = held
       try {
-        if (db.getTodo(todoId)?.phase === phase) await runIndependentReview({ todoId, ...request })
+        if (db.getTodo(todoId)?.phase === phase) {
+          await runIndependentReview({ todoId, ...request, ...(request.autoReview ? { fromMemoryHold: true } : {}) })
+        }
       } catch (err) {
         if (isStopping()) return
         const todo = db.getTodo(todoId)

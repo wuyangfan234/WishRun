@@ -226,7 +226,7 @@ node scripts/backup-now.mjs --kind deploy
 
 **只把持久性档位改回 FULL**：把 `CORE_DB_SYNCHRONOUS` 改为 `'FULL'` 后重启即可。该设置按连接生效、不写进库文件，不涉及任何数据变更。
 
-## 6. 双库备份与恢复（#355）
+## 6. 双库备份与恢复（#355 / #614）
 
 ### 6.1 自动备份
 
@@ -234,19 +234,19 @@ node scripts/backup-now.mjs --kind deploy
 
 每组备份是一个目录，放在 `~/.infinite-code/backups/db-sets/` 下，例如 `daily-20261223T025242394Z-c6045a`（时间为 UTC）：
 
-- `kernel.sqlite` 和 `infinite-code.sqlite`：两库各一份完整副本，已通过 `quick_check`。
-- `manifest.json`：类别、时间、应用版本，以及两个文件的大小和 sha256。
+- `kernel.sqlite.zst` 和 `infinite-code.sqlite.zst`（Node 22.13–22.14 回退为 `.gz`）：两库各一份完整快照，经 `quick_check` 后由 Node 内置 `zlib` 落盘压缩，恢复与校验时透明解压；旧版未压缩的 format 1 备份组（`kernel.sqlite` / `infinite-code.sqlite`）仍可正常列出、校验、恢复与清理。
+- `manifest.json`：format 2（含压缩算法、压缩前后大小与双份 sha256、类别、时间、应用版本及运行提交号）；旧版为 format 1。
 
 两库总是先备份 `kernel.sqlite`，后备份 `infinite-code.sqlite`。会话库里标为“已应用”的结果，编排库里一定有对应记录，恢复后不会丢回复。反过来就会丢，原因写在 `src/core/backup.mjs` 开头。**不要把不同组的两个文件混在一起用。**
 
 | 类别 | 何时产生 | 保留 |
 | --- | --- | --- |
-| `daily` | 内核定时器 | 最新 3 组 |
-| `deploy` | 部署前，手动执行脚本 | 最新 3 组 |
-| `manual` | 随时，手动执行脚本 | 最新 3 组 |
-| `restore` | 原地恢复之前自动产生 | 最新 2 组 |
+| `daily` | 内核定时器 | 与 `deploy`、`manual` 合并共享配额：默认最新 5 组（可由 `INFINITE_CODE_BACKUP_KEEP` 或 `--keep` 配置），并保留当前与上一版本各至少 1 组 |
+| `deploy` | 部署前，自动或手动执行脚本 | 同上（共享配额） |
+| `manual` | 随时，手动执行脚本 | 同上（共享配额） |
+| `restore` | 原地恢复之前自动产生 | 独立保留最新 2 组，不与前三类互相挤占 |
 
-各类只修剪自己的旧组，互不挤占。按一组约 517 MB 算，每日与部署前合计约 3.1 GB，四类全满约 5.7 GB。磁盘可用空间不到两库大小的 1.5 倍时拒绝备份。
+共享配额下，即使升级后连续多天产生新的 `daily` / `manual` 备份，上一版本（按 `version` 或发布目录 `commit` 区分）的最新一组备份仍会保留，不会被挤出。压缩后典型单组体积可降至原来的 20% 左右（如 ~600 MB → ≤120 MB），5 组共享配额常规占用 <1 GB。磁盘可用空间不到两库未压缩大小的 1.5 倍时拒绝备份。
 
 备份里有额度提供方的 API Key。目录权限为 0700，文件为 0600，只留在本机，不会自动复制到 NAS 或其他位置。默认的 `db-sets` 目录如果权限更宽，备份时会收紧到 0700。`backups` 或 `db-sets` 是软链接时拒绝备份并写进日志；要备份到别处，请用 `--out-dir` 明确指定，指定的目录保留原有权限，里面每组仍是 0700。附件和文档附带的文件不在备份范围内。
 
@@ -257,9 +257,10 @@ node scripts/backup-now.mjs --kind deploy
 ```bash
 node scripts/backup-now.mjs                  # 手动备份
 node scripts/backup-now.mjs --kind deploy    # 部署前备份
+node scripts/backup-now.mjs --keep 5         # 指定共享配额上限
 ```
 
-`--db-dir` 指定数据目录，`--out-dir` 指定备份目录，`--json` 输出机器可读结果。退出码 0 表示成功，1 表示失败且没有留下半成品，2 表示参数错误。参数给了空值（例如部署脚本里的变量没有设置）按参数错误处理，不会退回默认目录；恢复脚本也一样。
+`--keep` 指定 `daily`/`deploy`/`manual` 三池共享保留组数（1–100，默认 5 或取环境变量 `INFINITE_CODE_BACKUP_KEEP`），`--db-dir` 指定数据目录，`--out-dir` 指定备份目录，`--json` 输出机器可读结果。退出码 0 表示成功，1 表示失败且没有留下半成品，2 表示参数错误。参数给了空值（例如部署脚本里的变量没有设置）按参数错误处理，不会退回默认目录；恢复脚本也一样。
 
 ### 6.3 恢复
 
@@ -270,7 +271,7 @@ ls -1 "$HOME/.infinite-code/backups/db-sets"
 node scripts/restore-backup.mjs --group "$HOME/.infinite-code/backups/db-sets/<组名>"
 ```
 
-只带 `--group` 时只读不写，会核对 sha256、`quick_check` 和双库一致性。要查看旧数据，用 `--to` 解到一个空目录，原库不受影响：
+只带 `--group` 时不改动原库与备份（旧未压缩组直接原地校验；压缩组会在受登记临时目录中解压复核并自动清理），会核对 sha256、`quick_check` 和双库一致性。要查看旧数据，用 `--to` 解到一个空目录，原库不受影响：
 
 ```bash
 node scripts/restore-backup.mjs --group "$HOME/.infinite-code/backups/db-sets/<组名>" --to "$HOME/wishrun-restore"

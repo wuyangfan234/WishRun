@@ -1,12 +1,13 @@
 import { t as translate } from '../lib/i18n/index.js'
 import React, { useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ChevronDown, ChevronRight, X } from 'lucide-react'
+import { CheckCheck, ChevronDown, ChevronRight, X } from 'lucide-react'
 import { formatShanghaiTime } from '../lib/api.js'
 import { listedTopics, topicTotals } from '../lib/state-view.js'
 import { showsTopicErrorMark, topicLocatorRank } from '../lib/topic-locator.js'
 import { EMPTY_TOPIC_STATS, isTopicRunning, isUnassignedTopic, scopeTopics, topicOwnership, topicStats } from '../lib/topic-scope.js'
 import { OrbitPinIcon, OrbitSearchIcon, OrbitTopicIcon } from './Icons.jsx'
 import ProjectAvatar from './ProjectAvatar.jsx'
+import RunningTasksPill from './RunningTasksPill.jsx'
 
 const UNASSIGNED = 'none'
 
@@ -25,9 +26,9 @@ function topicTime(ms) {
  * user comes back from a chat or another tab (`shown`).
  */
 export default function MobileHome({
-  projects, topics, todos, topicPage = null, todoCounts = null, pendingByTopic = null,
-  unreadTopics = null, shown, memory,
-  onSelectTopic, onLoadMoreTopics,
+  projects, topics, todos, activeBuilds = [], activeReviews = [], topicPage = null, todoCounts = null, pendingByTopic = null,
+  unreadTopics = null, onMarkAllTopicsRead, shown, memory,
+  onSelectTopic, onSelectTodo, onOpenBoard, onLoadMoreTopics,
 }) {
   const scrollerRef = useRef(null)
   const [query, setQuery] = useState(memory.query || '')
@@ -54,6 +55,7 @@ export default function MobileHome({
     setQuery('')
     setProject('')
   }
+  const unreadCount = unreadTopics?.size || 0
 
   return (
     <section ref={scrollerRef} className="ic-phone-home" aria-label={translate('sidebar.leadTopics')} data-testid="mobile-home"
@@ -80,10 +82,45 @@ export default function MobileHome({
           </label>
         )}
       </div>
+      {(activeBuilds.length > 0 || activeReviews.length > 0) && (
+        <div className="ic-phone-running-wrap">
+          <RunningTasksPill
+            activeBuilds={activeBuilds}
+            activeReviews={activeReviews}
+            todos={todos}
+            projects={projects}
+            align="start"
+            compact
+            triggerTestId="mobile-running-now"
+            panelTestId="mobile-running-now-panel"
+            onOpenTodo={onSelectTodo}
+            onOpenBoard={onOpenBoard}
+          />
+        </div>
+      )}
       {filtering && (
         <p className="ic-phone-filter-note" role="status">
           {translate(topicPage?.hasMore ? 'mobile.filterResultLoaded' : 'mobile.filterResult', { count: rows.length, loaded: live.length })}
         </p>
+      )}
+      {unreadCount > 0 && (
+        <div className="ic-phone-unread-bar" data-testid="mobile-topic-unread-bar">
+          <span className="ic-phone-unread-summary">
+            <span className="ic-unread-dot" aria-hidden="true" />
+            <span>{translate('topicUnread.unreadCount', { unread: unreadCount })}</span>
+          </span>
+          <button
+            type="button"
+            className="ic-phone-mark-read"
+            aria-label={translate('topicUnread.markAllReadTitle', { unread: unreadCount })}
+            title={translate('topicUnread.markAllReadTitle', { unread: unreadCount })}
+            data-testid="mobile-topic-mark-all-read"
+            onClick={onMarkAllTopicsRead}
+          >
+            <CheckCheck size={14} strokeWidth={2} aria-hidden="true" />
+            <span>{translate('topicUnread.markAllRead')}</span>
+          </button>
+        </div>
       )}
       {rows.length === 0 ? (
         <div className="ic-phone-card ic-phone-empty">

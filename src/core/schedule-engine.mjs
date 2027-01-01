@@ -76,14 +76,21 @@ export function getZonedParts(ms, timeZone) {
 
 export function zonedWallClockToUtcMs({ year, month, day, hour = 0, minute = 0, second = 0 }, timeZone) {
   const tz = isValidTimezone(timeZone) ? timeZone : 'UTC'
-  let guess = Date.UTC(year, month - 1, day, hour, minute, second)
-  for (let i = 0; i < 4; i += 1) {
+  const targetAsUtc = Date.UTC(year, month - 1, day, hour, minute, second)
+  let guess = targetAsUtc
+  const seen = new Set()
+  for (let i = 0; i < 6; i += 1) {
     const p = getZonedParts(guess, tz)
     const renderedAsUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second)
-    const targetAsUtc = Date.UTC(year, month - 1, day, hour, minute, second)
     const diff = targetAsUtc - renderedAsUtc
-    if (diff === 0) break
-    guess += diff
+    if (diff === 0) return guess
+    seen.add(guess)
+    const next = guess + diff
+    if (seen.has(next)) {
+      // Spring-forward DST gap: advance forward across the skipped wall-clock hour rather than jumping backward.
+      return Math.max(guess, next)
+    }
+    guess = next
   }
   return guess
 }

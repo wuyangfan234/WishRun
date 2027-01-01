@@ -8,7 +8,7 @@
 //   • is_running on getSession() and `resumed` on connect() — liveness probes are fail-closed: with neither, the
 //     workbench would assume a dead run is still working and the pipeline would stall silently.
 import { randomUUID } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, statfsSync } from 'node:fs'
 import { join } from 'node:path'
 import { DEFAULT_TIMEOUTS, isReadOnlySession, modelMatchesTarget, normalizeModelTarget } from './harness/acp/adapter.mjs'
 import { CONVERSATION_BUDGET, PAGE_OVERHEAD, jsonBytes, takeMessages, truncationNotice } from './shared/conversation-budget.mjs'
@@ -390,10 +390,111 @@ function safeParseModelConfig(raw) {
   return parsed && typeof parsed === 'object' ? parsed : null
 }
 
+// #612 Kernel messages retention defaults & compaction markers.
+export const DEFAULT_MESSAGE_RETENTION_DAYS = 7
+export const COMPACTED_TOOL_CALLS_PREFIX = '[{"compacted":true,'
+export const COMPACTED_REASONING_PREFIX = '[已按留存策略压缩思考过程'
+export const COMPACTED_CONTENT_PREFIX = '\n\n[已按留存策略压缩正文，原 '
+export const COMPACTED_CONTENT_SUFFIX_RE = /\n\n\[已按留存策略压缩正文，原 \d+ 字节\]$/
+export const TOOL_CALLS_COMPACT_MIN_BYTES = 256
+export const REASONING_COMPACT_MIN_BYTES = 512
+export const CONTENT_COMPACT_MIN_BYTES = 4096
+export const CONTENT_COMPACT_PREVIEW_BYTES = 1024
+export const DEFAULT_VACUUM_MIN_FREELIST_BYTES = 4 * 1024 * 1024
+export const DEFAULT_FULL_VACUUM_MIN_FREELIST_BYTES = 16 * 1024 * 1024
+export const DEFAULT_INCREMENTAL_VACUUM_PAGES = 16384
+
+/** UTF-8 byte-bounded prefix slice that never splits a UTF-16 surrogate pair. */
+function sliceUtf8Bytes(text, maxBytes) {
+  const s = String(text ?? '')
+  if (maxBytes <= 0 || !s) return ''
+  if (Buffer.byteLength(s, 'utf8') <= maxBytes) return s
+  let bytes = 0
+  let end = 0
+  while (end < s.length) {
+    const cp = s.codePointAt(end)
+    const step = cp > 0xffff ? 2 : 1
+    const charBytes = cp <= 0x7f ? 1 : (cp <= 0x7ff ? 2 : (cp <= 0xffff ? 3 : 4))
+    if (bytes + charBytes > maxBytes) break
+    bytes += charBytes
+    end += step
+  }
+  return s.slice(0, end)
+}
+
+/** Compact a raw messages.tool_calls JSON string into a fixed-size summary array; returns null if already compact. */
+export function compactToolCallsJson(rawJson, { minBytes = TOOL_CALLS_COMPACT_MIN_BYTES } = {}) {
+  if (typeof rawJson !== 'string' || !rawJson) return null
+  if (rawJson.startsWith(COMPACTED_TOOL_CALLS_PREFIX)) return null
+  const origBytes = Buffer.byteLength(rawJson, 'utf8')
+  if (origBytes <= minBytes) return null
+  const parsed = safeParseJson(rawJson)
+  let summary
+  if (Array.isArray(parsed)) {
+    const nameCounts = new Map()
+    let failed = 0
+    let resultBytes = 0
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue
+      const name = String(item.name || item.tool || item.function?.name || 'tool').slice(0, 64)
+      nameCounts.set(name, (nameCounts.get(name) || 0) + 1)
+      if (item.error) failed += 1
+      if (Number.isFinite(Number(item.resultBytes)) && Number(item.resultBytes) > 0) {
+        resultBytes += Math.floor(Number(item.resultBytes))
+      } else if (item.result !== undefined && item.result !== null) {
+        resultBytes += Buffer.byteLength(toolText(item.result), 'utf8')
+      }
+    }
+    const topNames = [...nameCounts.entries()]
+      .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
+      .slice(0, 8)
+      .map(([n]) => n)
+    summary = [{
+      compacted: true,
+      count: parsed.length,
+      names: topNames,
+      ...(nameCounts.size > topNames.length ? { uniqueNames: nameCounts.size } : {}),
+      ...(failed > 0 ? { failed } : {}),
+      ...(resultBytes > 0 ? { resultBytes } : {}),
+      originalBytes: origBytes,
+    }]
+  } else {
+    summary = [{ compacted: true, count: 0, invalid: true, originalBytes: origBytes }]
+  }
+  const out = JSON.stringify(summary)
+  return Buffer.byteLength(out, 'utf8') < origBytes ? out : null
+}
+
+/** Compact an oversized messages.reasoning string; returns null if already compact or under threshold. */
+export function compactReasoningText(rawText, { minBytes = REASONING_COMPACT_MIN_BYTES } = {}) {
+  if (typeof rawText !== 'string' || !rawText) return null
+  if (rawText.startsWith(COMPACTED_REASONING_PREFIX)) return null
+  const origBytes = Buffer.byteLength(rawText, 'utf8')
+  if (origBytes <= minBytes) return null
+  const out = `${COMPACTED_REASONING_PREFIX}，原 ${origBytes} 字节]`
+  return Buffer.byteLength(out, 'utf8') < origBytes ? out : null
+}
+
+/** Compact an oversized messages.content string to a readable head preview + footer; returns null if under threshold. */
+export function compactMessageContent(rawText, { minBytes = CONTENT_COMPACT_MIN_BYTES, previewBytes = CONTENT_COMPACT_PREVIEW_BYTES } = {}) {
+  if (typeof rawText !== 'string' || !rawText) return null
+  if (COMPACTED_CONTENT_SUFFIX_RE.test(rawText)) return null
+  const origBytes = Buffer.byteLength(rawText, 'utf8')
+  if (origBytes <= minBytes) return null
+  const head = sliceUtf8Bytes(rawText, previewBytes).trimEnd()
+  const out = `${head}\n\n[已按留存策略压缩正文，原 ${origBytes} 字节]`
+  return Buffer.byteLength(out, 'utf8') < origBytes ? out : null
+}
+
 function openStore(dataDir, connection) {
   mkdirSync(dataDir, { recursive: true })
   assertNoPendingRestore(dataDir) // #355
   const db = connection ?? openSupportedDatabase(join(dataDir, 'kernel.sqlite'))
+  // #612 New kernel databases start in INCREMENTAL auto_vacuum so future retention passes reclaim pages without full VACUUM.
+  try {
+    const existingTables = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").get()
+    if (!existingTables) db.exec('PRAGMA auto_vacuum = INCREMENTAL;')
+  } catch {}
   db.exec(`PRAGMA journal_mode = WAL; PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES}; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;`)
   db.exec(`
     CREATE TABLE IF NOT EXISTS sessions (
@@ -1368,6 +1469,295 @@ export function createSessionRuntime({
     return ids
   }
 
+  // #612 Compact oversized fields (tool_calls / reasoning / large content) in messages of demonstrably terminal
+  // sessions older than `olderThanMs`. Positive terminal evidence is required: a session is eligible ONLY when its id
+  // is explicitly listed in `terminalSessionIds` (done/closed card or archived topic) OR `sessions.archived = 1`.
+  // Unarchived custom/standalone/unreferenced sessions are preserved by default (fail-closed), and any session in
+  // `protectedSessionIds`, in-memory `active`/`pendingKernelCommits`, with queued/running runs, pending outbox rows,
+  // or unconfirmed ACP stops is strictly skipped. User prompts are never compacted while a run of the same session
+  // still holds a non-empty `runs.input` (preserves #439 clearOldRunInputs matching).
+  function compactOldMessages({
+    olderThanMs,
+    now: at = now(),
+    terminalSessionIds,
+    protectedSessionIds,
+    batchLimit = 500,
+    maxBatches = 20,
+    minToolCallsBytes = TOOL_CALLS_COMPACT_MIN_BYTES,
+    minReasoningBytes = REASONING_COMPACT_MIN_BYTES,
+    minContentBytes = CONTENT_COMPACT_MIN_BYTES,
+    previewBytes = CONTENT_COMPACT_PREVIEW_BYTES,
+  } = {}) {
+    if (!Array.isArray(terminalSessionIds)) {
+      throw new TypeError('compactOldMessages: terminalSessionIds must be an array')
+    }
+    if (!Array.isArray(protectedSessionIds)) {
+      throw new TypeError('compactOldMessages: protectedSessionIds must be an array')
+    }
+    const empty = { compacted: 0, toolCallsCompacted: 0, reasoningCompacted: 0, contentCompacted: 0, bytesFreed: 0 }
+    if (!Number.isFinite(olderThanMs) || olderThanMs <= 0) return empty
+    const cutoff = at - olderThanMs
+    const safeLimit = Math.max(1, Math.min(2000, Math.floor(Number(batchLimit) || 500)))
+    const safeMaxBatches = Math.max(1, Math.min(100, Math.floor(Number(maxBatches) || 20)))
+    const protectedSet = new Set(protectedSessionIds.map(String).filter(Boolean))
+    for (const sid of active.keys()) protectedSet.add(String(sid))
+    for (const rec of pendingKernelCommits.values()) {
+      if (rec?.sessionId) protectedSet.add(String(rec.sessionId))
+    }
+    const terminalSet = new Set()
+    for (const sid of terminalSessionIds) {
+      const id = String(sid || '')
+      if (id && !protectedSet.has(id)) terminalSet.add(id)
+    }
+    const terminalJson = JSON.stringify([...terminalSet])
+    const protectedJson = JSON.stringify([...protectedSet])
+    const selectBatch = db.prepare(`
+      SELECT m.seq, m.session_id, m.role, m.content, m.reasoning, m.tool_calls,
+        CASE
+          WHEN m.role <> 'user'
+            OR NOT EXISTS (SELECT 1 FROM runs r WHERE r.session_id = m.session_id AND r.input <> '')
+          THEN 1 ELSE 0
+        END AS can_compact_content
+      FROM messages m
+      WHERE m.seq > ?
+        AND m.timestamp > 0 AND m.timestamp < ?
+        AND (
+          m.session_id IN (SELECT value FROM json_each(?))
+          OR EXISTS (SELECT 1 FROM sessions s WHERE s.id = m.session_id AND s.archived = 1)
+        )
+        AND m.session_id NOT IN (SELECT value FROM json_each(?))
+        AND NOT EXISTS (
+          SELECT 1 FROM runs r WHERE r.session_id = m.session_id AND r.status IN ('running', 'queued')
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM settlement_outbox o WHERE o.session_id = m.session_id AND o.applied_at IS NULL
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM sessions s WHERE s.id = m.session_id
+            AND (s.pending_acp_stop IS NOT NULL OR s.inflight_acp_prompt IS NOT NULL)
+        )
+        AND (
+          (m.tool_calls IS NOT NULL AND octet_length(m.tool_calls) > ? AND substr(m.tool_calls, 1, ?) <> ?)
+          OR (m.reasoning IS NOT NULL AND octet_length(m.reasoning) > ? AND substr(m.reasoning, 1, ?) <> ?)
+          OR (
+            octet_length(m.content) > ?
+            AND instr(substr(m.content, -64), ?) = 0
+            AND (
+              m.role <> 'user'
+              OR NOT EXISTS (SELECT 1 FROM runs r WHERE r.session_id = m.session_id AND r.input <> '')
+            )
+          )
+        )
+      ORDER BY m.seq ASC
+      LIMIT ?
+    `)
+    const updateMsg = db.prepare('UPDATE messages SET content = ?, reasoning = ?, tool_calls = ? WHERE seq = ?')
+    let lastSeq = 0
+    let compacted = 0
+    let toolCallsCompacted = 0
+    let reasoningCompacted = 0
+    let contentCompacted = 0
+    let bytesFreed = 0
+
+    for (let batch = 0; batch < safeMaxBatches; batch += 1) {
+      const rows = selectBatch.all(
+        lastSeq,
+        cutoff,
+        terminalJson,
+        protectedJson,
+        minToolCallsBytes,
+        COMPACTED_TOOL_CALLS_PREFIX.length,
+        COMPACTED_TOOL_CALLS_PREFIX,
+        minReasoningBytes,
+        COMPACTED_REASONING_PREFIX.length,
+        COMPACTED_REASONING_PREFIX,
+        minContentBytes,
+        COMPACTED_CONTENT_PREFIX,
+        safeLimit,
+      )
+      if (!rows.length) break
+      lastSeq = Number(rows[rows.length - 1].seq)
+      const updates = []
+      for (const row of rows) {
+        let nextToolCalls = row.tool_calls
+        let nextReasoning = row.reasoning
+        let nextContent = row.content
+        let changed = false
+        let rowSaved = 0
+
+        const compactedTools = compactToolCallsJson(row.tool_calls, { minBytes: minToolCallsBytes })
+        if (compactedTools !== null) {
+          rowSaved += Buffer.byteLength(row.tool_calls, 'utf8') - Buffer.byteLength(compactedTools, 'utf8')
+          nextToolCalls = compactedTools
+          toolCallsCompacted += 1
+          changed = true
+        }
+        const compactedReason = compactReasoningText(row.reasoning, { minBytes: minReasoningBytes })
+        if (compactedReason !== null) {
+          rowSaved += Buffer.byteLength(row.reasoning, 'utf8') - Buffer.byteLength(compactedReason, 'utf8')
+          nextReasoning = compactedReason
+          reasoningCompacted += 1
+          changed = true
+        }
+        const compactedBody = Number(row.can_compact_content) === 1
+          ? compactMessageContent(row.content, { minBytes: minContentBytes, previewBytes })
+          : null
+        if (compactedBody !== null) {
+          rowSaved += Buffer.byteLength(row.content, 'utf8') - Buffer.byteLength(compactedBody, 'utf8')
+          nextContent = compactedBody
+          contentCompacted += 1
+          changed = true
+        }
+        if (changed) {
+          updates.push([nextContent, nextReasoning, nextToolCalls, row.seq])
+          bytesFreed += rowSaved
+        }
+      }
+      if (updates.length) {
+        withKernelTx(db, () => {
+          for (const params of updates) updateMsg.run(...params)
+        })
+        compacted += updates.length
+      }
+      if (rows.length < safeLimit) break
+    }
+    return { compacted, toolCallsCompacted, reasoningCompacted, contentCompacted, bytesFreed }
+  }
+
+  // #612 Reclaim freed SQLite pages in kernel.sqlite.
+  //   • auto_vacuum = 2 (INCREMENTAL): bounded `PRAGMA incremental_vacuum(N)` without rewriting the whole DB.
+  //   • legacy auto_vacuum = 0 (NONE): when idle, freelist is large, and free disk space is sufficient, runs a one-time
+  //     `PRAGMA auto_vacuum = INCREMENTAL; VACUUM;` upgrade so every future pass stays incremental.
+  //   • mode = 'off' disables reclamation completely; 'incremental' never runs a full VACUUM.
+  function reclaimSpace({
+    mode = 'auto',
+    minFreelistBytes = DEFAULT_VACUUM_MIN_FREELIST_BYTES,
+    fullVacuumMinFreelistBytes = DEFAULT_FULL_VACUUM_MIN_FREELIST_BYTES,
+    maxIncrementalPages = DEFAULT_INCREMENTAL_VACUUM_PAGES,
+    minFreelistRatio = 0.25,
+  } = {}) {
+    const resolvedMode = String(mode || 'auto').toLowerCase()
+    if (resolvedMode === 'off') {
+      return { mode: 'off', pagesReclaimed: 0, bytesReclaimed: 0, autoVacuum: null, skipped: 'off' }
+    }
+    const readPragma = name => Number(Object.values(db.prepare(`PRAGMA ${name}`).get() || {})[0] || 0)
+    const autoVacuum = readPragma('auto_vacuum')
+    const pageSize = readPragma('page_size') || 4096
+    const pageCountBefore = readPragma('page_count')
+    const freelistBefore = readPragma('freelist_count')
+    const freelistBytes = freelistBefore * pageSize
+    if (freelistBefore <= 0 || freelistBytes < minFreelistBytes) {
+      return {
+        mode: 'none',
+        pagesReclaimed: 0,
+        bytesReclaimed: 0,
+        autoVacuum,
+        freelistBefore,
+        freelistAfter: freelistBefore,
+        freelistBytes,
+        skipped: 'below-threshold',
+      }
+    }
+    if (autoVacuum === 2 && resolvedMode !== 'full') {
+      const budget = Math.max(1, Math.floor(Number(maxIncrementalPages) || DEFAULT_INCREMENTAL_VACUUM_PAGES))
+      db.exec(`PRAGMA incremental_vacuum(${budget});`)
+      try { db.exec('PRAGMA wal_checkpoint(PASSIVE);') } catch {}
+      const pageCountAfter = readPragma('page_count')
+      const freelistAfter = readPragma('freelist_count')
+      const pagesReclaimed = Math.max(0, pageCountBefore - pageCountAfter)
+      return {
+        mode: 'incremental',
+        pagesReclaimed,
+        bytesReclaimed: pagesReclaimed * pageSize,
+        autoVacuum: 2,
+        freelistBefore,
+        freelistAfter,
+      }
+    }
+    if (resolvedMode === 'incremental') {
+      return {
+        mode: 'incremental',
+        pagesReclaimed: 0,
+        bytesReclaimed: 0,
+        autoVacuum,
+        freelistBefore,
+        freelistAfter: freelistBefore,
+        freelistBytes,
+        skipped: 'auto-vacuum-disabled',
+      }
+    }
+    // Legacy auto_vacuum=0 upgrade (or explicit 'full'): require idle runtime, significant reclaimable space, and disk headroom.
+    if (active.size > 0 || pendingKernelCommits.size > 0) {
+      return {
+        mode: 'vacuum-upgrade',
+        pagesReclaimed: 0,
+        bytesReclaimed: 0,
+        autoVacuum,
+        freelistBefore,
+        freelistAfter: freelistBefore,
+        skipped: 'active-runs',
+      }
+    }
+    const ratio = pageCountBefore > 0 ? freelistBefore / pageCountBefore : 0
+    if (resolvedMode === 'auto' && freelistBytes < fullVacuumMinFreelistBytes && ratio < minFreelistRatio) {
+      return {
+        mode: 'vacuum-upgrade',
+        pagesReclaimed: 0,
+        bytesReclaimed: 0,
+        autoVacuum,
+        freelistBefore,
+        freelistAfter: freelistBefore,
+        skipped: 'below-vacuum-threshold',
+      }
+    }
+    const liveBytes = Math.max(0, pageCountBefore - freelistBefore) * pageSize
+    try {
+      const fsStat = statfsSync(dataDir)
+      const avail = Number(fsStat.bavail) * Number(fsStat.bsize)
+      const needed = Math.max(64 * 1024 * 1024, Math.ceil(liveBytes * 1.5))
+      if (Number.isFinite(avail) && avail < needed) {
+        return {
+          mode: 'vacuum-upgrade',
+          pagesReclaimed: 0,
+          bytesReclaimed: 0,
+          autoVacuum,
+          freelistBefore,
+          freelistAfter: freelistBefore,
+          skipped: 'low-disk-space',
+        }
+      }
+    } catch {}
+    try {
+      db.exec('PRAGMA auto_vacuum = INCREMENTAL; VACUUM;')
+      try { db.exec('PRAGMA wal_checkpoint(TRUNCATE);') } catch {}
+    } catch (err) {
+      if (isSqliteLockError(err)) {
+        return {
+          mode: 'vacuum-upgrade',
+          pagesReclaimed: 0,
+          bytesReclaimed: 0,
+          autoVacuum,
+          freelistBefore,
+          freelistAfter: freelistBefore,
+          skipped: 'busy',
+        }
+      }
+      throw err
+    }
+    const pageCountAfter = readPragma('page_count')
+    const freelistAfter = readPragma('freelist_count')
+    const nextAutoVacuum = readPragma('auto_vacuum')
+    const pagesReclaimed = Math.max(0, pageCountBefore - pageCountAfter)
+    return {
+      mode: 'vacuum-upgrade',
+      pagesReclaimed,
+      bytesReclaimed: pagesReclaimed * pageSize,
+      autoVacuum: nextAutoVacuum,
+      freelistBefore,
+      freelistAfter,
+    }
+  }
+
   function markOutboxApplied(runId, appliedAt = now()) {
     const rid = String(runId || '')
     if (!rid) return false
@@ -1651,6 +2041,14 @@ export function createSessionRuntime({
       live,
       ...(modelState ? { model_state: modelState } : {}),
     }
+  }
+
+  function getSessionProcessInfo(id) {
+    const sid = String(id || '')
+    if (!sid) return null
+    const run = active.get(sid)
+    if (!run?.adapter || typeof run.adapter.getSessionProcessInfo !== 'function') return null
+    return run.adapter.getSessionProcessInfo(sid) || null
   }
 
   function countQueued(sessionId) {
@@ -2751,11 +3149,11 @@ export function createSessionRuntime({
 
   return {
     db,
-    createSession, listSessions, getSession, liveSnapshot, messages, settlementMessages, run, stop, endCard, waitForStop, pendingCancellation, connect,
+    createSession, listSessions, getSession, getSessionProcessInfo, liveSnapshot, messages, settlementMessages, run, stop, endCard, waitForStop, pendingCancellation, connect,
     stopStatus, acknowledgeStop, pendingStopSessions, interruptTidy,
     getRun, findTopicRunByMessageId, getLatestRunForSession, getOutboxEntry, listPendingOutbox, markOutboxApplied,
     commitExternalOutbox, hasPendingOutboxForTodo, removeTodoOutbox,
-    clearOldRunInputs, pruneAppliedOutbox, listOutboxRunIds,
+    clearOldRunInputs, pruneAppliedOutbox, listOutboxRunIds, compactOldMessages, reclaimSpace,
     recordStopIntent, clearStopIntent, updateRunSettlementMeta,
     flushPendingCommits, getAuthoritativeRunState,
     remove, rename, archive, setWorkspace, setCategory,

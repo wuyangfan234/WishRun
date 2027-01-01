@@ -43,7 +43,7 @@ import {
 } from '../lib/api.js'
 import { buildTodoMarkdown, canExportTodo, downloadMarkdown, exportFilename } from '../lib/markdown-export.js'
 import { imeGuardProps } from '../lib/ime.js'
-import { LoadingSproutIllustration, NoCardsIllustration, NoDiffIllustration, NoTimelineIllustration } from './BrandIllustrations.jsx'
+import { NoCardsIllustration, NoDiffIllustration, NoTimelineIllustration } from './BrandIllustrations.jsx'
 import { AgentAvatar } from './AgentAvatar.jsx'
 import AgentTodoList from './AgentTodoList.jsx'
 import ConfirmDialog, { useConfirm } from './ConfirmDialog.jsx'
@@ -54,7 +54,7 @@ import useBackLayer from './useBackLayer.js'
 import { LAYER } from '../lib/phone-nav.js'
 import useDialogFocus from './useDialogFocus.js'
 import { BOARD_PANE_ID } from '../lib/board-view.js'
-import { LoadFailed } from './LoadState.jsx'
+import { LoadFailed, LoadingState } from './LoadState.jsx'
 import DecisionNotice from './DecisionNotice.jsx'
 import { summarizeTodoDelete, todoDeleteConfirmLines, todoDeleteTone } from '../lib/todo-delete.js'
 import { formatModelDisplayName } from '../lib/workbench-ui.js'
@@ -700,10 +700,7 @@ export default function TodoDetailDrawer({
         )}
 
         {!todo && !problem ? (
-          <div className="ic-empty ic-empty-stage" style={{ flex: 1 }}>
-            <LoadingSproutIllustration size={60} />
-            <div className="ic-empty-title">{translate('card.loading')}</div>
-          </div>
+          <LoadingState variant="detail" label={translate('card.loading')} testId="drawer-loading" />
         ) : !todo ? problem.missing && (
           <div className="ic-empty ic-empty-stage" style={{ flex: 1 }}>
             <NoCardsIllustration size={72} />

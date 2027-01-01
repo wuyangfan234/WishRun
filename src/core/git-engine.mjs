@@ -1836,7 +1836,7 @@ export function readProjectFile(repoPath, relPath, { maxBytes = 128_000 } = {}) 
 
   let lsOut = ''
   try {
-    lsOut = execFileSync('git', ['ls-tree', '-z', 'HEAD', '--', normalized], {
+    lsOut = execFileSync('git', ['--literal-pathspecs', 'ls-tree', '-z', 'HEAD', '--', normalized], {
       cwd: root,
       env,
       encoding: 'utf8',

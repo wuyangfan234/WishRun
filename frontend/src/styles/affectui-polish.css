@@ -1,0 +1,191 @@
+/*! affectUI Pro – licensed under https://www.affectui.com/license, not under this project's open-source license. Don't copy it out of this project. */
+/* Batch 1 affectUI Clean polish: CodeBlock, RunningNow, Skeleton, ThinkingLoader.
+ * Strictly tokens.css variables & six-step font scale (--fs-xs..--fs-2xl). Zero hardcoded colors. */
+
+/* 1. CodeBlock (Clean) integration inside RichContent */
+.ic-md .ui-codec.ic-md-codeblock {
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--surface-code);
+}
+.ic-md .ui-codec.ic-md-codeblock .ui-codec__head.ic-md-codeblock-head {
+  padding: 5px 8px 5px 12px;
+  min-height: 34px;
+  background: var(--surface-tray);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.ic-md .ui-codec.ic-md-codeblock .ui-codec__head .ic-btn.sm.ghost {
+  min-height: 24px;
+  padding: 2px 7px;
+  font-size: var(--fs-xs);
+}
+.ic-md .ui-codec.ic-md-codeblock .ui-codec__pre.ic-md-codeblock-pre {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 10px 0;
+  max-height: 360px;
+}
+/* User message bubble: keep code block readable on inverted accent surfaces across all 5 palettes */
+.ic-msg.user .ic-msg-bubble .ui-codec.ic-md-codeblock {
+  background: var(--surface-code);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+.ic-msg.user .ic-msg-bubble .ui-codec.ic-md-codeblock .ui-codec__head.ic-md-codeblock-head {
+  background: var(--surface-row);
+  color: var(--text-secondary);
+}
+.ic-msg.user .ic-msg-bubble .ui-codec.ic-md-codeblock .ui-codec__head .ic-btn.ghost {
+  color: var(--text-primary);
+}
+@media (max-width: 860px) {
+  .ic-md .ui-codec.ic-md-codeblock .ui-codec__pre.ic-md-codeblock-pre[data-more-right] {
+    mask-image: linear-gradient(to left, transparent, currentColor 36px);
+  }
+}
+
+/* 2. RunningNow (Clean) in desktop topbar & mobile home */
+.ic-topbar-right .ic-running-now {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.ic-topbar-right .ic-running-now .ui-rnc__trigger {
+  min-height: 32px;
+  padding: 4px 9px 4px 10px;
+  border-radius: var(--radius-md);
+  background: var(--surface-tray);
+  box-shadow: inset 0 0 0 1px var(--border-quiet), var(--shadow-control);
+}
+.ic-topbar-right .ic-running-now .ui-rnc__trigger:hover,
+.ic-topbar-right .ic-running-now[data-open] .ui-rnc__trigger {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent-border), var(--shadow-control);
+}
+.ic-running-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.ic-running-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.ic-running-word {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+.ic-running-chip[data-kind="build"] .ui-rnc__n {
+  color: var(--text-accent);
+}
+.ic-running-chip[data-kind="review"] .ui-rnc__n {
+  color: var(--status-info);
+}
+@container identity (max-width: 228px) {
+  .ic-topbar:has(.ic-running-now) .ic-brand-name {
+    display: none;
+  }
+}
+/* Mobile home live bar: tucked neatly between filter and topic list, never crowding the phone topbar */
+.ic-phone-running-wrap {
+  margin-bottom: var(--space-3);
+}
+.ic-running-now.is-mobile {
+  display: block;
+  width: 100%;
+}
+.ic-running-now.is-mobile .ui-rnc__trigger {
+  width: 100%;
+  min-height: 42px;
+  padding: 0 12px;
+  justify-content: space-between;
+  border-radius: var(--radius-record);
+  background: var(--surface-raised);
+  box-shadow: inset 0 0 0 1px var(--border-default), var(--shadow-control);
+  font-size: var(--fs-sm);
+}
+.ic-running-now.is-mobile .ui-rnc__panel {
+  width: 100%;
+  max-width: calc(100vw - 32px);
+}
+
+/* 3. Skeleton + Loading (Clean) structured placeholders */
+.ic-skeleton-stage {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  width: 100%;
+  padding: var(--space-1) 0;
+}
+.ic-skeleton-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-4);
+  border: 1px solid var(--border-quiet);
+  border-radius: var(--radius-record);
+  background: var(--surface-raised);
+}
+.ic-skeleton-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+.ic-skeleton-row-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.ic-skeleton-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  width: 100%;
+  padding: var(--space-4);
+}
+.ic-skeleton-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+.ic-skeleton-detail-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border-quiet);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+}
+@media (max-width: 600px) {
+  .ic-skeleton-detail-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ic-skeleton-row {
+    padding: var(--space-3);
+  }
+}
+
+/* 4. ThinkingLoader (Clean) in RunLogPanel & CommandPalette */
+.ic-runlog-live.is-thinking-pill {
+  padding: 6px 4px 2px;
+  align-items: center;
+}
+.ic-runlog-live .ui-tlc {
+  max-width: 100%;
+  background: var(--surface-raised);
+  box-shadow: inset 0 0 0 1px var(--accent-border), var(--shadow-control);
+}
+.ic-cmd-searching {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-8) var(--space-4);
+}
+.ic-cmd-foot .ui-tlc {
+  font-size: var(--fs-xs);
+}

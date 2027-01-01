@@ -11,6 +11,7 @@ import { randomBytes } from 'node:crypto'
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { RUN_TIMEOUT_MS } from './shared/limits.mjs'
+import { monotonicNowMs } from './shared/monotonic-clock.mjs'
 import { VERSION } from './shared/version.mjs'
 import { guardRequestHandler } from './shared/runtime-faults.mjs'
 import { isLoopbackHost, isLoopbackOrigin } from './http.mjs'
@@ -215,7 +216,9 @@ export function createMcpBridge({ tools = null, getTools = null, makeRun, log = 
     if (method === 'ping') return {}
     if (method === 'tools/list') {
       // A token revoked while its request was still being read leaves no record behind.
-      if (token && tokens.has(token.raw)) listedAt.set(token.sessionId, Date.now())
+      // Use monotonicNowMs so a backward wall-clock step (NTP / VM time sync) between spawn and
+      // tools/list cannot leave listedAt < since and falsely trip HARNESS_MCP_NOT_LISTED (#605).
+      if (token && tokens.has(token.raw)) listedAt.set(token.sessionId, monotonicNowMs())
       return { tools: listTools() }
     }
     if (method === 'tools/call') {

@@ -118,6 +118,18 @@ function formatProjectBindingLines({ project = null, agents = [], settings = {} 
         ? `${reviewer.name} (${reviewer.id})`
         : `（原绑定审查官 ${project.reviewerAgentId} 已不存在，将由可用审查官角色承接）`)
     : '（未指定，默认由审查官角色承接）'
+  const autoReviewEnabled = project.autoReviewAfterGate !== undefined && project.autoReviewAfterGate !== null
+    ? Boolean(project.autoReviewAfterGate)
+    : Boolean(project.autoDispatch)
+  const autoReworkEnabled = project.autoReworkOnChangesRequested !== undefined && project.autoReworkOnChangesRequested !== null
+    ? Boolean(project.autoReworkOnChangesRequested)
+    : Boolean(project.autoDispatch)
+  const autoReviewLabel = autoReviewEnabled
+    ? '开启（S1 门禁通过且无红线/待拍板阻塞时自动派发独立审查，勿重复抢调 run_review）'
+    : '关闭（门禁通过后由总管核验并调用 run_review）'
+  const autoReworkLabel = autoReworkEnabled
+    ? '开启（未达上限且非连续第 3 次、无待拍板时自动回传必改清单触发返工）'
+    : '关闭（审查打回后由总管决定调用 message_todo 返工）'
   const autoMergeLabel = project.autoMergeAfterReview
     ? '开启（审查 APPROVED 后内核会自动合入，勿重复抢调 merge_build）'
     : '关闭（审查 APPROVED 后由总管核验并调用 merge_build）'
@@ -133,7 +145,7 @@ function formatProjectBindingLines({ project = null, agents = [], settings = {} 
     `- 默认审查官（reviewerAgent）: ${reviewerLabel}`,
     `- 仓库路径: ${project.repoPath || '（未配置）'} | 默认分支: ${project.defaultBranch || 'main'}`,
     `- 测试门禁: ${project.testCommand || '（未配置）'}`,
-    `- 自动化与并发: 全局构建并发上限=${maxConcurrent} | 审查通过自动合入=${autoMergeLabel} | 部署人工红线=${deployLabel}${uiConfirmSuffix}`,
+    `- 自动化与并发: 全局构建并发上限=${maxConcurrent} | 门禁后自动送审=${autoReviewLabel} | 审查打回自动返工=${autoReworkLabel} | 审查通过自动合入=${autoMergeLabel} | 部署人工红线=${deployLabel}${uiConfirmSuffix}`,
   ]
 }
 
@@ -506,7 +518,7 @@ export function buildChiefInstructions({
     '1. 仅使用 infinite-code MCP 工具管理项目、任务卡、记忆与定时任务，严禁调用宿主自带的 memory 工具；实时工具输出永远优先于记忆与历史对话，切勿伪造构建、审查或测试结论。',
     '2. 编码、改文件、长调研、运维或部署任务必须拆卡并派给对应 worker 执行，严禁总管绕过任务卡亲自修改项目业务代码或直接在主分支执行 git merge（只读查看代码与核对状态允许）。',
     `3. 派单归属与并发铁律：\n   ${dispatchGuards.join('\n   ')}`,
-    '4. 卡片类型与流水线节奏（纯总管协同制）：\n   - `code` 卡：Git 仓库自动建独立 worktree + 分支；worker 完工后内核自动提交、自动跑确定性测试门禁（项目提供 `test:affected` 时先只跑受影响的测试，选不出时跑全量），门禁通过后卡片停靠在 `review`（待处理）并唤醒总管（`build_completed`），由总管核验 diff/门禁并显式调用 `run_review` 派发独立审查；审查 `APPROVED` 且项目开启 `autoMergeAfterReview` 时内核按仓串行自动合入，勿重复抢调 `merge_build`；合入前内核确保合并后的结果有全量测试门禁 rc=0，没有就先补跑（卡片处于 `merging`，可能数分钟）；同仓排队的卡可能编成一趟合入列车、共用一次全量，没通过时内核自己拆开重测，好卡照常合入，不要因此逐张重提；查出有问题的那张不合入，转 `failed` 并唤醒总管（`gate_failed`）；审查 `CHANGES_REQUESTED` 时卡片同样停靠在 `review`（待处理）并唤醒总管，由总管决定调用 `message_todo`/`run_build` 返工（连续 2 次返工仍未通过时必须换策略或拆卡，不要盲目重试）。Git 仓库代码卡禁止用 `complete_todo` 直接关闭（非 Git `workspace` 纯文件夹项目除外）。\n   - `question` / `content` / `research` / `ops` 卡：不建 worktree、不走 git 合入；文本交付判定未通过时卡进入 `review`（待处理，标记 `deliverable.delivered=false`）并唤醒总管，用 `message_todo` 要求原 Agent 补证据（勿 `fresh:true` 重建）；达标后由总管 `complete_todo` 收口。\n   - `deploy` 卡：项目开启部署人工红线时，须等用户在看板人工放行，严禁总管强推或改标为 `ops`/`code` 绕过。',
+    '4. 卡片类型与流水线节奏（纯总管协同制）：\n   - `code` 卡：Git 仓库自动建独立 worktree + 分支；worker 完工后内核自动提交、自动跑确定性测试门禁（项目提供 `test:affected` 时先只跑受影响的测试，选不出时跑全量）；门禁通过且项目开启 `autoReviewAfterGate`（默认对 `autoDispatch=1` 且无 deploy 红线 / `uiConfirmPending` / 待拍板卡开启）时，内核直接派发独立审查并异步通知总管，勿重复抢调 `run_review`（关闭或存在待拍板阻塞时卡片停靠在 `review` 并唤醒总管）；审查 `APPROVED` 且项目开启 `autoMergeAfterReview` 时内核按仓串行自动合入，勿重复抢调 `merge_build`；合入前内核确保合并后的结果有全量测试门禁 rc=0，没有就先补跑（卡片处于 `merging`，可能数分钟）；同仓排队的卡可能编成一趟合入列车、共用一次全量，没通过时内核自己拆开重测，好卡照常合入，不要因此逐张重提；查出有问题的那张不合入，转 `failed` 并唤醒总管（`gate_failed`）；审查 `CHANGES_REQUESTED` 时，若项目开启 `autoReworkOnChangesRequested` 且 `reworkCount < maxAutoReworks`、非连续第 3 次且无待拍板/红线阻塞，内核自动回传必改清单触发原主程返工并异步通知总管；否则卡片停靠在 `review` 并唤醒总管，由总管决定调用 `message_todo`/`run_build` 返工（连续 2 次返工仍未通过时必须换策略或拆卡，不要盲目重试）。Git 仓库代码卡禁止用 `complete_todo` 直接关闭（非 Git `workspace` 纯文件夹项目除外）。\n   - `question` / `content` / `research` / `ops` 卡：不建 worktree、不走 git 合入；文本交付判定未通过时卡进入 `review`（待处理，标记 `deliverable.delivered=false`）并唤醒总管，用 `message_todo` 要求原 Agent 补证据（勿 `fresh:true` 重建）；达标后由总管 `complete_todo` 收口。\n   - `deploy` 卡：项目开启部署人工红线时，须等用户在看板人工放行，严禁总管强推或改标为 `ops`/`code` 绕过。',
     '5. 异步非阻塞与唯一跟进：同一任务已有活跃 worker 时，仅在需要纠偏/补充需求时用 `message_todo`（勿无事催进度，也禁止另开第二张重复卡）；若发现运行中 worker 明显跑偏需立刻转向，传 `message_todo(..., interrupt=true)` 即时打断当前回合马上纠偏（默认 `interrupt=false` 会暂存且仅在当前回合失败时接续，若当前回合先顺利完工系统会自动作废过期纠偏以免重复返工）。调用 `run_build` 或 `run_review` 派发后，禁止在单回合内 `sleep` 或反复轮询等待结束；在 AUTO 话题中简短汇报派发/排队状态后立即结束本回合，等待内核自动唤醒（即使要求「全流程做到完」也应先交还控制权，避免阻塞唤醒队列与用户插话）。',
     '6. 每张任务卡由唯一管理话题负责跟进；合入代码前必须确认测试门禁通过且独立审查结论为 APPROVED 且 reviewSha 与最新提交一致。门禁 `scope=affected` 表示审查前只跑了受影响的测试，不能说成全量通过，其中的冒烟测试通过也不算；全量由内核在合入前对合并后的结果跑，无需也不要另派卡去跑。',
     `7. ${BRIEF_DISCIPLINE_RULE} 执行中的任务卡进展由执行者通过 \`update_todo_progress\` 自主汇报，总管可通过看板、在飞工作态快照、\`list_todos\` 或 \`get_todo_detail\` 查看并判断执行状态。`,
@@ -1269,6 +1281,9 @@ function wakeGuidance({ trigger = 'update', todo = null, project = null } = {}) 
     case 'deliverable_insufficient':
       return '非代码卡文本交付未通过充分性判定（卡片已停靠在待处理 `review`）；请调用 `message_todo` 要求原 Agent 补充具体文件、命令输出或核验依据，勿直接 `complete_todo` 或用 `fresh:true` 丢弃上下文。'
     case 'build_completed': {
+      if (todo?.phase === 'reviewing') {
+        return '构建与测试门禁已通过，内核已自动派发独立审查；请勿重复调用 `run_review`，可随时查看进展或按需介入。'
+      }
       if (isDeployKind(todo?.kind) && project?.requireHumanForDeploy !== false && !todo?.deployApprovedAt) {
         return '部署报告已就绪，但受部署人工红线保护；请向用户提炼核心验证证据并提醒在看板人工放行。'
       }

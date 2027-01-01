@@ -472,7 +472,7 @@ export function createStateViews({
       todoCounts: db.todoCounts(only),
       page,
       todoQueue: db.listTodoQueue(undefined, only),
-      watches: db.listTodoWatches('', only),
+      watches: db.listTodoWatches('', { ...only, activeOnly: true }),
       schedules: db.listSchedules(only),
       quotaProviders: db.listQuotaProviders().map(sanitizeQuotaProviderForUi),
       harnesses: snapshotHarnesses(),

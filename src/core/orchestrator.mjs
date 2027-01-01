@@ -23,6 +23,7 @@ import { buildReplyLengthMeta } from '../shared/reply-length.mjs'; import { crea
 import { effortValue, formatEffortLabel } from '../shared/reasoning-effort.mjs'
 import { normalizeSpeedMode } from '../shared/speed-mode.mjs'
 import { isReadOnlySession, normalizeModelTarget } from '../harness/acp/adapter.mjs'
+import { diffProcessTreeActivity, listProcesses, selectSessionToolProcesses } from '../harness/process-tree.mjs'
 import { detectHarnessInstall, harnessStatus, clearHarnessVersionCache } from '../harness/status.mjs'
 import { createInstallDetections } from '../harness/install-detections.mjs'
 import { createHarnessUpdateService } from '../harness/update-service.mjs'
@@ -30,7 +31,7 @@ import { cliCompanionVersionTarget, cliVersionTarget, refreshCliVersions, reques
 import { createHarnessDiscoveryService, dedupeModels, discoveryStrategy, normalizeDiscoveredModel, probeDirectory } from '../harness/model-discovery.mjs'
 import { UNCONFIRMED_STOP_HINT, applyModelConfig, unconfirmedStopText } from '../session-runtime.mjs'
 import { resolveMemoryHomeBudget } from '../shared/memory-budget.mjs'
-import { migrationWorkspace, openCoreDb } from './db.mjs'
+import { DEFAULT_STALL_TOOL_MAX_MS, DEFAULT_STALL_TOOL_NO_PROGRESS_MS, migrationWorkspace, openCoreDb } from './db.mjs'
 import {
   CARD_KINDS,
   CARD_STATUSES,
@@ -58,7 +59,7 @@ import { DEFAULT_LOG_ROTATE_BYTES } from './log-retention.mjs'
 import { compactHygieneReport, createHygieneService } from './hygiene.mjs'
 import { createIdleSessions } from './idle-sessions.mjs'
 import { createHostPressureGuard, createMemoryHold } from './host-pressure.mjs'
-import { createTestAdmission, gateWaitText } from './test-admission.mjs'
+import { createTestAdmission, gateWaitText, resolveTestScope } from './test-admission.mjs'
 import {
   MAX_CHARTER_CHARS,
   MAX_CLONE_ROOT_CHARS,
@@ -92,8 +93,8 @@ import {
 import { GATE_PROGRESS_FIELDS, runDeterministicTestGate } from './gate-runner.mjs'
 import {
   affectedRunMissing, failedMergeGate, gateScope, judgeHumanGates, lastMergeMark, mergeEligibility, mergeTicket,
-  NON_FULL_COMMAND_MESSAGE, needsTestScripts, parseTestScripts, pendingMergeFailure, proveFullRun, readTestScripts, selectAffectedTests,
-  selectionScale, stampGateScope, testCommandDigest,
+  NON_FULL_COMMAND_MESSAGE, needsTestScripts, parseTestScripts, pendingMergeFailure, planFailedFilesRerun, proveFullRun,
+  proveMergedRerun, readTestScripts, selectAffectedTests, selectionScale, stampGateScope, testCommandDigest,
 } from './two-stage-gate.mjs'
 import {
   bootstrapWorktreeDependencies,
@@ -126,6 +127,7 @@ import { injectionDiagnostics } from './injection-diagnostics.mjs'
 import { memoryTaskContext } from './memory-fts.mjs'
 import { knowledgeReadScopes } from './knowledge-scope.mjs'
 import {
+  REWORK_STREAK_THRESHOLD,
   buildAutomatedWakePrompt,
   buildChiefCarryPack,
   buildChiefInstructions,
@@ -139,6 +141,7 @@ import {
   buildWorkerPrompt,
   computeChiefInstructionsKey,
   followUpSessionContext,
+  formatReviewSummaryTruncationNote,
 } from './prompts.mjs'
 import {
   buildKnownDocumentMap,
@@ -200,9 +203,9 @@ import { createOutboxHelpers, isSqliteLockError } from './outbox-helpers.mjs'
 import { MERGE_PLACE_RE, createMergeQueue, leftQueueError } from './merge-queue.mjs'
 import { createMergeTrain, mergeTrainMax } from './merge-train.mjs'
 import { createMergeSettlement, mergedDetail, mergeReplayWake } from './merge-settlement.mjs'
-import { createBuildSettlement } from './build-settlement.mjs'
+import { codeBuildWake, createBuildSettlement, evaluateAutoReviewEligibility } from './build-settlement.mjs'
 import { AUTO_FRESH_KIND, autoFreshDecision, overflowedInstructions } from './context-overflow.mjs'
-import { createReviewSettlement } from './review-settlement.mjs'
+import { changesRequestedNotice, createReviewSettlement, evaluateAutoReworkEligibility } from './review-settlement.mjs'
 import { createRuntimeEventHandlers, findRunBySession, liveTerminalEvent, withProviderTail } from './runtime-events.mjs'
 import { MAINTENANCE_KV, createAutonomyLoops, createDailyMaintenance } from './entry-loops.mjs'
 import { createStartupRecovery } from './startup-recovery.mjs'
@@ -284,6 +287,7 @@ export function createOrchestrator({
   watchdogPollMs = 0,
   stallStopTimeoutMs = 5000,
   firstResponseTimeoutMs = undefined,
+  probeToolActivity = null,
   hermesErrorLogPath = '',
   clock = () => Date.now(),
   notificationSleep,
@@ -799,7 +803,7 @@ export function createOrchestrator({
 
   // `affected`: the pre-review stage (#331). The affected subset runs when the project can select one, else the full
   // command. Without it the full command runs, which is what the merge asks for.
-  async function runTrackedTestGate({ todoId, todoNumber = null, command, cwd, project = null, sessionId = '', runId = '', bindGitHead = false, baseDrift = null, affected = false, requireFull = false, depsFrom = '', riders = [], sources = [] }) {
+  async function runTrackedTestGate({ todoId, todoNumber = null, command, cwd, project = null, sessionId = '', runId = '', bindGitHead = false, baseDrift = null, affected = false, requireFull = false, depsFrom = '', riders = [], sources = [], rerun = null }) {
     const timeoutMs = resolveTestGateTimeoutMs(project)
     const ac = new AbortController()
     const onGlobalAbort = () => ac.abort()
@@ -882,13 +886,20 @@ export function createOrchestrator({
           ...(compactDrift ? { baseDrift: compactDrift } : {}),
         })
       }
+      const rerunTarget = rerun && Array.isArray(rerun.files) && rerun.files.length && rerun.baseManifest && rerun.command ? rerun : null
       if (selection?.command) cmdText = selection.command
+      else if (rerunTarget) {
+        cmdText = rerunTarget.command
+        manifest = rerunTarget.files
+      }
       const startGate = () => {
         const timeoutSec = Math.max(1, Math.round(timeoutMs / 1000))
         const scopeSuffix = selection?.command
           ? ` | 受影响的测试 ${selectionScale(selection)}，合入前补跑全量`
-          : (selection ? ` | 受影响的测试无法单独运行（${selection.reason}），改跑${partial ? '项目测试命令' : '全量'}` : '')
-            + (partial ? ' | testCommand 为选测/预览命令，不能作为全量门禁' : '')
+          : rerunTarget
+            ? ` | 仅原地重跑 ${rerunTarget.files.length} 个失败文件`
+            : (selection ? ` | 受影响的测试无法单独运行（${selection.reason}），改跑${partial ? '项目测试命令' : '全量'}` : '')
+              + (partial ? ' | testCommand 为选测/预览命令，不能作为全量门禁' : '')
         const driftSuffix = gateDrift?.notice ? ` | ${gateDrift.notice}` : ''
         db.appendTodoTimeline(todoId, `开始运行测试门禁（上限 ${timeoutSec}s）：${clampText(cmdText, 160)}${scopeSuffix}${driftSuffix}`)
         announce(cmdText, gateScope(fullCommand, selection, scripts))
@@ -933,7 +944,10 @@ export function createOrchestrator({
         try {
           if (runCommand) {
             admission = await testAdmission.acquire({
-              merge: requireFull, mergeRoot: worktreesRoot, files: manifest, signal: ac.signal, onWait: showWait, verify,
+              merge: requireFull, mergeRoot: worktreesRoot, files: manifest,
+              renderFiles: manifest ? selection?.tiers?.render?.files ?? 0 : 0,
+              scope: resolveTestScope(project?.repoPath || cwd),
+              signal: ac.signal, onWait: showWait, verify,
               memory: fresh => memoryGuard?.check({ fresh }),
             })
             if (!admission || ac.signal.aborted) return null
@@ -976,15 +990,52 @@ export function createOrchestrator({
       }
       const { runManifest, ...ran } = gate
       gate = ran
+      let rerunPlan = null
+      let worktreeMutated = false
       if (headSha) {
-        // #573 The command line can be a full run. Whether it was one, the manifest of the runner has to show.
-        const proof = selection?.command || partial ? null : await proveFullRun({
-          gate, runManifest, repoPath: cwd, headSha, baseSha: gateDrift?.baseTipSha,
-        })
+        // #573 / #624 The command line can be a full run. Whether it was one, the manifest of the runner has to show.
+        const proof = selection?.command || partial
+          ? null
+          : rerunTarget
+            ? await proveMergedRerun({
+                gate, runManifest, baseManifest: rerunTarget.baseManifest, rerunFiles: rerunTarget.files,
+                repoPath: cwd, headSha, baseSha: gateDrift?.baseTipSha,
+              })
+            : await proveFullRun({
+                gate, runManifest, repoPath: cwd, headSha, baseSha: gateDrift?.baseTipSha,
+              })
         gate = { ...stampGateScope(gate, { command: fullCommand, selection, scripts, proof }), headSha, testCommandDigest: testCommandDigest(fullCommand) }
+        if (requireFull && !rerunTarget && !partial && gate.executed && gate.exitCode !== 0 && runManifest && !ac.signal.aborted) {
+          // #624 Must re-verify worktree cleanliness and HEAD before reusing passing results from a failed run:
+          // a failing test may have dirtied tracked/untracked files that other passing tests relied on.
+          const after = await readReviewBinding(cwd, { repoPath: project.repoPath, depsFrom }).catch(() => null)
+          let intact = Boolean(after?.clean && after.headSha === headSha)
+          if (intact) {
+            for (const source of sources) {
+              const sourceNow = await readReviewBinding(source.worktreePath, { repoPath: project.repoPath }).catch(() => null)
+              if (!sourceNow?.clean || sourceNow.headSha !== source.headSha) { intact = false; break }
+            }
+          }
+          if (intact) {
+            rerunPlan = await planFailedFilesRerun({
+              gate, runManifest, command: fullCommand, scripts, repoPath: cwd, headSha, baseSha: gateDrift?.baseTipSha,
+            })
+          } else {
+            worktreeMutated = true
+            log?.warn?.('[core] stage2 failed run left mutated worktree; skipping targeted rerun', {
+              todoId, headSha, afterHeadSha: after?.headSha || '', clean: Boolean(after?.clean), dirtyCount: Number(after?.dirtyCount || 0),
+            })
+          }
+        }
       }
       if (compactDrift) gate.baseDrift = compactDrift
-      return { gate, cancelled: ac.signal.aborted, baseDrift: gateDrift }
+      return {
+        gate,
+        cancelled: ac.signal.aborted,
+        baseDrift: gateDrift,
+        ...(rerunPlan ? { rerunPlan } : {}),
+        ...(worktreeMutated ? { worktreeMutated: true } : {}),
+      }
     } finally {
       for (const id of [todoId, ...riders]) if (activeGates.get(id)?.ac === ac) activeGates.delete(id)
       abortController.signal.removeEventListener('abort', onGlobalAbort)
@@ -1307,6 +1358,8 @@ export function createOrchestrator({
       lastActivityAt: now,
       openTools: 0,
       activeTools: [],
+      toolWindowStartedAt: null,
+      toolProbe: null,
       suspicious: false,
       warnedAt: 0,
       unknownSince: 0,
@@ -1874,7 +1927,8 @@ export function createOrchestrator({
   }
 
   // `wokenTopicId`: the topic an earlier delivery of this wake was meant for (resend pass).
-  async function wakeManagingTopic(todo, trigger, detail = '', { wakeKey = '', originRunId = '', baseDrift = undefined, wokenTopicId = '' } = {}) {
+  // `notifyOnly`: #623 asynchronous informational notice (logs to wake_log + emits core.wake, never spawns a Chief LLM turn).
+  async function wakeManagingTopic(todo, trigger, detail = '', { wakeKey = '', originRunId = '', baseDrift = undefined, wokenTopicId = '', notifyOnly = false } = {}) {
     if (shuttingDown) return null
     if (todo.topicId && !db.getTopic(todo.topicId)) {
       const [repaired] = db.repairTodoTopics(todo.id)
@@ -1896,6 +1950,12 @@ export function createOrchestrator({
     }
     const topicId = topic.id
     const rerouted = lost.length ? `（注：卡片原绑定话题 ${lostText}，本次兜底投递到本话题；如需改绑请用 watch_todos）` : ''
+    if (notifyOnly) {
+      const summary = rerouted ? `[唤醒兜底] ${rerouted}\n${detail || `${todo.title} -> ${todo.phase}`}` : (detail || `${todo.title} -> ${todo.phase}`)
+      db.appendWakeLog({ topicId, todoId: todo.id, trigger, status: 'sent', summary, phase: todo.phase || '', at: clock() })
+      emit('core.wake', { topicId, todoId: todo.id, trigger, phase: todo.phase, notifyOnly: true })
+      return { topicId, trigger, notifyOnly: true }
+    }
     const project = db.getProject(todo.projectId)
     const agentName = todo.agentId ? (db.getAgent(todo.agentId)?.name || '') : ''
     const drift = (trigger === 'merged' || trigger === 'completed' || isTerminalPhase(todo.phase))
@@ -2801,6 +2861,8 @@ export function createOrchestrator({
     const conflicts = []
     const deferred = []
     const autoMergePlans = []
+    const autoReviewPlans = []
+    const autoReworkPlans = []
     try {
       try { runtime.flushPendingCommits?.() } catch {}
       const pending = runtime.listPendingOutbox({
@@ -2880,6 +2942,7 @@ export function createOrchestrator({
                 fromBoot: false,
               })
               if (revOut?.autoMergePlan) autoMergePlans.push(revOut.autoMergePlan)
+              if (revOut?.autoReworkPlan) autoReworkPlans.push(revOut.autoReworkPlan)
               return { ownerId: ownership.owner.id, stage: 'review', result: revOut }
             }
             const liveBuild = activeBuilds.get(tid)
@@ -2896,6 +2959,7 @@ export function createOrchestrator({
               outbox: entry,
               fromBoot: false,
             })
+            if (buildOut?.autoReviewPlan) autoReviewPlans.push(buildOut.autoReviewPlan)
             return { ownerId: ownership.owner.id, stage: 'build', result: buildOut }
           } finally {
             todoOutboxInFlight.delete(tid)
@@ -2920,11 +2984,17 @@ export function createOrchestrator({
     } finally {
       if (isGlobal) todoOutboxFlushInFlight = false
     }
-    // After the pass, so that a merge never holds back the settlements of other cards.
+    // After the pass, so that follow-up dispatches / merges never hold back the settlements of other cards.
+    const autoReviews = Promise.all(autoReviewPlans.map(plan => executeAutoReviewAfterGate(plan).catch(err => {
+      log?.warn?.('[core] auto-review after outbox replay failed', { todoId: plan.todoId, error: String(err?.message || err) })
+    })))
+    const autoReworks = Promise.all(autoReworkPlans.map(plan => executeAutoRework(plan).catch(err => {
+      log?.warn?.('[core] auto-rework after outbox replay failed', { todoId: plan.todoId, error: String(err?.message || err) })
+    })))
     const merges = Promise.all(autoMergePlans.map(plan => executeApprovedAutoMerge(plan).catch(err => {
       log?.warn?.('[core] auto-merge after outbox replay failed', { todoId: plan.todoId, error: String(err?.message || err) })
     })))
-    if (waitForMerges) await merges
+    if (waitForMerges) await Promise.all([autoReviews, autoReworks, merges])
     return { applied, conflicts, deferred }
   }
 
@@ -3306,6 +3376,10 @@ export function createOrchestrator({
     // #75: true for kernel-initiated starts (queue drain, failover retry, schedules). Together with caller !== 'user'
     // it decides whether a quota_blocked card may be started.
     auto = false,
+    // #623: origin tag when startBuild is reached via autoReworkOnChangesRequested fallback or recovery.
+    autoRework = false,
+    autoReworkMeta = null,
+    autoReworkRecovery = '',
   }) {
     if (shuttingDown) return { cancelled: true }
     // #426 The queue drain has asked already. Asked first, so that admission below stays synchronous.
@@ -3326,6 +3400,40 @@ export function createOrchestrator({
       if (hasPendingTodoOutbox(todo.id)) {
         throw Object.assign(new Error('该任务卡仍有待同步的终态结算，请稍后再试'), { status: 409 })
       }
+    }
+    const autoReworkAllowedPhases = autoReworkRecovery === 'restart_resume'
+      ? ['failed', 'queued', 'review', 'building']
+      : (autoReworkRecovery === 'heal_reopen'
+          ? ['todo', 'queued', 'review', 'building']
+          : (autoReworkRecovery === 'failover' ? ['failed', 'queued', 'review', 'building'] : ['queued', 'review', 'building']))
+    const autoReworkSourceLabel = autoReworkRecovery === 'restart_resume'
+      ? '内核重启续跑'
+      : (autoReworkRecovery === 'heal_reopen'
+          ? '停滞自愈重开'
+          : (autoReworkRecovery === 'failover'
+              ? '构建故障换模前'
+              : (fromQueue ? '并发槽位/排队恢复（新会话回退）' : '自动返工（新会话回退）')))
+    if (autoRework) {
+      const guard = await checkAutoReworkGuard({
+        todoId: todo.id,
+        project,
+        allowedPhases: autoReworkAllowedPhases,
+        expectedReworkCount: autoReworkMeta?.expectedReworkCount ?? null,
+        expectedReviewedAt: autoReworkMeta?.expectedReviewedAt ?? null,
+        reviewSummary: autoReworkMeta?.reviewSummary || '',
+        ignoreOwnQueue: true,
+        requireSession: false,
+      })
+      if (shuttingDown) return { cancelled: true }
+      if (!guard.eligible) {
+        return parkBlockedAutoRework(guard, {
+          sourceLabel: autoReworkSourceLabel,
+          reviewSummary: autoReworkMeta?.reviewSummary || '',
+          autoReworkRecovery,
+        })
+      }
+      todo = guard.todo || db.getTodo(todoId)
+      if (!todo) throw new Error(`Todo not found: ${todoId}`)
     }
     const queuedRow = db.getTodoQueueItem(todo.id)
     if (!queuedRow?.resume && queuedRow?.dispatchId && queuedRow.configId) {
@@ -3410,9 +3518,51 @@ export function createOrchestrator({
       if (wasWaiting) settleSupersededCardsForTodo(todo.id, { kinds: ['decision'], via: 'start_build', actor: caller })
     }
 
+    // #623: if an auto-rework fallback into startBuild has to re-queue (memory pressure, concurrency, quota, or deps),
+    // preserve the `resume.autoRework` origin tag in todo_queue instead of overwriting with an untagged start row.
+    const keepAutoReworkQueued = ({ memoryHeld = false, quotaPause = null, waitingOnDeps = false, blockedBy = [] } = {}) => {
+      const curRow = db.getTodo(todo.id) || todo
+      const queuedTodo = curRow.phase === 'queued'
+        ? curRow
+        : db.updateTodo(todo.id, { phase: 'queued', reviewSha: '' })
+      let finalItem = db.getTodoQueueItem(todo.id)
+      if (!finalItem?.resume?.autoRework) {
+        const carriedNotes = finalItem && !finalItem.resume ? (finalItem.startNotes || []) : []
+        if (finalItem && !finalItem.resume) db.removeTodoFromQueue(todo.id)
+        const promptText = [extraPrompt, ...carriedNotes].filter(Boolean).join('\n\n') || '请按审查意见继续完成自动返工'
+        finalItem = db.upsertTodoQueueResume({
+          todoId: todo.id,
+          projectId: project.id,
+          priority: RESUME_QUEUE_PRIORITY,
+          reason: '自动返工',
+          resume: {
+            prompt: promptText,
+            followUps: [],
+            keepPhase: false,
+            autoRework: true,
+            ...(autoReworkMeta ? { autoReworkMeta } : {}),
+          },
+        })
+      }
+      if (quotaPause) notePausedOnCard(todo.id, quotaPause, builderAgentForTodo(queuedTodo, resolvedAgentId))
+      if (memoryHeld) memoryHold.showBuild(todo.id)
+      const latestTodo = db.getTodo(todo.id) || queuedTodo
+      const out = {
+        queued: true,
+        todo: latestTodo,
+        queueItem: db.getTodoQueueItem(todo.id) || finalItem,
+        ...(memoryHeld ? { memoryHeld: true } : {}),
+        ...(quotaPause ? { quotaPaused: true, pause: quotaPauseView(quotaPause) } : {}),
+        ...(waitingOnDeps ? { waitingOnDeps: true, blockedBy } : {}),
+      }
+      emit('core.todo.queued', out)
+      return out
+    }
+
     // Block admission when upstream dependsOn cards are not yet `done`; park cleanly in todo_queue for auto-unlock.
     const unmetDeps = db.getUnmetDependencies(todo)
     if (unmetDeps.length > 0) {
+      if (autoRework) return keepAutoReworkQueued({ waitingOnDeps: true, blockedBy: unmetDeps })
       const depLabel = unmetDeps.map(d => `#${d.number} (${d.phase})`).join('、')
       const nextPhase = todo.phase === 'queued'
         ? 'queued'
@@ -3441,6 +3591,7 @@ export function createOrchestrator({
     // along as a start note. It leaves the queue when the pause is lifted (继续 / cooldown expiry / probe).
     const quotaPause = quotaPauseForTodo(todo, resolvedAgentId)
     if (quotaPause) {
+      if (autoRework) return keepAutoReworkQueued({ quotaPause })
       const pausedPhase = todo.phase === 'queued'
         ? 'queued'
         : (canTransition(todo.phase, 'ENQUEUE') ? transitionPhase(todo.phase, 'ENQUEUE') : 'queued')
@@ -3466,6 +3617,7 @@ export function createOrchestrator({
 
     const memoryHeld = Boolean(memoryGuard?.holding())
     if (memoryHeld || occupiedBuildSlots() >= maxConcurrent) {
+      if (autoRework) return keepAutoReworkQueued({ memoryHeld })
       const nextPhase = todo.phase === 'queued'
         ? 'queued'
         : (canTransition(todo.phase, 'ENQUEUE') ? transitionPhase(todo.phase, 'ENQUEUE') : 'queued')
@@ -3601,6 +3753,31 @@ export function createOrchestrator({
     // Git and context preparation yielded. Recheck the current owner before replacing any session.
     todo = db.getTodo(todo.id)
     assertStopConfirmed(todo)
+    if (autoRework) {
+      const postPrepGuard = await checkAutoReworkGuard({
+        todoId: todo.id,
+        project,
+        baseDrift: buildBaseDrift,
+        allowedPhases: autoReworkAllowedPhases,
+        expectedReworkCount: autoReworkMeta?.expectedReworkCount ?? null,
+        expectedReviewedAt: autoReworkMeta?.expectedReviewedAt ?? null,
+        reviewSummary: autoReworkMeta?.reviewSummary || '',
+        ignoreOwnQueue: true,
+        requireSession: false,
+      })
+      if (shuttingDown || preparation.cancelled) return { cancelled: true, todo: db.getTodo(todo.id) }
+      if (!postPrepGuard.eligible) {
+        return parkBlockedAutoRework(postPrepGuard, {
+          sourceLabel: autoReworkSourceLabel,
+          reviewSummary: autoReworkMeta?.reviewSummary || '',
+          autoReworkRecovery,
+        })
+      }
+      if (db.getTodoQueueItem(todo.id)?.dispatchId !== preparation.dispatchId) return { cancelled: true, todo: db.getTodo(todo.id) }
+      todo = postPrepGuard.todo || db.getTodo(todo.id)
+      if (!todo) return { cancelled: true }
+      assertStopConfirmed(todo)
+    }
     const prevSessionId = todo.sessionId
     const readOnly = isReadOnlyAgent(builder, pick.config, 'builder')
     let sessionId = fresh ? '' : todo.sessionId
@@ -3718,6 +3895,7 @@ export function createOrchestrator({
         withPlan: Boolean(withPlan),
         triedConfigIds: buildTriedConfigs,
         instructions: buildInstructions,
+        ...(autoRework ? { autoRework: true, ...(autoReworkMeta ? { autoReworkMeta } : {}) } : {}),
       },
     })
     const runId = String(runResult?.run_id || '')
@@ -3731,6 +3909,7 @@ export function createOrchestrator({
       // Save only the inputs. Repeated restarts must not accumulate restart notices or nested headings.
       instructions: buildInstructions,
       dispatchId: preparation.dispatchId,
+      ...(autoRework ? { autoRework: true, ...(autoReworkMeta ? { autoReworkMeta } : {}) } : {}),
     })
     movedToBuilding = false
     emit('core.todo.build.started', {
@@ -3784,7 +3963,7 @@ export function createOrchestrator({
 
   // A card that is reserving, building, settling, running a gate/review, or merging never receives a
   // second concurrent rt.run() (which would clobber activeBuilds.runId and hide a stale run in session-runtime's queue).
-  function hasBuildSlot(todoId) {
+  function hasBuildSlot(todoId, { ignoreQueuedRow = false } = {}) {
     if (
       cancellingTodos.has(todoId)
       || reservingBuilds.has(todoId)
@@ -3803,7 +3982,7 @@ export function createOrchestrator({
     // replayed after the pause is lifted.
     if (quotaPauseForTodo(todo)) return false
     if (memoryGuard?.holding()) return false // #426
-    return occupiedBuildSlots() < maxConcurrentBuilds() && !db.getTodoQueueItem(todoId)
+    return occupiedBuildSlots() < maxConcurrentBuilds() && (ignoreQueuedRow || !db.getTodoQueueItem(todoId))
   }
 
   // ── #75 quota gate ──────────────────────────────────────────────────────────────────────────────────────────
@@ -4142,6 +4321,8 @@ export function createOrchestrator({
     queuedDuringRunId = '', queuedDuringDispatchId = '',
     queuedAt = 0,
     caller = '',
+    autoRework = false,
+    autoReworkMeta = null,
   }) {
     if (todo.projectSystemKey === 'adhoc') requireAdhocAgent(todo.agentId)
     const max = maxConcurrentBuilds()
@@ -4175,6 +4356,10 @@ export function createOrchestrator({
             // a post-run follow-up clears the tag so it is never wrongly superseded by the earlier run.
             queuedDuringRunId: sameMidRun ? (prev.queuedDuringRunId || midRunId) : '',
             queuedDuringDispatchId: sameMidRun ? (prev.queuedDuringDispatchId || midDispatchId) : '',
+            // #623: an explicit non-auto follow-up supersedes the auto-rework origin tag; otherwise keep it.
+            ...(autoRework
+              ? { autoRework: true, ...(autoReworkMeta ? { autoReworkMeta } : {}) }
+              : { autoRework: false, autoReworkMeta: null }),
           }
         : {
             prompt,
@@ -4184,6 +4369,7 @@ export function createOrchestrator({
             ...(midDispatchId ? { queuedDuringDispatchId: midDispatchId } : {}),
             ...((midRunId || midDispatchId) ? { queuedAt: queuedAt || clock() } : {}),
             ...(caller ? { caller } : {}),
+            ...(autoRework ? { autoRework: true, ...(autoReworkMeta ? { autoReworkMeta } : {}) } : {}),
           }
       const reasons = [...new Set([...(existing?.reason ? existing.reason.split('；') : []), reason].filter(Boolean))].join('；')
       queueItem = db.upsertTodoQueueResume({
@@ -4285,16 +4471,22 @@ export function createOrchestrator({
     return project?.systemKey !== 'adhoc' || existing?.cwd === project.repoPath
   }
 
-  async function launchOrFallbackResume({ todo, project, buildConfig, prompt, fallbackReason, previousPhase, sourceId }) {
+  async function launchOrFallbackResume({ todo, project, buildConfig, prompt, fallbackReason, previousPhase, sourceId, autoRework = false, autoReworkMeta = null }) {
     const rt = ensureRuntimeAvailable()
     const resumable = canResumeBuild(todo, project, rt, buildConfig)
     if (resumable && missingWorktree(todo, rt)) {
       db.appendTodoTimeline(todo.id, `原工作树已清理，重建后在原会话中继续（${fallbackReason}）`)
-      return startBuild({ todoId: todo.id, extraPrompt: prompt, auto: true, fromQueue: sourceId !== undefined })
+      return startBuild({
+        todoId: todo.id, extraPrompt: prompt, auto: true, fromQueue: sourceId !== undefined,
+        ...(autoRework ? { caller: 'kernel', autoRework: true, autoReworkMeta } : {}),
+      })
     }
     if (!resumable) {
       db.appendTodoTimeline(todo.id, `原会话已不可用，改用新会话执行（${fallbackReason}）`)
-      return startBuild({ todoId: todo.id, fresh: true, extraPrompt: prompt, auto: true })
+      return startBuild({
+        todoId: todo.id, fresh: true, extraPrompt: prompt, auto: true, fromQueue: sourceId !== undefined,
+        ...(autoRework ? { caller: 'kernel', autoRework: true, autoReworkMeta } : {}),
+      })
     }
     try {
       ensureWorktreeDeps(todo, project)
@@ -4317,6 +4509,7 @@ export function createOrchestrator({
           withPlan: false,
           triedConfigIds: resumeTriedConfigs,
           instructions: prompt,
+          ...(autoRework ? { autoRework: true, ...(autoReworkMeta ? { autoReworkMeta } : {}) } : {}),
         },
       })
       if (project?.systemKey === 'adhoc' && todo.lastError) db.updateTodo(todo.id, { lastError: '' })
@@ -4330,6 +4523,7 @@ export function createOrchestrator({
         withPlan: false,
         instructions: prompt,
         dispatchId: resumeDispatchId,
+        ...(autoRework ? { autoRework: true, ...(autoReworkMeta ? { autoReworkMeta } : {}) } : {}),
       }, sourceId)
       if (previousPhase === 'confirm' && !sourceId) emit('core.todo.build.started', { todo, sessionId: todo.sessionId, runId, configId: buildConfig?.id || todo.activeConfigId })
       return { resumed: true, runId, sessionId: todo.sessionId, todo: db.getTodo(todo.id) }
@@ -4355,13 +4549,58 @@ export function createOrchestrator({
     if (Number(todo?.quotaBlockedAt || 0) > 0) {
       return { queued: false, blocked: true, todo }
     }
+    const isAutoReworkItem = Boolean(item?.resume?.autoRework)
+    const autoReworkMeta = item?.resume?.autoReworkMeta || null
+    if (isAutoReworkItem) {
+      if (reservingBuilds.has(todo.id)) return { queued: false, alreadyRunning: true, todo }
+      reservingBuilds.add(todo.id)
+      let guard
+      try {
+        // #623: re-verify the unified auto-rework guard right before dequeue launch (concurrency slot release,
+        // memory pressure recovery, quota pause lift, startup recovery, or autonomy drain).
+        guard = await checkAutoReworkGuard({
+          todoId: todo.id,
+          allowedPhases: ['queued', 'review'],
+          expectedReworkCount: autoReworkMeta?.expectedReworkCount ?? null,
+          expectedReviewedAt: autoReworkMeta?.expectedReviewedAt ?? null,
+          reviewSummary: autoReworkMeta?.reviewSummary || '',
+          ignoreOwnQueue: true,
+          requireSession: false,
+        })
+      } finally {
+        reservingBuilds.delete(todo.id)
+      }
+      if (shuttingDown) return { queued: false, cancelled: true }
+      if (!guard.eligible) {
+        return parkBlockedAutoRework(guard, {
+          sourceLabel: '并发槽位/排队恢复',
+          reviewSummary: autoReworkMeta?.reviewSummary || '',
+        })
+      }
+      if (memoryGuard?.holding()) {
+        memoryHold.showBuild(todo.id)
+        return { queued: true, memoryHeld: true, todo: db.getTodo(todo.id) }
+      }
+      if (!hasBuildSlot(todo.id, { ignoreQueuedRow: true })) {
+        return { queued: true, todo: db.getTodo(todo.id) }
+      }
+      const latestQueued = db.getTodoQueueItem(todo.id)
+      const latestTodo = db.getTodo(todo.id)
+      if (!latestQueued?.resume?.autoRework || !latestTodo || !['queued', 'review'].includes(latestTodo.phase) || isCardBusy(todo.id)) {
+        return { queued: false, cancelled: true, todo: latestTodo }
+      }
+      todo = latestTodo
+    }
     const project = executionProject(todo, { resume: true })
     const { config: buildConfig } = resolveTodoBuildConfig(todo, project)
     const rt = ensureRuntimeAvailable()
     const prompt = queuedInstructionText(item)
     if (!canResumeBuild(todo, project, rt, buildConfig)) {
       db.appendTodoTimeline(todo.id, `原会话已不在，改用新会话执行排队指令（${item.reason || '续跑'}）`)
-      return startBuild({ todoId: todo.id, fresh: true, extraPrompt: prompt, auto: true, fromQueue: true })
+      return startBuild({
+        todoId: todo.id, fresh: true, extraPrompt: prompt, auto: true, fromQueue: true,
+        ...(isAutoReworkItem ? { caller: 'kernel', autoRework: true, autoReworkMeta } : {}),
+      })
     }
     // A kept-phase row (e.g. messageTodo queued while settlingRuns/activeGates moved card to review/failed)
     // must transition back to `building` before launching so settleBuildRun's isCurrentBuild matches.
@@ -4387,10 +4626,13 @@ export function createOrchestrator({
       fallbackReason: item.reason || '续跑',
       previousPhase,
       sourceId: item.dispatchId,
+      autoRework: isAutoReworkItem,
+      autoReworkMeta,
     })
-    if (launched?.runId) {
+    if (launched?.resumed && launched?.runId) {
       emit('core.todo.build.started', { todo: db.getTodo(todo.id) || updated, sessionId: todo.sessionId, runId: launched.runId, configId: buildConfig?.id || todo.activeConfigId })
     }
+    if (launched?.cancelled) return launched
     return { queued: false, resumed: true, todo: db.getTodo(todo.id) || updated, sessionId: launched?.sessionId || todo.sessionId, runId: launched?.runId || '' }
   }
 
@@ -4412,11 +4654,12 @@ export function createOrchestrator({
   // #75: the next queue row (priority DESC, created_at ASC) whose builder agent is not quota-paused. Rows of a paused
   // agent stay in todo_queue untouched (same priority and position) so they leave in their original order once
   // the pause is lifted. Rows the drain loop will discard anyway (card gone / no longer queued) are returned as-is.
-  const nextDispatchableQueueItem = () => dispatchableQueueItems().next().value || null
+  const nextDispatchableQueueItem = (skipTodoIds = null) => dispatchableQueueItems(skipTodoIds).next().value || null
 
-  function* dispatchableQueueItems() {
+  function* dispatchableQueueItems(skipTodoIds = null) {
     const pausedByAgent = new Map()
     for (const row of db.listTodoQueue()) {
+      if (skipTodoIds?.has(row.todoId)) continue
       const todo = db.getTodo(row.todoId)
       if (todo && (isCardBusy(todo.id) || pendingCardStop(todo))) continue
       const live = todo && (todo.phase === 'queued' || (row.resume?.keepPhase && !isTerminalPhase(todo.phase)))
@@ -4465,8 +4708,9 @@ export function createOrchestrator({
     }
     const maxConcurrent = maxConcurrentBuilds()
     const started = []
+    const attemptedTodoIds = new Set()
     for (const launch = openDrainHandle(handle); !shuttingDown && !memoryGuard?.holding() && occupiedBuildSlots() < maxConcurrent && !drainHandleEnded(launch);) { // #64 detached launch
-      const next = nextDispatchableQueueItem()
+      const next = nextDispatchableQueueItem(attemptedTodoIds)
       if (!next) break
       const todo = db.getTodo(next.todoId)
       const keepPhase = Boolean(next.resume?.keepPhase && todo && !isTerminalPhase(todo.phase))
@@ -4490,7 +4734,11 @@ export function createOrchestrator({
           })
         // #75: the start was gated after all (row re-queued by startBuild) → stop this pass instead of spinning.
         if (res?.quotaPaused || res?.memoryHeld) break
-        if (!res?.cancelled && !res?.alreadyRunning) started.push(res)
+        if (res?.queued || res?.alreadyRunning) {
+          attemptedTodoIds.add(todo.id)
+          continue
+        }
+        if (!res?.cancelled) started.push(res)
       } catch (err) {
         if (shuttingDown) break
         db.removeTodoFromQueue(todo.id)
@@ -4534,7 +4782,18 @@ export function createOrchestrator({
   // configId / explicitConfig / triedConfigIds are set by the failover paths: they start the fallback config that
   // selectNextFallbackConfig chose (otherwise pickStartConfig goes back to the config that has just failed when
   // modelCooldownMinutes=0) and carry the configs already tried in this round.
-  async function runIndependentReview({ todoId, reviewerAgentId = '', caller = 'user', configId = '', explicitConfig = false, triedConfigIds = [] }) {
+  async function runIndependentReview({
+    todoId,
+    reviewerAgentId = '',
+    caller = 'user',
+    configId = '',
+    explicitConfig = false,
+    triedConfigIds = [],
+    autoReview = false,
+    autoReviewFailover = false,
+    autoReviewRecovery = '',
+    fromMemoryHold = false,
+  }) {
     if (shuttingDown) return { cancelled: true }
     if (memoryGuard) { // #426
       await memoryGuard.check()
@@ -4555,6 +4814,25 @@ export function createOrchestrator({
     if (!project) throw new Error(`Project not found: ${todo.projectId}`)
     const rt = ensureRuntimeAvailable()
 
+    const autoReviewAllowedPhases = autoReviewRecovery === 'restart_resume'
+      ? ['failed', 'review']
+      : (autoReviewFailover ? ['review', 'reviewing'] : ['review'])
+    if (autoReview) {
+      // #623: unified guard before memory-hold AND on delayed recovery (memoryHold / KV restart / failover / restart_resume / heal_reopen).
+      const preGuard = await checkAutoReviewGuard({
+        todoId: todo.id,
+        project,
+        allowedPhases: autoReviewAllowedPhases,
+      })
+      if (shuttingDown) return { cancelled: true }
+      if (!preGuard.eligible) {
+        if (preGuard.reason === 'queued_followup') return { ok: true, cancelled: true, guardBlocked: true, reason: preGuard.reason, todo: preGuard.todo }
+        return parkBlockedAutoReview(preGuard, { fromMemoryHold, autoReviewFailover, autoReviewRecovery })
+      }
+      todo = preGuard.todo || db.getTodo(todoId)
+      if (!todo) throw new Error(`Todo not found: ${todoId}`)
+    }
+
     const revCheck = validateChiefReviewerDispatch({
       project,
       todo,
@@ -4564,7 +4842,7 @@ export function createOrchestrator({
     })
     const reviewer = pickAgentByRole(revCheck.reviewerAgentId || todo.reviewerAgentId || project.reviewerAgentId, 'reviewer', project.accountId)
     if (!reviewer) throw new Error('未找到可用的独立审查官 Agent')
-    if (caller === 'chief') {
+    if (caller === 'chief' || caller === 'kernel') {
       if (reviewer.role !== 'reviewer') {
         throw Object.assign(
           new Error(`「${reviewer.name} (${reviewer.id})」角色为 ${reviewer.role}，不是只读独立审查官（role=reviewer），拒绝启动审查。`),
@@ -4591,7 +4869,12 @@ export function createOrchestrator({
       // A failed review that starts over on another model waits as well, but not in `reviewing`: without a run the
       // watchdog takes the card for an orphan. Any other phase has to allow a review now, not when memory is back.
       if (todo.phase === 'reviewing' && !activeReviews.has(todo.id)) todo = db.updateTodo(todo.id, { phase: transitionPhase(todo.phase, 'CANCEL') })
-      return memoryHold.holdReview(todo, { reviewerAgentId, caller, configId, explicitConfig, triedConfigIds })
+      return memoryHold.holdReview(todo, {
+        reviewerAgentId, caller, configId, explicitConfig, triedConfigIds,
+        ...(autoReview ? { autoReview: true } : {}),
+        ...(autoReviewFailover ? { autoReviewFailover: true } : {}),
+        ...(autoReviewRecovery ? { autoReviewRecovery } : {}),
+      })
     }
     const preparation = beginPreparation(todo.id, 'review')
     reservingReviews.set(todo.id, (reservingReviews.get(todo.id) || 0) + 1)
@@ -4662,6 +4945,25 @@ export function createOrchestrator({
       if (todo.worktreePath) binding = await readBinding()
       if (shuttingDown) return { cancelled: true }
       baseReviewTodo = db.getTodo(todo.id)
+      if (stalePreparation(baseReviewTodo) || activeReviews.has(todo.id)) return { cancelled: true, todo: baseReviewTodo }
+    }
+    if (autoReview) {
+      // #623: re-verify the unified guard after async git snapshot/binding before mutating phase or closing cards.
+      const liveBindingWithUi = binding ? await attachUiChangeSinceConfirm(baseReviewTodo, project, binding) : null
+      if (shuttingDown || preparation.cancelled) return { cancelled: true, todo: db.getTodo(todo.id) }
+      const postGitGuard = await checkAutoReviewGuard({
+        todoId: baseReviewTodo.id,
+        project,
+        liveBinding: liveBindingWithUi,
+        baseDrift: reviewBaseDrift,
+        allowedPhases: autoReviewAllowedPhases,
+      })
+      if (shuttingDown || preparation.cancelled) return { cancelled: true, todo: db.getTodo(todo.id) }
+      if (!postGitGuard.eligible) {
+        if (postGitGuard.reason === 'queued_followup') return { ok: true, cancelled: true, guardBlocked: true, reason: postGitGuard.reason, todo: postGitGuard.todo }
+        return parkBlockedAutoReview(postGitGuard, { fromMemoryHold, autoReviewFailover, autoReviewRecovery, baseDrift: reviewBaseDrift })
+      }
+      baseReviewTodo = postGitGuard.todo || db.getTodo(todo.id)
       if (stalePreparation(baseReviewTodo) || activeReviews.has(todo.id)) return { cancelled: true, todo: baseReviewTodo }
     }
     // 从最后一次核对到登记会话不再让出事件循环，阶段和时间线均取自最新卡片。
@@ -4747,7 +5049,14 @@ export function createOrchestrator({
           ...(pick.crossFamily ? { crossFamily: pick.crossFamily } : {}),
           ...(pick.quota ? { quotaProviderId: pick.quota.providerId, quotaResetAt: pick.quota.resetAt } : {}),
         }] : []),
-        { at: Date.now(), reviewDispatchId: preparation.dispatchId, event: `启动独立审查：${reviewer.name} / ${formatConfigLabel(pick.config, pick.index)}`, kind: 'review.start', routing: reviewRoutingFacts },
+        {
+          at: Date.now(),
+          reviewDispatchId: preparation.dispatchId,
+          event: `启动独立审查：${reviewer.name} / ${formatConfigLabel(pick.config, pick.index)}`,
+          kind: 'review.start',
+          routing: reviewRoutingFacts,
+          ...(autoReview ? { autoReview: true } : {}),
+        },
         ...(reviewHandoff?.git?.note ? [{
           at: clock(),
           reviewDispatchId: preparation.dispatchId,
@@ -4807,6 +5116,7 @@ export function createOrchestrator({
         triedConfigIds: reviewTriedConfigs,
         routing: reviewRoutingMeta,
         handoff: activeHandoffMeta,
+        ...(autoReview ? { autoReview: true } : {}),
       },
     })
     const runId = String(runResult?.run_id || '')
@@ -4815,6 +5125,7 @@ export function createOrchestrator({
       sessionId: session.id,
       agentId: reviewer.id,
       configId: pick.config.id,
+      ...(autoReview ? { autoReview: true } : {}),
       triedConfigIds: reviewTriedConfigs,
       targetHeadSha: headSha,
       dispatchId: preparation.dispatchId,
@@ -5850,6 +6161,247 @@ export function createOrchestrator({
     })
   }
 
+  function pickReviewerForAutoReview(todo, project) {
+    const reviewer = pickAgentByRole(todo?.reviewerAgentId || project?.reviewerAgentId, 'reviewer', project?.accountId)
+    if (!reviewer || reviewer.role !== 'reviewer') return null
+    if (todo?.agentId && reviewer.id === todo.agentId) return null
+    return reviewer
+  }
+
+  // #623: Shared guards for autoReviewAfterGate & autoReworkOnChangesRequested. Every entry AND every
+  // delayed/resumed launch path (memory-hold recovery, concurrency dequeue, review failover, startBuild fallback)
+  // calls these exact functions so active decision/plan cards (open + put_aside), uiConfirmPending, deploy redline,
+  // testGate.passed, reworkLimit, and project toggles can never be bypassed across asynchronous waits.
+  const hasActiveDecisionOrPlanCard = todoId => Boolean(
+    db.findActiveCard({ todoId, kind: 'decision' }) || db.findActiveCard({ todoId, kind: 'plan' }),
+  )
+
+  function formatAutoGuardReason(reason) {
+    const map = {
+      pending_decision: '存在未裁决或暂搁的决策/方案卡',
+      ui_confirm_pending: '存在待人工确认的 UI 改动',
+      deploy_pending: '受部署人工红线保护',
+      gate_not_passed: '测试门禁未通过或未执行',
+      disabled: '项目已关闭自动直通开关',
+      at_max_auto_reworks: '已达自动返工上限',
+      consecutive_rework_ceiling: '已达连续自动返工上限（第 3 次须总管换策略）',
+      empty_feedback: '审查意见缺少具体必改项',
+      phase_changed: '任务阶段已变化',
+      verdict_changed: '审查结论已变化',
+      rework_count_changed: '返工计数已变化',
+      review_changed: '审查记录已变化',
+      snapshot_unavailable: '交付快照不可读',
+      no_runtime: '运行时未就绪',
+      no_session: '缺少可续跑会话',
+    }
+    return map[reason] || String(reason || '安全守卫拦截')
+  }
+
+  async function resolveLiveUiBinding(todoRow, proj, liveBinding = null) {
+    if (!todoRow?.worktreePath || isWorkspaceProject(proj)) return null
+    try {
+      const freshBinding = await readReviewBinding(todoRow.worktreePath, { repoPath: proj.repoPath })
+      if (shuttingDown || disposed) return null
+      if (
+        freshBinding
+        && liveBinding
+        && freshBinding.headSha === liveBinding.headSha
+        && Boolean(freshBinding.clean) === Boolean(liveBinding.clean)
+        && typeof liveBinding.uiChangedSinceConfirm === 'boolean'
+      ) {
+        return { ...freshBinding, uiChangedSinceConfirm: liveBinding.uiChangedSinceConfirm }
+      }
+      if (freshBinding) {
+        return await attachUiChangeSinceConfirm(todoRow, proj, freshBinding)
+      }
+      return null
+    } catch {
+      return null
+    }
+  }
+
+  async function checkAutoReviewGuard({
+    todoId,
+    project = null,
+    liveBinding = null,
+    baseDrift = null,
+    allowedPhases = ['review'],
+    ignoreQueue = false,
+  } = {}) {
+    const cur = db.getTodo(todoId)
+    if (!cur) return { eligible: false, reason: 'missing', todo: null, project: null, liveBinding: null, snapshot: null }
+    const curProject = db.getProject(cur.projectId) || project
+    if (Array.isArray(allowedPhases) && !allowedPhases.includes(cur.phase)) {
+      return { eligible: false, reason: 'phase_changed', todo: cur, project: curProject, liveBinding: null, snapshot: null }
+    }
+    const isRepoCode = Boolean(cur.worktreePath && !isWorkspaceProject(curProject))
+    const effectiveBinding = isRepoCode ? await resolveLiveUiBinding(cur, curProject, liveBinding) : null
+    if (shuttingDown || disposed) return { eligible: false, reason: 'stopping', todo: cur, project: curProject, liveBinding: effectiveBinding, snapshot: null }
+    const latest = db.getTodo(todoId)
+    if (!latest) return { eligible: false, reason: 'missing', todo: null, project: curProject, liveBinding: effectiveBinding, snapshot: null }
+    const latestProject = db.getProject(latest.projectId) || curProject
+    let freshSnap = null
+    try {
+      freshSnap = buildHostDeliverySnapshotSync(
+        { ...latest, phase: 'review' },
+        { liveBinding: effectiveBinding, baseDrift },
+      )
+    } catch {
+      freshSnap = null
+    }
+    const check = evaluateAutoReviewEligibility({
+      todo: latest,
+      project: latestProject,
+      hasRepoCode: Boolean(latest.worktreePath && !isWorkspaceProject(latestProject)),
+      confirmed: false,
+      readySnap: freshSnap,
+      hasOpenDecisionCard: hasActiveDecisionOrPlanCard(todoId),
+      hasQueuedFollowUp: ignoreQueue ? false : Boolean(db.getTodoQueueItem?.(todoId)),
+      hasRuntime: Boolean(runtime),
+      allowedPhases,
+    })
+    return { ...check, todo: latest, project: latestProject, liveBinding: effectiveBinding, snapshot: freshSnap }
+  }
+
+  async function checkAutoReworkGuard({
+    todoId,
+    project = null,
+    liveBinding = null,
+    baseDrift = null,
+    allowedPhases = ['review'],
+    expectedReworkCount = null,
+    expectedReviewedAt = null,
+    reviewSummary = '',
+    ignoreOwnQueue = false,
+    requireSession = true,
+  } = {}) {
+    const cur = db.getTodo(todoId)
+    if (!cur) return { eligible: false, reason: 'missing', todo: null, project: null, liveBinding: null, snapshot: null }
+    const curProject = db.getProject(cur.projectId) || project
+    if (Array.isArray(allowedPhases) && !allowedPhases.includes(cur.phase)) {
+      return { eligible: false, reason: 'phase_changed', todo: cur, project: curProject, liveBinding: null, snapshot: null }
+    }
+    const isRepoCode = Boolean(cur.worktreePath && !isWorkspaceProject(curProject))
+    const effectiveBinding = (isRepoCode || liveBinding)
+      ? await resolveLiveUiBinding(cur, curProject, liveBinding)
+      : null
+    if (shuttingDown || disposed) return { eligible: false, reason: 'stopping', todo: cur, project: curProject, liveBinding: effectiveBinding, snapshot: null }
+    const latest = db.getTodo(todoId)
+    if (!latest) return { eligible: false, reason: 'missing', todo: null, project: curProject, liveBinding: effectiveBinding, snapshot: null }
+    const latestProject = db.getProject(latest.projectId) || curProject
+    let freshSnap = null
+    try {
+      freshSnap = buildHostDeliverySnapshotSync(
+        { ...latest, phase: 'review' },
+        { liveBinding: effectiveBinding, baseDrift },
+      )
+    } catch {
+      freshSnap = null
+    }
+    const maxAutoReworks = db.getSettings().maxAutoReworks ?? REWORK_STREAK_THRESHOLD
+    const effectiveTodo = requireSession ? latest : { ...latest, sessionId: latest.sessionId || '__fallback__' }
+    const existingQueueRow = db.getTodoQueueItem?.(todoId) || null
+    const hasQueuedFollowUp = ignoreOwnQueue
+      ? Boolean(existingQueueRow && existingQueueRow.status === 'queued' && existingQueueRow.resume && !existingQueueRow.resume.autoRework)
+      : Boolean(existingQueueRow)
+    const check = evaluateAutoReworkEligibility({
+      todo: effectiveTodo,
+      project: latestProject,
+      parsed: { summary: reviewSummary || latest.review?.summary || '' },
+      nextReworkCount: Number(latest.reworkCount || 0),
+      maxAutoReworks,
+      reviewSnap: freshSnap,
+      hasOpenDecisionCard: hasActiveDecisionOrPlanCard(todoId),
+      hasQueuedFollowUp,
+      hasRuntime: Boolean(runtime),
+      allowedPhases,
+      expectedVerdict: 'CHANGES_REQUESTED',
+      expectedReworkCount,
+      expectedReviewedAt,
+    })
+    return { ...check, todo: latest, project: latestProject, liveBinding: effectiveBinding, snapshot: freshSnap, maxAutoReworks }
+  }
+
+  async function parkBlockedAutoReview(guard, { fromMemoryHold = false, autoReviewFailover = false, autoReviewRecovery = '', baseDrift = null } = {}) {
+    if (shuttingDown || disposed || !guard?.todo?.id) {
+      return { ok: true, cancelled: true, guardBlocked: true, reason: guard?.reason || '', todo: guard?.todo || null }
+    }
+    const todoId = guard.todo.id
+    let latest = db.getTodo(todoId)
+    if (!latest) return { ok: true, cancelled: true, guardBlocked: true, reason: guard.reason, todo: null }
+    const reasonText = formatAutoGuardReason(guard.reason)
+    const prefix = fromMemoryHold
+      ? '内存恢复后'
+      : (autoReviewRecovery === 'restart_resume'
+          ? '内核重启续审前'
+          : (autoReviewRecovery === 'heal_reopen'
+              ? '停滞自愈重开前'
+              : (autoReviewFailover ? '审查故障换模前' : '门禁通过后')))
+    const timelineMsg = `${prefix}自动送审被安全守卫拦截（${reasonText}），已保留用户卡片并停靠待处理`
+    if (autoReviewFailover && latest.phase === 'reviewing' && !activeReviews.has(todoId)) {
+      latest = db.updateTodo(todoId, {
+        phase: transitionPhase(latest.phase, 'CANCEL'),
+        timeline: [...(latest.timeline || []), { at: clock(), event: timelineMsg }],
+      })
+    } else if (autoReviewRecovery === 'restart_resume' && latest.phase === 'failed') {
+      latest = db.updateTodo(todoId, {
+        phase: 'review',
+        lastError: '',
+        timeline: [...(latest.timeline || []), { at: clock(), event: timelineMsg }],
+      })
+    } else if (latest.phase === 'review') {
+      latest = db.appendTodoTimeline(todoId, timelineMsg)
+    }
+    if (latest.phase === 'review') {
+      const baseWake = codeBuildWake({ hasRepoCode: true, todo: latest })
+      await wakeManagingTopic(
+        latest,
+        'build_completed',
+        `${baseWake}\n（${prefix}自动送审未启动：${reasonText}）`,
+        baseDrift ? { baseDrift } : undefined,
+      )
+    }
+    return { ok: true, cancelled: true, guardBlocked: true, reason: guard.reason, todo: db.getTodo(todoId) || latest }
+  }
+
+  async function parkBlockedAutoRework(guard, { sourceLabel = '并发槽位/排队恢复', reviewSummary = '', autoReworkRecovery = '' } = {}) {
+    if (shuttingDown || disposed || !guard?.todo?.id) {
+      return { queued: false, cancelled: true, guardBlocked: true, reason: guard?.reason || '', todo: guard?.todo || null }
+    }
+    const todoId = guard.todo.id
+    db.removeTodoFromQueue(todoId)
+    let latest = db.getTodo(todoId)
+    if (!latest) return { queued: false, cancelled: true, guardBlocked: true, reason: guard.reason, todo: null }
+    const reasonText = formatAutoGuardReason(guard.reason)
+    const timelineMsg = `${sourceLabel}自动返工被安全守卫拦截（${reasonText}），已保留用户卡片并停靠待处理`
+    const shouldParkToReview = latest.phase === 'queued'
+      || (latest.phase === 'building' && !activeBuilds.has(todoId))
+      || (autoReworkRecovery === 'restart_resume' && latest.phase === 'failed')
+      || (autoReworkRecovery === 'heal_reopen' && latest.phase === 'todo')
+      || (autoReworkRecovery === 'failover' && latest.phase === 'failed')
+    if (shouldParkToReview) {
+      latest = db.updateTodo(todoId, {
+        phase: 'review',
+        ...(latest.phase === 'failed' ? { lastError: '' } : {}),
+        timeline: [...(latest.timeline || []), { at: clock(), event: timelineMsg }],
+      })
+    } else if (latest.phase === 'review' || latest.phase === 'confirm') {
+      latest = db.appendTodoTimeline(todoId, timelineMsg)
+    }
+    if (latest.phase === 'review') {
+      const pivotNotice = changesRequestedNotice(Number(latest.reworkCount || 0))
+      const summaryText = reviewSummary || latest.review?.summary || ''
+      const detail = [
+        `${sourceLabel}自动返工未启动：${reasonText}`,
+        pivotNotice,
+        summaryText,
+        formatReviewSummaryTruncationNote(latest.review, latest),
+      ].filter(Boolean).join('\n')
+      await wakeManagingTopic(latest, 'review_changes_requested', detail)
+    }
+    return { queued: false, cancelled: true, guardBlocked: true, guardNotified: true, reason: guard.reason, todo: db.getTodo(todoId) || latest }
+  }
+
   async function reviewConfirmedUi(todo, note = '') {
     const project = db.getProject(todo.projectId)
     const reviewer = pickAgentByRole(todo.reviewerAgentId || project?.reviewerAgentId, 'reviewer', project?.accountId)
@@ -6680,13 +7232,53 @@ export function createOrchestrator({
     return instruct('request_changes', sendBackForChanges, input)
   }
 
+  async function autoReworkTodo({ todoId, note = '', expectedReworkCount = null, expectedReviewedAt = null, liveBinding = null }) {
+    return sendBackForChanges({
+      todoId,
+      note,
+      caller: 'kernel',
+      autoRework: true,
+      expectedReworkCount,
+      expectedReviewedAt,
+      liveBinding,
+    })
+  }
+
   async function messageTodo(input) {
     return instruct('message_todo', sendInstruction, input)
   }
 
-  async function sendBackForChanges({ todoId, note = '', caller = 'user', humanApproved = false, closeCardIds }) {
-    const found = db.getTodo(todoId)
+  async function sendBackForChanges({
+    todoId,
+    note = '',
+    caller = 'user',
+    humanApproved = false,
+    closeCardIds,
+    autoRework = false,
+    expectedReworkCount = null,
+    expectedReviewedAt = null,
+    liveBinding = null,
+  }) {
+    let found = db.getTodo(todoId)
     if (!found) throw new Error(`Todo not found: ${todoId}`)
+    if (autoRework) {
+      if (memoryGuard) {
+        await memoryGuard.check()
+        if (shuttingDown) return { ok: true, cancelled: true, todo: db.getTodo(todoId) || found }
+      }
+      const preGuard = await checkAutoReworkGuard({
+        todoId,
+        liveBinding,
+        allowedPhases: ['review'],
+        expectedReworkCount,
+        expectedReviewedAt,
+      })
+      if (shuttingDown || !preGuard.eligible) {
+        return { ok: true, cancelled: true, guardBlocked: !shuttingDown, reason: preGuard.reason, todo: preGuard.todo || found }
+      }
+      found = preGuard.todo || found
+      liveBinding = preGuard.liveBinding ?? liveBinding
+    }
     assertStopConfirmed(found)
     assertDecisionsGivenUp(todoId, caller, closeCardIds)
     const todo = enforceQuotaBlock(found, { automatic: caller !== 'user' }) // #75
@@ -6700,6 +7292,9 @@ export function createOrchestrator({
       transitionPhase(todo.phase, 'REQUEST_CHANGES')
     }
     const willRun = Boolean(runtime && (todo.sessionId || db.getTodoQueueItem(todo.id)?.status === 'held'))
+    if (autoRework && !willRun) {
+      throw Object.assign(new Error('缺少可续跑的构建会话，无法自动返工'), { status: 409 })
+    }
     assertNotCancelling(todo.id)
     const pendingReview = activeReviews.get(todo.id)
     if (pendingReview) await stopReviewForReplacement(todo.id, pendingReview)
@@ -6740,8 +7335,23 @@ export function createOrchestrator({
         }
         if (shuttingDown) return { cancelled: true }
       }
-      const latestRaw = db.getTodo(todo.id)
+      let latestRaw = db.getTodo(todo.id)
       if (!latestRaw) throw new Error(`Todo not found: ${todoId}`)
+      if (autoRework) {
+        const postGuard = await checkAutoReworkGuard({
+          todoId,
+          project,
+          liveBinding,
+          baseDrift: reworkBaseDrift,
+          allowedPhases: ['review'],
+          expectedReworkCount,
+          expectedReviewedAt,
+        })
+        if (shuttingDown || !postGuard.eligible) {
+          return { ok: true, cancelled: true, guardBlocked: !shuttingDown, reason: postGuard.reason, todo: postGuard.todo || latestRaw }
+        }
+        latestRaw = postGuard.todo || latestRaw
+      }
       assertAdhocAgentUnchanged(todo, latestRaw.agentId)
       const latestTodo = enforceQuotaBlock(latestRaw, { automatic: caller !== 'user' })
       if (latestTodo.phase === 'merging' || inFlightMerges.has(todo.id) || isTerminalPhase(latestTodo.phase)) {
@@ -6768,28 +7378,74 @@ export function createOrchestrator({
         // (tests/prompts/docs/evidence/backend) do not force duplicate UI confirmation when opt-in
         // `requireUiConfirm` is enabled; git diff against uiConfirmedSha re-triggers only if UI files change.
         ...(!preserveGitUiConfirm ? { uiConfirmedAt: 0, uiConfirmedSha: '' } : {}),
-        reworkCount: Number(latestTodo.reworkCount || 0) + 1,
+        ...(autoRework ? {} : { reworkCount: Number(latestTodo.reworkCount || 0) + 1 }),
         ...(redline.newlyApproved ? { deployApprovedAt: redline.approvedAt } : {}),
         ...(latestTodo.sessionId && runtime && !buildOrMergeBusy ? { modelState: resetModelStateForTurn(latestTodo, buildConfig) } : {}),
         timeline: [
           ...(latestTodo.timeline || []),
           ...(redline.newlyApproved ? [{ at: redline.approvedAt, event: '用户已人工放行部署红线' }] : []),
-          { at: Date.now(), kind: 'build.rework', event: `要求返工：${note || '请按意见修改'}` },
-          ...(reworkBaseDrift?.notice ? [{ at: Date.now(), event: reworkBaseDrift.notice }] : []),
+          {
+            at: clock(),
+            kind: 'build.rework',
+            ...(autoRework ? { auto: true } : {}),
+            event: autoRework ? `自动直通返工：${note || '请按审查意见修改'}` : `要求返工：${note || '请按意见修改'}`,
+          },
+          ...(reworkBaseDrift?.notice ? [{ at: clock(), event: reworkBaseDrift.notice }] : []),
         ],
       }
       const updated = db.updateTodo(todo.id, changePatch)
       settleSupersededCardsForTodo(todo.id, {
-        kinds: ['delivery', 'plan', ...(latestTodo.phase === 'confirm' && caller !== 'user' ? ['decision'] : [])], via: 'request_changes', actor: caller,
+        kinds: ['delivery', 'plan', ...(latestTodo.phase === 'confirm' && caller !== 'user' ? ['decision'] : [])],
+        via: autoRework ? 'auto_rework' : 'request_changes',
+        actor: caller,
       })
       if (willRun) {
+        const autoReworkMeta = autoRework
+          ? {
+              expectedReworkCount: updated.reworkCount,
+              expectedReviewedAt: Number(updated.review?.reviewedAt || 0),
+              reviewSummary: String(updated.review?.summary || ''),
+            }
+          : null
         const sessionContext = followUpSessionContext({
           todo: updated, project, runtime, adapter: adapterForEngine(runtime.getSession?.(updated.sessionId)?.agent),
           direct: admitted && canResumeBuild(updated, project, runtime, buildConfig),
         })
         const prompt = buildFollowUpPrompt({ todo: updated, project, trigger: '返工', queued: !admitted, note, testGate: updated.testGate, review: updated.review, baseDrift: reworkBaseDrift, sessionContext })
-        if (!admitted) return { ok: true, ...(await queueResume(updated, { reason: '要求返工', prompt, keepPhase, rework: true })) }
-        await launchOrFallbackResume({ todo: updated, project, buildConfig, prompt, fallbackReason: '要求返工', previousPhase: latestTodo.phase })
+        if (!admitted) {
+          return {
+            ok: true,
+            ...(await queueResume(updated, {
+              reason: autoRework ? '自动返工' : '要求返工',
+              prompt,
+              keepPhase,
+              rework: true,
+              autoRework,
+              autoReworkMeta,
+            })),
+          }
+        }
+        const launched = await launchOrFallbackResume({
+          todo: updated,
+          project,
+          buildConfig,
+          prompt,
+          fallbackReason: autoRework ? '自动返工' : '要求返工',
+          previousPhase: latestTodo.phase,
+          autoRework,
+          autoReworkMeta,
+        })
+        if (autoRework && launched?.resumed && launched?.runId) {
+          emit('core.todo.build.started', {
+            todo: db.getTodo(todo.id) || updated,
+            sessionId: launched.sessionId || updated.sessionId,
+            runId: launched.runId,
+            configId: buildConfig?.id || updated.activeConfigId,
+          })
+        }
+        if (autoRework && (launched?.cancelled || launched?.queued)) {
+          return { ok: true, ...launched }
+        }
       }
       return { ok: true, todo: db.getTodo(todo.id) || updated }
     } finally {
@@ -7902,6 +8558,8 @@ export function createOrchestrator({
     const warnMs = Math.max(1000, Number(s.buildStallWarnMs || 10 * 60 * 1000))
     const healMs = Math.max(warnMs + 1000, Number(s.buildStallHealMs || 30 * 60 * 1000))
     const cooldownMs = Math.max(1000, Number(s.buildStallCooldownMs || 5 * 60 * 1000))
+    const toolNoProgressMs = Math.max(1000, Number(s.buildStallToolNoProgressMs || DEFAULT_STALL_TOOL_NO_PROGRESS_MS))
+    const toolMaxMs = Math.max(healMs, toolNoProgressMs, Number(s.buildStallToolMaxMs || DEFAULT_STALL_TOOL_MAX_MS))
     const rawFirst = firstResponseTimeoutMs !== undefined && firstResponseTimeoutMs !== null
       ? Number(firstResponseTimeoutMs)
       : Number(s.firstResponseTimeoutMs || DEFAULT_FIRST_RESPONSE_TIMEOUT_MS)
@@ -7911,7 +8569,188 @@ export function createOrchestrator({
       warnMs,
       healMs,
       cooldownMs,
+      toolNoProgressMs,
+      toolMaxMs,
       firstResponseMs,
+    }
+  }
+
+  // #613 Decouple long-running tool execution from silence hard-heal:
+  // when openTools > 0, independently evaluate two orthogonal channels:
+  //   Channel A: OS process-tree attribution & CPU/IO delta (utime+stime, cutime+cstime, Linux wchar, new children)
+  //   Channel B: per-session output stream delta (ioBytes from stderr / ACP tool_call_update / stream-json / pi-rpc)
+  // Progress on EITHER channel suppresses hard-heal (keeping soft warn only) until toolMaxMs (4h cap).
+  // Only when neither channel shows progress for toolNoProgressMs (15m):
+  //   - complete observation -> hard-heal at silentMs >= healMs (30m, tool_no_progress)
+  //   - incomplete/unavailable/ambiguous observation -> fail-safe degrade to effectiveHealMs (60m, tool_silent_fallback).
+  async function evaluateOpenToolStall({ todoId, todo, entry, openTools, now, silentMs, effectiveHealMs, cfg, getTickProcessTable }) {
+    if (entry.toolWindowStartedAt == null) entry.toolWindowStartedAt = entry.lastActivityAt ?? now
+    const toolElapsedMs = Math.max(silentMs, now - entry.toolWindowStartedAt)
+    const toolMaxExceeded = toolElapsedMs >= cfg.toolMaxMs
+
+    if (!entry.toolProbe) {
+      entry.toolProbe = {
+        lastProgressAt: entry.lastActivityAt || now,
+        everObservedProc: false,
+        everObservedIo: false,
+        everProgressed: false,
+        knownKeys: new Set(),
+        prevProcs: null,
+        prevIoBytes: null,
+        active: false,
+        lastPids: [],
+        probeOk: false,
+      }
+    }
+    const probe = entry.toolProbe
+    if (!(probe.knownKeys instanceof Set)) probe.knownKeys = new Set()
+    if (entry.lastActivityAt > probe.lastProgressAt) {
+      probe.lastProgressAt = entry.lastActivityAt
+    }
+
+    // Rule 0: Absolute hard ceiling always applies regardless of process/output/ACP progress.
+    if (toolMaxExceeded) {
+      probe.active = false
+      return {
+        shouldHeal: true,
+        healReason: 'tool_max_exceeded',
+        toolActive: false,
+        toolElapsedMs,
+        noProgressMs: Math.max(0, now - probe.lastProgressAt),
+      }
+    }
+
+    let sample = null
+    try {
+      const processInfo = typeof runtime?.getSessionProcessInfo === 'function'
+        ? runtime.getSessionProcessInfo(entry.sessionId)
+        : null
+      if (typeof probeToolActivity === 'function') {
+        sample = await probeToolActivity({
+          todoId,
+          sessionId: entry.sessionId,
+          worktreePath: todo?.worktreePath || '',
+          openTools,
+          processInfo,
+          knownKeys: probe.knownKeys,
+          getProcessTable: getTickProcessTable,
+          now,
+        })
+      } else if (processInfo) {
+        const table = processInfo.pid ? await getTickProcessTable() : null
+        sample = await selectSessionToolProcesses(table, processInfo, {
+          worktreePath: todo?.worktreePath || '',
+          knownKeys: probe.knownKeys,
+        })
+      }
+    } catch {
+      sample = null
+    }
+
+    const sampleObj = sample && typeof sample === 'object' ? sample : null
+    const sampleAmbiguous = Boolean(sampleObj?.ambiguous)
+    const procAvailable = typeof sampleObj?.processAvailable === 'boolean'
+      ? sampleObj.processAvailable
+      : Boolean(sampleObj?.available && sampleObj.procs instanceof Map)
+    const procExpected = typeof sampleObj?.processExpected === 'boolean'
+      ? sampleObj.processExpected
+      : procAvailable
+    const currIoBytes = typeof sampleObj?.ioBytes === 'number' && Number.isFinite(sampleObj.ioBytes) && sampleObj.ioBytes >= 0
+      ? sampleObj.ioBytes
+      : null
+    const ioAvailable = currIoBytes !== null
+
+    // Channel A: Process-tree observation (never discarded by Channel B; never early-exits before Channel B).
+    let procBaseline = false
+    let procProgressed = false
+    if (procAvailable && sampleObj.procs instanceof Map) {
+      const procDiff = diffProcessTreeActivity(
+        probe.prevProcs ? { procs: probe.prevProcs, ioBytes: null } : null,
+        { procs: sampleObj.procs, ioBytes: null },
+      )
+      procBaseline = procDiff.baseline
+      procProgressed = !procBaseline && (procDiff.cpuDeltaMs > 0 || procDiff.ioWriteDelta > 0 || procDiff.newProcCount > 0)
+      probe.prevProcs = sampleObj.procs
+      probe.lastPids = Array.isArray(sampleObj.pids) ? sampleObj.pids : [...sampleObj.procs.values()].map(p => p.pid)
+      if (sampleObj.procs.size > 0) {
+        probe.everObservedProc = true
+        probe.knownKeys = new Set(sampleObj.procs.keys())
+      } else if (!sampleAmbiguous) {
+        probe.knownKeys.clear()
+      }
+      if (procDiff.ioWriteDelta > 0) probe.everObservedIo = true
+    }
+
+    // Channel B: Per-session output counter (ALWAYS evaluated independently even when process attribution failed/ambiguous).
+    let ioBaseline = false
+    let ioProgressed = false
+    if (ioAvailable) {
+      if (probe.prevIoBytes === null) {
+        ioBaseline = true
+      } else if (currIoBytes > probe.prevIoBytes) {
+        ioProgressed = true
+        probe.everObservedIo = true
+      }
+      probe.prevIoBytes = currIoBytes
+    }
+
+    probe.probeOk = procAvailable || ioAvailable
+    const anyProgressed = procProgressed || ioProgressed
+    if (anyProgressed) {
+      probe.everProgressed = true
+      probe.lastProgressAt = now
+    }
+    const noProgressMs = Math.max(0, now - probe.lastProgressAt)
+    const observed = probe.everObservedProc || probe.everObservedIo
+    const completeObservation = (procAvailable && !sampleAmbiguous) || (!procExpected && ioAvailable)
+
+    // Rule 1: Any confirmed progress within toolNoProgressMs (from own process tree OR session output) suppresses hard-heal.
+    if (observed && (anyProgressed || noProgressMs < cfg.toolNoProgressMs)) {
+      probe.active = Boolean(probe.everProgressed)
+      return {
+        shouldHeal: false,
+        healReason: '',
+        toolActive: probe.active,
+        toolElapsedMs,
+        noProgressMs,
+      }
+    }
+
+    // Rule 2: First baseline sample for an active channel — wait one tick before judging delta.
+    if ((procBaseline && procAvailable) || (ioBaseline && ioAvailable)) {
+      probe.active = false
+      return {
+        shouldHeal: false,
+        healReason: '',
+        toolActive: false,
+        toolElapsedMs,
+        noProgressMs,
+      }
+    }
+
+    // Rule 3: No progress for >= toolNoProgressMs (or never observed):
+    //   - Complete observation with confirmed proc/io -> hard-heal at silentMs >= healMs (tool_no_progress).
+    //   - Incomplete / ambiguous / unavailable observation -> fail-safe degrade to legacy effectiveHealMs (tool_silent_fallback).
+    if (observed && completeObservation) {
+      const shouldHeal = noProgressMs >= cfg.toolNoProgressMs && silentMs >= cfg.healMs
+      probe.active = false
+      return {
+        shouldHeal,
+        healReason: shouldHeal ? 'tool_no_progress' : '',
+        toolActive: false,
+        toolElapsedMs,
+        noProgressMs,
+      }
+    }
+
+    const fallbackHeal = silentMs >= effectiveHealMs
+    probe.active = false
+    return {
+      shouldHeal: fallbackHeal,
+      healReason: fallbackHeal ? 'tool_silent_fallback' : '',
+      toolActive: false,
+      toolElapsedMs,
+      noProgressMs,
     }
   }
 
@@ -7943,6 +8782,13 @@ export function createOrchestrator({
     const orphaned = []
     const topicsHealed = []
     let checked = 0
+    let tickProcessTablePromise = null
+    const getTickProcessTable = () => {
+      if (!tickProcessTablePromise) {
+        tickProcessTablePromise = listProcesses({ includeCpu: true }).catch(() => null)
+      }
+      return tickProcessTablePromise
+    }
     const report = () => ({ checked, warned, healed, skipped, orphaned, topicsHealed })
 
     // Ensure any active build/review is registered in stallWatch
@@ -7972,6 +8818,7 @@ export function createOrchestrator({
           entry.lastActivityAt = sessAct
           entry.suspicious = false
           entry.unknownSince = 0
+          if (entry.toolProbe) entry.toolProbe.lastProgressAt = Math.max(entry.toolProbe.lastProgressAt || 0, sessAct)
           if (wasSuspicious) {
             emit('core.todo.stall.cleared', { todoId, sessionId: entry.sessionId, phase: entry.phase })
           }
@@ -7992,6 +8839,10 @@ export function createOrchestrator({
         if (Array.isArray(entry.activeTools)) entry.activeTools = []
       }
       const openTools = runtimeOpenTools !== null ? Math.max(runtimeOpenTools, silentMs < cfg.warnMs ? entry.openTools : 0) : entry.openTools
+      if (openTools === 0) {
+        entry.toolWindowStartedAt = null
+        entry.toolProbe = null
+      }
       const effectiveWarnMs = openTools > 0 ? cfg.warnMs * STALL_TOOL_HEAL_FACTOR : cfg.warnMs
       const effectiveHealMs = openTools > 0 ? cfg.healMs * STALL_TOOL_HEAL_FACTOR : cfg.healMs
       const unknownStalled = entry.unknownSince > 0 && openTools === 0 && (now - entry.unknownSince) >= STALL_UNKNOWN_HEAL_MS && silentMs >= STALL_UNKNOWN_HEAL_MS
@@ -8066,6 +8917,7 @@ export function createOrchestrator({
                     configId: fallback.config.id,
                     explicitConfig: true,
                     triedConfigIds: tried,
+                    ...(activeRun.autoReview ? { caller: 'kernel', autoReview: true, autoReviewFailover: true } : {}),
                   })
                   continue
                 } catch {}
@@ -8099,6 +8951,9 @@ export function createOrchestrator({
               db.appendTodoTimeline(todoId, `${diagMsg}，已冷却原线路并自动切换至 ${formatConfigLabel(fallback.config, fallback.index)} 重跑`)
               healed.push(todoId)
               try {
+                const buildIntent = db.getBuildIntent(todoId)
+                const isAutoReworkRun = Boolean(activeRun.autoRework || buildIntent?.autoRework)
+                const autoReworkMeta = activeRun.autoReworkMeta || buildIntent?.autoReworkMeta || null
                 await startBuild({
                   todoId,
                   agentId: activeAgent.id,
@@ -8109,6 +8964,7 @@ export function createOrchestrator({
                   retryOf: activeRun,
                   fresh: true,
                   auto: true,
+                  ...(isAutoReworkRun ? { caller: 'kernel', autoRework: true, autoReworkMeta, autoReworkRecovery: 'failover' } : {}),
                 })
                 continue
               } catch {}
@@ -8133,6 +8989,18 @@ export function createOrchestrator({
         }
       }
 
+      // #613 When openTools > 0, probe tool subprocess CPU/output progress (reusing per-tick cached process table).
+      let toolDecision = null
+      if (openTools > 0) {
+        const preProbeActivityAt = entry.lastActivityAt
+        toolDecision = await evaluateOpenToolStall({
+          todoId, todo, entry, openTools, now, silentMs, effectiveHealMs, cfg, getTickProcessTable,
+        })
+        if (shuttingDown) return report()
+        if (cancellingTodos.has(todoId) || runtime?.pendingCancellation?.(entry.sessionId)) continue
+        if (stallWatch.get(todoId) !== entry || entry.lastActivityAt > preProbeActivityAt) continue
+      }
+
       // Soft threshold: mark suspicious + write timeline once; never stop or move the card.
       if (silentMs >= effectiveWarnMs && !entry.suspicious) {
         entry.suspicious = true
@@ -8141,13 +9009,36 @@ export function createOrchestrator({
         const toolsHint = Array.isArray(entry.activeTools) && entry.activeTools.length
           ? `（活跃工具：${entry.activeTools.slice(-3).join(', ')}）`
           : (openTools > 0 ? `（${openTools} 个工具执行中）` : '')
-        db.appendTodoTimeline(todoId, `停滞看门狗软告警：${entry.phase === 'reviewing' ? '审查' : '构建'}会话已静默约 ${mins} 分钟${toolsHint}，标记为疑似停滞（stall.suspicious）`)
-        emit('core.todo.stall.warn', { todoId, sessionId: entry.sessionId, silentMs, phase: entry.phase, openTools, activeTools: [...(entry.activeTools || [])] })
+        const activeHint = toolDecision?.toolActive ? '，检测到工具子进程仍在推进，暂不硬自愈' : ''
+        db.appendTodoTimeline(todoId, `停滞看门狗软告警：${entry.phase === 'reviewing' ? '审查' : '构建'}会话已静默约 ${mins} 分钟${toolsHint}${activeHint}，标记为疑似停滞（stall.suspicious）`)
+        emit('core.todo.stall.warn', {
+          todoId,
+          sessionId: entry.sessionId,
+          silentMs,
+          phase: entry.phase,
+          openTools,
+          activeTools: [...(entry.activeTools || [])],
+          ...(toolDecision?.toolActive ? { toolActive: true } : {}),
+        })
         warned.push(todoId)
       }
 
       // Hard threshold: confirmed stop within stallStopTimeoutMs (5s) + global cooldown (at most 1 card per pass/window).
-      if (silentMs >= effectiveHealMs || unknownStalled) {
+      const shouldHardHeal = openTools > 0
+        ? Boolean(toolDecision?.shouldHeal)
+        : (silentMs >= effectiveHealMs || unknownStalled)
+      const healReason = openTools > 0
+        ? (toolDecision?.healReason || 'tool_silent_fallback')
+        : (unknownStalled && silentMs < effectiveHealMs ? 'unknown' : 'silent')
+      if (!shouldHardHeal && openTools > 0 && toolDecision?.toolActive && silentMs >= cfg.healMs) {
+        skipped.push({
+          todoId,
+          reason: 'tool_active',
+          noProgressMs: toolDecision.noProgressMs,
+          toolElapsedMs: toolDecision.toolElapsedMs,
+        })
+      }
+      if (shouldHardHeal) {
         if (autoHealInFlight || healed.length >= 1 || (lastAutoHealAt > 0 && (now - lastAutoHealAt) < cfg.cooldownMs)) {
           skipped.push({ todoId, reason: 'cooldown' })
           continue
@@ -8190,19 +9081,47 @@ export function createOrchestrator({
               reason: '线路长时间没有输出，已进入冷却期。',
             })
           }
-          healed.push(noteHealedForReopen(todoId, entry.phase, now)) // #64: returns todoId
+          const isReview = entry.phase === 'reviewing'
+          let healedMeta = null
+          if (isReview) {
+            let isAutoReviewHeal = Boolean(healedRun?.autoReview)
+            if (!isAutoReviewHeal) {
+              const tl = curAfterStop?.timeline || []
+              for (let i = tl.length - 1; i >= 0; i -= 1) {
+                if (tl[i]?.kind === 'review.start') {
+                  isAutoReviewHeal = Boolean(tl[i].autoReview)
+                  break
+                }
+              }
+            }
+            if (isAutoReviewHeal) healedMeta = { autoReview: true }
+          } else {
+            const buildIntent = db.getBuildIntent(todoId)
+            if (healedRun?.autoRework || buildIntent?.autoRework) {
+              healedMeta = {
+                autoRework: true,
+                autoReworkMeta: healedRun?.autoReworkMeta || buildIntent?.autoReworkMeta || null,
+              }
+            }
+          }
+          healed.push(noteHealedForReopen(todoId, entry.phase, now, healedMeta)) // #64: returns todoId
           forgetStall(todoId)
-          if (entry.phase === 'reviewing') {
+          const healDetailPrefix = healReason === 'tool_no_progress'
+            ? `活跃工具子进程已连续无进展约 ${Math.max(1, Math.round((toolDecision?.noProgressMs || 0) / 60000))} 分钟，`
+            : healReason === 'tool_max_exceeded'
+              ? `活跃工具持续运行约 ${Math.max(1, Math.round((toolDecision?.toolElapsedMs || 0) / 60000))} 分钟已达硬上限，`
+              : ''
+          if (isReview) {
             activeReviews.delete(todoId)
             recordSupersededCardRun(healedRun, todoId, { stage: 'review', watchdogHealed: true })
             const cur = db.getTodo(todoId)
             const nextPhase = cur && canTransition(cur.phase, 'CANCEL') ? transitionPhase(cur.phase, 'CANCEL') : 'review'
             const updated = db.updateTodo(todoId, {
               phase: nextPhase,
-              timeline: [...(cur?.timeline || []), { at: now, event: '停滞看门狗硬自愈：已确认停止静默审查会话，退回待验收（review）' }],
+              timeline: [...(cur?.timeline || []), { at: now, event: `停滞看门狗硬自愈：${healDetailPrefix}已确认停止静默审查会话，退回待验收（review）` }],
             })
-            emit('core.todo.stall.healed', { todo: updated, previousPhase: 'reviewing' })
-            await wakeManagingTopic(updated, 'stall_healed', '静默审查会话已由看门狗停止并退回待验收')
+            emit('core.todo.stall.healed', { todo: updated, previousPhase: 'reviewing', reason: healReason })
+            await wakeManagingTopic(updated, 'stall_healed', `${healDetailPrefix}静默审查会话已由看门狗停止并退回待验收`)
           } else {
             activeBuilds.delete(todoId)
             recordSupersededCardRun(healedRun, todoId, { stage: 'build', watchdogHealed: true })
@@ -8210,10 +9129,10 @@ export function createOrchestrator({
             const nextPhase = cur && canTransition(cur.phase, 'CANCEL') ? transitionPhase(cur.phase, 'CANCEL') : 'todo'
             const updated = db.updateTodo(todoId, {
               phase: nextPhase,
-              timeline: [...(cur?.timeline || []), { at: now, event: '停滞看门狗硬自愈：已确认停止静默构建会话，自动退回待办（工作树与分支已保留）' }],
+              timeline: [...(cur?.timeline || []), { at: now, event: `停滞看门狗硬自愈：${healDetailPrefix}已确认停止静默构建会话，自动退回待办（工作树与分支已保留）` }],
             })
-            emit('core.todo.stall.healed', { todo: updated, previousPhase: 'building' })
-            await wakeManagingTopic(updated, 'stall_healed', '静默构建会话已由看门狗停止并退回待办（工作树已保留）')
+            emit('core.todo.stall.healed', { todo: updated, previousPhase: 'building', reason: healReason })
+            await wakeManagingTopic(updated, 'stall_healed', `${healDetailPrefix}静默构建会话已由看门狗停止并退回待办（工作树已保留）`)
           }
           await drainTodoQueue()
         } finally {
@@ -8522,6 +9441,7 @@ export function createOrchestrator({
     db, log, guard: memoryGuard, canLaunch: drainOnStartup !== false, isStopping, writeProgress,
     drainTodoQueue, runIndependentReview, wakeManagingTopic,
   })
+  // #609: monitor() samples CPU counters purely in memory and only touches gate.sqlite on pause transitions.
   const stopCpuMonitor = (schedulePollMs > 0 || watchdogPollMs > 0) && !process.env.IC_GATE_SESSION
     ? testAdmission.monitor() : null
 
@@ -8626,6 +9546,12 @@ export function createOrchestrator({
       ...(allowSafetyValveChanges && (args.build_stall_cooldown_ms !== undefined || args.buildStallCooldownMs !== undefined)
         ? { buildStallCooldownMs: args.build_stall_cooldown_ms ?? args.buildStallCooldownMs }
         : {}),
+      ...(allowSafetyValveChanges && (args.build_stall_tool_no_progress_ms !== undefined || args.buildStallToolNoProgressMs !== undefined)
+        ? { buildStallToolNoProgressMs: args.build_stall_tool_no_progress_ms ?? args.buildStallToolNoProgressMs }
+        : {}),
+      ...(allowSafetyValveChanges && (args.build_stall_tool_max_ms !== undefined || args.buildStallToolMaxMs !== undefined)
+        ? { buildStallToolMaxMs: args.build_stall_tool_max_ms ?? args.buildStallToolMaxMs }
+        : {}),
       ...(args.harness ? { defaultHarness: args.harness } : {}),
     })
     return { settings: updatedSettings, chief: updatedChief }
@@ -8657,6 +9583,8 @@ export function createOrchestrator({
     reviewerAgentId = '',
     autoDispatch,
     autoAnswerRoutine,
+    autoReviewAfterGate,
+    autoReworkOnChangesRequested,
     autoMergeAfterReview,
     requireHumanForDeploy,
     requireUiConfirm,
@@ -8687,6 +9615,8 @@ export function createOrchestrator({
       reviewerAgentId,
       ...(autoDispatch !== undefined ? { autoDispatch } : {}),
       ...(autoAnswerRoutine !== undefined ? { autoAnswerRoutine } : {}),
+      ...(autoReviewAfterGate !== undefined ? { autoReviewAfterGate } : {}),
+      ...(autoReworkOnChangesRequested !== undefined ? { autoReworkOnChangesRequested } : {}),
       ...(autoMergeAfterReview !== undefined ? { autoMergeAfterReview } : {}),
       ...(requireHumanForDeploy !== undefined ? { requireHumanForDeploy } : {}),
       ...(requireUiConfirm !== undefined ? { requireUiConfirm } : {}),
@@ -10578,12 +11508,13 @@ export function createOrchestrator({
   })
 
   // #304 Build, review and runtime-event settlement share the run tables and settlement chains above by reference.
-  const { consumeBuildSettlement, settleLiveBuildRun } = createBuildSettlement({
+  const { consumeBuildSettlement, executeAutoReviewAfterGate, settleLiveBuildRun } = createBuildSettlement({
     db, runtime, clock, emit, log, dataDir, drainOnStartup, isDisposed, isStopping,
     git: { commitWorktreeChanges, captureWorktreeSnapshot, readReviewBinding }, runTrackedTestGate,
     activeBuilds, activeReviews, parkedRuns, settledRuns, settlingRuns, settlingBuildMeta, pendingBuildGateCache,
     readRunSettlement, stampSettlement, scheduleOutboxRetry, emitCollectedEvents, serializeTodoSettlement,
-    wakeManagingTopic, drainTodoQueue, startBuild, reviewConfirmedUi,
+    wakeManagingTopic, drainTodoQueue, startBuild, reviewConfirmedUi, runIndependentReview, pickReviewerForAutoReview,
+    checkAutoReviewGuard,
     executionProject, ensureWorktreeDeps, readTodoBaseDrift, mergeDiffStatWithDrift, gateOwnerFor,
     materializeRunText, materializeMarkdown, readLastAssistantReply, readLastTurnToolCalls,
     buildHostDeliverySnapshotSync, syncTodoDeliveryCardWithSnapshot, syncTodoPlanCardSync,
@@ -10592,12 +11523,12 @@ export function createOrchestrator({
     resolveEffectiveModelFailure, diagnoseRunFailure, discardStaleMidRunQueue, retryInstructions, holdBuildForRetry,
     assertAdhocAgentUnchanged, requireAdhocAgent, recordTodoJournal, forgetStall, clearLiveActivity,
   })
-  const { consumeReviewSettlement, executeApprovedAutoMerge, settleLiveReviewRun } = createReviewSettlement({
+  const { consumeReviewSettlement, executeApprovedAutoMerge, executeAutoRework, settleLiveReviewRun } = createReviewSettlement({
     db, runtime, clock, emit, log, isDisposed, isStopping,
     git: { readReviewBinding },
     activeBuilds, activeReviews, settledRuns, settlingRuns, pendingReviewNudges,
     readRunSettlement, stampSettlement, scheduleOutboxRetry, emitCollectedEvents, serializeTodoSettlement,
-    wakeManagingTopic, drainTodoQueue, runIndependentReview, mergeBuild,
+    wakeManagingTopic, drainTodoQueue, runIndependentReview, mergeBuild, autoReworkTodo, checkAutoReworkGuard,
     readTodoBaseDrift, materializeRunText, readLastAssistantReply,
     buildHostDeliverySnapshotSync, syncTodoDeliveryCard, syncTodoDeliveryCardWithSnapshot, attachUiChangeSinceConfirm,
     createQuestionCardSync,

@@ -40,7 +40,7 @@
   background: var(--status-warn-bg);
   border-color: var(--status-warn-border);
 }
-.ic-remote .ic-ra-line .ic-switch-btn { margin-inline-end: 5px; }
+.ic-remote .ic-ra-line .ui-swc { margin-inline-end: 5px; }
 .ic-ra-group, .ic-ra-address {
   display: grid;
   gap: 10px;
@@ -70,10 +70,10 @@
 .ic-remote details[open] > summary { margin-bottom: 8px; }
 .ic-remote pre { background: var(--surface-code); padding: 12px; border-radius: var(--radius-sm); white-space: pre-wrap; }
 .ic-ra-grow > .ic-mono { display: block; }
-.ic-remote .ic-ra-line select { width: auto; max-width: 100%; }
+.ic-remote .ic-ra-line :is(select, .ui-selc) { width: auto; max-width: 100%; }
 .ic-ra-group > *, .ic-ra-grid > *, .ic-ra-address > * { min-width: 0; }
 .ic-ra-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(212px, 100%), 1fr)); gap: 12px; }
-.ic-ra-grid label { display: grid; gap: 6px; }
+.ic-ra-grid > :is(label, .ic-ra-zone) { display: grid; gap: 6px; }
 .ic-remote .ic-ra-label, .ic-ra-grid label { font-weight: 550; }
 .ic-remote .ic-input { max-width: 100%; min-width: 0; font-weight: 400; }
 .ic-remote .ic-input:not(.ic-ra-line > *) { width: 100%; }

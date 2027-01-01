@@ -17,10 +17,11 @@
 //                         src/shared/failure-classifier.mjs; availability by src/harness/status.mjs.
 // Interjecting into a running turn is not possible (stdin carries only the prompt): interject=false.
 import { spawnCli, killTree as signalTree } from '../cli-process.mjs'
-import { killRemainingGroup } from '../process-tree.mjs'
+import { isOwnChild, killRemainingGroup } from '../process-tree.mjs'
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { effortFailure } from '../../shared/reasoning-effort.mjs'
+import { monotonicNowMs } from '../../shared/monotonic-clock.mjs'
 import { USAGE_SCOPES } from '../../shared/usage-accounting.mjs'
 import { compileRedactPatterns, redactText } from '../../shared/redact.mjs'
 import { META_KEY, STREAM_JSON_CHECKPOINT, validateHarnessManifest } from '../manifest.mjs'
@@ -350,10 +351,10 @@ export function createStreamJsonAdapter({
       ...(entry.mcpServers.length ? substituteArgs([...m.mcpArgs], vars) : []),
     ]
     const dialect = createDialect(m.dialect)
-    const spawnedAt = Date.now()
+    const spawnedAt = monotonicNowMs()
     const turn = {
       text: [], tools: [], cancelled: false, timedOut: '', mcpRefused: false, mcpRevoked: false, result: null,
-      notices: [], stdoutText: [], stderr: '', initSeen: false, mcpCheck: false, child: null, finished: Promise.withResolvers(),
+      notices: [], stdoutText: [], stderr: '', outputBytes: 0, initSeen: false, mcpCheck: false, child: null, finished: Promise.withResolvers(),
     }
     entry.running = turn
 
@@ -471,8 +472,9 @@ export function createStreamJsonAdapter({
         },
       })
 
-      child.stdout.on('data', chunk => { if (!turn.result) armIdle(); reader.push(chunk) })
+      child.stdout.on('data', chunk => { turn.outputBytes += Buffer.byteLength(chunk); if (!turn.result) armIdle(); reader.push(chunk) })
       child.stderr.on('data', chunk => {
+        turn.outputBytes += Buffer.byteLength(chunk)
         turn.stderr = (turn.stderr + String(chunk)).slice(-TAIL_MAX)
         const t = String(chunk).trim()
         if (t) log.warn?.('[stream-json] agent stderr', { harness: m.id, text: redactText(t, redactRe).slice(0, 400) })
@@ -594,6 +596,21 @@ export function createStreamJsonAdapter({
     prompt,
     getSessionLastActivity(sessionId) {
       return Number(sessions.get(String(sessionId))?.lastUpdateAt || 0)
+    },
+    getSessionProcessInfo(sessionId) {
+      const entry = sessions.get(String(sessionId))
+      const turn = entry?.running
+      if (!turn?.child) return null
+      return {
+        pid: isOwnChild(turn.child) ? turn.child.pid : null,
+        includeRoot: true,
+        cwd: entry.cwd || cwd || '',
+        shared: false,
+        otherCwds: [],
+        beforeKeys: null,
+        sessionEngineKeys: null,
+        ioBytes: Number(turn.outputBytes || 0),
+      }
     },
     getSessionModel,
     /** Restart semantics: what the next prompt of this session will carry (tests, diagnostics). */

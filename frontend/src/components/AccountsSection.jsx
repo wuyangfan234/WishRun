@@ -16,15 +16,17 @@ export default function AccountsSection({ Section, Row, enabled, onStateUpdated,
   const [form, setForm] = useState(null) // an empty id adds an account
   const [error, setError] = useState('')
   const [busy, setBusy] = useState('') // 'save' or the id that is being deleted
-  const { confirm, dialog } = useConfirm()
+  const { confirm, confirmDiscard, dialog } = useConfirm()
   const editing = form && accounts?.find(a => a.id === form.id)
-  useHoldPage('settings-accounts', Boolean(form && (form.username !== (editing?.username || '') || form.newPassword || form.confirmPassword)))
+  const dirty = Boolean(form && (form.username !== (editing?.username || '') || form.newPassword || form.confirmPassword))
+  useHoldPage('settings-accounts', dirty)
 
   const load = useCallback(() => fetchAccounts().then(setAccounts), [])
   const fail = useCallback(err => notify?.(String(err?.message || err), 'error'), [notify])
   useEffect(() => { load().catch(fail) }, [load, fail, enabled])
 
-  const open = next => {
+  const open = async next => {
+    if (next && dirty && !await confirmDiscard()) return
     setForm(next)
     setError('')
   }
@@ -74,7 +76,7 @@ export default function AccountsSection({ Section, Row, enabled, onStateUpdated,
   }
 
   const input = (key, label, props) => (
-    <input className="ic-input" value={form[key]} onChange={e => { setForm({ ...form, [key]: e.target.value }); setError('') }}
+    <input className="ic-input" value={form[key]} disabled={busy === 'save'} onChange={e => { setForm({ ...form, [key]: e.target.value }); setError('') }}
       placeholder={label} aria-label={label} data-testid={`account-${key}`} {...props} {...imeGuardProps()} />
   )
   const editor = form && (

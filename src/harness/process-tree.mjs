@@ -3,15 +3,89 @@
 // An ACP engine shares the kernel's group. Never signal that group. For individual processes a PID
 // alone proves nothing, it is reused: check `pid` + `start` against a fresh reading of the table.
 import { ChildProcess, execFile } from 'node:child_process'
-import { readdir, readFile, readlink } from 'node:fs/promises'
+import { readdir, readFile, readlink, realpath } from 'node:fs/promises'
+import { sep } from 'node:path'
 import { killTree } from './cli-process.mjs'
 
 const READ_TIMEOUT_MS = 2000
 const KILL_WAIT_MS = 500 // after SIGKILL: until the process has left the table
 const POLL_MS = 25
 const LINUX = process.platform === 'linux'
+const LINUX_USER_HZ = 100
 
-/** @typedef {{ pid: number, ppid: number, pgid: number, start: string }} ProcessEntry `start` is only ever compared. */
+/** @typedef {{ pid: number, ppid: number, pgid: number, start: string, cpuMs?: number|null, childrenCpuMs?: number }} ProcessEntry `start` is only ever compared. */
+
+/** Parse POSIX/BSD/GNU `ps -o time=` (`MM:SS(.cc)`, `HH:MM:SS(.cc)`, `D-HH:MM:SS(.cc)`) into ms, or null. */
+export function parsePsCpuTimeMs(raw) {
+  const text = String(raw ?? '').trim()
+  const match = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)$/.exec(text)
+  if (!match) return null
+  const [, daysStr, hoursStr, minsStr, secsStr] = match
+  if (daysStr !== undefined && hoursStr === undefined) return null
+  const days = daysStr ? Number(daysStr) : 0
+  const hours = hoursStr ? Number(hoursStr) : 0
+  const mins = Number(minsStr)
+  const secs = Number(secsStr)
+  if (![days, hours, mins, secs].every(Number.isFinite)) return null
+  return Math.round((((days * 24 + hours) * 60 + mins) * 60 + secs) * 1000)
+}
+
+/** Parse one Linux `/proc/<pid>/stat` line into `{ pid, ppid, pgid, start, state, cpuMs, childrenCpuMs }`, or null. */
+export function parseProcStatLine(pid, stat, { ticksPerSec = LINUX_USER_HZ } = {}) {
+  const text = String(stat || '')
+  const closeParen = text.lastIndexOf(')')
+  if (closeParen < 0) return null
+  const fields = text.slice(closeParen + 2).trim().split(/\s+/)
+  const [state, ppidStr, pgidStr, ...rest] = fields
+  const start = rest[16]
+  const ppid = Number(ppidStr)
+  const pgid = Number(pgidStr)
+  if (!state || !start || !Number.isFinite(ppid) || !Number.isFinite(pgid)) return null
+  const hz = Number.isFinite(Number(ticksPerSec)) && Number(ticksPerSec) > 0 ? Number(ticksPerSec) : LINUX_USER_HZ
+  const utime = Number(rest[8])
+  const stime = Number(rest[9])
+  const cutime = Number(rest[10])
+  const cstime = Number(rest[11])
+  const cpuMs = Number.isFinite(utime) && Number.isFinite(stime)
+    ? Math.round(((Math.max(0, utime) + Math.max(0, stime)) * 1000) / hz)
+    : null
+  const childrenCpuMs = Number.isFinite(cutime) && Number.isFinite(cstime)
+    ? Math.round(((Math.max(0, cutime) + Math.max(0, cstime)) * 1000) / hz)
+    : 0
+  return { pid: Number(pid), ppid, pgid, start, state, cpuMs, childrenCpuMs }
+}
+
+/** Parse Linux `/proc/<pid>/io` (`wchar` covers pipe/tty/file write() calls including stdout/stderr). */
+export function parseProcIoText(text) {
+  const match = /^wchar:\s*(\d+)\s*$/m.exec(String(text || ''))
+  if (!match) return null
+  const wchar = Number(match[1])
+  return Number.isFinite(wchar) && wchar >= 0 ? { wchar } : null
+}
+
+/** Parse `ps -A -o pid=,ppid=,pgid=,stat=,[time=,]lstart=` output into raw process rows. */
+export function parsePsProcessTable(stdout, { includeCpu = false } = {}) {
+  if (typeof stdout !== 'string' || !stdout) return null
+  const re = includeCpu
+    ? /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.+?)\s*$/
+    : /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+?)\s*$/
+  const rows = []
+  for (const line of stdout.split('\n')) {
+    const m = re.exec(line)
+    if (!m) continue
+    if (includeCpu) {
+      const [, pid, ppid, pgid, state, timeStr, start] = m
+      rows.push({
+        pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid),
+        start, state, cpuMs: parsePsCpuTimeMs(timeStr), childrenCpuMs: 0,
+      })
+    } else {
+      const [, pid, ppid, pgid, state, start] = m
+      rows.push({ pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid), start, state })
+    }
+  }
+  return rows.length ? rows : null
+}
 
 /** stdout of a system tool, or null. lsof exits 1 when one of several PIDs is gone and still answers for the others. */
 function read(command, args, { timeoutMs = READ_TIMEOUT_MS, env = process.env } = {}) {
@@ -26,23 +100,37 @@ async function readProcfs() {
   const pids = (await readdir('/proc').catch(() => [])).filter(name => /^\d+$/.test(name))
   const rows = await Promise.all(pids.map(async pid => {
     const stat = await readFile(`/proc/${pid}/stat`, 'utf8').catch(() => '')
-    const [state, ppid, pgid, ...rest] = stat.slice(stat.lastIndexOf(')') + 2).split(' ') // the name may hold spaces and parentheses
-    return { pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid), start: rest[16], state }
+    return stat ? parseProcStatLine(pid, stat) : null
   }))
-  return rows.some(row => row.start) ? rows.filter(row => row.start) : null
+  const valid = rows.filter(Boolean)
+  return valid.length ? valid : null
 }
 
-async function readPs(timeoutMs) {
-  const stdout = await read('ps', ['-A', '-o', 'pid=,ppid=,pgid=,stat=,lstart='], { timeoutMs })
-  return stdout && stdout.split('\n').map(line => /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+?)\s*$/.exec(line)).filter(Boolean)
-    .map(([, pid, ppid, pgid, state, start]) => ({ pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid), start, state }))
+async function readPs(timeoutMs, includeCpu = false) {
+  const columns = includeCpu ? 'pid=,ppid=,pgid=,stat=,time=,lstart=' : 'pid=,ppid=,pgid=,stat=,lstart='
+  const stdout = await read('ps', ['-A', '-o', columns], { timeoutMs })
+  return parsePsProcessTable(stdout, { includeCpu })
 }
 
 /** Every process of this machine but the zombies; null when the table cannot be read (and always on Windows). */
-export async function listProcesses({ timeoutMs = READ_TIMEOUT_MS } = {}) {
+export async function listProcesses({ timeoutMs = READ_TIMEOUT_MS, includeCpu = false } = {}) {
   if (process.platform === 'win32') return null
-  const rows = await (LINUX ? readProcfs() : readPs(timeoutMs))
-  return rows && rows.filter(row => !row.state.startsWith('Z')).map(({ pid, ppid, pgid, start }) => ({ pid, ppid, pgid, start }))
+  const rows = await (LINUX ? readProcfs() : readPs(timeoutMs, includeCpu))
+  return rows && rows.filter(row => !row.state.startsWith('Z')).map(({ pid, ppid, pgid, start, cpuMs, childrenCpuMs }) => (
+    includeCpu ? { pid, ppid, pgid, start, cpuMs: cpuMs ?? null, childrenCpuMs: childrenCpuMs ?? 0 } : { pid, ppid, pgid, start }
+  ))
+}
+
+/** Linux-only best-effort `wchar` counters from `/proc/<pid>/io` for a small set of tool PIDs; empty map elsewhere. */
+export async function readProcessIoWriteChars(pids) {
+  const found = new Map()
+  if (!LINUX || !Array.isArray(pids) || !pids.length) return found
+  await Promise.all(pids.map(async pid => {
+    const text = await readFile(`/proc/${pid}/io`, 'utf8').catch(() => '')
+    const parsed = text ? parseProcIoText(text) : null
+    if (parsed) found.set(pid, parsed.wchar)
+  }))
+  return found
 }
 
 /** What runs below `root`, parents before children. `skip` leaves out a process and everything below it. */
@@ -193,4 +281,190 @@ export async function terminateTree(child, { graceMs, keepDetached = false }) {
   for (const { pid } of tree) send(pid, 'SIGKILL')
   if (await within(KILL_WAIT_MS, gone)) return []
   return stillRunning(tree, await listProcesses())
+}
+
+/**
+ * Filter a full OS process table (`listProcesses({ includeCpu: true })`) down to the live tool
+ * subprocesses belonging to one session/turn, and return both channels independently:
+ *   - process-tree channel (`processAvailable`, `processExpected`, `ambiguous`, `procs`, `pids`)
+ *   - per-session output channel (`ioBytes`, preserved even when OS process attribution fails or is ambiguous)
+ */
+export async function selectSessionToolProcesses(
+  table,
+  info,
+  { worktreePath = '', knownKeys = null, cwdOf = workingDirectories, readIo = readProcessIoWriteChars } = {},
+) {
+  if (!info || typeof info !== 'object') {
+    return { available: false, processAvailable: false, processExpected: false, ambiguous: false, procs: null, pids: [], ioBytes: null }
+  }
+  const pid = Number.isInteger(info.pid) && info.pid > 0 ? info.pid : null
+  const processExpected = Boolean(pid)
+  const ioBytes = typeof info.ioBytes === 'number' && Number.isFinite(info.ioBytes) && info.ioBytes >= 0
+    ? info.ioBytes
+    : null
+  if (!processExpected && ioBytes === null) {
+    return { available: false, processAvailable: false, processExpected: false, ambiguous: false, procs: null, pids: [], ioBytes: null }
+  }
+  // When a live OS root PID is expected, a failed process-table read marks processAvailable=false
+  // while still preserving ioBytes so per-session output progress can be evaluated independently.
+  if (processExpected && !Array.isArray(table)) {
+    return { available: false, processAvailable: false, processExpected: true, ambiguous: false, procs: null, pids: [], ioBytes }
+  }
+
+  let matched = []
+  let ambiguous = false
+  let processAvailable = false
+  if (processExpected && Array.isArray(table)) {
+    processAvailable = true
+    const rootRow = table.find(row => row.pid === pid) || null
+    const beforeKeys = info.beforeKeys instanceof Set ? info.beforeKeys : null
+    const knownSet = knownKeys instanceof Set && knownKeys.size ? knownKeys : null
+    const sessionEngineKeys = info.sessionEngineKeys instanceof Set && info.sessionEngineKeys.size
+      ? info.sessionEngineKeys
+      : null
+    let resolvedByEngine = false
+    if (sessionEngineKeys) {
+      const engines = table.filter(row => sessionEngineKeys.has(processKey(row)))
+      if (engines.length) {
+        const skip = row => sessionEngineKeys.has(processKey(row))
+        matched = unique(engines.flatMap(r => descendantsOf(table, r.pid, { skip })))
+        if (beforeKeys) matched = matched.filter(p => !beforeKeys.has(processKey(p)))
+        resolvedByEngine = true
+      }
+    }
+    if (!resolvedByEngine) {
+      let desc = rootRow ? descendantsOf(table, pid) : []
+      if (beforeKeys) desc = desc.filter(p => !beforeKeys.has(processKey(p)))
+      if (info.includeRoot && rootRow) desc = [rootRow, ...desc]
+      if (info.shared && desc.length) {
+        // 1. Keep tracking processes already confirmed for this tool window (PID + start time) and their
+        //    live engine descendants even after another session joins or the process chdirs outside worktree.
+        const mineSet = new Set()
+        if (knownSet) {
+          for (const p of desc) {
+            if (!knownSet.has(processKey(p))) continue
+            mineSet.add(processKey(p))
+            for (const sub of descendantsOf(table, p.pid)) mineSet.add(processKey(sub))
+          }
+        }
+        const remaining = desc.filter(p => !mineSet.has(processKey(p)))
+        if (remaining.length) {
+          const rawRoot = String(info.cwd || worktreePath || '').trim()
+          const root = rawRoot ? await realpath(rawRoot).catch(() => rawRoot) : ''
+          const otherCwds = (Array.isArray(info.otherCwds) ? info.otherCwds : []).filter(Boolean)
+          const otherRoots = await Promise.all(otherCwds.map(d => realpath(d).catch(() => d)))
+          const inRoot = (dir, base) => Boolean(dir && base && (dir === base || dir.startsWith(base + sep)))
+          // Another concurrent turn on the same engine uses the same directory → cwd cannot isolate new children.
+          const sameDirConflict = !root || otherRoots.some(other => other === root)
+          const dirs = sameDirConflict ? new Map() : await cwdOf(remaining.map(p => p.pid)).catch(() => new Map())
+          if (sameDirConflict || !dirs || dirs.size === 0) {
+            ambiguous = true
+          } else {
+            const nestedOthers = otherRoots.filter(other => other.length > root.length && inRoot(other, root))
+            const cwdMineRoots = remaining.filter(p => {
+              const dir = dirs.get(p.pid)
+              return inRoot(dir, root) && !nestedOthers.some(other => inRoot(dir, other))
+            })
+            for (const p of cwdMineRoots) {
+              mineSet.add(processKey(p))
+              for (const sub of descendantsOf(table, p.pid)) mineSet.add(processKey(sub))
+            }
+            const otherSet = new Set()
+            for (const p of remaining) {
+              if (mineSet.has(processKey(p))) continue
+              const dir = dirs.get(p.pid)
+              if (otherRoots.some(other => inRoot(dir, other))) {
+                otherSet.add(processKey(p))
+                for (const sub of descendantsOf(table, p.pid)) otherSet.add(processKey(sub))
+              }
+            }
+            // Any live descendant attributable to neither this session nor another active session's tree
+            // (e.g. spawned outside worktree, or unreadable cwd) means observation is incomplete.
+            ambiguous = remaining.some(p => {
+              const k = processKey(p)
+              return !mineSet.has(k) && !otherSet.has(k)
+            })
+          }
+        }
+        desc = desc.filter(p => mineSet.has(processKey(p)))
+        if (desc.length === 0 && ambiguous) {
+          // Process attribution could not identify any own tool process; preserve ioBytes independently.
+          processAvailable = false
+        }
+      }
+      matched = processAvailable ? desc : []
+    }
+  }
+
+  let procs = null
+  if (processAvailable) {
+    const ioMap = matched.length ? await readIo(matched.map(p => p.pid)).catch(() => new Map()) : new Map()
+    procs = new Map()
+    for (const p of matched) {
+      const baseCpu = typeof p.cpuMs === 'number' && Number.isFinite(p.cpuMs) ? p.cpuMs : null
+      const childCpu = typeof p.childrenCpuMs === 'number' && Number.isFinite(p.childrenCpuMs) ? p.childrenCpuMs : 0
+      const cpuMs = baseCpu === null ? null : baseCpu + Math.max(0, childCpu)
+      procs.set(processKey(p), {
+        pid: p.pid,
+        cpuMs,
+        ioWriteChars: Number(ioMap?.get?.(p.pid) || 0),
+      })
+    }
+    if (matched.length > 0 && [...procs.values()].every(v => v.cpuMs === null)) {
+      processAvailable = false
+      procs = null
+      matched = []
+    }
+  }
+
+  return {
+    available: processAvailable || (!processExpected && ioBytes !== null),
+    processAvailable,
+    processExpected,
+    ambiguous,
+    procs,
+    pids: processAvailable ? matched.map(p => p.pid) : [],
+    ioBytes,
+  }
+}
+
+/**
+ * Compare two per-session tool activity snapshots `{ procs: Map<key, { pid, cpuMs, ioWriteChars }>, ioBytes }`.
+ * Tracks per-process positive deltas and newly spawned descendants so short-lived child churn never masks progress.
+ */
+export function diffProcessTreeActivity(prevSnapshot, currSnapshot) {
+  if (!prevSnapshot) {
+    return { baseline: true, progressed: false, cpuDeltaMs: 0, ioWriteDelta: 0, stdioDelta: 0, newProcCount: 0 }
+  }
+  const prevProcs = prevSnapshot.procs instanceof Map ? prevSnapshot.procs : new Map()
+  const currProcs = currSnapshot?.procs instanceof Map ? currSnapshot.procs : new Map()
+  let cpuDeltaMs = 0
+  let ioWriteDelta = 0
+  let newProcCount = 0
+  for (const [key, cur] of currProcs.entries()) {
+    const old = prevProcs.get(key)
+    if (old) {
+      if (typeof cur.cpuMs === 'number' && typeof old.cpuMs === 'number' && cur.cpuMs > old.cpuMs) {
+        cpuDeltaMs += cur.cpuMs - old.cpuMs
+      }
+      if ((cur.ioWriteChars || 0) > (old.ioWriteChars || 0)) {
+        ioWriteDelta += (cur.ioWriteChars || 0) - (old.ioWriteChars || 0)
+      }
+    } else {
+      newProcCount += 1
+      if (typeof cur.cpuMs === 'number' && cur.cpuMs > 0) cpuDeltaMs += cur.cpuMs
+      if ((cur.ioWriteChars || 0) > 0) ioWriteDelta += cur.ioWriteChars
+    }
+  }
+  const prevIo = typeof prevSnapshot.ioBytes === 'number' && Number.isFinite(prevSnapshot.ioBytes) ? prevSnapshot.ioBytes : null
+  const currIo = typeof currSnapshot?.ioBytes === 'number' && Number.isFinite(currSnapshot.ioBytes) ? currSnapshot.ioBytes : null
+  const stdioDelta = prevIo !== null && currIo !== null && currIo > prevIo ? (currIo - prevIo) : 0
+  return {
+    baseline: false,
+    progressed: cpuDeltaMs > 0 || ioWriteDelta > 0 || stdioDelta > 0 || newProcCount > 0,
+    cpuDeltaMs,
+    ioWriteDelta,
+    stdioDelta,
+    newProcCount,
+  }
 }

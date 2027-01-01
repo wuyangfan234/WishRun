@@ -200,6 +200,21 @@ def capture_theme(browser, base_url, theme, out_dir, *, check_layout=False):
 
     def capture_view(key, test_id):
         page.get_by_test_id(test_id).wait_for(state="visible", timeout=15000)
+        # Playwright can report a pane as visible on the first transparent frame.
+        # Wait for finite transitions on the pane and its ancestors.
+        page.wait_for_function(
+            """testId => {
+              const el = document.querySelector('[data-testid="' + testId + '"]');
+              if (!el?.getClientRects().length) return false;
+              for (let p = el; p; p = p.parentElement) {
+                if (getComputedStyle(p).opacity === '0') return false;
+                if (p.getAnimations().some(a => a.playState === 'running'
+                    && a.effect?.getComputedTiming().endTime !== Infinity)) return false;
+              }
+              return true;
+            }""",
+            arg=test_id, timeout=15000,
+        )
         found = check_forbidden(page.inner_text("body"))
         if found:
             leaks[key] = found

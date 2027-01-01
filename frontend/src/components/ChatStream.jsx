@@ -1,15 +1,19 @@
 import { t as translate } from '../lib/i18n/index.js'
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import { CheckCircle2, ChevronRight, ChevronsDownUp, ChevronsUpDown, Wrench } from 'lucide-react'
+import { CheckCircle2, ChevronRight, ChevronsDownUp, ChevronsUpDown } from 'lucide-react'
+import { toolCaption, ToolGlyph } from './ToolVisual.jsx'
 import '../styles/chief-task-card.css'
-import { TASK_MOTION, completionDelay, taskCollapsed, taskMotionStyle, taskProgress } from '../lib/chief-task-card.js'
+import { TASK_MOTION, completionDelay, followList, taskCollapsed, taskMotionStyle, taskProgress } from '../lib/chief-task-card.js'
 import { AgentAvatar } from './AgentAvatar.jsx'
-import CopyMark from './CopyMark.jsx'
+import CopyMark, { useCopied } from './CopyMark.jsx'
+import { copyText } from '../lib/api.js'
+import { ActivityBar, ActivityTime } from './affectui/agent-task-card.tsx'
+import { IconButton } from './affectui/icon-button-clean.tsx'
+import { AnswerLinks } from './affectui/ai-answer-clean.tsx'
 import Swap from './Swap.jsx'
 import {
   MESSAGE_CLAMP_PX,
   MESSAGE_CLAMP_SLACK_PX,
-  TOOL_STRIP_LIMIT,
   formatDuration,
   shortToolName,
   summarizeLiveRun,
@@ -183,7 +187,7 @@ const TaskInk = React.memo(function TaskInk({ status, label, arg, tool = false }
   const words = light => (
     <>
       <span className={tool ? 'ic-task-tool' : 'ic-task-phase'}>
-        {tool && !light && <Wrench size={13} aria-hidden="true" />}
+        {tool && !light && <ToolGlyph name={tool} />}
         <span className={tool ? 'ic-tool-name' : 'ic-thinking-label'}>{label}</span>
       </span>
       {arg && <span className="ic-tool-arg" data-testid={tool && !light ? 'tool-pill-arg' : undefined}>{arg}</span>}
@@ -203,23 +207,54 @@ const TaskInk = React.memo(function TaskInk({ status, label, arg, tool = false }
 
 /** Details row of one call (#56): full name, status, arguments and result / error (as far as the stream sent them). */
 function ToolDetail({ tool, detail }) {
+  const [copied, markCopied] = useCopied()
+  const [failed, setFailed] = useState(false)
   const status = tool.status
   const input = formatToolPayload(detail?.input)
   const output = status === 'failed' ? formatToolPayload(detail?.error) : formatToolPayload(detail?.result)
+  const copyDetail = async () => {
+    // Copy just what this view disclosed, respecting payload truncation.
+    const text = [
+      tool.name + ' · ' + TOOL_STATUS_LABEL[status],
+      input && translate('chat.toolInput') + '\n' + input,
+      output && translate(status === 'failed' ? 'chat.toolError' : 'chat.toolResult') + '\n' + output,
+    ].filter(Boolean).join('\n\n')
+    const ok = await copyText(text)
+    setFailed(!ok)
+    if (ok) markCopied()
+  }
   return (
     <div className={`ic-tool-detail is-${status}`} data-testid="tool-detail" data-tool-id={tool.id}>
       <div className="ic-tool-detail-head">
-        <Wrench size={13} aria-hidden="true" />
+        <ToolGlyph name={tool.name} />
         <span className="ic-tool-detail-name ic-mono" title={tool.name}>{tool.name}</span>
         <span className="ic-tool-detail-status">{TOOL_STATUS_LABEL[status]}</span>
+        {(input || output) && (
+          <IconButton
+            size="sm" className={`ic-tool-detail-copy${copied ? ' is-done' : ''}`}
+            data-testid="tool-detail-copy"
+            label={translate('chat.copyToolDetail')}
+            title={copied ? translate('common.copied') : translate('chat.copyToolDetail')}
+            icon={<CopyMark copied={copied} size={13} />}
+            onClick={copyDetail}
+          />
+        )}
+        <span className="ic-sr-only" role="status">{copied && !failed ? translate('common.copied') : ''}</span>
       </div>
-      {input
-        ? <pre className="ic-tool-detail-pre ic-mono" data-testid="tool-detail-input">{input}</pre>
-        : <div className="ic-tool-detail-empty">{translate('chat.argumentsUnavailableAfterReconnectOnlyThe')}</div>}
+      {failed && <div className="ic-tool-detail-empty" role="alert">{translate('workbench.copyFailedSelectAndCopyManually')}</div>}
+      {input ? (
+        <>
+          <span className="ic-tool-section">{translate('chat.toolInput')}</span>
+          <pre className="ic-tool-detail-pre ic-mono" data-testid="tool-detail-input">{input}</pre>
+        </>
+      ) : <div className="ic-tool-detail-empty">{translate('chat.argumentsUnavailableAfterReconnectOnlyThe')}</div>}
       {output && (
-        <pre className={`ic-tool-detail-pre ic-mono is-output${status === 'failed' ? ' is-error' : ''}`} data-testid="tool-detail-output">
-          {output}
-        </pre>
+        <>
+          <span className="ic-tool-section">{translate(status === 'failed' ? 'chat.toolError' : 'chat.toolResult')}</span>
+          <pre className={`ic-tool-detail-pre ic-mono is-output${status === 'failed' ? ' is-error' : ''}`} data-testid="tool-detail-output">
+            {output}
+          </pre>
+        </>
       )}
     </div>
   )
@@ -227,7 +262,7 @@ function ToolDetail({ tool, detail }) {
 
 // All calls stay in order in the six-row viewport. Details open under the
 // triggering row, without moving the head of that row.
-function ToolStrip({ tools, details }) {
+function ToolStrip({ tools, details, current }) {
   const [panels, setPanels] = useState(() => new Map())
   const isOpen = id => panels.get(id) === true
   const toggleOne = id => setPanels(prev => new Map(prev).set(id, !prev.get(id)))
@@ -246,23 +281,25 @@ function ToolStrip({ tools, details }) {
         const detail = details?.[id]
         const arg = toolArgSummary(detail?.input, 48)
         const open = isOpen(id)
+        const caption = toolCaption(name)
         const title = [name, TOOL_STATUS_LABEL[status], arg].filter(Boolean).join(' · ')
         const error = status === 'failed' ? formatToolPayload(detail?.error, 240) || translate('chat.taskErrorUnknown') : ''
         return (
-          <div className="ic-task-row" data-status={status} key={id}>
+          <div className="ic-task-row" data-status={status} data-secondary={status === 'running' && id !== current || undefined} key={id}>
             <div className="ic-task-line">
               <button
                 type="button"
                 className={`ic-task-action ic-tool-pill-btn is-${status}`}
                 title={title + (open ? translate('chat.collapseDetails') : translate('chat.expandDetails'))}
-                aria-label={title}
+                aria-label={caption === name ? title : caption + ' · ' + title}
                 aria-expanded={open}
                 onClick={() => toggleOne(id)}
                 data-testid="tool-pill"
                 data-status={status}
               >
                 <TaskMark status={status} />
-                <TaskInk status={status} label={shortToolName(name)} arg={arg} tool />
+                <TaskInk status={status} label={caption} arg={arg} tool={name} />
+                <ChevronRight size={13} aria-hidden="true" />
               </button>
               {index === 0 && tools.length > 1 && (
                 <button
@@ -292,39 +329,35 @@ function ToolStrip({ tools, details }) {
 }
 
 function TaskList({ progress, activity, statusLine }) {
-  const { thinking, calls, reply, total } = progress
+  const { thinking, calls, reply, total, failed, unknown } = progress
+  const current = !reply && calls.findLast(call => call.status === 'running')
   const [panel, setPanel] = useState(null)
   const viewport = useRef(null)
-  const following = useRef(true)
+  const place = useRef({ following: true, top: 0, height: 0 })
   useLayoutEffect(() => {
     const el = viewport.current
-    if (total <= TOOL_STRIP_LIMIT) {
-      following.current = true
-      return
-    }
-    if (!following.current) return
     // An entering row is still clipped to zero on its first frame. Follow
     // just that growth, never an opened panel or a reader scrolling back.
-    const line = el.querySelectorAll('.ic-task-line')[total - 1]
+    // Thinking enters above the calls, and calls enter above the reply.
     const follow = () => {
-      if (following.current) el.scrollTop = el.scrollHeight
+      place.current = followList(place.current, el)
+      if (!place.current.following) return
+      el.scrollTop = el.scrollHeight
+      place.current.top = el.scrollTop
     }
     follow()
-    if (!line || typeof ResizeObserver !== 'function') return
+    if (typeof ResizeObserver !== 'function') return
     const observer = new ResizeObserver(follow)
-    observer.observe(line)
+    for (const line of el.querySelectorAll('.ic-task-line')) observer.observe(line)
     return () => observer.disconnect()
-  }, [total])
+  }, [total, failed, unknown])
   return (
     <div
       className="ic-task-list" ref={viewport}
-      onScroll={e => {
-        const el = e.currentTarget
-        following.current = el.scrollHeight - el.clientHeight - el.scrollTop < 2
-      }}
+      onScroll={e => { place.current = followList(place.current, e.currentTarget) }}
     >
       {thinking && (
-        <div className="ic-task-row ic-thinking-box" data-status={thinking} data-testid="live-thinking-box">
+        <div className="ic-task-row ic-thinking-box" data-status={thinking} data-secondary={current ? true : undefined} data-testid="live-thinking-box">
           <div className="ic-task-line">
             <button type="button" className="ic-task-action ic-thinking-trigger" onClick={() => setPanel(v => !v)}
               title={panel ? translate('common.collapse') : translate('common.expand')}
@@ -342,7 +375,7 @@ function TaskList({ progress, activity, statusLine }) {
           )}
         </div>
       )}
-      {calls.length > 0 && <ToolStrip tools={calls} details={activity.toolDetails} />}
+      {calls.length > 0 && <ToolStrip tools={calls} details={activity.toolDetails} current={current?.id} />}
       {reply && (
         <div className="ic-task-row ic-task-reply" data-status={reply} data-testid="live-reply-task">
           <div className="ic-task-line">
@@ -363,7 +396,7 @@ function TaskCard({ activity, running, saved, reading, synced, effortLabel, stat
   const bodyRef = useRef(null)
   const metricsRef = useRef(null)
   const [manual, setManual] = useState(null)
-  const [finished, setFinished] = useState(false)
+  const [settled, setSettled] = useState(false)
   const { startedAt, endedAt, tools } = activity
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
@@ -374,20 +407,22 @@ function TaskCard({ activity, running, saved, reading, synced, effortLabel, stat
   }, [running, startedAt])
   const elapsedMs = startedAt ? Math.max(0, (endedAt || now) - startedAt) : NaN
   const progress = taskProgress(activity, saved)
-  const { total, complete } = progress
+  const { total, complete, failed, unknown } = progress
   const reduced = isReducedMotion()
   useEffect(() => {
-    if (!complete || reduced) {
-      setFinished(false)
+    if (!saved || reduced) {
+      setSettled(false)
       return
     }
-    const timer = setTimeout(() => setFinished(true), completionDelay(reduced))
+    const timer = setTimeout(() => setSettled(true), completionDelay(reduced))
     return () => clearTimeout(timer)
-  }, [complete, reduced])
-  const completed = complete && (reduced || finished)
-  const collapsed = taskCollapsed({ manual, total, completed, reading })
+  }, [saved, reduced])
+  // The saved reply ends the run. Only a run without failed or missing calls is completed.
+  const ended = saved && (reduced || settled)
+  const completed = ended && complete
+  const collapsed = taskCollapsed({ manual, total, ended, reading })
   useLayoutEffect(() => {
-    if (!completed || reduced) return
+    if (!ended || reduced) return
     // Slide the timing pill from the right edge as the badge appears.
     const metrics = metricsRef.current
     const badge = metrics.nextElementSibling
@@ -395,13 +430,15 @@ function TaskCard({ activity, running, saved, reading, synced, effortLabel, stat
     const motion = metrics.animate([{ transform: `translateX(${dx}px)` }, { transform: 'none' }],
       { duration: TASK_MOTION.height.ms, easing: 'ease-out' })
     return () => motion.cancel()
-  }, [completed, reduced])
+  }, [ended, reduced])
   // The first incoming row grows itself. Measuring its height before that
   // transition starts would give a zero target for the outer reveal.
   useHeightMotion(bodyRef, { open: !collapsed, collapsedPx: 0, active: total > 0 })
 
-  const badge = completed && translate('chat.taskComplete')
-  const summary = [summarizeLiveRun({ running, tools, elapsedMs, synced }), effortLabel, badge].filter(Boolean).join(' · ')
+  const missing = saved && unknown > 0 && translate('chat.taskNoResult', { count: unknown })
+  const badge = ended && (completed ? translate('chat.taskComplete') : failed ? translate('chat.failed', { failed }) : missing)
+  // The run summary already counts the failed calls.
+  const summary = [summarizeLiveRun({ running, tools, elapsedMs, synced }), effortLabel, completed ? badge : missing].filter(Boolean).join(' · ')
   const metrics = [formatDuration(elapsedMs), !synced && !tools.length ? translate('chat.syncing') : translate('chat.taskTools', { count: tools.length })].filter(Boolean).join(' · ')
   const issue = saved && progress.calls.find(call => call.status !== 'done')
   const announcement = complete ? translate('chat.taskAnnouncement')
@@ -421,8 +458,11 @@ function TaskCard({ activity, running, saved, reading, synced, effortLabel, stat
         <ChevronRight size={15} aria-hidden="true" />
         <span className="ic-task-title">{translate('chat.taskHeading')}</span>
         <span className="ic-task-effort">{effortLabel}</span>
-        <span ref={metricsRef} className="ic-live-summary" data-testid="live-run-summary">{metrics}</span>
-        {badge && <span className="ic-task-completed">{badge}</span>}
+        <ActivityBar calls={progress.calls} />
+        <span ref={metricsRef} className="ic-live-summary" data-testid="live-run-summary">
+          <ActivityTime text={metrics} />
+        </span>
+        {badge && <span className={completed ? 'ic-task-completed' : 'ic-task-issue'} data-status={completed ? undefined : failed ? 'failed' : 'unknown'}>{badge}</span>}
       </button>
       <span className="ic-sr-only" aria-live="polite" aria-atomic="true">
         {announcement}
@@ -545,10 +585,11 @@ function RunRow({ blockRef, chatId, live, running, holding, latest, reading, las
  * saw streaming stays expanded. Opening the topic afresh still folds long history.
  * The action bar sits outside the clamp, so a collapsed reply never covers it.
  */
-export function AssistantMessage({ pending = false, initiallyExpanded = false, statusLabel, statusTitle, copied, onCopy, footer, lengthInfo = null, children }) {
+export function AssistantMessage({ pending = false, content = '', initiallyExpanded = false, statusLabel, statusTitle, copied, onCopy, footer, lengthInfo = null, children }) {
   const [expanded, setExpanded] = useState(initiallyExpanded)
   const [isLong, setIsLong] = useState(false)
   const actionsRef = useRef(null)
+  const bodyRef = useRef(null)
   const anchorRef = useRef(0) // #68: id of the running "keep the toggle under the pointer" loop; 0 = none
   // #68: while the clamp shrinks, the action bar would slide up with it (and could leave the viewport on a tall
   // reply); pin it at the height where it was clicked by scrolling the stream by the same amount every frame.
@@ -590,21 +631,20 @@ export function AssistantMessage({ pending = false, initiallyExpanded = false, s
   }
   return (
     <>
-      <div className="ic-msg-bubble">
+      <div className="ic-msg-bubble" ref={bodyRef}>
         <ClampedBody expanded={expanded} onLongChange={setIsLong} onMotionEnd={onClampSettled}>{children}</ClampedBody>
         {footer}
       </div>
       {!pending && (
         <div className="ic-msg-actions" ref={actionsRef} data-testid="msg-actionbar">
-          <button
-            type="button"
+          <IconButton
+            size="sm"
             className={`ic-msg-act-btn ${copied ? 'is-done' : ''}`}
             title={copied ? translate('common.copied') : translate('chat.copyMessage')}
-            aria-label={translate('chat.copyMessage')}
+            label={translate('chat.copyMessage')}
             onClick={onCopy}
-          >
-            <CopyMark copied={copied} doneIcon={CheckCircle2} />
-          </button>
+            icon={<CopyMark copied={copied} doneIcon={CheckCircle2} />}
+          />
           {isLong && (
             <button
               type="button"
@@ -628,6 +668,9 @@ export function AssistantMessage({ pending = false, initiallyExpanded = false, s
             >
               {translate('chat.chars2', { charCount: lengthInfo.charCount })}
             </span>
+          )}
+          {/https?:\/\//i.test(content) && (
+            <AnswerLinks body={bodyRef} content={content} label={translate('chat.replyLinks')} />
           )}
         </div>
       )}

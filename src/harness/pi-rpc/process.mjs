@@ -10,7 +10,7 @@
 //   • stdin EOF ends Pi in order. On SIGTERM it first kills the shell commands it started. Those run in process groups
 //     of their own, so a bare SIGKILL of Pi would leave them behind: terminate() collects the descendants first.
 import { killTree, spawnCli } from '../cli-process.mjs'
-import { killRemainingGroup, listDescendants } from '../process-tree.mjs'
+import { isOwnChild, killRemainingGroup, listDescendants } from '../process-tree.mjs'
 import { createJsonLineReader } from '../stream-json/lines.mjs'
 import { redactText } from '../../shared/redact.mjs'
 
@@ -48,6 +48,7 @@ export function createPiRpcProcess({
   const exited = Promise.withResolvers()
   let seq = 0
   let stderr = ''
+  let ioBytes = 0
   let ended = null // the error every later request is refused with
   let flushTimer = null
   let terminating = null
@@ -92,8 +93,9 @@ export function createPiRpcProcess({
     onOversize(bytes) { log.warn?.(`[pi-rpc] ${id}: dropped one stdout line of ${bytes} bytes (> ${maxLineBytes})`) },
   })
 
-  child.stdout.on('data', chunk => reader.push(chunk))
+  child.stdout.on('data', chunk => { ioBytes += Buffer.byteLength(chunk); reader.push(chunk) })
   child.stderr.on('data', chunk => {
+    ioBytes += Buffer.byteLength(chunk)
     stderr = (stderr + String(chunk)).slice(-STDERR_TAIL)
     const text = String(chunk).trim()
     if (text) log.warn?.('[pi-rpc] agent stderr', { harness: id, text: clip(redactText(text, redact), 400) })
@@ -162,6 +164,8 @@ export function createPiRpcProcess({
 
   return {
     request, send, close, terminate, exited: exited.promise,
+    get ownPid() { return isOwnChild(child) && !ended ? child.pid : null },
+    get ioBytes() { return ioBytes },
     get pid() { return child.pid ?? null },
     get ended() { return ended },
   }

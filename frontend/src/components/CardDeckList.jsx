@@ -1,6 +1,6 @@
 import { t as translate } from '../lib/i18n/index.js'
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { Check, CheckCheck, ChevronLeft, ChevronRight } from 'lucide-react'
+import { Check, CheckCheck, ChevronLeft, ChevronRight, FileCheck2, ListTree, Mail, Route, ShieldAlert } from 'lucide-react'
 import { formatShanghaiTime } from '../lib/api.js'
 import { DECK_ARCHIVE_FILTERS, DECK_PAGE_SIZES, cardReasonIds, deckPagerItems, groupDeckCards } from '../lib/card-deck.js'
 import { dropLeavingRow, leavingMs, leavingRows, nextDeckList } from '../lib/card-motion.js'
@@ -14,6 +14,7 @@ export const KIND_LABEL_KEY = Object.freeze({
 })
 
 const GROUP_LABEL_KEY = Object.freeze({ ...KIND_LABEL_KEY, redline: 'deck.groupRedline', read: 'deck.statusRead' })
+const KIND_ICON = { decision: Route, delivery: FileCheck2, plan: ListTree, note: Mail }
 
 export const REASON_LABEL_KEY = Object.freeze({
   deploy_redline: 'deck.reasonDeployRedline',
@@ -186,7 +187,7 @@ export default function CardDeckList({
   const pager = page?.total > 0 && <DeckPager page={page} onTurn={onTurn} />
   const pinned = tab !== 'open' || page?.total > DECK_PAGE_SIZES[0]
   const list = (
-    <nav className="ic-deck-list" aria-label={translate('deck.listAria')} ref={listRef} onKeyDown={onKeyDown} data-testid="deck-list">
+    <nav className={`ic-deck-list${cards.length >= 13 ? ' is-dense' : ''}`} aria-label={translate('deck.listAria')} ref={listRef} onKeyDown={onKeyDown} data-testid="deck-list">
       {sections.map(section => {
         const count = section.rows.filter(row => !row.leaving).length
         const own = section.rows.some(row => row.leaving?.own)
@@ -220,9 +221,11 @@ export default function CardDeckList({
                 const active = !leaving && card.id === activeCardId
                 const oneLine = section.id === 'note'
                 const meta = metaOf(card)
+                const RowIcon = section.id === 'redline' ? ShieldAlert : KIND_ICON[card.kind] || Route
                 const look = `ic-deck-row${oneLine ? ' is-note' : ''}`
                 const text = (
                   <>
+                    <RowIcon className="ic-deck-row-icon" size={15} aria-hidden="true" />
                     <span className="ic-deck-row-title">{card.title}</span>
                     {!oneLine && <span className="ic-deck-row-meta">{meta}</span>}
                   </>
@@ -278,6 +281,9 @@ export default function CardDeckList({
           </section>
         )
       })}
+      {/* The pending cards are visible before their page total arrives. Reserve that
+          line so a short centred list (and the toast below its header) does not jump. */}
+      {!page && !pinned && <div className="ic-deck-pager" aria-hidden="true"><div className="ic-deck-pager-info" /></div>}
       {!pinned && pager}
     </nav>
   )

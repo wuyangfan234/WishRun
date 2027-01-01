@@ -27,28 +27,37 @@ function drawWeave(ctx, length, frame, reduced, ink, paper) {
     }
   }
   ctx.translate(distance, 0)
-  ctx.rotate(rollAngle(distance, reduced))
+  // The centre stays legible at every position. A small satellite follows
+  // the drag while the four-point cutout opens with the selected depth.
   ctx.globalAlpha = 1
   ctx.beginPath()
   ctx.arc(0, 0, RADIUS, 0, TAU)
-  ctx.fillStyle = reduced && position === 1 ? ink : paper
+  ctx.fillStyle = paper
   ctx.fill()
+  ctx.lineWidth = 1
   ctx.strokeStyle = ink
-  ctx.lineWidth = 1.6
+  ctx.globalAlpha = 0.35
   ctx.stroke()
-  // An ordered fan opens into parallel chords instead of a random tangle.
-  const chords = Math.round(26 + 188 * position ** 3)
-  ctx.lineWidth = 0.65
-  ctx.globalAlpha = 0.75
-  for (let i = 0; i < chords; i++) {
-    const phase = (i / chords - 0.5) * TAU
-    const a = phase - Math.PI / 2
-    const b = Math.PI / 2 - phase * position
-    ctx.beginPath()
-    ctx.moveTo(RADIUS * Math.cos(a), RADIUS * Math.sin(a))
-    ctx.lineTo(RADIUS * Math.cos(b), RADIUS * Math.sin(b))
-    ctx.stroke()
+  ctx.beginPath()
+  ctx.arc(0, 0, RADIUS - 2.2, 0, TAU)
+  ctx.fillStyle = ink
+  ctx.globalAlpha = 1
+  ctx.fill()
+  const span = 4.7 + 2 * position
+  const waist = span * .23
+  ctx.rotate(reduced ? 0 : (position - 1) * Math.PI / 2)
+  ctx.fillStyle = paper
+  ctx.beginPath()
+  ctx.moveTo(0, -span)
+  for (let i = 0; i < 4; i++) {
+    ctx.quadraticCurveTo(waist, -waist, span, 0)
+    ctx.rotate(TAU / 4)
   }
+  ctx.fill()
+  ctx.rotate(rollAngle(distance, reduced) * .12 - Math.PI / 4)
+  ctx.beginPath()
+  ctx.arc(7.6, 0, 1.25, 0, TAU)
+  ctx.fill()
   ctx.restore()
 }
 
@@ -59,7 +68,7 @@ function startDust(origin, length) {
   canvas.setAttribute('aria-hidden', 'true')
   const width = window.innerWidth, height = window.innerHeight
   const ctx = scaleCanvas(canvas, width, height)
-  const particles = makeParticles(length)
+  const particles = makeParticles(length).filter((_, index) => index % 4 === 0)
   let left, center
   function locate() {
     const rect = origin.getBoundingClientRect()
@@ -75,7 +84,7 @@ function startDust(origin, length) {
       ctx.fillStyle = ink
       const alpha = dust * (0.3 + 0.65 * Math.max(0, 1 - age / 300))
       for (const p of particles) {
-        const distance = burstDistance(age, p.reach, p.delay)
+        const distance = burstDistance(age, p.reach * .27, p.delay)
         ctx.globalAlpha = alpha * p.alpha * Math.min(1, distance / 12 + Math.max(0, 1 - age / 60))
         ctx.beginPath()
         ctx.arc(left + p.x + p.dx * distance, center + p.y + p.dy * distance, p.size / 2, 0, TAU)

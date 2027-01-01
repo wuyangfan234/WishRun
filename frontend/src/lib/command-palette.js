@@ -5,6 +5,7 @@ import { isHarnessInstalled } from './harness-matrix.js'
 import { configIds, modelIdentity, resolveTopicModelView, uniqueModels } from './model-picker.js'
 import { isModelHidden } from './model-visibility.js'
 import { PALETTES, normalizePalette } from './theme.js'
+import { UI_SCALE_PRESETS } from './ui-scale.js'
 import { formatModelDisplayName } from './workbench-ui.js'
 import { topicCode, topicLocatorRank, topicSearchKeywords } from './topic-locator.js'
 
@@ -24,6 +25,7 @@ export function buildPaletteCommands({
   hiddenModels = null,
   resolvedTheme = 'light',
   palette,
+  uiScale = null, // null on phones, which have no display scale
 } = {}) {
   const actions = [
     {
@@ -181,6 +183,11 @@ export function buildPaletteCommands({
     }
   }
 
+  // Users can still find renamed palettes by their former names.
+  const previousNames = {
+    moon: translate('theme.moonAliases'), iris: translate('theme.irisAliases'),
+    clay: translate('theme.clayAliases'), graphite: translate('theme.graphiteAliases'),
+  }
   const activePal = normalizePalette(palette)
   for (const p of PALETTES) {
     actions.push({
@@ -191,7 +198,20 @@ export function buildPaletteCommands({
       paletteLabel: p.label,
       label: translate('commands.palette', { label: p.label }),
       subtitle: activePal === p.id ? translate('guide.current') : (p.note || ''),
-      keywords: translate('commands.paletteColorTheme', { id: p.id, label: p.label, note: p.note || '', source: p.source || '' }),
+      keywords: [translate('commands.paletteColorTheme', { id: p.id, label: p.label, note: p.note || '', source: p.source || '' }), previousNames[p.id]].filter(Boolean).join(' '),
+      searchOnly: true,
+    })
+  }
+
+  for (const { value, label } of uiScale === null ? [] : UI_SCALE_PRESETS) {
+    actions.push({
+      id: `ui-scale:${value}`,
+      group: translate('commands.displayScale'),
+      kind: 'set-ui-scale',
+      scale: value,
+      label: translate('commands.displayScaleOption', { value }),
+      subtitle: uiScale === value ? translate('commands.displayScaleCurrent') : label,
+      keywords: translate('commands.displayScaleKeywords', { value, label }),
       searchOnly: true,
     })
   }

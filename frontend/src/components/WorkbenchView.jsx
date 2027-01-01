@@ -1,5 +1,9 @@
 import { kernelText, roleName } from '../lib/i18n/kernel.js'
 import { countPendingCardsByTopic, isDecisionPutAside } from '../lib/card-deck.js'
+import { cardMentions, topicCardIndex } from '../lib/topic-card-links.js'
+import { IconButton } from './affectui/icon-button-clean.tsx'
+import { ComposerBody, fitComposerDraft } from './affectui/chat-composer-clean.tsx'
+import EngineLogo from './EngineLogo.jsx'
 import CopyMark, { useCopied } from './CopyMark.jsx'
 import DecisionNotice from './DecisionNotice.jsx'
 import { isWaitingFolded, waitingInstanceKey, writeWaitingFolded } from '../lib/waiting-card.js'
@@ -13,11 +17,13 @@ import {
   ArrowUpToLine,
   AtSign,
   Bell,
+  Bug,
   Check,
   ChevronDown,
   ChevronUp,
   Folder,
   FolderGit2,
+  GitCompare,
   ImagePlus,
   Layers,
   LifeBuoy,
@@ -29,6 +35,7 @@ import {
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
+  SquareKanban,
   Play,
   Plus,
   SlidersHorizontal,
@@ -45,10 +52,12 @@ import { formatEffortLabel, formatHarnessLabel } from '../lib/agent-avatar.js'
 import { stopReasonKey } from '../lib/stop-reasons.js'
 import { harnessState } from '../lib/harness-matrix.js'
 import { AgentAvatar } from './AgentAvatar.jsx'
+import ExecutorPicker from './ExecutorPicker.jsx'
 import KanbanBoard, { BoardFilterButton, BoardFilterChips, ProgressRing } from './KanbanBoard.jsx'
 import BoardSummaryTab from './BoardSummary/index.jsx'
 import PaneResizeHandle from './PaneResizeHandle.jsx'
 import {
+  PANE_DRAG_THRESHOLD,
   clampComposerHeight,
   composerHeightBounds,
   measureComposerAvailableHeight,
@@ -92,7 +101,7 @@ import {
 } from '../lib/attachments.js'
 import { AssistantMessage, ChatHistory, LiveRunBlock } from './ChatStream.jsx'
 import ModelPicker from './ModelPicker.jsx'
-import EffortSlider, { UnlistedEffort } from './EffortSlider.jsx'
+import EffortSlider, { EffortMeter, UnlistedEffort } from './EffortSlider.jsx'
 import { describeModelSwitch, effortChoicesForSelection, resolveTopicModelView } from '../lib/model-picker.js'
 import useTopicStream from './useTopicStream.js'
 import useHoldPage from './useHoldPage.js'
@@ -135,6 +144,7 @@ import { watchTouchScroll } from '../lib/touch-scroll.js'
 import { doneLaneMore, serverProgress } from '../lib/state-view.js'
 import { earliestSeq } from '../lib/topic-history.js'
 import { boardTopics } from '../lib/topic-scope.js'
+import { uiPx } from '../lib/ui-scale.js'
 import {
   briefRows,
   briefStartsExpanded,
@@ -155,7 +165,6 @@ import {
 import {
   BOARD_PANE_ID,
   DEFAULT_BOARD_FILTERS,
-  SPLIT_CHAT_MIN,
   SPLIT_CSS_VARS,
   SPLIT_KEY_STEP,
   applyBoardFilters,
@@ -167,6 +176,7 @@ import {
   filterBoardTodos,
   matchesBoardExpandKey,
   readSplitChatWidth,
+  splitChatBounds,
   writeSplitChatWidth,
 } from '../lib/board-view.js'
 import { boardSingleLane } from '../lib/board-single-lane.js'
@@ -258,6 +268,8 @@ export default function WorkbenchView({
   catalogRevision = 0,
   incomingCardRef = null,
   onConsumeIncomingCard,
+  boardRevealRequest = 0,
+  onConsumeBoardReveal,
   onSelectTodo,
   onSelectTopic,
   onOpenCreateTodo,
@@ -296,6 +308,12 @@ export default function WorkbenchView({
   const handleToggleBoardExpand = useCallback(() => {
     setLayoutMode(prev => toggleChatPanel(prev))
   }, [setLayoutMode])
+  useEffect(() => {
+    if (!boardRevealRequest) return
+    if (!isPhone) setLayoutMode(prev => (prev === 'chat' ? 'split' : prev))
+    setRightTab('board')
+    onConsumeBoardReveal?.()
+  }, [boardRevealRequest, isPhone, setLayoutMode, onConsumeBoardReveal])
   // #80 Card topic badge → open that topic's chat; a board-only layout brings the chat back first.
   const handleCardTopic = useCallback(topicId => {
     if (!topicId) return
@@ -307,6 +325,7 @@ export default function WorkbenchView({
   const [boardPaneEl, setBoardPaneEl] = useState(null)
   const [chatWidth, setChatWidth] = useState(() => readSplitChatWidth())
   const [splitDragging, setSplitDragging] = useState(false)
+  const [splitSize, setSplitSize] = useState({ total: 0, chat: 0 })
   const dragCleanupRef = useRef(null)
   const [boardWidth, setBoardWidth] = useState(0)
   const headNarrowRef = useRef(false)
@@ -422,7 +441,7 @@ export default function WorkbenchView({
   const composerBoxRef = useRef(null)
   const composerDragInlineRef = useRef(null)
   const [phoneOptions, setPhoneOptions] = useState(false)
-  const pointerInsideComposerRef = useRef(false)
+  const phonePressRef = useRef(false)
   const optionsOpen = isPhone && (phoneOptions || composerExpanded)
   const [hintsDismissedInput, setHintsDismissedInput] = useState('')
   const ctxButtonRef = useRef(null)
@@ -530,6 +549,7 @@ export default function WorkbenchView({
     || Boolean(chiefAgent && agent?.id === chiefAgent.id)
     || Boolean(globalChiefId && agent?.id === globalChiefId)
   const changeExecutor = async agentId => {
+    if (switchingExecutor || sending || agentId === executorId) return
     setSwitchingExecutor(true)
     setModelPicker(false)
     setEffortMenu(false)
@@ -557,6 +577,25 @@ export default function WorkbenchView({
   }, [topicSnapshot, executorId])
   const allTodos = state?.todos || []
   const todosById = useMemo(() => new Map(allTodos.map(t => [t.id, t])), [allTodos])
+  const replyCards = useMemo(() => topicCardIndex(allTodos, activeTopic), [allTodos, activeTopic?.id, activeTopic?.projectId])
+  const renderReplyText = useCallback(text => {
+    if (!onSelectTodo) return text
+    const hits = cardMentions(text, replyCards)
+    if (!hits.length) return text
+    const parts = []
+    let cursor = 0
+    for (const { start, end, card } of hits) {
+      const label = translate('workbench.openReplyTask', { number: card.number, title: card.title })
+      parts.push(text.slice(cursor, start),
+        <button key={start} type="button" className="ic-reply-card-link" title={label} aria-label={label}
+          onClick={() => onSelectTodo(card.id)}>
+          <SquareKanban size={13} aria-hidden="true" />
+          {text.slice(start, end)}
+        </button>)
+      cursor = end
+    }
+    return [...parts, text.slice(cursor)]
+  }, [onSelectTodo, replyCards])
   const boardScope = boardProjectId ? 'project' : 'all'
   const projectTodos = useMemo(() => filterBoardTodos(allTodos, boardProjectId), [allTodos, boardProjectId])
   const visibleTodos = useMemo(() => applyBoardFilters(projectTodos, boardFilters, agents), [projectTodos, boardFilters, agents])
@@ -651,6 +690,20 @@ export default function WorkbenchView({
     return () => ro.disconnect()
   }, [boardPaneEl])
 
+  // What the divider reports is what the page shows. A window that shrinks narrows the chat and leaves the stored width alone.
+  useLayoutEffect(() => {
+    const workbench = workbenchRef.current
+    const chat = chatPaneRef.current
+    if (isPhone || layoutMode !== 'split' || !workbench || !chat || typeof ResizeObserver === 'undefined') return undefined
+    const ro = new ResizeObserver(() => {
+      const next = { total: workbench.clientWidth, chat: Math.round(chat.getBoundingClientRect().width) }
+      setSplitSize(prev => (prev.total === next.total && prev.chat === next.chat ? prev : next))
+    })
+    ro.observe(workbench)
+    ro.observe(chat)
+    return () => ro.disconnect()
+  }, [isPhone, layoutMode])
+
   useEffect(() => () => dragCleanupRef.current?.(), [])
 
   // Height the message list and the textarea share. It does not depend on the textarea height, so there is no
@@ -706,12 +759,15 @@ export default function WorkbenchView({
     const startX = e.clientX
     const startW = chatPaneRef.current?.getBoundingClientRect().width || chatWidth || 400
     let next = startW
+    let moved = false
     let raf = 0
     const apply = () => {
       raf = 0
       wb?.style.setProperty('--ic-chat-w', `${next}px`)
     }
     const onMove = ev => {
+      if (!moved && Math.abs(ev.clientX - startX) < PANE_DRAG_THRESHOLD) return
+      moved = true
       next = clampSplitChatWidth(startW + (ev.clientX - startX), wb?.clientWidth || 0)
       if (!raf) raf = requestAnimationFrame(apply)
     }
@@ -725,8 +781,11 @@ export default function WorkbenchView({
     }
     function onUp() {
       detach()
-      apply()
-      commitChatWidth(next)
+      // A press without a drag keeps the stored width, which can be larger than what this window has room for.
+      if (moved) {
+        apply()
+        commitChatWidth(next)
+      }
       setSplitDragging(false)
     }
     window.addEventListener('pointermove', onMove)
@@ -795,60 +854,65 @@ export default function WorkbenchView({
   // The model dialog has its own layer above this sheet.
   useBackLayer(isPhone && phonePanel === 'chat' && (optionsOpen || effortMenu || ctxPanel), LAYER.sheet, closePhoneOptions)
 
-  // Buttons may blur the textarea without taking focus. Keep the original pointer target
-  // through click, including the quota strip and pickers that live outside the form.
+  // Until click, preserve both the options and the compact layout used during
+  // typing. Either the options closing or a blur can move the chat header by a
+  // full quota strip between pointerdown and mouseup.
   useEffect(() => {
-    if (!optionsOpen) return
+    if (!isPhone || phonePanel !== 'chat') return
     let resetTimer
-    const dismissOutside = e => {
-      if (!(e.target instanceof Element)) return
-      const inside = Boolean(e.target.closest('.ic-composer, .ic-quota-strip')) ||
-        [modelPickerRef, effortMenuRef, ctxPanelRef].some(ref => ref.current?.contains(e.target))
-      if (e.type === 'pointerdown' || e.type === 'mousedown') {
-        clearTimeout(resetTimer)
-        pointerInsideComposerRef.current = inside
-      }
-      if (!inside) closePhoneOptions()
-    }
+    let held
     const resetPointer = () => {
       clearTimeout(resetTimer)
-      pointerInsideComposerRef.current = false
+      phonePressRef.current = false
+      held?.removeAttribute('data-hold-typing')
+      held = null
+    }
+    const startPress = e => {
+      if (e.button !== 0 || e.isPrimary === false) return
+      if (e.type === 'pointerdown') resetPointer()
+      else clearTimeout(resetTimer)
+      phonePressRef.current = true
+      held ||= document.activeElement?.closest('.ic-composer-textarea, .ic-composer-actions')
+      held?.setAttribute('data-hold-typing', '')
     }
     const releasePointer = e => {
-      // Touch may deliver compatibility mouse events well after pointerup. Only a
-      // gesture without a click needs the fallback; click resets after dispatch.
+      // A compatibility mousedown can arrive well after touchend on iOS.
+      // Release after click, with a fallback for gestures without a click.
       clearTimeout(resetTimer)
       resetTimer = setTimeout(resetPointer, e.type === 'pointerup' && e.pointerType === 'touch' ? 450 : 0)
     }
-    document.addEventListener('pointerdown', dismissOutside, true)
-    document.addEventListener('mousedown', dismissOutside, true)
+    const dismissOutside = e => {
+      if (e.type === 'click') releasePointer(e)
+      else if (phonePressRef.current) return
+      if (!optionsOpen || !(e.target instanceof Element)) return
+      const inside = Boolean(e.target.closest('.ic-composer, .ic-quota-strip')) ||
+        [modelPickerRef, effortMenuRef, ctxPanelRef].some(ref => ref.current?.contains(e.target))
+      if (!inside) closePhoneOptions()
+    }
+    document.addEventListener('pointerdown', startPress, true)
+    document.addEventListener('mousedown', startPress, true)
     document.addEventListener('pointerup', releasePointer, true)
+    document.addEventListener('mouseup', releasePointer, true)
     document.addEventListener('pointercancel', resetPointer, true)
-    document.addEventListener('click', releasePointer, true)
+    document.addEventListener('click', dismissOutside, true)
     document.addEventListener('focusin', dismissOutside)
+    window.addEventListener('blur', resetPointer)
     return () => {
       resetPointer()
-      document.removeEventListener('pointerdown', dismissOutside, true)
-      document.removeEventListener('mousedown', dismissOutside, true)
+      document.removeEventListener('pointerdown', startPress, true)
+      document.removeEventListener('mousedown', startPress, true)
       document.removeEventListener('pointerup', releasePointer, true)
+      document.removeEventListener('mouseup', releasePointer, true)
       document.removeEventListener('pointercancel', resetPointer, true)
-      document.removeEventListener('click', releasePointer, true)
+      document.removeEventListener('click', dismissOutside, true)
       document.removeEventListener('focusin', dismissOutside)
+      window.removeEventListener('blur', resetPointer)
     }
-  }, [optionsOpen, closePhoneOptions])
+  }, [isPhone, phonePanel, optionsOpen, closePhoneOptions])
 
   useLayoutEffect(() => {
     const ta = textareaRef.current
-    if (!ta) return
-    // Empty drafts and the expanded editor are sized by CSS, even during a send/resize.
-    ta.style.height = ''
-    if (previewDraft) {
-      ta.scrollTop = 0
-      return
-    }
-    // A dragged height wins over auto-grow: CSS sizes the textarea from --ic-composer-h.
-    if (!input || composerExpanded || composerHeight) return
-    ta.style.height = `${Math.min(140, ta.scrollHeight)}px`
+    if (ta) fitComposerDraft(ta, previewDraft, Boolean(composerExpanded || composerHeight))
   }, [input, composerExpanded, composerHeight, activeTopic?.id, layoutMode, phonePanel, previewDraft, optionsOpen])
 
   // iOS can pan and shrink the visual viewport without resizing the layout viewport. Without a keyboard the shell keeps
@@ -1914,7 +1978,7 @@ export default function WorkbenchView({
     if (!btn) return null
     const rect = btn.getBoundingClientRect()
     const vw = window.innerWidth || document.documentElement.clientWidth || 0
-    const width = Math.min(CONTEXT_PANEL_WIDTH, Math.max(240, vw - 16))
+    const width = Math.min(uiPx(CONTEXT_PANEL_WIDTH), Math.max(240, vw - 16))
     // Keep the panel over the chat column when it fits there (it opens from the composer), else the viewport.
     const pane = chatPaneRef.current?.getBoundingClientRect?.()
     const lo = pane && pane.width >= width + 16 ? pane.left + 8 : 8
@@ -2147,6 +2211,7 @@ export default function WorkbenchView({
           sender={senderOf(msg.meta)}
         >
           <AssistantMessage
+            content={displayContent}
             initiallyExpanded={handoffs.has(msg.runId) || Boolean(readingReplyId && readingReplyId === msg.runId)}
             statusLabel={statusLabel}
             statusTitle={statusTitle}
@@ -2156,7 +2221,7 @@ export default function WorkbenchView({
             lengthInfo={replyLengthInfo(msg.meta)}
           >
             {displayContent && (
-              <RichContent content={displayContent} {...replyLocation(msg.meta)} notify={notify} />
+              <RichContent content={displayContent} {...replyLocation(msg.meta)} notify={notify} renderText={renderReplyText} />
             )}
           </AssistantMessage>
         </LiveRunBlock>
@@ -2176,15 +2241,14 @@ export default function WorkbenchView({
           {msg.meta?.role === 'executor' && <span>→ {msg.meta.agentName}</span>}
           {msgErrorCode && <span className="ic-badge danger ic-mono">{msgErrorCode}</span>}
           {msg.sending ? sendingLabel : <span>{syncing ? translate('workbench.syncingMessage') : formatShanghaiTime(msg.createdAt)}</span>}
-          <button
-            type="button"
-            className="ic-btn icon sm ghost"
-            title={translate('chat.copyMessage')}
-            aria-label={translate('chat.copyMessage')}
+          <IconButton
+            size="sm"
+            className={`ic-msg-meta-copy ${copiedMsgId === msg.id ? 'is-done' : ''}`}
+            label={translate('chat.copyMessage')}
+            title={copiedMsgId === msg.id ? translate('common.copied') : translate('chat.copyMessage')}
             onClick={handleCopyMsg}
-          >
-            <CopyMark copied={copiedMsgId === msg.id} size={11} />
-          </button>
+            icon={<CopyMark copied={copiedMsgId === msg.id} size={12} />}
+          />
           {/* One-click diagnostics: [T-xx] title | topicId | errorCode | runId | sessionId | time | summary. */}
           {isErrorMsg && msg.role === 'system' && (
             <button
@@ -2267,7 +2331,7 @@ export default function WorkbenchView({
       </div>
     )
   }), [
-    localeTag(), groupedMessages, shownMessages, expandedFailureGroups, toggleFailureGroup, copiedMsgId, todosById,
+    localeTag(), groupedMessages, shownMessages, expandedFailureGroups, toggleFailureGroup, copiedMsgId, todosById, renderReplyText,
     live.runId, runTimings, handoffs, readingReplyId, agents, chiefAgent, activeTopic, activeProject?.id, notify,
   ])
 
@@ -2323,6 +2387,7 @@ export default function WorkbenchView({
   // There the toolbar has two-letter tabs (#472), their full names stay on the buttons.
   const headShort = oneLane && headCompact
   const boardExpanded = layoutMode === 'board'
+  const splitBounds = splitChatBounds(splitSize.total)
 
   return (
     <div
@@ -2584,11 +2649,11 @@ export default function WorkbenchView({
                 <p className="ic-hero-sub">{executorId ? translate('workbench.executorIntro', { name: executorName }) : translate('workbench.tellMeYourGoalIllCoordinate')}</p>
                 {!executorId && <div className="ic-hero-starters" role="list" aria-label={translate('workbench.quickPrompts')}>
                   {[
-                    translate('workbench.checkTheRepoForCleanup'),
-                    translate('workbench.investigateFailedCards'),
-                    translate('workbench.planTasksAndAcceptanceCriteria'),
-                    translate('workbench.summarizeUnmergedChanges'),
-                  ].map(prompt => (
+                    [translate('workbench.checkTheRepoForCleanup'), FolderGit2],
+                    [translate('workbench.investigateFailedCards'), Bug],
+                    [translate('workbench.planTasksAndAcceptanceCriteria'), ListPlus],
+                    [translate('workbench.summarizeUnmergedChanges'), GitCompare],
+                  ].map(([prompt, Icon]) => (
                     <button
                       key={prompt}
                       type="button"
@@ -2598,7 +2663,8 @@ export default function WorkbenchView({
                         requestAnimationFrame(() => textareaRef.current?.focus())
                       }}
                     >
-                      {prompt}
+                      <Icon aria-hidden="true" size={16} strokeWidth={1.7} />
+                      <span>{prompt}</span>
                     </button>
                   ))}
                 </div>}
@@ -2954,6 +3020,7 @@ export default function WorkbenchView({
                             src: thumbSrc,
                             alt: item.attachment?.originalName || item.name,
                             metaText: [dims, formatFileSize(item.attachment?.size || item.size)].filter(Boolean).join(' · '),
+                            mime: item.attachment?.mime || item.mime || item.file?.type || '',
                           })}
                         >
                           <img src={thumbSrc} alt={item.name} className="ic-attach-thumb" />
@@ -2997,7 +3064,9 @@ export default function WorkbenchView({
               </div>
             )}
 
-            <div
+            <ComposerBody
+              compact={isPhone && !optionsOpen}
+              draft={input}
               ref={composerBoxRef}
               className={`ic-composer-box ${!activeTopic ? 'is-disabled' : ''} ${composerExpanded ? 'is-expanded' : ''}${optionsOpen ? ' has-options' : ''}${composerHeight || composerDragging ? ' has-manual-height' : ''}${composerDragging ? ' is-resizing' : ''}`}
               style={composerHeight ? { '--ic-composer-h': `${composerHeight}px` } : undefined}
@@ -3024,12 +3093,7 @@ export default function WorkbenchView({
                     disabled={Boolean(modelSwitchBusy)}
                     onCommit={handleSelectEffort}
                   />
-                  {effortChoices.levels.length === 1
-                    ? <div className="ic-hint">{translate('models.effortUnreported')}</div>
-                    : <div className="ic-effort-ends" aria-hidden="true">
-                        <span>{effortChoices.levels[0].label}</span>
-                        <span>{effortChoices.levels.at(-1).label}</span>
-                      </div>}
+                  {effortChoices.levels.length === 1 && <div className="ic-hint">{translate('models.effortUnreported')}</div>}
                   {!effortChoices.levels.some(lv => lv.value === effortChoices.currentEffort) && (
                     <UnlistedEffort
                       effort={formatEffortLabel(effortChoices.currentEffort)}
@@ -3042,28 +3106,36 @@ export default function WorkbenchView({
               {(activeTopic || isPhone) && (
                 <div className="ic-composer-top" data-testid="chat-composer-top">
                   {isPhone && (
-                    <button
-                      type="button"
+                    <IconButton
                       className={`ic-composer-tool-btn ic-composer-options${optionsOpen ? ' is-active' : ''}`}
                       disabled={!activeTopic}
                       aria-expanded={optionsOpen}
-                      aria-label={translate('workbench.composerOptions')}
+                      label={translate('workbench.composerOptions')}
                       title={translate('workbench.composerOptions')}
                       data-testid="composer-options"
                       onClick={() => {
                         if (optionsOpen) closePhoneOptions()
                         else setPhoneOptions(true)
                       }}
-                    >
-                      <SlidersHorizontal size={16} />
-                    </button>
+                      icon={<SlidersHorizontal size={18} />}
+                    />
                   )}
                   {activeTopic && (
-                    <label className={`ic-composer-capsule ic-executor-picker${executorId ? ' is-set' : ''}`}
-                      title={translate('workbench.executorNotice')}>
-                      <AgentAvatar agent={selectedExecutor || chiefAgent} size={18} />
-                      <span className="ic-badge-ellipsis">{executorName}</span>
-                      <ChevronDown size={11} aria-hidden="true" />
+                    <ExecutorPicker
+                      key={activeTopic.id}
+                      value={executorId}
+                      label={executorName}
+                      chief={chiefAgent}
+                      chiefName={chiefName}
+                      leadModel={modelCapsuleLabel}
+                      leadHarness={topicModelView.currentConfig?.harness}
+                      agents={agents.filter(agent => !isChiefExecutorOption(agent))}
+                      phone={isPhone}
+                      visible={!isPhone || (optionsOpen && phonePanel === 'chat')}
+                      disabled={switchingExecutor || sending}
+                      onOpen={() => { setModelPicker(false); setEffortMenu(false); setCtxPanel(null) }}
+                      onPick={changeExecutor}
+                    >
                       <select
                         aria-label={translate('workbench.executor')}
                         data-testid="topic-executor"
@@ -3083,7 +3155,7 @@ export default function WorkbenchView({
                           <option key={agent.id} value={agent.id}>{agent.name} · {agent.harness}</option>
                         ))}
                       </select>
-                    </label>
+                    </ExecutorPicker>
                   )}
                   {activeTopic && !executorId && (modelCapsuleLabel || chiefAgent) && (
                     <button
@@ -3097,6 +3169,11 @@ export default function WorkbenchView({
                       onClick={toggleModelPicker}
                       data-testid="topic-model-capsule"
                     >
+                      {topicModelView.currentConfig?.harness && (
+                        <span className="ic-composer-model-logo" aria-hidden="true">
+                          <EngineLogo harnessId={topicModelView.currentConfig.harness} size={16} testId="composer-model-logo" />
+                        </span>
+                      )}
                       {activeHarnessState && (
                         <span
                           className={`ic-engine-dot is-${activeHarnessState}${activeHarnessEntry?.status?.probing ? ' is-probing' : ''}`}
@@ -3126,24 +3203,23 @@ export default function WorkbenchView({
                         onClick={toggleEffortMenu}
                         data-testid="composer-effort-btn"
                       >
-                        <span>{fullText}</span>
+                        <EffortMeter options={effortChoices.levels} value={effortChoices.currentEffort} />
+                        <span className="ic-badge-ellipsis">{fullText}</span>
                         <ChevronDown size={10} className="ic-model-capsule-caret" aria-hidden="true" />
                       </button>
                     )
                   })()}
                   {activeTopic && (
-                    <button
-                      type="button"
+                    <IconButton
                       className={`ic-composer-tool-btn ic-composer-expand-btn ${composerExpanded ? 'is-active' : ''}`}
                       title={composerExpanded ? translate('workbench.collapseEditorEOrEsc') : translate('workbench.expandEditorForLongerMessagesE')}
-                      aria-label={composerExpanded ? translate('workbench.collapseEditor') : translate('workbench.expandEditor')}
+                      label={composerExpanded ? translate('workbench.collapseEditor') : translate('workbench.expandEditor')}
                       aria-expanded={composerExpanded}
                       aria-keyshortcuts="Meta+Shift+E Control+Shift+E"
                       data-testid="btn-composer-expand"
                       onClick={toggleComposerExpanded}
-                    >
-                      {composerExpanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
-                    </button>
+                      icon={composerExpanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+                    />
                   )}
                 </div>
               )}
@@ -3188,7 +3264,7 @@ export default function WorkbenchView({
                 onFocus={() => setComposerFocused(true)}
                 onBlur={e => {
                   setComposerFocused(false)
-                  if (optionsOpen && !e.relatedTarget && !pointerInsideComposerRef.current) {
+                  if (optionsOpen && !e.relatedTarget && !phonePressRef.current) {
                     requestAnimationFrame(() => {
                       if (document.activeElement?.closest(
                         '.ic-composer, .ic-quota-strip, [data-testid=model-picker], [data-testid=composer-effort-menu], [data-testid=ctx-panel]'
@@ -3249,29 +3325,25 @@ export default function WorkbenchView({
               />
               <div className={`ic-composer-bar ${showQueueSend ? 'is-running' : ''}`} data-testid="chat-composer-bar">
                 <div className="ic-composer-tools">
-                  <button
-                    type="button"
+                  <IconButton
                     className="ic-composer-tool-btn"
                     title={translate('workbench.uploadImagesOrDocumentsPasteScreenshots', { size: formatAttachmentLimit() })}
-                    aria-label={translate('workbench.uploadAttachment')}
+                    label={translate('workbench.uploadAttachment')}
                     data-testid="btn-chat-upload"
                     disabled={!activeTopic}
                     onClick={() => fileInputRef.current?.click()}
-                  >
-                    <ImagePlus size={15} />
-                  </button>
-                  <button
-                    type="button"
+                    icon={<ImagePlus size={16} />}
+                  />
+                  <IconButton
                     className={`ic-composer-tool-btn ic-composer-mention ${mentionMatch ? 'is-active' : ''}`}
                     title={translate('workbench.mentionAgent')}
-                    aria-label={translate('workbench.mentionAgent')}
+                    label={translate('workbench.mentionAgent')}
                     data-testid="btn-chat-mention"
                     disabled={!activeTopic}
                     onMouseDown={e => e.preventDefault()}
                     onClick={() => { setHintsDismissedInput(''); handleTriggerMention() }}
-                  >
-                    <AtSign size={15} />
-                  </button>
+                    icon={<AtSign size={15} />}
+                  />
                   <span className="ic-composer-break" aria-hidden="true" />
                   <button
                     type="button"
@@ -3392,7 +3464,7 @@ export default function WorkbenchView({
                   })()}
                 </div>
               </div>
-            </div>
+            </ComposerBody>
           </form>
           {modelPickerPresence.mounted && activeTopic && chiefAgent && (
             <ModelPicker
@@ -3499,6 +3571,7 @@ export default function WorkbenchView({
             src={previewAttachment?.src || ''}
             alt={previewAttachment?.alt || ''}
             metaText={previewAttachment?.metaText || ''}
+            mime={previewAttachment?.mime || ''}
             onClose={() => setPreviewAttachment(null)}
             notify={notify}
           />
@@ -3511,8 +3584,9 @@ export default function WorkbenchView({
           role="separator"
           aria-orientation="vertical"
           aria-label={translate('workbench.resizeChatAndBoard')}
-          aria-valuemin={SPLIT_CHAT_MIN}
-          aria-valuenow={Math.round(chatPaneRef.current?.getBoundingClientRect().width || chatWidth || 0) || undefined}
+          aria-valuemin={splitBounds.min}
+          aria-valuemax={splitSize.total ? splitBounds.max : undefined}
+          aria-valuenow={splitSize.chat || undefined}
           tabIndex={0}
           title={translate('workbench.dragToResizeChatAndBoard')}
           onPointerDown={startSplitResize}

@@ -1,3 +1,6 @@
+import NumberField from './NumberField.jsx'
+import { Checkbox } from './affectui/checkbox-clean.tsx'
+import { Choice, EngineChoice } from './FormChoice.jsx'
 import { roleName } from '../lib/i18n/kernel.js'
 import { localeTag, t as translate, tZh } from '../lib/i18n/index.js'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -7,6 +10,10 @@ import {
   ArrowUp,
   ChevronDown,
   ChevronRight,
+  CodeXml,
+  Crown,
+  UserRound,
+  Wrench,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -53,7 +60,7 @@ import ConfirmDialog from './ConfirmDialog.jsx'
 import useBackLayer from './useBackLayer.js'
 import { agentStatus } from '../lib/agent-status.js'
 import { LAYER } from '../lib/phone-nav.js'
-import { defaultAgentHarness, harnessState, splitHarnessesByInstall, statusMeta } from '../lib/harness-matrix.js'
+import { defaultAgentHarness, splitHarnessesByInstall, statusMeta } from '../lib/harness-matrix.js'
 
 function filterModelsForHarness(models = [], harnessId = '') {
   const target = String(harnessId || '').trim()
@@ -180,20 +187,19 @@ function SpeedField({ idx, mode, tiers, onChange }) {
   return (
     <div className="ic-field" data-testid={`agent-speed-field-${idx}`}>
       <label className="ic-label" htmlFor={`agent-speed-${idx}`}>{translate('agents.speed')}</label>
-      <select
-        className="ic-select"
+      <Choice
         id={`agent-speed-${idx}`}
+        aria-label={translate('agents.speed')}
         aria-describedby={`agent-speed-hint-${idx}`}
         value={mode}
-        onChange={e => onChange(e.target.value)}
+        onChange={onChange}
         data-testid={`agent-speed-${idx}`}
-      >
-        <option value="inherit" title={translate('agents.speedInheritHint')}>{translate('agents.speedInherit')}</option>
-        {SPEED_TIERS.map(tier => (
-          <option key={tier} value={tier} disabled={missing(tier) && mode !== tier}>{label(tier)}</option>
-        ))}
-        <option value="off" title={translate('agents.speedStandardHint')}>{translate('agents.speedStandard')}</option>
-      </select>
+        options={[
+          { value: 'inherit', label: translate('agents.speedInherit'), description: translate('agents.speedInheritHint') },
+          ...SPEED_TIERS.map(tier => ({ value: tier, label: label(tier), disabled: missing(tier) && mode !== tier })),
+          { value: 'off', label: translate('agents.speedStandard'), description: translate('agents.speedStandardHint') },
+        ]}
+      />
       <span className="ic-hint" id={`agent-speed-hint-${idx}`}>{hint}</span>
     </div>
   )
@@ -267,7 +273,7 @@ function EditorSections({ phone, avatar, basics, presets, description, options, 
   )
 }
 
-export default function AgentsView({ state, readOnly = false, several = false, phone = false, catalogRevision = 0, selectedId, setSelectedId, onStateUpdated, onDirtyChange, onConfirmLeave, notify }) {
+export default function AgentsView({ createRequested = false, onCreateHandled, state, readOnly = false, several = false, phone = false, catalogRevision = 0, selectedId, setSelectedId, onStateUpdated, onDirtyChange, onConfirmLeave, notify }) {
   const [catalog, setCatalog] = useState({ harnesses: [], models: [], modelWindows: {} })
   const [refreshingHarness, setRefreshingHarness] = useState('')
   const [creating, setCreating] = useState(false)
@@ -451,6 +457,12 @@ export default function AgentsView({ state, readOnly = false, several = false, p
     setConfirmDeleteId('')
     setExpandedAdvanced({})
   }
+
+  useEffect(() => {
+    if (!createRequested) return
+    if (!readOnly && !saving) startCreate()
+    onCreateHandled?.()
+  }, [createRequested, onCreateHandled])
 
   const patchDraft = patch => {
     setDraft(prev => (prev ? { ...prev, ...patch } : prev))
@@ -652,7 +664,7 @@ export default function AgentsView({ state, readOnly = false, several = false, p
     )
   }
 
-  const renderChiefMeta = ag => {
+  const agentModelLabel = ag => {
     const agPrimary = ag.modelConfigs?.[0] || ag
     const eng = formatHarnessLabel(agPrimary?.harness || ag.harness, harnessOptions)
     const modelShort = formatModelDisplayName(agPrimary?.model || ag.model || '')
@@ -666,17 +678,17 @@ export default function AgentsView({ state, readOnly = false, several = false, p
           <div className="ic-agents-overview" data-testid="agents-overview">
             <div className="ic-agents-topbar">
               <div className="ic-agents-topbar-title ic-page-head-text">
-                <div className="ic-eyebrow">AGENT TEAM</div>
                 <h1 className="ic-page-title">{translate('nav.agents')}</h1>
                 <div className="ic-hint">{translate(readOnly ? 'agents.readOnlyTeam' : 'agents.chooseTheLeadOrACollaborator')}</div>
               </div>
               {!readOnly && <div className="ic-row ic-agents-acts">
                 {accounts.length > 0 && (
-                  <select className="ic-select" value={team.id} onChange={e => pickTeam(e.target.value)}
-                    aria-label={translate('agents.whoseTeam')} data-testid="agents-team">
-                    <option value="">{translate('agents.myTeam')}</option>
-                    {accounts.map(a => <option key={a.id} value={a.id}>{translate('agents.teamOf', { username: a.username })}</option>)}
-                  </select>
+                  <Choice value={team.id} onChange={pickTeam}
+                    aria-label={translate('agents.whoseTeam')} data-testid="agents-team"
+                    options={[
+                      { value: '', label: translate('agents.myTeam') },
+                      ...accounts.map(a => ({ value: a.id, label: translate('agents.teamOf', { username: a.username }) })),
+                    ]} />
                 )}
                 <button
                   type="button"
@@ -734,10 +746,25 @@ export default function AgentsView({ state, readOnly = false, several = false, p
                           )}
                         </div>
                         <div className="ic-agent-tile-foot">
-                          <div className="ic-agent-tile-sub ic-mono">{renderChiefMeta(chiefAgent)}</div>
+                          <div className="ic-agent-tile-sub ic-mono">{agentModelLabel(chiefAgent)}</div>
                           {phone && !team.id && <AgentStatus agent={chiefAgent} state={state} />}
                         </div>
                       </div>
+                      <svg className="ic-team-orbits" viewBox="0 0 300 120" fill="none" aria-hidden="true">
+                        <g transform="translate(168 59) rotate(-22)" stroke="currentColor">
+                          <ellipse rx="162" ry="41" opacity=".16" strokeDasharray="3 5" />
+                          <ellipse rx="126" ry="31" opacity=".38" />
+                          <ellipse rx="89" ry="20" opacity=".25" />
+                          <g fill="var(--surface-raised)" strokeWidth="1.5">
+                            <circle cx="-89" r="5" />
+                            <circle cx="102" cy="18" r="4" />
+                          </g>
+                          <circle cy="31" r="3" fill="currentColor" />
+                          <circle r="16" fill="var(--accent-soft)" strokeWidth="1.5" />
+                          <ellipse rx="27" ry="6" transform="rotate(5)" />
+                          <circle cx="-7" cy="-6" r="2" fill="currentColor" />
+                        </g>
+                      </svg>
                       <ChevronRight size={17} className="ic-agent-tile-arrow" aria-hidden="true" />
                     </button>
                   </section>
@@ -778,6 +805,9 @@ export default function AgentsView({ state, readOnly = false, several = false, p
                               {roleLabel}
                               {!phone && agCooling.length > 0 ? translate('agents.coolingDown2') : ''}
                             </span>
+                            {!phone && !team.id && (ag.modelConfigs?.[0]?.model || ag.model) && (
+                              <span className="ic-agent-tile-model ic-mono">{agentModelLabel(ag)}</span>
+                            )}
                           </div>
                           {phone && !team.id && <AgentStatus agent={ag} state={state} />}
                           <ChevronRight size={15} className="ic-agent-tile-arrow" aria-hidden="true" />
@@ -942,6 +972,7 @@ export default function AgentsView({ state, readOnly = false, several = false, p
                       <label className="ic-label" htmlFor="ic-agent-name">{translate('agents.name')}</label>
                       <input
                         id="ic-agent-name"
+                        autoFocus={creating && !phone}
                         className="ic-input"
                         value={draft.name}
                         onChange={e => patchDraft({ name: e.target.value })}
@@ -965,13 +996,12 @@ export default function AgentsView({ state, readOnly = false, several = false, p
                     </div>
                     <div className="ic-field">
                       <label className="ic-label" htmlFor="ic-agent-role">{translate('agents.systemRole')}</label>
-                      <select
+                      <Choice
                         id="ic-agent-role"
-                        className="ic-select"
+                        aria-label={translate('agents.systemRole')}
                         value={roleSelectValue(draft.role)}
                         disabled={isBuiltinChief}
-                        onChange={e => {
-                          const nextRole = e.target.value
+                        onChange={nextRole => {
                           const nextSandbox = nextRole === 'reviewer' ? 'read-only' : (draft.configs[0]?.sandbox || 'workspace-write')
                           setDraft(prev => {
                             if (!prev) return prev
@@ -981,16 +1011,17 @@ export default function AgentsView({ state, readOnly = false, several = false, p
                           setDirty(true)
                         }}
                         data-testid="select-agent-role"
-                      >
-                        <option value="chief">{translate('agents.workspaceLead')}</option>
-                        <option value="builder">{translate('agents.developer')}</option>
-                        <option value="reviewer">{translate('agents.independentReviewer')}</option>
-                        <option value="specialist">{translate('agents.specialist')}</option>
-                        <option value="custom">{translate('agents.roleCustomOption')}</option>
-                        {!roleSelectValue(draft.role) && (
-                          <option value="" disabled>{translate('agents.roleUnknownOption', { role: String(draft.role || '—') })}</option>
-                        )}
-                      </select>
+                        options={[
+                          { value: 'chief', label: translate('agents.workspaceLead'), icon: <Crown size={16} /> },
+                          { value: 'builder', label: translate('agents.developer'), icon: <CodeXml size={16} /> },
+                          { value: 'reviewer', label: translate('agents.independentReviewer'), icon: <Shield size={16} /> },
+                          { value: 'specialist', label: translate('agents.specialist'), icon: <Wrench size={16} /> },
+                          { value: 'custom', label: translate('agents.roleCustomOption'), icon: <UserRound size={16} /> },
+                          ...(!roleSelectValue(draft.role) ? [{
+                            value: '', disabled: true, label: translate('agents.roleUnknownOption', { role: String(draft.role || '—') }),
+                          }] : []),
+                        ]}
+                      />
                     </div>
                   </div>
                 }
@@ -1054,28 +1085,15 @@ export default function AgentsView({ state, readOnly = false, several = false, p
                   </div>
 
                   <div className="ic-agent-failover-bar">
-                    <label className="ic-switch">
-                      <input
-                        type="checkbox"
-                        checked={Boolean(draft.autoFallback)}
-                        onChange={e => patchDraft({ autoFallback: e.target.checked })}
-                        data-testid="toggle-auto-fallback"
-                      />
-                      <span>{translate('agents.switchToTheNextRouteOn')}</span>
-                    </label>
+                    <Checkbox checked={Boolean(draft.autoFallback)} onChange={e => patchDraft({ autoFallback: e.target.checked })}
+                      data-testid="toggle-auto-fallback" label={translate('agents.switchToTheNextRouteOn')} />
                     {draft.role === 'reviewer' && (
                       <div className="ic-agent-cross-family" data-testid="agent-cross-family-review">
-                        <label className="ic-switch">
-                          <input
-                            type="checkbox"
-                            checked={draft.crossFamilyReview !== false}
-                            onChange={e => patchDraft({ crossFamilyReview: e.target.checked })}
-                            aria-describedby="ic-cross-family-hint"
-                            data-testid="toggle-cross-family-review"
-                          />
-                          <span>{translate('agents.crossFamilyReview')}</span>
-                          <span className="ic-badge neutral ic-agent-cross-family-default">{translate('agents.crossFamilyReviewDefault')}</span>
-                        </label>
+                        <Checkbox checked={draft.crossFamilyReview !== false}
+                          onChange={e => patchDraft({ crossFamilyReview: e.target.checked })}
+                          aria-describedby="ic-cross-family-hint" data-testid="toggle-cross-family-review"
+                          label={<>{translate('agents.crossFamilyReview')}<span className="ic-badge neutral ic-agent-cross-family-default">{translate('agents.crossFamilyReviewDefault')}</span></>}
+                        />
                         <p id="ic-cross-family-hint" className="ic-hint ic-agent-cross-family-hint" data-testid="cross-family-review-hint">
                           {translate('agents.crossFamilyReviewHint')}
                         </p>
@@ -1086,33 +1104,15 @@ export default function AgentsView({ state, readOnly = false, several = false, p
                         <label className="ic-label" htmlFor="ic-model-cd">
                           {translate('agents.failureCooldownMin')} {formatCooldownDuration(draft.modelCooldownMinutes)}{translate('punctuation.close')}
                         </label>
-                        <input
-                          id="ic-model-cd"
-                          type="number"
-                          min={0}
-                          max={43200}
-                          className="ic-input"
-                          value={draft.modelCooldownMinutes}
-                          onChange={e => patchDraft({ modelCooldownMinutes: Number(e.target.value) })}
-                        />
+                        <NumberField id="ic-model-cd" asNumber size="lg" min={0} max={43200} value={draft.modelCooldownMinutes}
+                          onChange={modelCooldownMinutes => patchDraft({ modelCooldownMinutes })} />
                       </div>
                       <div className="ic-field">
                         <label className="ic-label" htmlFor="ic-quota-cd">
                           {translate('agents.quotaCooldownDays')}
                         </label>
-                        <input
-                          id="ic-quota-cd"
-                          type="number"
-                          min={0}
-                          max={30}
-                          step="any"
-                          className="ic-input"
-                          value={draft.quotaCooldownDays}
-                          onChange={e => patchDraft({
-                            quotaCooldownDays: Number(e.target.value),
-                            quotaDaysEdited: true,
-                          })}
-                        />
+                        <NumberField id="ic-quota-cd" asNumber size="lg" min={0} max={30} step={0.25} decimal
+                          value={draft.quotaCooldownDays} onChange={quotaCooldownDays => patchDraft({ quotaCooldownDays, quotaDaysEdited: true })} />
                       </div>
                     </div>
                   </div>
@@ -1201,47 +1201,25 @@ export default function AgentsView({ state, readOnly = false, several = false, p
 
                           <div className="ic-grid-3">
                             <div className="ic-field">
-                              <label className="ic-label">{translate('agents.engine')}</label>
-                              <select
-                                className="ic-select"
+                              <label className="ic-label" htmlFor={`agent-engine-${idx}`}>{translate('agents.engine')}</label>
+                              <EngineChoice id={`agent-engine-${idx}`} data-testid={`agent-engine-${idx}`}
+                                aria-label={translate('agents.engine')} engines={harnessOptions}
                                 value={cfg.harness || defaultHarness}
-                                onChange={e => updateConfig(idx, { harness: e.target.value, model: '', provider: '', effort: '', speedMode: 'inherit', label: '' })}
-                              >
-                                {harnessOptions.map(h => {
-                                  const st = h.status ? harnessState(h) : ''
-                                  const tag = st && st !== 'available' ? translate('punctuation.parentheses', { text: statusMeta(st).label }) : ''
-                                  const isCurrent = h.id === (cfg.harness || defaultHarness)
-                                  return (
-                                    <option key={h.id} value={h.id} disabled={st === 'not-installed' && !isCurrent}>
-                                      {formatHarnessLabel(h.id, harnessOptions)}{tag}
-                                    </option>
-                                  )
-                                })}
-                              </select>
+                                selectable={(h, state) => state !== 'not-installed' || h.id === (cfg.harness || defaultHarness)}
+                                onChange={harness => updateConfig(idx, { harness, model: '', provider: '', effort: '', speedMode: 'inherit', label: '' })}
+                              />
                             </div>
                             <div className="ic-field">
-                              <label className="ic-label">{translate('agents.workspacePermissions')}</label>
-                              <select
-                                className="ic-select"
-                                value={cfg.sandbox || 'workspace-write'}
-                                onChange={e => updateConfig(idx, { sandbox: e.target.value })}
-                              >
-                                {CLEAN_SANDBOX_OPTIONS.map(opt => (
-                                  <option key={opt.value} value={opt.value}>{opt.label}</option>
-                                ))}
-                              </select>
+                              <label className="ic-label" htmlFor={`agent-sandbox-${idx}`}>{translate('agents.workspacePermissions')}</label>
+                              <Choice id={`agent-sandbox-${idx}`} aria-label={translate('agents.workspacePermissions')}
+                                value={cfg.sandbox || 'workspace-write'} options={CLEAN_SANDBOX_OPTIONS}
+                                onChange={sandbox => updateConfig(idx, { sandbox })} />
                             </div>
                             <div className="ic-field">
-                              <label className="ic-label">{translate('agents.authentication')}</label>
-                              <select
-                                className="ic-select"
-                                value={cfg.authMode || 'native'}
-                                onChange={e => updateConfig(idx, { authMode: e.target.value })}
-                              >
-                                {CLEAN_AUTH_OPTIONS.map(opt => (
-                                  <option key={opt.value} value={opt.value}>{opt.label}</option>
-                                ))}
-                              </select>
+                              <label className="ic-label" htmlFor={`agent-auth-${idx}`}>{translate('agents.authentication')}</label>
+                              <Choice id={`agent-auth-${idx}`} aria-label={translate('agents.authentication')}
+                                value={cfg.authMode || 'native'} options={CLEAN_AUTH_OPTIONS}
+                                onChange={authMode => updateConfig(idx, { authMode })} />
                             </div>
                           </div>
 
@@ -1366,14 +1344,9 @@ export default function AgentsView({ state, readOnly = false, several = false, p
                                     placeholder="https://api.example.com/v1"
                                   />
                                 </div>
-                                <label className="ic-switch">
-                                  <input
-                                    type="checkbox"
-                                    checked={Boolean(cfg.customModel)}
-                                    onChange={e => updateConfig(idx, { customModel: e.target.checked })}
-                                  />
-                                  <span>{translate('agents.forceCustomModelIdPassthrough')}</span>
-                                </label>
+                                <Checkbox checked={Boolean(cfg.customModel)}
+                                  onChange={e => updateConfig(idx, { customModel: e.target.checked })}
+                                  label={translate('agents.forceCustomModelIdPassthrough')} />
                               </div>
                             )}
                           </div>
@@ -1384,16 +1357,9 @@ export default function AgentsView({ state, readOnly = false, several = false, p
                 policy={<>
                   <div className="ic-field" style={{ maxWidth: '320px' }}>
                     <label className="ic-label" htmlFor="ic-agent-approval">{translate('agents.toolApprovalPolicy')}</label>
-                    <select
-                      id="ic-agent-approval"
-                      className="ic-select"
-                      value={draft.approvalPolicy}
-                      onChange={e => patchDraft({ approvalPolicy: e.target.value })}
-                    >
-                      {CLEAN_APPROVAL_OPTIONS.map(opt => (
-                        <option key={opt.value} value={opt.value}>{opt.label}</option>
-                      ))}
-                    </select>
+                    <Choice id="ic-agent-approval" aria-label={translate('agents.toolApprovalPolicy')}
+                      value={draft.approvalPolicy} options={CLEAN_APPROVAL_OPTIONS}
+                      onChange={approvalPolicy => patchDraft({ approvalPolicy })} />
                   </div>
 
                   <div className="ic-field">

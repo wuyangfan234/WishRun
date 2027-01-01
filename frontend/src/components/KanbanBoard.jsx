@@ -1,3 +1,4 @@
+import { Choice, agentOption } from './FormChoice.jsx'
 import { gateSummary, kernelText } from '../lib/i18n/kernel.js'
 import { localeTag, t as translate, useI18n } from '../lib/i18n/index.js'
 import React, { memo, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react'
@@ -43,7 +44,7 @@ import {
   writeLaneFolds,
 } from '../lib/board-view.js'
 import { CARD_DRAG_MIME, serializeDraggedCard } from '../lib/composer-draft.js'
-import { buildPlanTrack } from '../lib/plan-track.js'
+import { buildPlanTrack, landedSteps } from '../lib/plan-track.js'
 import { resolveCardTopic } from '../lib/topic-scope.js'
 import {
   FADE_MS, FLIP_MS, advanceSeen, completionKey, detectCompletions, pickFxCards, planLaneMove,
@@ -55,9 +56,59 @@ import { confirmedSpeedTier } from '../../../src/shared/speed-mode.mjs'
 
 const LANE_IDS = KANBAN_COLUMNS.map(c => c.id)
 
-/** #467 The plan of a building card: a dot per step, the real count, the step in hand. Read out as one sentence. */
+// The same four silhouettes identify a lane on the board, the folded rail and the narrow switcher.
+function LaneMark({ lane, running = false }) {
+  return (
+    <svg className={`ic-lane-dot lane-${lane}${running ? ' is-pulsing' : ''}`} viewBox="0 0 16 16" fill="none"
+      stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      {lane === 'todo' && <circle cx="8" cy="8" r="6.25" strokeDasharray="2.65 2.26" />}
+      {lane === 'active' && <>
+        <circle cx="8" cy="8" r="6.25" />
+        <path d="M8 4a4 4 0 0 1 0 8Z" fill="currentColor" stroke="none" />
+      </>}
+      {lane === 'review' && <>
+        <path d="M1.5 8S4 3.75 8 3.75 14.5 8 14.5 8 12 12.25 8 12.25 1.5 8 1.5 8Z" />
+        <circle cx="8" cy="8" r="1.25" />
+      </>}
+      {lane === 'done' && <>
+        <circle cx="8" cy="8" r="6.25" />
+        <path d="m5.1 8 2 2 3.9-4" />
+      </>}
+    </svg>
+  )
+}
+
+/**
+ * #600 A node per step on one line: filled, in hand (the tide runs up to it and back) or still open. A step that gets
+ * done while the card is on the board lands: the line fills up to its node, which hops and sends out a ring. With the
+ * last one a hop runs along the whole line. Nothing lands on first sight, only on a change.
+ */
+function PlanBar({ plan }) {
+  const { steps, done, total } = plan
+  const [seen, setSeen] = useState({ plan, landed: [] })
+  if (seen.plan.steps.join() !== steps.join()) setSeen({ plan, landed: landedSteps(seen.plan, plan) })
+  const { landed } = seen
+  const finishing = landed.length > 0 && done === total
+  const delay = i => landed.includes(i) ? landed.indexOf(i) * 90 : finishing ? Math.round(300 + i / total * 480) : 0
+  // Dropped once played, or it would all play again when a hidden board is shown.
+  const settle = e => {
+    const running = e.currentTarget.getAnimations({ subtree: true }).some(a => a.playState !== 'finished' && a.effect.getComputedTiming().iterations === 1)
+    if (landed.length && !running) setSeen({ plan, landed: [] })
+  }
+  return (
+    <span className={`ic-plan-bar${finishing ? ' is-finishing' : ''}`} aria-hidden="true" style={{ '--plan-steps': total }} onAnimationEnd={settle}>
+      {steps.map((state, i) => (
+        <span key={i} className={`ic-plan-step is-${state}${landed.includes(i) ? ' is-landed' : ''}`} style={landed.length ? { '--plan-delay': `${delay(i)}ms` } : undefined}>
+          <span className="ic-plan-node" />
+        </span>
+      ))}
+    </span>
+  )
+}
+
+/** #467 The plan of a building card: its nodes, the real count, the step in hand. Read out as one sentence. */
 function PlanTrack({ plan, cardId }) {
-  const { done, total, current, next, dots } = plan
+  const { done, total, current, next } = plan
   const item = current || next
   const step = item && translate(current ? 'board.planDoing' : 'board.planNext', { step: item.content })
   return (
@@ -67,10 +118,8 @@ function PlanTrack({ plan, cardId }) {
       aria-label={step ? translate('board.planSummaryAria', { done, total, step }) : translate('board.planProgress', { done, total })}
       data-testid={`todo-card-plan-${cardId}`}
     >
-      <span className="ic-plan-dots" aria-hidden="true">
-        {dots.map((state, i) => <span key={i} className={`ic-plan-dot is-${state}`} />)}
-      </span>
-      <span className="ic-plan-count ic-mono">{done}/{total}</span>
+      <PlanBar plan={plan} />
+      <span className="ic-plan-count ic-mono" style={{ minWidth: `${String(total).length * 2 + 1}ch` }}>{done}/{total}</span>
       {step && <span className="ic-plan-title" title={item.content}>{step}</span>}
     </div>
   )
@@ -112,6 +161,9 @@ function visiblePart(rect, grid, body) {
   return right > left && bottom > top ? { left, top, width: right - left, height: bottom - top } : null
 }
 
+/** All that the width of a lane can change in a card (see "Cards follow the width of their lane" in app.css). */
+const LANE_STYLES = ['padding', 'gap', 'fontSize', 'lineHeight', 'webkitLineClamp', 'whiteSpace', 'display']
+
 function makeGhost(el, to) {
   const ghost = el.cloneNode(true)
   ghost.removeAttribute('data-testid')
@@ -121,16 +173,15 @@ function makeGhost(el, to) {
   ghost.classList.add('ic-flip-ghost')
   ghost.setAttribute('aria-hidden', 'true')
   ghost.inert = true
-  // The body is outside @container lanes. Preserve its compact card layout on the detached copy.
-  const { padding, gap } = getComputedStyle(el)
-  Object.assign(ghost.style, {
-    left: `${to.left}px`, top: `${to.top}px`, width: `${to.width}px`, height: `${to.height}px`, padding, gap,
-  })
-  for (const [selector, prop] of [['.ic-todo-card-title', 'fontSize'], ['.ic-todo-card-phase', 'padding']]) {
-    const src = el.querySelector(selector)
-    const dst = ghost.querySelector(selector)
-    if (src && dst) dst.style[prop] = getComputedStyle(src)[prop]
+  // The body is outside the containers of the board and its lanes, so the copy is given what the card took from them.
+  const copies = [ghost, ...ghost.querySelectorAll('*')]
+  for (const [i, src] of [el, ...el.querySelectorAll('*')].entries()) {
+    const css = getComputedStyle(src)
+    for (const prop of LANE_STYLES) copies[i].style[prop] = css[prop]
+    // Clamped text reads back as flow-root in Chromium, and is only clamped as a -webkit-box.
+    if (css.webkitLineClamp !== 'none' && css.display !== 'none') copies[i].style.display = '-webkit-box'
   }
+  Object.assign(ghost.style, { left: `${to.left}px`, top: `${to.top}px`, width: `${to.width}px`, height: `${to.height}px` })
   return ghost
 }
 
@@ -329,7 +380,7 @@ export function BoardFilterButton({ filters, onChange, todos, agents, compact = 
       if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false)
     }
     const onKey = e => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing) {
         // Prevent native <input type="search"> from clearing the active filter while the popover plays its exit transition.
         e.preventDefault()
         setOpen(false)
@@ -388,21 +439,26 @@ export function BoardFilterButton({ filters, onChange, todos, agents, compact = 
           </label>
           <div className="ic-filter-row">
             <span className="ic-filter-label">{translate('board.stage')}</span>
-            <select className="ic-select sm" value={filters.stage} onChange={e => set('stage', e.target.value)} data-testid="select-filter-stage">
-              {STAGE_FILTER_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
-            </select>
+            <Choice size="md" value={filters.stage} onChange={value => set('stage', value)}
+              data-testid="select-filter-stage" aria-label={translate('board.stage')}
+              options={STAGE_FILTER_OPTIONS.map(o => ({
+                ...o, icon: PHASE_META[o.value] && <span className={`ic-choice-dot ${PHASE_META[o.value].tone}`} />,
+              }))} />
           </div>
           <div className="ic-filter-row">
             <span className="ic-filter-label">{translate('board.type')}</span>
-            <select className="ic-select sm" value={filters.kind} onChange={e => set('kind', e.target.value)} data-testid="select-filter-kind">
-              {kindOpts.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
-            </select>
+            <Choice size="md" disabled={kindOpts.length <= 1 && filters.kind === 'all'} value={filters.kind} onChange={value => set('kind', value)}
+              data-testid="select-filter-kind" aria-label={translate('board.type')}
+              options={kindOpts} />
           </div>
           <div className="ic-filter-row">
             <span className="ic-filter-label">Agent</span>
-            <select className="ic-select sm" value={filters.agentId} onChange={e => set('agentId', e.target.value)} data-testid="select-filter-agent">
-              {agentOpts.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
-            </select>
+            <Choice size="md" disabled={agentOpts.length <= 1 && filters.agentId === 'all'} value={filters.agentId} onChange={value => set('agentId', value)}
+              data-testid="select-filter-agent" aria-label="Agent"
+              options={agentOpts.map(o => {
+                const agent = agents.find(a => a.id === o.value)
+                return agent ? { ...agentOption(agent), label: o.label, detail: '' } : o
+              })} />
           </div>
           <div className="ic-filter-foot">
             <span className="ic-hint">{chips.length > 0 ? translate('board.filtersActive', { count: chips.length }) : translate('board.noFilters')}</span>
@@ -651,6 +707,8 @@ const TodoCard = memo(function TodoCard({ card, projectsById, laneId = '', fx = 
           aria-label={progressTitle}
           data-testid={`todo-card-progress-${card.id}`}
         >
+          {/* A wide lane has room for more than the summary; app.css shows one of the two. */}
+          {progressSummary.endsWith('…') && <span className="ic-todo-card-progress-text is-full">{progressText}</span>}
           <span className="ic-todo-card-progress-text" data-testid={`todo-card-progress-text-${card.id}`}>{progressSummary}</span>
         </div>
       )}
@@ -1083,7 +1141,7 @@ const Lanes = memo(function Lanes({
             title={translate('common.labelValue', { label: col.title, value: col.hint || '' })}
             data-testid={`lane-switch-${col.id}`}
           >
-            <span className={`ic-lane-dot lane-${col.id}`} aria-hidden="true" />
+            <LaneMark lane={col.id} />
             <span className="ic-lane-switch-title">{col.title}</span>
             <span className="ic-count-pill">{counts[col.id]}</span>
           </button>
@@ -1122,7 +1180,7 @@ const Lanes = memo(function Lanes({
               data-testid={`lane-rail-${col.id}`}
             >
               <ChevronRight size={13} className="ic-kanban-rail-chevron" />
-              <span className={`ic-lane-dot lane-${col.id} ${hasRunning ? 'is-pulsing' : ''}`} aria-hidden="true" />
+              <LaneMark lane={col.id} running={hasRunning} />
               <span className="ic-kanban-rail-title" aria-hidden="true">{col.title}</span>
               <span className={`ic-count-pill ${hasRunning ? 'accent-pill' : ''}`} aria-hidden="true">{cards.length}</span>
             </button>
@@ -1132,7 +1190,7 @@ const Lanes = memo(function Lanes({
           <div key={col.id} className={`ic-kanban-col ${hasRunning ? 'col-active' : ''}`} data-testid={`lane-${col.id}`}>
             <div className="ic-kanban-col-head">
               <span className="ic-kanban-col-title" title={translate('common.labelValue', { label: col.title, value: col.hint || '' })}>
-                <span className={`ic-lane-dot lane-${col.id} ${hasRunning ? 'is-pulsing' : ''}`} aria-hidden="true" />
+                <LaneMark lane={col.id} running={hasRunning} />
                 <span className="ic-kanban-col-title-text">{col.title}</span>
                 <span className={`ic-count-pill ${hasRunning ? 'accent-pill' : ''}`} data-testid={`lane-count-${col.id}`}>{cards.length}</span>
               </span>

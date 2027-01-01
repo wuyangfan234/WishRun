@@ -15,15 +15,29 @@ import { DatabaseSync } from 'node:sqlite'
 import { DEFAULT_PORT } from '../config.mjs'
 import { LOCK_FILENAME, acquireDataDirLock, readLockFile } from '../lock.mjs'
 import {
-  BACKUP_DATABASES, backupEntryName, createBackup, describesDatabases, openBackupDir, readBackupManifest, syncDir, tryLockBackupDir,
+  BACKUP_DATABASES, backupDatabaseFile, backupEntryBytes, backupEntryName, backupEntrySha256, createBackup,
+  describesDatabases, openBackupDir, readBackupManifest, syncDir, tryLockBackupDir,
 } from './backup.mjs'
-import { checkDatabaseFile, sha256File, syncFile } from './backup-worker.mjs'
+import { checkDatabaseFile, decompressFileSync, sha256File, syncFile } from './backup-worker.mjs'
 import { isSqliteLockError } from './outbox-helpers.mjs'
 import { RESTORE_MARKER, assertNoPendingRestore, restorePending } from './restore-marker.mjs'
+import { makeRegisteredTemp, unregisterTemp } from '../shared/temp-registry.mjs'
 
 const COMPANIONS = ['-wal', '-shm', '-journal']
 const KEPT_COMPANIONS = ['', '-wal', '-journal'] // a database and what may hold rows it does not have yet
 const LEFTOVER_NAME = /^(?:(?:kernel|infinite-code)\.sqlite\.restore-[0-9a-f]{6}[a-z-]*|restore-in-progress\.json\.partial)$/
+
+const isCompressedEntry = entry => Boolean(entry?.compression && entry.compression !== 'none')
+
+function checkCompressedSource(group, entry) {
+  const path = join(group, backupDatabaseFile(entry))
+  const st = lstatSync(path)
+  if (!st.isFile()) throw new Error(`${entry.name} 不是普通文件`)
+  const expectedBytes = backupEntryBytes(entry)
+  if (st.size !== expectedBytes) throw new Error(`${entry.name} 大小与清单不符：${st.size}，应为 ${expectedBytes}`)
+  if (sha256File(path) !== backupEntrySha256(entry)) throw new Error(`${entry.name} 的 sha256 与清单不符，备份已损坏`)
+  return path
+}
 
 function checkAgainstManifest(path, entry) {
   const st = lstatSync(path)
@@ -62,12 +76,34 @@ export function settlementReport(dir) {
   }
 }
 
-/** Checks a group where it lies. Throws on the first problem. */
-export function verifyBackupGroup(group) {
+/** Checks a group where it lies (decompressing format-2 groups into a registered temp dir). Throws on the first problem. */
+export function verifyBackupGroup(group, { tempBase } = {}) {
   const dir = realpathSync(resolve(group))
   const manifest = readBackupManifest(dir)
-  for (const entry of manifest.databases) checkAgainstManifest(join(dir, entry.name), entry)
-  return { group: dir, manifest, settlements: settlementReport(dir) }
+  if (!manifest.databases.some(isCompressedEntry)) {
+    for (const entry of manifest.databases) checkAgainstManifest(join(dir, entry.name), entry)
+    return { group: dir, manifest, settlements: settlementReport(dir) }
+  }
+  // Verify on-disk compressed archives first so damaged or truncated groups fail before allocating temp files.
+  for (const entry of manifest.databases) checkCompressedSource(dir, entry)
+  const work = makeRegisteredTemp('ic-backup-verify-', tempBase ? { base: tempBase } : {})
+  try {
+    chmodSync(work, 0o700)
+    for (const entry of manifest.databases) {
+      const target = join(work, entry.name)
+      decompressFileSync({
+        source: join(dir, backupDatabaseFile(entry)),
+        target,
+        compression: entry.compression,
+        expectedBytes: entry.bytes,
+      })
+      checkAgainstManifest(target, entry)
+    }
+    return { group: dir, manifest, settlements: settlementReport(work) }
+  } finally {
+    rmSync(work, { recursive: true, force: true })
+    if (!lstatSync(work, { throwIfNoEntry: false })) unregisterTemp(work)
+  }
 }
 
 // Checked 0600 copies of the databases in `entries` as <dir>/<name><suffix>, or none at all.
@@ -75,10 +111,16 @@ function stageDatabases({ group, entries, dir, suffix }) {
   try {
     for (const entry of entries) {
       const staged = join(dir, entry.name + suffix)
-      copyFileSync(join(group, entry.name), staged, constants.COPYFILE_EXCL)
-      chmodSync(staged, 0o600)
-      checkAgainstManifest(staged, entry)
-      syncFile(staged)
+      if (isCompressedEntry(entry)) {
+        const source = checkCompressedSource(group, entry)
+        decompressFileSync({ source, target: staged, compression: entry.compression, expectedBytes: entry.bytes })
+        checkAgainstManifest(staged, entry)
+      } else {
+        copyFileSync(join(group, entry.name), staged, constants.COPYFILE_EXCL)
+        chmodSync(staged, 0o600)
+        checkAgainstManifest(staged, entry)
+        syncFile(staged)
+      }
     }
   } catch (err) {
     for (const entry of entries) rmSync(join(dir, entry.name + suffix), { force: true })
@@ -318,7 +360,7 @@ export async function restoreInPlace({ group, dataDir, outDir, port = DEFAULT_PO
       format: 1, id: randomBytes(3).toString('hex'), phase: 'replacing', startedAt: new Date().toISOString(), group: source,
       databases: manifest.databases.map(({ name, bytes, sha256 }) => ({ name, bytes, sha256 })),
     }
-    stageDatabases({ group: source, entries: tx.databases, dir, suffix: suffixOf(tx) })
+    stageDatabases({ group: source, entries: manifest.databases, dir, suffix: suffixOf(tx) })
     tx.safety = await backupBeforeRestore({ dir, outDir, spare: source })
     for (const name of BACKUP_DATABASES) requireUnused(join(dir, name))
     const previous = DB_FILES.filter(f => existsSync(join(dir, f.file)))
@@ -361,13 +403,19 @@ export async function settleRestore({ dataDir, action, port = DEFAULT_PORT, onRe
     await requireStopped(dir, port)
     for (const name of BACKUP_DATABASES) requireUnused(join(dir, name))
     if (action === 'resume') {
+      let groupManifest = null
       for (const entry of tx.databases) {
         const staged = stagedPath(dir, tx, entry.name)
         try {
           checkAgainstManifest(staged, entry)
         } catch {
           rmSync(staged, { force: true })
-          stageDatabases({ group: tx.group, entries: [entry], dir, suffix: suffixOf(tx) })
+          groupManifest ??= readBackupManifest(tx.group)
+          const sourceEntry = groupManifest.databases.find(d => d.name === entry.name)
+          if (!sourceEntry || sourceEntry.bytes !== entry.bytes || sourceEntry.sha256 !== entry.sha256) {
+            throw new Error(`备份组 ${tx.group} 中的 ${entry.name} 与恢复标记不一致，无法继续`)
+          }
+          stageDatabases({ group: tx.group, entries: [sourceEntry], dir, suffix: suffixOf(tx) })
         }
       }
       writeMarker(dir, { ...tx, phase: 'replacing' })

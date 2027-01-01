@@ -13,6 +13,31 @@ const RESTARTING = new Set(['switching', 'restarting', 'verifying_health', 'roll
 const STUCK_MS = 5 * 60_000
 const POLL_MS = 1000
 const ASK_POLL_MS = 3000
+const RELOADED_UPDATE_KEY = 'infinite-code:reloaded-for-update'
+
+const updateStamp = status => (status?.phase === 'succeeded' && status.finishedAt
+  ? `${status.to?.commit || status.to?.version || ''}:${status.finishedAt}`
+  : '')
+
+function sessionStorageSafe() {
+  try { return globalThis.window?.sessionStorage ?? null } catch { return null }
+}
+
+/** Whether this tab already reloaded for the reported update (guards against wall-clock step-back / LAN clock skew). */
+export function pageReloadedForUpdate(status, storage = sessionStorageSafe()) {
+  const stamp = updateStamp(status)
+  if (!stamp || !storage) return false
+  try { return storage.getItem(RELOADED_UPDATE_KEY) === stamp } catch { return false }
+}
+
+/** Record the update this reload satisfies before refreshing, so a clock step-back cannot loop the reload prompt. */
+export function reloadAfterUpdate(status, { storage = sessionStorageSafe(), reload = () => window.location.reload() } = {}) {
+  const stamp = updateStamp(status)
+  if (stamp && storage) {
+    try { storage.setItem(RELOADED_UPDATE_KEY, stamp) } catch {}
+  }
+  reload()
+}
 
 /** Whether the bundle that runs here was loaded before the update finished. */
 const pageIsOlder = (status, loadedAt) => status.phase === 'succeeded' && loadedAt < status.finishedAt
@@ -21,7 +46,7 @@ const pageIsOlder = (status, loadedAt) => status.phase === 'succeeded' && loaded
  * What to show: kind 'none' | 'offer' | 'manual' | 'active' | 'done' | 'failed'. `step` is the number of steps that are
  * through, `fraction` the part of the current one, or null when it is not known.
  */
-export function selfUpdateView({ status, offlineSince = 0 }, { now = Date.now(), loadedAt = pageLoadedItself() ? Infinity : performance.timeOrigin } = {}) {
+export function selfUpdateView({ status, offlineSince = 0 }, { now = Date.now(), loadedAt = pageLoadedItself() || pageReloadedForUpdate(status) ? Infinity : performance.timeOrigin } = {}) {
   if (!status) return { kind: 'none' }
   let kind = FINAL[status.phase] ?? 'active'
   if (kind === 'offer' && !status.support?.ok) kind = 'manual'

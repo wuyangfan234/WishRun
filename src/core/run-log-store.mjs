@@ -39,6 +39,189 @@ import { MAX_CHAT_ENTRIES, MAX_RUN_LOG_ENTRIES } from './diff-budget.mjs'
 
 export const RUN_LOG_TABLE = 'todo_run_log'
 export const RUN_LOG_PENDING_INDEX = 'idx_todos_chat_unsplit'
+// #615 Monotonic per-card seq floor persisted in kv_state when pruning removes the highest seq row of a card,
+// preventing seq reuse (and client mergeRunLog dedupe drops) if the card is later reopened.
+export const RUN_LOG_SEQ_KV_PREFIX = 'run_log_seq:'
+export const runLogSeqKvKey = todoId => `${RUN_LOG_SEQ_KV_PREFIX}${String(todoId || '')}`
+
+// #615 Bounded retention for todo_run_log on terminal (done/closed) cards.
+// Default 14 days (aligns with #439 kernel retention), reinforced by a per-card cap on terminal cards,
+// and an instant env rollback switch (`INFINITE_CODE_RUN_LOG_RETENTION=0|off|false|no`).
+export const RUN_LOG_RETENTION_ENV = Object.freeze({
+  enabled: 'INFINITE_CODE_RUN_LOG_RETENTION',
+  days: 'INFINITE_CODE_RUN_LOG_RETENTION_DAYS',
+  maxRowsPerCard: 'INFINITE_CODE_RUN_LOG_MAX_ROWS_PER_CARD',
+  maxBytesPerCard: 'INFINITE_CODE_RUN_LOG_MAX_BYTES_PER_CARD',
+  batchRows: 'INFINITE_CODE_RUN_LOG_CLEANUP_BATCH_ROWS',
+  maxBatches: 'INFINITE_CODE_RUN_LOG_CLEANUP_MAX_BATCHES',
+})
+export const DEFAULT_RUN_LOG_RETENTION_DAYS = 14
+export const MIN_RUN_LOG_RETENTION_DAYS = 1
+export const MAX_RUN_LOG_RETENTION_DAYS = 365
+export const DEFAULT_RUN_LOG_MAX_ROWS_PER_CARD = 80
+export const DEFAULT_RUN_LOG_MAX_BYTES_PER_CARD = 64 * 1024
+export const DEFAULT_RUN_LOG_CLEANUP_BATCH_ROWS = 500
+export const DEFAULT_RUN_LOG_CLEANUP_MAX_BATCHES = 40
+const MAX_RUN_LOG_CAP_ROWS = 10_000
+const MAX_RUN_LOG_CAP_BYTES = 64 * 1024 * 1024
+const MAX_RUN_LOG_BATCH_ROWS = 10_000
+const MAX_RUN_LOG_MAX_BATCHES = 1_000
+const DAY_MS = 24 * 60 * 60 * 1000
+
+const parseEnabledFlag = raw => {
+  if (typeof raw === 'boolean') return raw
+  if (raw === 0) return false
+  if (raw === 1) return true
+  const text = String(raw ?? '').trim()
+  if (!text) return null
+  if (/^(0|off|false|no)$/i.test(text)) return false
+  if (/^(1|on|true|yes)$/i.test(text)) return true
+  return null
+}
+
+const parsePositiveInt = (raw, min, max) => {
+  if (raw === undefined || raw === null || raw === '' || typeof raw === 'boolean') return null
+  if (typeof raw === 'string' && !/^\d+$/.test(raw.trim())) return null
+  const n = Math.floor(Number(raw))
+  if (!Number.isFinite(n) || n < 1) return null
+  return Math.max(min, Math.min(max, n))
+}
+
+const parseNonNegativeInt = (raw, max) => {
+  if (raw === undefined || raw === null || raw === '' || typeof raw === 'boolean') return null
+  if (typeof raw === 'string' && !/^\d+$/.test(raw.trim())) return null
+  const n = Math.floor(Number(raw))
+  if (!Number.isFinite(n) || n < 0) return null
+  return Math.min(max, n)
+}
+
+/**
+ * Resolves the effective todo_run_log retention policy from explicit options + environment variables.
+ * Fail-closed on malformed/non-positive retention days (falls back to default instead of deleting all rows).
+ */
+export function resolveRunLogRetentionPolicy(options = {}, { env = process.env, fallbackDays = null } = {}) {
+  const opts = options === false ? { enabled: false } : (options && typeof options === 'object' ? options : {})
+  const explicitEnabled = parseEnabledFlag(opts.enabled)
+  const envEnabled = parseEnabledFlag(env?.[RUN_LOG_RETENTION_ENV.enabled])
+  const enabled = explicitEnabled !== null ? explicitEnabled : (envEnabled !== null ? envEnabled : true)
+
+  const defaultDays = (() => {
+    const fb = parsePositiveInt(fallbackDays, MIN_RUN_LOG_RETENTION_DAYS, MAX_RUN_LOG_RETENTION_DAYS)
+    return fb !== null && fb < DEFAULT_RUN_LOG_RETENTION_DAYS ? fb : DEFAULT_RUN_LOG_RETENTION_DAYS
+  })()
+  const days = parsePositiveInt(opts.days ?? opts.retentionDays, MIN_RUN_LOG_RETENTION_DAYS, MAX_RUN_LOG_RETENTION_DAYS)
+    ?? parsePositiveInt(env?.[RUN_LOG_RETENTION_ENV.days], MIN_RUN_LOG_RETENTION_DAYS, MAX_RUN_LOG_RETENTION_DAYS)
+    ?? defaultDays
+
+  const maxRowsPerCard = parseNonNegativeInt(opts.maxRowsPerCard, MAX_RUN_LOG_CAP_ROWS)
+    ?? parseNonNegativeInt(env?.[RUN_LOG_RETENTION_ENV.maxRowsPerCard], MAX_RUN_LOG_CAP_ROWS)
+    ?? DEFAULT_RUN_LOG_MAX_ROWS_PER_CARD
+
+  const maxBytesPerCard = parseNonNegativeInt(opts.maxBytesPerCard, MAX_RUN_LOG_CAP_BYTES)
+    ?? parseNonNegativeInt(env?.[RUN_LOG_RETENTION_ENV.maxBytesPerCard], MAX_RUN_LOG_CAP_BYTES)
+    ?? DEFAULT_RUN_LOG_MAX_BYTES_PER_CARD
+
+  const batchRows = parsePositiveInt(opts.batchRows, 1, MAX_RUN_LOG_BATCH_ROWS)
+    ?? parsePositiveInt(env?.[RUN_LOG_RETENTION_ENV.batchRows], 1, MAX_RUN_LOG_BATCH_ROWS)
+    ?? DEFAULT_RUN_LOG_CLEANUP_BATCH_ROWS
+
+  const maxBatches = parsePositiveInt(opts.maxBatches, 1, MAX_RUN_LOG_MAX_BATCHES)
+    ?? parsePositiveInt(env?.[RUN_LOG_RETENTION_ENV.maxBatches], 1, MAX_RUN_LOG_MAX_BATCHES)
+    ?? DEFAULT_RUN_LOG_CLEANUP_MAX_BATCHES
+
+  return { enabled, days, maxRowsPerCard, maxBytesPerCard, batchRows, maxBatches }
+}
+
+/**
+ * Pure prefix-pruning planner for one terminal card's todo_run_log rows (ordered by pos ASC).
+ * Always deletes a contiguous prefix (`pos < keepFromPos`, or all rows when `keepFromPos === null`),
+ * so remaining `pos` stay strictly ascending without holes and markers after the earliest kept run row stay aligned.
+ */
+export function planCardRunLogPrune(rows, { cardUpdatedAt = 0, cutoff = 0, maxRowsPerCard = 0, maxBytesPerCard = 0 } = {}) {
+  if (!Array.isArray(rows) || !rows.length) return { toDelete: 0, keepFromPos: null, ageKeepFromPos: null }
+  const fallbackAt = Number.isFinite(Number(cardUpdatedAt)) && Number(cardUpdatedAt) > 0 ? Number(cardUpdatedAt) : 0
+
+  let runCount = 0
+  let sawExpiredRun = false
+  let ageKeepFromPos = null
+  for (const row of rows) {
+    if (!row.is_run) continue
+    runCount += 1
+    const rawAt = row.at
+    const effAt = (rawAt !== null && rawAt !== undefined && Number.isFinite(Number(rawAt)) && Number(rawAt) > 0)
+      ? Number(rawAt)
+      : fallbackAt
+    // Fail-closed: unknown/non-positive timestamps (or non-positive cutoff) are never treated as expired.
+    if (effAt <= 0 || cutoff <= 0 || effAt >= cutoff) {
+      ageKeepFromPos = sawExpiredRun ? Number(row.pos) : Number(rows[0].pos)
+      break
+    }
+    sawExpiredRun = true
+  }
+
+  // Only orphan markers exist in todo_run_log for this card: reclaim once the card itself is past cutoff.
+  if (runCount === 0) {
+    if (cutoff > 0 && fallbackAt > 0 && fallbackAt < cutoff) {
+      return { toDelete: rows.length, keepFromPos: null, ageKeepFromPos: null }
+    }
+    return { toDelete: 0, keepFromPos: null, ageKeepFromPos: null }
+  }
+
+  // Every run row is past cutoff: remove all rows (run rows + markers) of this card.
+  if (ageKeepFromPos === null) {
+    return { toDelete: rows.length, keepFromPos: null, ageKeepFromPos: null }
+  }
+
+  // Optional per-card cap over the surviving fresh suffix (always keeps at least the newest 1 run row).
+  let keepFromPos = ageKeepFromPos
+  if (maxRowsPerCard > 0 || maxBytesPerCard > 0) {
+    let keptRuns = 0
+    let keptBytes = 0
+    let capKeepFromPos = null
+    let capExceeded = false
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const row = rows[i]
+      const pos = Number(row.pos)
+      if (pos < ageKeepFromPos) break
+      if (!row.is_run) continue
+      const rowBytes = Number(row.bytes || 0)
+      if (maxRowsPerCard > 0 && keptRuns + 1 > maxRowsPerCard) { capExceeded = true; break }
+      if (maxBytesPerCard > 0 && keptRuns > 0 && keptBytes + rowBytes > maxBytesPerCard) { capExceeded = true; break }
+      keptRuns += 1
+      keptBytes += rowBytes
+      capKeepFromPos = pos
+    }
+    if (capExceeded && capKeepFromPos !== null && capKeepFromPos > keepFromPos) {
+      keepFromPos = capKeepFromPos
+    }
+  }
+
+  let toDelete = 0
+  for (const row of rows) {
+    if (Number(row.pos) < keepFromPos) toDelete += 1
+    else break
+  }
+  return { toDelete, keepFromPos, ageKeepFromPos }
+}
+
+// Run fn inside a short write transaction (BEGIN IMMEDIATE ... COMMIT), or a nested SAVEPOINT if already inside one.
+function withShortWriteTx(db, name, fn) {
+  let startOuter = false
+  try { db.exec('BEGIN IMMEDIATE'); startOuter = true } catch (err) {
+    if (!/within a transaction/i.test(String(err?.message || err))) throw err
+  }
+  try {
+    db.exec(`SAVEPOINT ${name}`)
+    const out = fn()
+    db.exec(`RELEASE ${name}`)
+    if (startOuter) db.exec('COMMIT')
+    return out
+  } catch (err) {
+    try { db.exec(`ROLLBACK TO ${name}`); db.exec(`RELEASE ${name}`) } catch {}
+    if (startOuter) { try { db.exec('ROLLBACK') } catch {} }
+    throw err
+  }
+}
 // Cards whose build_chat_json still holds run rows (a database from before #187, or one an older build wrote to
 // after a rollback). The partial index is empty once they are moved, so the check at every open costs nothing, and
 // SQLite keeps it current whichever build writes the row. Must stay textually identical in the index and the query.
@@ -142,6 +325,8 @@ export function createRunLogStore(db) {
   `)
   const evictRuns = evict('IS NOT NULL')
   const evictMarkers = evict('IS NULL')
+  const hasKvState = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kv_state'").get())
+  const readSeqFloorStmt = hasKvState ? db.prepare('SELECT value_json FROM kv_state WHERE key = ?') : null
 
   function parse(todoId, row) {
     if (!row || row.j === null || row.j === undefined) return EMPTY
@@ -220,12 +405,268 @@ export function createRunLogStore(db) {
     }
   }
 
+  /** Persisted monotonic seq floor for a card whose old run rows were pruned (0 when none). */
+  function seqFloor(todoId) {
+    if (!readSeqFloorStmt) return 0
+    const row = readSeqFloorStmt.get(runLogSeqKvKey(todoId))
+    const n = Math.floor(Number(row?.value_json))
+    return Number.isSafeInteger(n) && n > 0 ? n : 0
+  }
+
   /** Run rows + markers of one card as stored (pos, entry_json), for backups. */
   function rawRows(todoId) {
     return db.prepare(`SELECT todo_id, pos, entry_json FROM ${RUN_LOG_TABLE} WHERE todo_id = ? ORDER BY pos`).all(todoId)
   }
 
-  return { slots, slotsOf, write, trim, pending, appendRuns, rawRows }
+  // Lazily prepared statements for #615 retention pruning (zero startup cost for connections that never prune).
+  let pruneStmts = null
+  function ensurePruneStmts() {
+    if (pruneStmts) return pruneStmts
+    pruneStmts = {
+      listCandidates: db.prepare(`
+        SELECT t.id, t.updated_at
+        FROM todos t
+        WHERE t.phase IN ('done', 'closed')
+          AND EXISTS (SELECT 1 FROM ${RUN_LOG_TABLE} r WHERE r.todo_id = t.id)
+          AND t.id NOT IN (SELECT id FROM todos INDEXED BY ${RUN_LOG_PENDING_INDEX} WHERE ${PENDING_WHERE})
+        ORDER BY t.updated_at ASC, t.id ASC
+      `),
+      readCardStatus: db.prepare('SELECT phase, updated_at FROM todos WHERE id = ?'),
+      readCardMeta: db.prepare(`
+        SELECT pos,
+               entry_json IS NOT NULL AS is_run,
+               CASE WHEN entry_json IS NULL THEN 0 ELSE length(CAST(entry_json AS BLOB)) END AS bytes,
+               CASE WHEN entry_json IS NOT NULL AND typeof(at) IN ('integer', 'real') THEN at ELSE NULL END AS at
+        FROM ${RUN_LOG_TABLE}
+        WHERE todo_id = ?
+        ORDER BY pos ASC
+      `),
+      deletePrefix: db.prepare(`
+        DELETE FROM ${RUN_LOG_TABLE}
+        WHERE todo_id = ?
+          AND pos IN (
+            SELECT pos FROM ${RUN_LOG_TABLE}
+            WHERE todo_id = ?
+              AND (? IS NULL OR pos < ?)
+            ORDER BY pos ASC
+            LIMIT ?
+          )
+        RETURNING pos,
+                  entry_json IS NOT NULL AS is_run,
+                  CASE WHEN entry_json IS NULL THEN 0 ELSE length(CAST(entry_json AS BLOB)) END AS bytes,
+                  CASE WHEN entry_json IS NOT NULL AND typeof(seq) IN ('integer', 'real') THEN CAST(seq AS INTEGER) ELSE 0 END AS seq
+      `),
+      readRemainingSeq: db.prepare(`
+        SELECT COUNT(*) AS run_count,
+               COALESCE(MAX(CASE WHEN typeof(seq) IN ('integer', 'real') THEN CAST(seq AS INTEGER) ELSE 0 END), 0) AS max_seq
+        FROM ${RUN_LOG_TABLE}
+        WHERE todo_id = ? AND entry_json IS NOT NULL
+      `),
+      upsertSeqFloor: hasKvState
+        ? db.prepare(`
+            INSERT INTO kv_state (key, value_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+              value_json = CASE
+                WHEN CAST(excluded.value_json AS INTEGER) > CAST(kv_state.value_json AS INTEGER)
+                  THEN excluded.value_json
+                ELSE kv_state.value_json
+              END,
+              updated_at = CASE
+                WHEN CAST(excluded.value_json AS INTEGER) > CAST(kv_state.value_json AS INTEGER)
+                  THEN excluded.updated_at
+                ELSE kv_state.updated_at
+              END
+          `)
+        : null,
+    }
+    return pruneStmts
+  }
+
+  /**
+   * #615 Bounded, batched retention cleanup over todo_run_log for terminal (done/closed) cards.
+   * - Never modifies non-terminal (active) cards or unsplit legacy cards.
+   * - Inspects candidates read-only before opening a short write transaction (`batchRows` rows per commit,
+   *   at most `maxBatches` commits per call), so a clean database takes zero write locks and large backlogs
+   *   drain across short non-blocking batches.
+   * - Always deletes strictly in ascending `pos` prefix order (`pos < keepFromPos`), keeping `pos` ascending,
+   *   markers aligned with conversation rows, and `MAX(pos)`/`lastRunLogSeq` intact even if capped mid-card.
+   */
+  function prune({ now = Date.now(), env = process.env, fallbackDays = null, ...opts } = {}) {
+    const policy = resolveRunLogRetentionPolicy(opts, { env, fallbackDays })
+    const nowTs = Number.isFinite(Number(now)) ? Number(now) : Date.now()
+    const cutoff = nowTs - policy.days * DAY_MS
+    const report = {
+      enabled: policy.enabled,
+      retentionDays: policy.days,
+      cutoff,
+      maxRowsPerCard: policy.maxRowsPerCard,
+      maxBytesPerCard: policy.maxBytesPerCard,
+      batchRows: policy.batchRows,
+      maxBatches: policy.maxBatches,
+      batches: 0,
+      cardsScanned: 0,
+      cardsPruned: 0,
+      cardsEmptied: 0,
+      rowsDeleted: 0,
+      runRowsDeleted: 0,
+      markersDeleted: 0,
+      rowsDeletedByAge: 0,
+      rowsDeletedByCap: 0,
+      bytesFreed: 0,
+      capped: false,
+    }
+    if (!policy.enabled) return { ...report, skipped: 'disabled' }
+
+    const stmts = ensurePruneStmts()
+    const candidates = stmts.listCandidates.all()
+    if (!candidates.length) return report
+
+    const scannedIds = new Set()
+    const prunedIds = new Set()
+    const planOpts = updatedAt => ({
+      cardUpdatedAt: Number(updatedAt || 0),
+      cutoff,
+      maxRowsPerCard: policy.maxRowsPerCard,
+      maxBytesPerCard: policy.maxBytesPerCard,
+    })
+    const inspect = (todoId, updatedAt) => planCardRunLogPrune(stmts.readCardMeta.all(todoId), planOpts(updatedAt))
+
+    let cardIdx = 0
+    for (let batch = 0; batch < policy.maxBatches && cardIdx < candidates.length; batch += 1) {
+      // Read-only planning pass: gather up to batchRows of work without taking a write lock.
+      const batchTargets = []
+      let plannedRows = 0
+      let scanIdx = cardIdx
+      while (scanIdx < candidates.length && plannedRows < policy.batchRows) {
+        const cand = candidates[scanIdx]
+        scannedIds.add(cand.id)
+        const plan = inspect(cand.id, cand.updated_at)
+        scanIdx += 1
+        if (plan.toDelete > 0) {
+          batchTargets.push({ id: cand.id, idx: scanIdx - 1 })
+          plannedRows += plan.toDelete
+        }
+      }
+      if (!batchTargets.length) {
+        cardIdx = scanIdx
+        break
+      }
+
+      // Short write transaction: re-verify terminal status & plan inside the write lock (TOCTOU-safe).
+      const outcome = withShortWriteTx(db, 'run_log_prune', () => {
+        let budget = policy.batchRows
+        let firstUnfinishedIdx = -1
+        let txDeleted = 0
+        let txRunDeleted = 0
+        let txMarkersDeleted = 0
+        let txAgeDeleted = 0
+        let txCapDeleted = 0
+        let txBytesFreed = 0
+        let txEmptied = 0
+        const txPrunedIds = []
+
+        for (const target of batchTargets) {
+          if (budget <= 0) {
+            if (firstUnfinishedIdx < 0) firstUnfinishedIdx = target.idx
+            break
+          }
+          const card = stmts.readCardStatus.get(target.id)
+          if (!card || (card.phase !== 'done' && card.phase !== 'closed') || pending(target.id)) continue
+          const plan = inspect(target.id, card.updated_at)
+          if (!plan.toDelete) continue
+
+          const deleted = stmts.deletePrefix.all(target.id, target.id, plan.keepFromPos, plan.keepFromPos, budget)
+          if (!deleted.length) continue
+
+          txPrunedIds.push(target.id)
+          let maxDeletedSeq = 0
+          for (const row of deleted) {
+            txDeleted += 1
+            if (row.is_run) {
+              txRunDeleted += 1
+              const rowSeq = Number(row.seq || 0)
+              if (Number.isSafeInteger(rowSeq) && rowSeq > maxDeletedSeq) maxDeletedSeq = rowSeq
+            } else {
+              txMarkersDeleted += 1
+            }
+            txBytesFreed += Number(row.bytes || 0)
+            if (plan.ageKeepFromPos === null || Number(row.pos) < plan.ageKeepFromPos) txAgeDeleted += 1
+            else txCapDeleted += 1
+          }
+          // Persist the card's highest deleted seq atomically in the same transaction whenever the last run row
+          // (or a row with higher seq than any remaining row) is removed, so reopening never reuses old seqs.
+          if (maxDeletedSeq > 0 && stmts.upsertSeqFloor) {
+            const remain = stmts.readRemainingSeq.get(target.id)
+            if (Number(remain?.run_count || 0) === 0 || maxDeletedSeq > Number(remain?.max_seq || 0)) {
+              stmts.upsertSeqFloor.run(runLogSeqKvKey(target.id), String(maxDeletedSeq), nowTs)
+            }
+          }
+          budget -= deleted.length
+
+          if (deleted.length < plan.toDelete) {
+            if (firstUnfinishedIdx < 0) firstUnfinishedIdx = target.idx
+            break
+          }
+          if (plan.keepFromPos === null) txEmptied += 1
+        }
+
+        return {
+          firstUnfinishedIdx,
+          txDeleted,
+          txRunDeleted,
+          txMarkersDeleted,
+          txAgeDeleted,
+          txCapDeleted,
+          txBytesFreed,
+          txEmptied,
+          txPrunedIds,
+        }
+      })
+
+      if (outcome.txDeleted > 0) {
+        report.batches += 1
+        report.rowsDeleted += outcome.txDeleted
+        report.runRowsDeleted += outcome.txRunDeleted
+        report.markersDeleted += outcome.txMarkersDeleted
+        report.rowsDeletedByAge += outcome.txAgeDeleted
+        report.rowsDeletedByCap += outcome.txCapDeleted
+        report.bytesFreed += outcome.txBytesFreed
+        report.cardsEmptied += outcome.txEmptied
+        for (const id of outcome.txPrunedIds) prunedIds.add(id)
+      }
+      cardIdx = outcome.firstUnfinishedIdx >= 0 ? outcome.firstUnfinishedIdx : scanIdx
+    }
+
+    // Check accurately whether eligible work remains after hitting maxBatches.
+    if (cardIdx < candidates.length) {
+      for (let i = cardIdx; i < candidates.length; i += 1) {
+        const cand = candidates[i]
+        const card = stmts.readCardStatus.get(cand.id)
+        if (!card || (card.phase !== 'done' && card.phase !== 'closed') || pending(cand.id)) continue
+        if (inspect(cand.id, card.updated_at).toDelete > 0) {
+          report.capped = true
+          break
+        }
+      }
+    }
+
+    report.cardsScanned = scannedIds.size
+    report.cardsPruned = prunedIds.size
+    return report
+  }
+
+  return { slots, slotsOf, write, trim, pending, appendRuns, rawRows, seqFloor, prune }
+}
+
+/** Standalone helper for reading a card's persisted pruned seq floor (0 when none). */
+export function getRunLogSeqFloor(db, todoId, store = createRunLogStore(db)) {
+  return store.seqFloor(todoId)
+}
+
+/** Standalone helper for pruning todo_run_log on an existing SQLite handle. */
+export function pruneRunLogs(db, options = {}, store = createRunLogStore(db)) {
+  return store.prune(options)
 }
 
 const parseList = raw => { try { const v = JSON.parse(raw); return Array.isArray(v) ? v : null } catch { return null } }

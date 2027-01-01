@@ -222,6 +222,23 @@ export function markTopicRead(cursors, topicId, reply) {
 }
 
 /**
+ * Cursors with every currently unread topic marked read in one pass, reusing `markTopicRead`. Uses each topic's
+ * newest known reply (`replies` from rememberTopicReplies merged with `latestTopicReply`), skips archived, running
+ * and already-read/floor-covered topics, and returns the same `cursors` object when nothing changes.
+ */
+export function markAllTopicsRead(cursors, topics, { replies, runningOf } = {}) {
+  if (!cursors) return cursors
+  let next = cursors
+  for (const tp of topics || []) {
+    if (!tp?.id) continue
+    const reply = newerReply(replies?.[tp.id], latestTopicReply(tp))
+    if (!isTopicUnread(tp, next, { running: runningOf?.(tp), reply })) continue
+    next = markTopicRead(next, tp.id, reply)
+  }
+  return next
+}
+
+/**
  * Counts for the filter chip and the rail tooltip. `unreadOf(topic)` is the caller's unread test, `waitingOf(topic)`
  * whether a card of the topic waits on the Wish Desk (#350): the same test as the pending badge of its row.
  */

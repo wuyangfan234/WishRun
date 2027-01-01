@@ -8,6 +8,7 @@ import {
   RefreshCw,
   RotateCcw,
   Check,
+  CheckCheck,
   ChevronDown,
   Edit3,
   ExternalLink,
@@ -45,6 +46,7 @@ import {
   topicStatsTitle,
 } from '../lib/topic-scope.js'
 import { topicAttentionCounts, unreadTopicIds } from '../lib/topic-unread.js'
+import { uiPx } from '../lib/ui-scale.js'
 
 const UPDATE_ICONS = { offer: ArrowUpCircle, busy: RefreshCw, done: RefreshCw, failed: AlertTriangle }
 
@@ -67,6 +69,7 @@ export default function Sidebar({
   activeTopicId,
   readCursors = null,
   topicReplies = null,
+  onMarkAllTopicsRead,
   pendingByTopic = null,
   rail,
   isMobile,
@@ -187,10 +190,10 @@ export default function Sidebar({
   }, [assignMenu])
 
   const openAssignAt = (tp, r) => {
-    const width = 232
+    const width = uiPx(232)
     const left = Math.max(8, Math.min(r.left, window.innerWidth - width - 8))
     const below = r.bottom + 4
-    const top = below + 260 > window.innerHeight ? Math.max(8, r.top - 264) : below
+    const top = below + uiPx(260) > window.innerHeight ? Math.max(8, r.top - uiPx(260) - 4) : below
     setAssignMenu({ topicId: tp.id, left, top, width })
   }
 
@@ -240,9 +243,9 @@ export default function Sidebar({
     // Keyboard (ContextMenu key / Shift+F10) fires with clientX/Y = 0; touch/mobile `⋯` anchor opens by the button.
     const r = e.currentTarget.getBoundingClientRect()
     const fromKeyboard = !fromAnchor && e.clientX === 0 && e.clientY === 0
-    const width = 200
+    const width = uiPx(200)
     const height = 248 // 6 items (#59 added 归档 / 恢复, then the copy-locator item)
-    const menuH = isMobile ? 272 : height
+    const menuH = isMobile ? 272 : uiPx(height)
     const x = fromAnchor ? r.right - width : (fromKeyboard ? r.left + 24 : e.clientX)
     const y = fromAnchor ? r.bottom + 4 : (fromKeyboard ? r.bottom : e.clientY)
     const left = Math.max(8, Math.min(x, window.innerWidth - width - 8))
@@ -279,13 +282,13 @@ export default function Sidebar({
     }
     const rect = (e?.currentTarget || newBtnRef.current)?.getBoundingClientRect?.()
     if (!rect) return
-    const width = 212
+    const width = uiPx(212)
     const left = isRail
       ? Math.min(rect.right + 8, window.innerWidth - width - 8)
       : Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))
     const top = isRail
-      ? Math.max(8, Math.min(rect.top, window.innerHeight - 230))
-      : Math.min(rect.bottom + 6, window.innerHeight - 230)
+      ? Math.max(8, Math.min(rect.top, window.innerHeight - uiPx(230)))
+      : Math.min(rect.bottom + 6, window.innerHeight - uiPx(230))
     setNewMenu({ left, top, width })
   }
 
@@ -734,6 +737,19 @@ export default function Sidebar({
               )}
             </button>
           </span>
+          {!isMobile && attention.unread > 0 && (
+            <button
+              type="button"
+              className="ic-topic-mark-read"
+              title={translate('topicUnread.markAllReadTitle', { unread: attention.unread })}
+              aria-label={translate('topicUnread.markAllReadTitle', { unread: attention.unread })}
+              data-testid="topic-mark-all-read"
+              onClick={onMarkAllTopicsRead}
+            >
+              <CheckCheck size={12} strokeWidth={1.9} aria-hidden="true" />
+              <span className="ic-sr-only">{translate('topicUnread.markAllRead')}</span>
+            </button>
+          )}
         </div>
         <div className="ic-sb-section-list" data-testid="topic-list" data-topic-scope={effectiveScope}>
           {/* #59 archived group first when shown, so turning the switch on never means scrolling past 100 rows. */}
@@ -952,10 +968,12 @@ export default function Sidebar({
             <span>{translate('project.create')}</span>
           </button>
           <div className="ic-new-menu-sep" aria-hidden="true" />
-          <button type="button" role="menuitem" className="ic-new-menu-item" onClick={runNewAction(onCreateAgent)} data-testid="new-menu-agent">
-            <OrbitAgentsIcon size={14} />
-            <span>{translate('agents.newAgent')}</span>
-          </button>
+          {onCreateAgent && (
+            <button type="button" role="menuitem" className="ic-new-menu-item" onClick={runNewAction(onCreateAgent)} data-testid="new-menu-agent">
+              <OrbitAgentsIcon size={14} />
+              <span>{translate('agents.newAgent')}</span>
+            </button>
+          )}
           <button type="button" role="menuitem" className="ic-new-menu-item" onClick={runNewAction(onCreateSchedule)} data-testid="new-menu-schedule">
             <OrbitScheduleIcon size={14} />
             <span>{translate('sidebar.newSchedule')}</span>

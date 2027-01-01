@@ -19,8 +19,11 @@ const SMALL_FILE_BYTES = 65536n
 const PACKAGE_JSON_BYTES = 524288n
 const PACKAGE_LEVELS = 3
 const VERSION_RE = /^v?\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/
+// Linux kernels < 6.13 and coarse filesystems share one timestamp tick across rapid same-size in-place rewrites
+// ("racily clean" files). Only trust a cached digest once the file's ctime is strictly older than this window.
+const CACHE_SETTLE_NS = 2_000_000_000n
 
-// One read per file state. The key includes ctime, so any write to the file is read again.
+// One read per settled file state. The key includes ctime, so any later write to a settled file is read again.
 const smallFiles = new Map() // real path -> { key, digest, text }
 const SMALL_FILES_MAX = 256
 
@@ -34,13 +37,20 @@ const fields = (path, st) => [path, ...[st.dev, st.ino, st.size, st.mtimeNs].map
 function readSmall(path, st, limit = SMALL_FILE_BYTES) {
   if (!st.isFile() || st.size > limit) return null
   const key = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`
-  const hit = smallFiles.get(path)
-  if (hit?.key === key) return hit
+  const settled = BigInt(Date.now()) * 1_000_000n - st.ctimeNs >= CACHE_SETTLE_NS
+  if (settled) {
+    const hit = smallFiles.get(path)
+    if (hit?.key === key) return hit
+  } else {
+    smallFiles.delete(path)
+  }
   let text
   try { text = readFileSync(path, 'utf8') } catch { return null }
   const entry = { key, digest: createHash('sha256').update(text).digest('hex'), text }
-  if (smallFiles.size >= SMALL_FILES_MAX) smallFiles.delete(smallFiles.keys().next().value)
-  smallFiles.set(path, entry)
+  if (settled) {
+    if (smallFiles.size >= SMALL_FILES_MAX) smallFiles.delete(smallFiles.keys().next().value)
+    smallFiles.set(path, entry)
+  }
   return entry
 }
 

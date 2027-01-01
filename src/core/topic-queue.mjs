@@ -393,14 +393,14 @@ export function createTopicQueue({
     const launched = mustQueue ? null : launchTopicTurn(freshTopic, text, { meta: mergedMeta, logged: false })
 
     // Local distill of the person's own typed words only (never wakes/schedules/replies), executor topics included: no Chief turn there renames them, and the Chief sees this title but no executor turn.
-    if (ordinary && !mergedMeta.automatedWake && !topic.isUserNamed && isDefaultTopicTitle(topic.title)) {
+    if (ordinary && !mergedMeta.automatedWake && !freshTopic.isUserNamed && isDefaultTopicTitle(freshTopic.title)) {
       const provisional = distillProvisionalTitle(text)
-      if (provisional && provisional !== topic.title) {
+      if (provisional && provisional !== freshTopic.title) {
         const renamed = db.updateTopic(topic.id, { title: provisional, isUserNamed: false })
         if (renamed) {
           // Persist provenance with this message, including when its delivery is queued.
-          mergedMeta.provisionalTitle = { previous: topic.title, generated: renamed.title }
-          topic.title = renamed.title
+          mergedMeta.provisionalTitle = { previous: freshTopic.title, generated: renamed.title }
+          freshTopic.title = renamed.title
           emit('core.topic.updated', { topicId: topic.id, title: renamed.title })
         }
       }
@@ -445,14 +445,14 @@ export function createTopicQueue({
           delete combinedMeta.trigger
           delete combinedMeta.originRunId
           db.db.prepare('UPDATE topic_queue SET text = ?, meta_json = ? WHERE id = ?').run(combinedText, JSON.stringify(combinedMeta), targetWake.id)
-          return { queued: true, coalesced: true, queuePaused: Boolean(topic.queuePaused), message: null, queueItem: { ...targetWake, text: combinedText, meta: combinedMeta }, topic: db.getTopic(topic.id) }
+          return { queued: true, coalesced: true, queuePaused: Boolean(freshTopic.queuePaused), message: null, queueItem: { ...targetWake, text: combinedText, meta: combinedMeta }, topic: db.getTopic(topic.id) }
         }
         const queueItem = db.enqueueTopicMessage(topic.id, text, queuedMeta)
-        return { queued: true, queuePaused: Boolean(topic.queuePaused), message: null, queueItem, topic: db.getTopic(topic.id) }
+        return { queued: true, queuePaused: Boolean(freshTopic.queuePaused), message: null, queueItem, topic: db.getTopic(topic.id) }
       }
       const queueItem = db.enqueueTopicMessage(topic.id, text, { ...mergedMeta, deferredChatLog: true })
       emit('core.topic.updated', { topicId: topic.id })
-      return { queued: true, queuePaused: Boolean(topic.queuePaused), message: null, queueItem, topic: db.getTopic(topic.id) }
+      return { queued: true, queuePaused: Boolean(freshTopic.queuePaused), message: null, queueItem, topic: db.getTopic(topic.id) }
     }
     const message = db.appendTopicMessage(topic.id, { role: 'user', content: text, meta: mergedMeta })
     const liveRun = activeTopicRuns.get(topic.id)

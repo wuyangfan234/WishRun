@@ -23,7 +23,10 @@ import {
   MERGE_WORKTREE_PREFIX, checkoutMergeCandidate, compactBaseBranchDrift, describeAutoMerged, discardMergeCandidate,
 } from './git-engine.mjs'
 import { transitionPhase } from './state-machine.mjs'
-import { MAX_MERGE_GATE_RUNS, NON_FULL_COMMAND_MESSAGE, isNonFullTestCommand, mergeTicket, preReviewGate } from './two-stage-gate.mjs'
+import {
+  MAX_MERGE_GATE_RUNS, NON_FULL_COMMAND_MESSAGE, isNonFullTestCommand, mergeTicket, preReviewGate, provenFullRun,
+  testCommandDigest,
+} from './two-stage-gate.mjs'
 
 // Longer trains save little more and fail more often as a whole.
 const DEFAULT_MERGE_TRAIN_MAX = 4
@@ -37,6 +40,7 @@ export function mergeTrainMax(value) {
 
 const cancelled = message => Object.assign(new Error(message), { mergeCancelled: true })
 const names = cars => cars.map(({ todo }) => `#${todo.number}`).join('、')
+const namedFiles = files => `${files.slice(0, 3).join('、')}${files.length > 3 ? ` 等 ${files.length} 个` : ''}`
 const short = sha => sha.slice(0, 8)
 const half = n => Math.max(1, Math.floor(n / 2))
 
@@ -208,9 +212,27 @@ export function createMergeTrain({
     const { project, headSha, drift } = lead.pass
     const { sha, tree, baseSha, headTree } = cars.at(-1).facts.candidate
     const ownFiles = solo && tree === headTree
+    const targetHead = ownFiles ? headSha : sha
+    const rerun = solo
+      && failure?.rerunPlan
+      && failure.rerunPlan.tree === tree
+      && failure.rerunPlan.headSha === targetHead
+      && failure.rerunPlan.testCommandDigest === testCommandDigest(command)
+      ? failure.rerunPlan
+      : null
     const what = ownFiles ? short(headSha) : `${solo ? short(headSha) : names(cars)} 与 ${short(baseSha)} 的合并结果 ${short(sha)}`
-    enterGate(lead, `${gap}，合入前对 ${what} ${failure ? '原地重跑' : '运行'}全量测试门禁`)
-    mergeQueue.note(lead.todo.id, `正在对 ${what} ${failure ? '重跑' : '跑'}全量测试，通过后合入`)
+    enterGate(
+      lead,
+      rerun
+        ? `${gap}，合入前对 ${what} 原地仅重跑 ${rerun.files.length} 个失败文件（${namedFiles(rerun.files)}）`
+        : `${gap}，合入前对 ${what} ${failure ? '原地重跑' : '运行'}全量测试门禁`,
+    )
+    mergeQueue.note(
+      lead.todo.id,
+      rerun
+        ? `正在对 ${what} 重跑 ${rerun.files.length} 个失败文件，通过后合入`
+        : `正在对 ${what} ${failure ? '重跑' : '跑'}全量测试，通过后合入`,
+    )
     for (const { todo } of cars.slice(1)) mergeQueue.note(todo.id, `与 #${lead.todo.number} 同一趟合入列车，正在跑全量测试，通过后一起合入`)
     const depsFrom = ownFiles ? [] : cars.map(({ todo }) => todo.worktreePath)
     const cwd = ownFiles ? lead.todo.worktreePath : join(worktreesRoot, `${MERGE_WORKTREE_PREFIX}${lead.todo.id}`)
@@ -224,6 +246,7 @@ export function createMergeTrain({
         todoId: lead.todo.id, todoNumber: lead.todo.number, command, cwd, project, bindGitHead: true, requireFull: true, baseDrift: drift, depsFrom,
         riders: cars.slice(1).map(({ todo }) => todo.id),
         sources: ownFiles ? [] : cars.map(({ todo, facts }) => ({ worktreePath: todo.worktreePath, headSha: facts.headSha })),
+        ...(rerun ? { rerun } : {}),
       })
     } finally {
       if (!isDisposed()) clearLiveActivity(lead.todo.id)
@@ -282,16 +305,47 @@ export function createMergeTrain({
 
     const gate = recordFor(lead)
     if (!passed && gate.executed && !failure) {
-      noteAll(cars, `合入前全量测试门禁首次未通过（${what}），保留队位并原地重跑 1 次：${gate.summary}`)
-      return { outcome: 'failed', failure: gate }
+      const rerunPlan = result.rerunPlan || null
+      noteAll(
+        cars,
+        rerunPlan
+          ? `合入前全量测试门禁首次未通过（${what}），失败 ${rerunPlan.files.length} 个文件（${namedFiles(rerunPlan.files)}），保留队位并原地仅重跑失败文件 1 次：${gate.summary}`
+          : result.worktreeMutated
+            ? `合入前全量测试门禁首次未通过（${what}），运行期间工作树 HEAD 或文件发生变化，禁止复用首次通过结果，保留队位并原地全量重跑 1 次：${gate.summary}`
+            : `合入前全量测试门禁首次未通过（${what}），保留队位并原地重跑 1 次：${gate.summary}`,
+      )
+      return { outcome: 'failed', failure: rerunPlan ? { ...gate, rerunPlan } : gate }
     }
     if (failure) {
-      const first = clipChars(failure.summary, MAX_SUMMARY_CHARS / 2 - 40)
+      const rerunNote = rerun
+        ? (passed
+          ? ` | 首次未通过（${rerun.files.length} 个失败文件），原地仅重跑失败文件后通过（疑似 flake：${namedFiles(rerun.files)}）。首次：`
+          : ` | 已原地仅重跑 ${rerun.files.length} 个失败文件仍未通过（${namedFiles(rerun.files)}）。首次：`)
+        : (passed ? ' | 首次未通过，原地重跑后通过。首次：' : ' | 已原地重跑 1 次仍未通过。首次：')
+      const headRoom = Math.max(80, Math.floor((MAX_SUMMARY_CHARS - rerunNote.length) / 2))
+      const tailRoom = Math.max(80, MAX_SUMMARY_CHARS - rerunNote.length - headRoom)
+      const first = clipChars(failure.summary, tailRoom)
       // The rerun replaces the record, and with it the only copy of why the first run failed.
-      gate.firstFailure = { exitCode: failure.exitCode, summary: first, ...(failure.outputTail ? { outputTail: failure.outputTail } : {}) }
-      gate.summary = passed
-        ? `${clipChars(gate.summary, MAX_SUMMARY_CHARS / 2)} | 首次未通过，原地重跑后通过。首次：${first}`
-        : `${clipChars(gate.summary, MAX_SUMMARY_CHARS / 2)} | 已原地重跑 1 次仍未通过。首次：${first}`
+      gate.firstFailure = {
+        exitCode: failure.exitCode,
+        summary: first,
+        ...(failure.outputTail ? { outputTail: failure.outputTail } : {}),
+        ...(rerun ? { failedFiles: [...rerun.files] } : {}),
+      }
+      if (rerun && passed) {
+        gate.flake = {
+          detected: true,
+          rerunMode: 'failed_files',
+          files: [...rerun.files],
+          firstExitCode: failure.exitCode,
+          rerunDurationMs: gate.durationMs,
+        }
+        log?.warn?.('[core] merge gate flake detected', {
+          todoId: lead.todo.id, todoNumber: lead.todo.number, files: rerun.files,
+          sha: targetHead, tree, firstExitCode: failure.exitCode, rerunDurationMs: gate.durationMs,
+        })
+      }
+      gate.summary = clipChars(`${clipChars(gate.summary, headRoom)}${rerunNote}${first}`, MAX_SUMMARY_CHARS)
     }
     const latest = db.getTodo(lead.todo.id)
     if (passed) {
@@ -326,12 +380,44 @@ export function createMergeTrain({
     })
   }
 
+  // #624 When S1 already passed a full run with a valid runManifest for the exact landed candidate.tree,
+  // S2 was exempted; record the merge-stage reuse binding so the landed card still carries a complete coverage proof.
+  function recordStage1Reuse(car) {
+    const latest = db.getTodo(car.todo.id)
+    const currentGate = latest?.testGate
+    const candidate = car.facts?.candidate
+    if (!latest || !currentGate || currentGate.stage === 'merge' || !candidate) return
+    if (!provenFullRun(currentGate, candidate)) return
+    const { sha, tree, baseSha } = candidate
+    const reuseNote = ` | 同树复用 S1 全量清单证明（${short(tree)}），免跑 Stage 2`
+    const gate = {
+      ...currentGate,
+      stage: 'merge',
+      merge: { sha, tree, baseSha, reusedStage1: true },
+      summary: clipChars(currentGate.summary, MAX_SUMMARY_CHARS - reuseNote.length) + reuseNote,
+      preReview: preReviewGate(currentGate, currentGate.testCommandDigest),
+    }
+    car.todo = db.updateTodo(latest.id, {
+      testGate: gate,
+      timeline: [
+        ...(latest.timeline || []),
+        {
+          at: clock(),
+          event: `合入前合并结果文件树 ${short(tree)} 与审查前已核对全量清单一致（${currentGate.manifest.files} 个文件），复用 S1 完整 runManifest 覆盖证明，免跑 Stage 2`,
+        },
+      ],
+    })
+  }
+
   // The base branch has moved. Settling is bookkeeping, one card's trouble with it does not touch the others.
   async function settleAll(cars, merged) {
     let lead
     for (const [i, car] of cars.entries()) {
       let result
       try {
+        try { recordStage1Reuse(car) } catch (reuseErr) {
+          log?.warn?.('[core] merge stage1 reuse record failed', { todoId: car.todo.id, error: String(reuseErr?.message || reuseErr) })
+        }
         result = { landed: await settleMerged(car, merged[i]) }
       } catch (error) {
         result = { error }

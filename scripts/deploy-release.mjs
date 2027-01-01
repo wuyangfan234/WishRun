@@ -19,7 +19,7 @@
 // with --wait also 3 rolled back, 4 rollback refused or the previous release does not hold either.
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { constants, cpSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs'
+import { constants, cpSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync, writeSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
@@ -29,7 +29,7 @@ import { createBackup } from '../src/core/backup.mjs'
 import { RELEASE_TAG, downloadArchive, gitTreeId, resolveRelease } from '../src/core/release-source.mjs'
 import { COMMIT_SHA, RELEASE_META, readReleaseMeta } from '../src/release-meta.mjs'
 import { EXIT_CODES, assertRollbackReady, lockReleases, pointCurrent, readCurrent, stagingPath, writeReport } from './deploy-watchdog.mjs'
-import { checkWebDistFreshness } from './ensure-web-dist.mjs'
+import { WEB_DIST_FILES, checkWebDistFreshness } from './ensure-web-dist.mjs'
 import { DEFAULT_SERVICE_LABEL, buildSafeEnv } from './kernel-restart-delayed.mjs'
 
 const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url))
@@ -80,7 +80,8 @@ function assertInstalled(lockfile, modules) {
 function fillFromRepo({ repo, sha, staging, archive, modules }) {
   // evidence/ is hundreds of megabytes of screenshots that nothing reads at run time.
   run('git', ['-C', repo, 'archive', '--format=tar', '--output', archive, sha, '--', '.', ':(exclude)evidence'])
-  run('tar', ['-xf', archive, '-C', staging])
+  // -m (--touch): use extraction time instead of the commit timestamp, which may lie ahead of the local clock.
+  run('tar', ['-xmf', archive, '-C', staging])
   // A real copy, also when the repo is a worktree whose node_modules is a link: npm must never reach the repo's own.
   const installed = realpathSync(join(repo, 'frontend', 'node_modules'))
   assertInstalled(join(staging, 'frontend', 'package-lock.json'), installed)
@@ -101,7 +102,7 @@ async function fillFromPublic({ source, staging, archive, step }) {
     },
   })
   step('verify', { received: bytes })
-  run('tar', ['-xf', archive, '-C', staging, '--strip-components=1'])
+  run('tar', ['-xmf', archive, '-C', staging, '--strip-components=1'])
   const tree = gitTreeId(staging)
   if (tree !== source.tree) throw new Error(`下载内容与标签 ${source.tag} 的提交不一致，已丢弃（目录树应为 ${source.tree}，实为 ${tree}）`)
   const { version } = JSON.parse(readFileSync(join(staging, 'package.json'), 'utf8'))
@@ -128,7 +129,15 @@ export async function prepareRelease({ repo, sha, releases, source, step = () =>
     if (!lstatSync(modules).isDirectory()) throw new Error(`${modules} 不是真实目录`)
     step('build')
     run('npm', ['run', 'build:web'], { cwd: staging })
-    const web = checkWebDistFreshness({ repoRoot: staging })
+    let web = checkWebDistFreshness({ repoRoot: staging })
+    // The staging tree started empty and web/dist was just built from its sources. If the wall clock stepped back
+    // between unpacking and building, align the new artifacts to the newest source mtime so the deployed release
+    // (which removes frontend/node_modules below) stays fresh when main.mjs checks it on boot.
+    if (web.status === 'stale' && web.newestSource) {
+      const stamp = new Date(Math.ceil(web.newestSource.mtimeMs))
+      for (const name of WEB_DIST_FILES) utimesSync(join(web.distDir, name), stamp, stamp)
+      web = checkWebDistFreshness({ repoRoot: staging })
+    }
     if (!web.fresh) throw new Error(`前端构建后 web/dist 仍不可用：${web.missing.join('、') || web.newerSources.slice(0, 3).join('、')}`)
     rmSync(modules, { recursive: true, force: true }) // only the build needs it
     writeFileSync(join(staging, RELEASE_META), JSON.stringify({ commitSha: sha, builtAt: new Date().toISOString(), node: process.versions.node, ...(origin && { source: origin }) }, null, 2) + '\n')
@@ -217,7 +226,7 @@ async function prepare(o, step) {
     const release = await prepareRelease({ repo: o.repo, sha: to, releases, source, step })
     if (o.buildOnly) return { status: 'built', ok: true, from, to, reused: release.reused, dir: release.dir, source: readReleaseMeta(release.dir).source ?? null }
     step('backup')
-    const backup = await createBackup({ dataDir: o.dataDir, kind: 'deploy' })
+    const backup = await createBackup({ dataDir: o.dataDir, kind: 'deploy', ...(from ? { commit: from } : {}) })
     if (o.init) pointCurrent(releases, to)
     const startedAt = new Date().toISOString()
     return {

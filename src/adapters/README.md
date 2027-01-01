@@ -7,7 +7,7 @@
 
 | 路径 | 作用 |
 | --- | --- |
-| `src/acp/client.mjs` | ACP 传输：JSON-RPC 2.0 over stdio，一行一帧；帧日志与 stderr 先脱敏再落盘（G17/G27）；进程退出时 reject 全部待决请求并回调 `onExit` |
+| `src/acp/client.mjs` | ACP 传输：JSON-RPC 2.0 over stdio，一行一帧；帧日志与 stderr 先脱敏再落盘（G17/G27），高频无害 `permission_check_status` stderr 按窗限流降噪；进程退出时 reject 全部待决请求并回调 `onExit` |
 | `src/harness/acp/adapter.mjs` | 通用 ACP 适配器 `createAcpAdapter({ manifest, … })`。所有 harness 差异都从 manifest 读 |
 | `src/harness/acp/follow.mjs` | #229 跟随层 `createFollowingAcpAdapter`：每个本机安装一个通用适配器实例，安装变了就换实例，旧实例只收尾。对外仍是同一份适配器接口 |
 | `src/harness/launch-resolver.mjs` / `install-identity.mjs` | #229 统一启动解析 `resolveHarnessLaunch`（适配器、状态行、模型发现、doctor 共用）与安装身份 |
@@ -58,7 +58,7 @@ interface HarnessAdapter {
 | `….mcp.ignoreAdvertisedCapability` | `true` = agent 不宣告 `mcpCapabilities.http` 也发 HTTP 条目；`false` 时未宣告就抛 `HARNESS_MCP_UNSUPPORTED` | `true` |
 | `….mcp.verifyListed` | 工具清单自证开关（默认 `true`），需适配器参数 `mcpListed` 才生效，见下文 | `true` |
 | `….permission` | `session/request_permission` 的默认策略，可被适配器参数 `permission`（`INFINITE_CODE_PERMISSION`）覆盖 | `allow` |
-| `….mode` | 权限的另一条控制面：每次开会话后发 `session/set_mode{modeId}`；`null` = 不设，用 agent 默认模式。可被参数 `mode`（`INFINITE_CODE_ACP_MODE`）覆盖 | `null`（Hermes 提供 `default/accept_edits/dont_ask`；tds 用 `dont_ask`） |
+| `….mode` | 权限的另一条控制面：每次开非只读会话后发 `session/set_mode{modeId}`；`null` = 不设，用 agent 默认模式。可被参数 `mode` 或环境变量 `INFINITE_CODE_<ID>_MODE`（如 `INFINITE_CODE_CLAUDE_ACP_MODE=off\|auto`）及全局 `INFINITE_CODE_ACP_MODE` 覆盖（`0/false/off/none/null` 表示禁用 `set_mode`）；只读会话仍强制使用 `readOnlyMode` | `null`（Hermes 提供 `default/accept_edits/dont_ask`；`claude-acp` 默认 `bypassPermissions`，只读保持 `default`） |
 | `….timeouts` | `initializeMs` / `sessionNewMs`（也用于 `set_mode` 与 `/model`）/ `loadMs`（`session/load` 与 `session/resume` 含历史回放等待）/ `compactMs`（`compact()` 与 `/compact`·`/compress` 全上下文摘要）/ `exitGraceMs`（关 `stdin` 后自退出宽限，超时升级 `SIGTERM`→`SIGKILL`）/ `mcpListedMs`（开会话后等 `tools/list` 宽限）/ `reattachRetries` / `reattachRetryMs`，默认 `60000 / 120000 / 300000 / 300000 / 10000 / 10000 / 5 / 1000`；普通 `session/prompt` 不设超时；各引擎取值与依据见 `harnesses/README.md` | `60000 / 120000 / 300000 / 300000 / 15000 / 10000`（`reattach*` 走默认） |
 | `….follow` | #229 `commands`：本机装了这些命令之一就用它替代 npx/uvx 固定包；`companion`：把本机命令经环境变量交给适配器。由启动解析读取，适配器拿到的是解析后的命令行 | 不声明（只有 `launch`，本来就启动本机 `hermes`） |
 | `….capabilities` | 声明值。`resumeSession` / `loadSession` 与 agent 的 `initialize` 宣告**同时为真**才使用；`usage:false` 时丢弃 usage；`http_mcp` 与宣告不符时记警告 | `loadSession/resumeSession/usage: true`，`http_mcp: false` |

@@ -14,32 +14,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    # The rules of main require these two checks by name, so the name stays the same when the runner image changes.
-    name: test (ubuntu-latest, node ${{ matrix.node }})
-    runs-on: ${{ matrix.os }}
+  build:
+    name: build (ubuntu-latest, node 22)
+    runs-on: ubuntu-26.04
     timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        # 22.13 = engines floor (first release with unflagged node:sqlite); 22 = latest 22.x
-        # Pinned: ubuntu-latest moves to the next Ubuntu release on its own, and the system tools change with it.
-        os: [ubuntu-26.04]
-        node: ['22.13', '22']
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v7
         with:
-          node-version: ${{ matrix.node }}
+          node-version: '22'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
       - name: Node version
         run: node --version
 
-      # Zero backend runtime dependencies: no root npm install. web/dist/ is NOT committed; it is built from
-      # frontend/ (dependencies isolated in frontend/package-lock.json) before the tests read it.
       - name: Syntax check entrypoint
         run: node --check main.mjs
 
@@ -48,31 +38,3 @@ jobs:
 
       - name: Build web/dist
         run: node frontend/build.mjs
-
-      # A missing browser otherwise turns real-render tests into skips. Log the same binary and
-      # budgets the runner will use so timing differences between the two jobs are attributable.
-      - name: Check render environment
-        run: |
-          node --input-type=module <<'NODE'
-          import { execFileSync } from 'node:child_process'
-          import { availableParallelism, totalmem } from 'node:os'
-          import { findChromium, resolveGlobalRenderSlots } from './test/helpers/real-render.mjs'
-          import { fullRunRenderSlots } from './scripts/test-tracks.mjs'
-          const binary = findChromium()
-          if (!binary) throw new Error('CI requires Chromium or Chrome for render tests')
-          execFileSync(binary, ['--version'], { stdio: 'inherit' })
-          console.log({ cores: availableParallelism(), memoryMiB: Math.round(totalmem() / 2 ** 20),
-            renderSlots: fullRunRenderSlots(), machineSlots: resolveGlobalRenderSlots() })
-          NODE
-          if command -v fc-match >/dev/null; then fc-match system-ui; fi
-
-      # pretest re-runs scripts/ensure-web-dist.mjs; right after the build above it finds the artifacts fresh.
-      - name: Test
-        run: npm test
-
-      - name: Report CPU throttling and memory events
-        if: failure()
-        run: |
-          for stat in /sys/fs/cgroup/cpu.stat /sys/fs/cgroup/memory.events; do
-            if [ -r "$stat" ]; then echo "$stat"; cat "$stat"; fi
-          done

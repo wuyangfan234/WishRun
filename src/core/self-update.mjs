@@ -26,6 +26,7 @@ import { isProcessAlive } from '../lock.mjs'
 import { readReleaseMeta } from '../release-meta.mjs'
 import { BRAND_NAME } from '../shared/brand.mjs'
 import { VERSION } from '../shared/version.mjs'
+import { BACKUP_KEEP_ENV } from './backup.mjs'
 import { RELEASE_TAG } from './release-source.mjs'
 import { compareSemver } from './update-check.mjs'
 
@@ -96,6 +97,7 @@ export function launchdRestartArgs({ releases, env = process.env, pid = process.
 /** Runs deploy-release.mjs of the running release. Its own process group, so that npm ends together with it. */
 function spawnDeploy({ root, args, onStep }) {
   const env = { ...buildSafeEnv(process.env), INFINITE_CODE_HOME: KERNEL_HOME, npm_config_update_notifier: 'false' }
+  if (process.env[BACKUP_KEEP_ENV] !== undefined) env[BACKUP_KEEP_ENV] = process.env[BACKUP_KEEP_ENV]
   for (const [key, value] of Object.entries(process.env)) if (/_proxy$/i.test(key) || /^npm_config_/i.test(key)) env[key] = value
   // npm comes with node. launchd may know neither.
   env.PATH = [dirname(process.execPath), process.env.PATH, env.PATH].filter(Boolean).join(delimiter)
@@ -384,7 +386,7 @@ export function createSelfUpdater({
     } finally {
       if (job === current) job = null
       if (current.cancelled || record?.phase === 'failed') void removeOrphans(layout.releases).catch(() => {})
-      current.ended?.()
+      current.finish?.()
     }
   }
 
@@ -393,11 +395,13 @@ export function createSelfUpdater({
     const current = job
     if (!current) return Promise.resolve()
     current.cancelled = true
-    const ended = new Promise(done => { current.ended = done })
+    if (!current.ended) {
+      current.ended = new Promise(done => { current.finish = done })
+    }
     current.child?.kill()
     clearTimeout(current.timer)
     current.wake?.()
-    return ended
+    return current.ended
   }
 
   // ---- reporting a failure

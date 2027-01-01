@@ -7,12 +7,17 @@ import {
   Layers,
   MessageSquarePlus,
   RefreshCw,
+  Scaling,
   X,
 } from 'lucide-react'
 import {
   LampMoonIcon,
   LampSunIcon,
   OrbitBoardIcon,
+  OrbitAgentsIcon,
+  OrbitScheduleIcon,
+  OrbitQuotaIcon,
+  OrbitSettingsIcon,
   OrbitKnowledgeIcon,
   OrbitPaletteIcon,
   OrbitPlusIcon,
@@ -27,8 +32,9 @@ import { imeGuardProps } from '../lib/ime.js'
 import { hiddenModels } from '../lib/model-visibility.js'
 import { paletteSearchView } from '../lib/palette-search.js'
 import { topicCode } from '../lib/topic-locator.js'
-import { LoadingSproutIllustration, NoSearchIllustration } from './BrandIllustrations.jsx'
+import { NoSearchIllustration } from './BrandIllustrations.jsx'
 import { LoadFailed } from './LoadState.jsx'
+import { ThinkingLoader } from './affectui/thinking-loader-clean.tsx'
 import ProjectAvatar from './ProjectAvatar.jsx'
 import useDialogFocus from './useDialogFocus.js'
 
@@ -48,6 +54,13 @@ const QUICK_NAV = [
 
 function actionIcon(item, resolvedTheme, projectsById) {
   switch (item.kind) {
+    case 'navigate': {
+      const Icon = {
+        workbench: OrbitBoardIcon, agents: OrbitAgentsIcon, schedules: OrbitScheduleIcon,
+        knowledge: OrbitKnowledgeIcon, quota: OrbitQuotaIcon, settings: OrbitSettingsIcon,
+      }[item.view]
+      return Icon ? <Icon size={14} /> : null
+    }
     case 'open-deck': return <Layers size={14} />
     case 'new-topic': return <MessageSquarePlus size={14} />
     case 'new-todo': return <OrbitPlusIcon size={14} />
@@ -61,6 +74,7 @@ function actionIcon(item, resolvedTheme, projectsById) {
     }
     case 'select-model': return <Cpu size={14} />
     case 'set-palette': return <OrbitPaletteIcon size={14} />
+    case 'set-ui-scale': return <Scaling size={14} />
     default: return null
   }
 }
@@ -77,6 +91,7 @@ export default function CommandPalette({
   harnesses = [],
   resolvedTheme = 'light',
   palette,
+  uiScale,
   onClose,
   onSelectTodo,
   onSelectTopic,
@@ -88,6 +103,7 @@ export default function CommandPalette({
   onSelectModel,
   onToggleTheme,
   onChangePalette,
+  onChangeUiScale,
   onRefreshHarnesses,
   onNavigate,
 }) {
@@ -102,6 +118,7 @@ export default function CommandPalette({
   const inputRef = useRef(null)
   const itemRefs = useRef([])
   const dialogRef = useRef(null)
+  // The dialog already focuses the first field, unless the user has moved on to another control.
   useDialogFocus(dialogRef, { open: Boolean(open), bodySelector: '.ic-modal-head' })
   const { mounted, closing, onAnimationEnd } = usePresence(open, 150, 'ic-modal-exit')
 
@@ -111,7 +128,6 @@ export default function CommandPalette({
     setAnswer(null)
     setSearchError('')
     setCursor(0)
-    setTimeout(() => inputRef.current?.focus(), 20)
     rpc('get-model-catalog', {})
       .then(res => setCatalogModels(Array.isArray(res?.models) ? res.models : []))
       .catch(() => {})
@@ -165,9 +181,10 @@ export default function CommandPalette({
       hiddenModels: hidden,
       resolvedTheme,
       palette,
+      uiScale: phone ? null : uiScale,
     })
     return groupPaletteCommands(filterPaletteCommands(all, query, { limit: 14 }))
-  }, [localeTag(), member, projects, topics, projectId, activeTopic, chiefAgent, harnesses, catalogModels, hidden, resolvedTheme, palette, query])
+  }, [localeTag(), member, projects, topics, projectId, activeTopic, chiefAgent, harnesses, catalogModels, hidden, resolvedTheme, palette, phone, uiScale, query])
 
   const runAction = item => {
     if (!item) return
@@ -182,6 +199,7 @@ export default function CommandPalette({
       case 'select-project': onSelectProject?.(item.projectId); break
       case 'select-model': onSelectModel?.(item); break
       case 'set-palette': onChangePalette?.(item.paletteId, item.paletteLabel); break
+      case 'set-ui-scale': onChangeUiScale?.(item.scale); break
       case 'navigate': onNavigate?.(item.view, item.opts); break
       case 'todo-hit': onSelectTodo?.(item.todoId); break
       default: break
@@ -218,6 +236,12 @@ export default function CommandPalette({
       e.stopPropagation()
       onClose?.()
       return
+    }
+    // Tab can land on Close, Retry, or an individual result. Enter belongs to that
+    // native button. Arrow navigation hands focus back to the search field.
+    if (e.key === 'Enter' && e.target.closest('button')) return
+    if (selectableItems.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      inputRef.current?.focus({ preventScroll: true })
     }
     if (e.key === 'ArrowDown' && selectableItems.length > 0) {
       e.preventDefault()
@@ -265,10 +289,10 @@ export default function CommandPalette({
             <input
               ref={inputRef}
               className="ic-input"
-              style={{ border: 'none', boxShadow: 'none', padding: '4px 6px' }}
               value={query}
               onChange={e => setQuery(e.target.value)}
               placeholder={phone ? translate('commands.searchShort') : translate('commands.searchTopicsCardsOrCodeRun')}
+              aria-label={translate('commands.commandsSearch')}
               data-testid="command-palette-input"
               {...imeGuardProps()}
             />
@@ -299,6 +323,7 @@ export default function CommandPalette({
                     ref={el => { itemRefs.current[i] = el }}
                     type="button"
                     className={`ic-nav-item ic-cmd-item${active ? ' is-selected' : ''}`}
+                    onFocus={() => setCursor(i)}
                     onMouseEnter={() => setCursor(i)}
                     onClick={() => runAction(item)}
                   >
@@ -317,9 +342,8 @@ export default function CommandPalette({
           ))}
 
           {!hasCommands && searching && (
-            <div className="ic-empty">
-              <LoadingSproutIllustration size={52} />
-              <div>{translate('commands.searchingWorkspace')}</div>
+            <div className="ic-cmd-searching">
+              <ThinkingLoader size="sm" variant="pill" phases={[translate('commands.searchingWorkspace')]} />
             </div>
           )}
 
@@ -344,6 +368,7 @@ export default function CommandPalette({
                         ref={el => { itemRefs.current[i] = el }}
                         type="button"
                         className={`ic-nav-item ic-cmd-item${i === cursor ? ' is-selected' : ''}`}
+                        onFocus={() => setCursor(i)}
                         onMouseEnter={() => setCursor(i)}
                         onClick={() => runAction({ kind: 'todo-hit', todoId: t.id })}
                       >
@@ -372,6 +397,7 @@ export default function CommandPalette({
                         ref={el => { itemRefs.current[i] = el }}
                         type="button"
                         className={`ic-nav-item ic-cmd-item${i === cursor ? ' is-selected' : ''}`}
+                        onFocus={() => setCursor(i)}
                         onMouseEnter={() => setCursor(i)}
                         onClick={() => runAction({ kind: 'select-topic', topicId: tp.id })}
                         data-testid={`cmd-topic-hit-${tp.id}`}
@@ -400,6 +426,7 @@ export default function CommandPalette({
                         ref={el => { itemRefs.current[i] = el }}
                         type="button"
                         className={`ic-nav-item ic-cmd-item${i === cursor ? ' is-selected' : ''}`}
+                        onFocus={() => setCursor(i)}
                         onMouseEnter={() => setCursor(i)}
                         onClick={() => runAction({ kind: 'navigate', view: 'knowledge', opts: { tab: 'documents', id: doc.id } })}
                       >
@@ -425,6 +452,7 @@ export default function CommandPalette({
                         ref={el => { itemRefs.current[i] = el }}
                         type="button"
                         className={`ic-nav-item ic-cmd-item${i === cursor ? ' is-selected' : ''}`}
+                        onFocus={() => setCursor(i)}
                         onMouseEnter={() => setCursor(i)}
                         onClick={() => runAction({ kind: 'navigate', view: 'knowledge', opts: { tab: 'memories', id: m.id } })}
                       >
@@ -463,7 +491,9 @@ export default function CommandPalette({
           <span>{translate('commands.run')}</span>
           <span>{translate('commands.escClose')}</span>
           {query.trim() && loading && <span className="ic-spacer" />}
-          {query.trim() && loading && <span>{translate('commands.searchingWorkspace2')}</span>}
+          {query.trim() && loading && (
+            <ThinkingLoader size="sm" variant="plain" phases={[translate('commands.searchingWorkspace2')]} />
+          )}
         </div>
       </div>
     </div>

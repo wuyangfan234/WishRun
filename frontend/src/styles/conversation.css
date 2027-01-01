@@ -1,0 +1,347 @@
+/*! affectUI Pro – licensed under https://www.affectui.com/license, not under this project's open-source license. Don't copy it out of this project. */
+/* Adapted AI Answer source cards and touch controls. Use only the project's
+   surfaces and focus colours, including in portals and in dark mode. */
+button.ui-icbc {
+  --ui-icbc-icon: var(--text-secondary);
+  --ui-icbc-ink: var(--text-accent);
+  --ui-icbc-wash: var(--surface-control-hover);
+  --ui-icbc-pressed: var(--accent-soft);
+  --ui-icbc-focus: var(--text-accent);
+  --radius: var(--radius-sm);
+}
+button.ui-icbc.is-done {
+  color: var(--text-accent);
+  background: var(--accent-soft);
+}
+/* Keep long messages quiet on oat paper and in dark monochrome. The
+   stronger inverse fill is reserved for primary actions in these views. */
+:root[data-palette="clay"] .ic-msg.user .ic-msg-bubble,
+:root[data-palette="graphite"]:is([data-theme="dark"], .dark) .ic-msg.user .ic-msg-bubble {
+  --accent-block: var(--accent-soft);
+  --text-on-accent: var(--text-primary);
+  --accent-block-hover: var(--accent-border);
+  border-color: var(--border-subtle);
+}
+.ic-msg.assistant .ic-msg-meta { padding-bottom: 2px; }
+.ic-msg.user .ic-msg-meta > span:first-child { font-weight: 550; color: var(--text-primary); }
+.ic-msg .ic-msg-meta, .ic-msg .ic-msg-actions { font-variant-numeric: tabular-nums; }
+.ic-msg .ic-msg-actions { column-gap: 7px; }
+.ic-msg :is(.ic-msg-expand-link, .ic-answer-links-btn) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 0 8px;
+  min-height: 24px;
+  border: 1px solid var(--border-default);
+  background: var(--surface-raised);
+  border-radius: var(--radius-full);
+  font: inherit;
+  font-weight: 550;
+  color: var(--text-accent);
+  cursor: pointer;
+}
+.ic-msg :is(.ic-msg-expand-link, .ic-answer-links-btn):hover,
+.ic-msg .ic-answer-links-btn[aria-expanded="true"] {
+  background: var(--accent-soft);
+  border-color: var(--border-strong);
+}
+.ic-answer-links { display: contents; }
+.ic-answer-links-btn[aria-expanded="true"] svg:last-child { transform: rotate(180deg); }
+.ic-answer-links .ui-ansc__sources:not([hidden]) {
+  flex: 0 0 100%;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 156px), 1fr));
+  gap: 6px;
+  padding: 2px;
+  margin: 0;
+  max-height: min(36dvh, 202px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-margin: 8px;
+  list-style: none;
+}
+.ic-answer-links .ui-ansc__source-wrap { min-width: 0; }
+.ic-answer-links .ui-ansc__source {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px 9px;
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-control);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  color: var(--text-primary);
+  text-decoration: none;
+  line-height: 1.4;
+}
+.ui-ansc__source:is(:hover, :focus-visible) {
+  border-color: var(--text-accent);
+  background: var(--surface-record-hover);
+}
+.ui-ansc__source span:first-child { font-size: var(--fs-sm); font-weight: 550; }
+.ui-ansc__source :is(span:first-child, bdi) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-ansc__source span:last-child { display: flex; align-items: center; gap: 4px; color: var(--text-secondary); }
+.ui-ansc__source svg { flex: none; margin-left: auto; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .ic-answer-links-btn svg:last-child { transition: transform 180ms var(--ease-enter); }
+  .ic-answer-links .ui-ansc__source {
+    animation: ic-answer-source 200ms var(--ease-enter);
+    transition: border-color 160ms ease, background-color 160ms ease;
+  }
+  .ic-msg :is(.ic-msg-expand-link, .ic-answer-links-btn) { transition: background-color 160ms, transform 160ms var(--ease-enter); }
+  .ic-msg :is(.ic-msg-expand-link, .ic-answer-links-btn):active { transform: scale(.97); }
+}
+@keyframes ic-answer-source {
+  from { opacity: 0; transform: translateY(-3px); }
+}
+@media (max-width: 860px), (pointer: coarse) {
+  /* Reserve real space: never let virtual hit areas intercept adjacent taps. */
+  button.ui-icbc::after { content: none; }
+  .ic-msg :is(.ic-msg-expand-link, .ic-answer-links-btn, .ui-icbc) { min-height: 40px; min-width: 40px; }
+  .ic-msg.assistant.ic-msg { --reply-control-height: 40px; }
+}
+
+/* Composer: retain the outer focus boundary and use a single, quieter
+   toolbar below the writing surface. The form owns the send animation. */
+.ic-composer .ui-ccc__body:not(.is-disabled) {
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-composer), inset 0 1px 0 var(--surface-raised);
+}
+.ic-composer .ui-ccc__body:focus-within:not(.is-disabled) {
+  border-color: var(--text-accent);
+  box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-composer);
+}
+.ui-ccc__body .ic-composer-textarea {
+  /* Even the global 0.01ms reduced-motion transition would leave scrollHeight
+     at the previous line count when measuring a shorter draft. */
+  transition-property: none;
+  caret-color: var(--text-accent);
+  font-variant-ligatures: none;
+}
+.ic-composer .ui-ccc__body .ic-composer-top .ic-composer-capsule:not(.is-warn) {
+  border-color: var(--border-subtle);
+  background: color-mix(in srgb, var(--surface-control) 65%, var(--surface-raised));
+  border-radius: var(--radius-md);
+  font-weight: 550;
+}
+.ic-composer .ui-ccc__body .ic-composer-top .ic-composer-capsule:is(:hover, [aria-expanded="true"]):not(.is-warn) {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--text-accent);
+}
+.ui-ccc__body .ic-composer-tool-btn.ui-icbc {
+  --icon: 16px;
+  --size: var(--composer-tool-size);
+  border: 0;
+}
+.ui-ccc__body button.ui-icbc.ic-composer-expand-btn { margin-inline-start: auto; }
+.ui-ccc__body .ic-composer-tool-btn.ui-icbc.is-active {
+  background: var(--accent-soft);
+  color: var(--text-accent);
+}
+.ui-ccc__body .ic-composer-model-logo { display: inline-flex; flex: none; }
+.ui-ccc__body .ic-composer-model-logo + .ic-engine-dot {
+  width: 6px;
+  height: 6px;
+  margin-left: -9px;
+  margin-right: 2px;
+  align-self: center;
+  transform: translate(2px, 6px);
+  box-shadow: 0 0 0 1.5px var(--surface-raised);
+}
+.ui-ccc__body .ic-composer-model .ic-engine-logo { border-radius: 5px; }
+.ui-ccc__body .ic-composer-actions .ic-send-btn {
+  width: 32px;
+  height: 32px;
+}
+.ui-ccc__body .ic-composer-actions .ic-send-btn.is-ready:not(:disabled) {
+  background-image: linear-gradient(160deg, color-mix(in srgb, var(--text-on-accent) 10%, transparent), transparent 62%);
+  box-shadow: var(--shadow-primary-button);
+}
+.ui-ccc__body .ic-composer-ctx { border-radius: var(--radius-full); }
+@media (min-width: 861px) {
+  .ic-composer .ui-ccc__body { --composer-tool-size: 28px; gap: 9px; padding-top: 10px; }
+  .ui-ccc__body .ic-composer-top { gap: 5px; }
+  .ui-ccc__body .ic-composer-top .ic-composer-capsule { height: 30px; }
+  .ui-ccc__body .ic-composer-textarea { line-height: 1.55; }
+  .ui-ccc__body .ic-composer-bar {
+    border-top: 1px solid var(--border-subtle);
+    padding-block: 5px;
+    background: color-mix(in srgb, var(--surface-tray) 75%, var(--surface-raised));
+  }
+  /* Queue, Stop and Send share one baseline through stream hand-off. */
+  .ui-ccc__body .ic-composer-bar .ic-composer-actions { min-height: 32px; }
+  .ui-ccc__body .ic-composer-tools .ic-auto-pill { min-height: 26px; border-radius: var(--radius-full); }
+}
+@container (max-width: 359px) {
+  .ic-composer .ui-ccc__body .ic-composer-top { gap: 4px; }
+  .ui-ccc__body .ic-composer-model-logo { display: none; }
+  .ui-ccc__body .ic-composer-model-logo + .ic-engine-dot { margin: 0; transform: none; }
+  .ui-ccc__body .ic-composer-top .ic-composer-capsule { padding-inline: 4px; }
+}
+@media (max-width: 860px) {
+  .ic-composer .ui-ccc__body { --composer-tool-size: 44px; }
+  .ui-ccc__body .ic-composer-tool-btn.ui-icbc, .ui-ccc__body .ic-composer-actions .ic-send-btn {
+    min-width: 44px;
+    min-height: 44px;
+    border-radius: var(--radius-full);
+  }
+  .ui-ccc__body .ic-composer-tool-btn.ui-icbc { --icon: 18px; }
+  .ui-ccc__body .ic-composer-options.ui-icbc { background: var(--surface-control); color: var(--text-accent); }
+  .ic-composer .ic-composer-box.ui-ccc__body:not(.has-options) {
+    border-radius: 27px;
+    padding: 4px;
+    column-gap: 4px;
+  }
+  .ic-composer .ui-ccc__body:not(.has-options) :is(.ic-composer-options, .ic-composer-bar) { margin-bottom: 0; }
+  .ic-composer .ui-ccc__body:not(.has-options) .ic-composer-textarea { padding-inline: 4px; line-height: 24px; }
+  .ic-composer .ui-ccc__body.has-options .ic-composer-textarea { padding-inline: 7px; }
+  .ic-composer .ui-ccc__body.has-options .ic-composer-top .ic-effort-pill { flex: none; max-width: 28%; }
+  .ic-composer .ui-ccc__body.has-options .ic-composer-top { padding-bottom: 4px; margin-bottom: 4px; border-bottom: 1px solid var(--border-subtle); }
+  .ic-composer .ui-ccc__body.has-options .ic-composer-bar { padding-top: 3px; border-top: 1px solid var(--border-subtle); }
+  /* Mobile Glass Composer: keep the send target anchored as text gets long,
+     and during the touch/blur/click gap on WebKit. */
+  .ic-composer .ic-composer-box.ui-ccc__body[data-multiline]:not(.has-options):has(.ic-composer-textarea:is(:focus, [data-hold-typing])) {
+    flex-wrap: wrap;
+    border-radius: 20px;
+    row-gap: 3px;
+  }
+  .ic-composer .ui-ccc__body[data-multiline]:not(.has-options) .ic-composer-textarea:is(:focus, [data-hold-typing]) {
+    order: -1;
+    flex: 0 0 100%;
+    text-indent: 0;
+    padding: 10px 10px 6px;
+  }
+  /* Keep a content-sized basis in both layouts. A flex: none → 1 change
+     can collapse the bar for one frame under reduced motion, putting Send
+     directly over Upload. Only the space left by the field should change. */
+  .ic-composer .ui-ccc__body:not(.has-options) .ic-composer-bar {
+    flex: 1 0 auto;
+  }
+  @container chat-shell (max-height: 499px) {
+    .ic-composer .ui-ccc__body[data-multiline]:not(.has-options) .ic-composer-textarea { max-height: 64px; }
+  }
+  @container chat-shell (max-width: 430px) {
+    .ic-composer .ui-ccc__body.has-options .ic-composer-top { gap: 4px; }
+    .ic-composer .ui-ccc__body.has-options .ic-composer-top .ic-composer-capsule { padding-inline: 4px; }
+  }
+  @container chat-shell (min-width: 620px) and (max-height: 520px) {
+    .ic-composer .ui-ccc__body.has-options .ic-composer-top {
+      gap: 3px;
+      border: 0;
+      padding: 0;
+      margin: 0;
+    }
+    .ui-ccc__body .ic-composer-top :is(.ic-executor-trigger > svg, .ic-model-capsule-caret, .ic-effort-meter, .ic-composer-model-logo) {
+      display: none;
+    }
+    .ui-ccc__body .ic-composer-model-logo + .ic-engine-dot { margin: 0; transform: none; }
+    .ui-ccc__body .ic-composer-top .ic-composer-capsule { padding-inline: 3px; }
+  }
+  @container chat-shell (max-width: 349px) {
+    .ic-composer .ui-ccc__body.has-options .ic-composer-top { gap: 3px; }
+    .ic-composer .ui-ccc__body.has-options .ic-composer-top .ic-composer-tool-btn { --size: 40px; min-width: 40px; }
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .ic-composer .ui-ccc__body {
+    transition: border-color 160ms ease, box-shadow 170ms ease, border-radius 200ms var(--ease-enter);
+  }
+  .ui-ccc__body .ic-composer-top .ic-composer-capsule {
+    transition: transform 160ms var(--ease-enter), background-color 160ms ease, border-color 160ms ease;
+  }
+  .ui-ccc__body .ic-composer-top .ic-composer-capsule:active { transform: scale(.975); }
+  .ui-ccc__body .ic-composer-options .ui-icbc__icon { transition: transform 220ms var(--ease-enter); }
+  .ui-ccc__body .ic-composer-options[aria-expanded="true"] .ui-icbc__icon { transform: rotate(90deg); }
+}
+
+/* Mobile GlassBar's raised rim, with an opaque reading surface for the
+   travelling indicator. No backdrop filter over the moving icon layer. */
+@media (max-width: 860px) {
+  .ic-tabbar .ic-tabbar-capsule {
+    background-color: var(--surface-raised);
+    background-image: linear-gradient(165deg, transparent 54%, color-mix(in srgb, var(--accent-soft) 17%, transparent));
+    border-color: var(--border-default);
+    box-shadow: var(--shadow-composer), inset 0 1px 0 var(--surface-raised);
+  }
+  .ic-tabbar .ic-tabbar-indicator {
+    border: 3px solid transparent;
+    background-image: linear-gradient(145deg, color-mix(in srgb, var(--text-on-accent) 9%, transparent), transparent 72%);
+    background-clip: padding-box;
+  }
+  .ic-tabbar .ic-tabbar-label { letter-spacing: .01em; }
+  .ic-tabbar .ic-tabbar-item.is-active .ic-tabbar-label { font-weight: 650; }
+  .ic-chat-pane .ic-chat-header .ic-chat-title-wrap { gap: 5px; }
+  .ic-chat-pane .ic-chat-header { gap: 5px; }
+  .ic-chat-pane .ic-chat-header .ic-chat-title-btn { padding-inline: 3px; }
+  .ic-chat-header .ic-chat-header-actions .ic-btn.icon {
+    border-radius: var(--radius-full);
+    color: var(--text-heading);
+    background: var(--surface-control);
+  }
+  .ic-chat-header .ic-chat-header-actions .ic-btn.icon:active { background: var(--accent-soft); }
+}
+
+/* Model Picker (Clean). Keep the engine groups and search keyboard wiring. */
+.ic-model-select .ic-modal-head .ic-model-head-action {
+  --icon: 16px;
+  --radius: var(--radius-full);
+  background: var(--surface-control);
+  color: var(--text-primary);
+}
+.ic-model-select .ic-modal-head .ic-model-head-action + .ic-model-head-action { margin-left: 3px; }
+.ic-model-select .ic-model-picker-search {
+  padding-inline: 10px;
+  background: var(--surface-base);
+  border-radius: var(--radius-record);
+}
+.ic-model-select .ic-model-picker-search label { display: inline-flex; cursor: text; flex: none; align-self: center; }
+.ic-model-select .ic-model-picker-search input::-webkit-search-cancel-button { appearance: none; }
+.ic-model-select .ic-model-picker-search .ic-model-clear-action {
+  --radius: var(--radius-md);
+  flex: none;
+  margin: -5px -7px -5px -4px;
+}
+.ic-model-select .ic-model-picker-group .ic-model-option:not(.is-hidden-model) { border-radius: var(--radius-record); }
+.ic-model-select .ic-model-picker-group .ic-model-option.is-current:not(.is-hidden-model, .is-pending) {
+  background: color-mix(in srgb, var(--accent-soft) 74%, var(--surface-raised));
+  border-color: var(--accent-border);
+}
+.ic-model-select .ic-model-picker-group .ic-model-option-name { font-weight: 600; }
+.ic-model-select .ic-model-option .ic-model-option-check:not(:has(svg)) {
+  border: 1px solid var(--border-default);
+  background: var(--surface-base);
+}
+.ic-model-select .ic-model-option:hover .ic-model-option-check:not(:has(svg)) { border-color: var(--text-accent); }
+.ic-model-select .ic-model-option-check { width: 18px; height: 18px; }
+.ic-model-select .ic-model-picker-group-count {
+  display: inline-flex;
+  min-width: 20px;
+  padding-inline: 4px;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+  border-radius: var(--radius-full);
+  background: var(--surface-control);
+}
+.ic-model-select .ic-model-option-ctx {
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-control);
+}
+@media (max-width: 600px) {
+  .ic-backdrop.ic-model-select-backdrop:not(.is-above-keyboard) {
+    align-items: flex-end;
+    padding-bottom: max(8px, env(safe-area-inset-bottom, 0px));
+  }
+  .ic-model-select-backdrop .ic-modal.ic-model-select { border-radius: 22px; }
+  .ic-model-select .ic-modal-body .ic-model-option { min-height: 48px; }
+  .ic-model-select .ic-model-option .ic-model-option-name { font-size: var(--fs-md); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .ic-model-select .ic-model-option-check {
+    transition: background-color 160ms ease, border-color 160ms ease, transform 200ms var(--ease-enter);
+  }
+  .ic-model-select .ic-model-option:active .ic-model-option-check { transform: scale(.87); }
+}

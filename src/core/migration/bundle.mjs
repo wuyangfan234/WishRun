@@ -22,7 +22,7 @@ export async function exportBundle({ dataDir, dir, password, scope = 'full', clo
   const stage = join(dir, 'build')
   mkdirSync(stage, { mode: 0o700 })
   try {
-    const { path: group } = await createBackup({ dataDir, outDir: join(stage,'snapshot'), kind: 'manual' })
+    const { path: group } = await createBackup({ dataDir, outDir: join(stage,'snapshot'), kind: 'manual', compression: 'none' })
     const backup = verifyBackupGroup(group)
     check(backup.settlements && !backup.settlements.orphaned.length, 'settlements')
     requireSpace(dir, backup.manifest.databases.reduce((s,d) => s + d.bytes * 3, 0))

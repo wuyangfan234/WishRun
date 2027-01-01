@@ -28,7 +28,8 @@ import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { BACKUP_DATABASES, syncDir } from '../src/core/backup.mjs'
+import { BACKUP_DATABASES, backupDatabaseFile, readBackupManifest, syncDir } from '../src/core/backup.mjs'
+import { readSqliteUserVersion } from '../src/core/backup-worker.mjs'
 import { acquireDataDirLock, isProcessAlive } from '../src/lock.mjs'
 import { COMMIT_SHA, RELEASE_META, readReleaseMeta } from '../src/release-meta.mjs'
 import { safeRemove } from '../src/shared/safe-remove.mjs'
@@ -235,6 +236,17 @@ function userVersion(path) {
   } finally { db.close() }
 }
 
+function backupUserVersion(groupDir, name) {
+  try {
+    const manifest = readBackupManifest(groupDir)
+    const entry = manifest.databases.find(d => d.name === name)
+    if (entry) {
+      return readSqliteUserVersion(join(groupDir, backupDatabaseFile(entry)), { compression: entry.compression })
+    }
+  } catch {}
+  return userVersion(join(groupDir, name))
+}
+
 /**
  * A migration that older versions cannot live with has to raise PRAGMA user_version (#357: they then refuse to open the
  * file, DB_SCHEMA_NEWER). That is the one sign that the backup is needed. Without it the old version runs on the
@@ -251,7 +263,7 @@ export function databaseAdvice({ dataDir, backup, port, service }) {
       : restore,
   }
   try {
-    const raised = BACKUP_DATABASES.filter(name => userVersion(join(dataDir, name)) > userVersion(join(backup, name)))
+    const raised = BACKUP_DATABASES.filter(name => userVersion(join(dataDir, name)) > backupUserVersion(backup, name))
     if (raised.length) {
       return {
         ...advice, restoreRequired: true,

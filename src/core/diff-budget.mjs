@@ -1,4 +1,5 @@
 // Size budgets, truncation utilities, and input length guards for infinite-code payloads.
+import { MAX_TAG_CHARS, MAX_TAGS } from '../shared/todo-tags.mjs'
 
 export const SNAPSHOT_BUDGET = 1_500_000
 export const TODO_DETAIL_BUDGET = 500_000
@@ -34,8 +35,7 @@ export const MAX_AGENT_TODO_CHARS = 200
 export const MAX_QUEUED_TEXT_CHARS = 12_000
 export const MAX_OPTION_ID_CHARS = 120
 export const MAX_CLONE_ROOT_CHARS = 1000
-export const MAX_TAG_CHARS = 40
-export const MAX_TAGS = 8
+export { MAX_TAG_CHARS, MAX_TAGS }
 export const MAX_TOPIC_TITLE_CHARS = 160
 export const MAX_AGENT_REF_CHARS = 120
 export const MAX_RUN_AT_CHARS = 80

@@ -1,64 +1,66 @@
 /* WishRun
- * 月青是初始配色。星岚保留为基础变量，素笺、玄墨、晴蓝和月青只替换颜色。
+ * 青瓷是初始配色。暮藤保留为基础变量，杏茶、墨白、晴蓝和青瓷只替换颜色。
  * 每组都支持亮暗模式，头像和语义色共用，文字与交互对比度由测试覆盖。
+ * 设置页的配色缩略图直接复用各主题变量。选择器只作用于示意图，不影响按钮本身。
  */
 
-/* 星岚 · Radix Colors Slate × Iris — light (base palette `iris`) */
+/* 暮藤 · Radix Colors Mauve × Purple — light (base palette `iris`) */
+.ic-palette-preview[data-sample="iris"],
 :root,
 :root[data-theme="light"] {
   color-scheme: light;
 
-  /* --- Core Surfaces (Airy Slate-1 pane over quiet Slate-3 chrome/board) --- */
-  --surface-base: #fcfcfd;
-  --surface-canvas: #f0f0f3;
-  --surface-panel: #f0f0f3;
-  --surface-raised: #fcfcfd;
-  --surface-row: #e8e8ec;
-  --surface-control: #e8e8ec;
-  --surface-control-hover: #e0e1e6;
-  --surface-code: #f0f0f3;
-  --surface-header-band: #f9f9fb;
+  /* --- Core Surfaces (Mauve and porcelain) --- */
+  --surface-base: #fefcfe;
+  --surface-canvas: #f2eff3;
+  --surface-panel: #f2eff3;
+  --surface-raised: #fdfcfd;
+  --surface-row: #eae7ec;
+  --surface-control: #f2eff3;
+  --surface-control-hover: #eae7ec;
+  --surface-code: #f2eff3;
+  --surface-header-band: #faf9fb;
 
-  /* --- Restrained Brand Accent (Iris 9/10/11 + soft Iris-3 wash) --- */
-  --accent-block: #5b5bd6;
-  --accent-block-hover: #5151cd;
-  --accent-block-active: #272962;
-  --accent-block-deep: #5753c6;
-  --accent-soft: #f0f1fe;
-  --accent-inset: rgba(28, 32, 36, 0.08);
-  --accent-border: #b8baf8;
+  /* --- Restrained Brand Accent (Purple 11 on a lilac wash) --- */
+  --accent-block: #8145b5;
+  --accent-block-hover: #402060;
+  --accent-block-active: #402060;
+  --accent-block-deep: #8145b5;
+  --accent-soft: #f7edfe;
+  --accent-inset: rgba(33, 31, 38, 0.08);
+  --accent-border: #d1afec;
 
-  /* --- Typography Ink (Radix Slate 12 / 11, zero pure black) --- */
-  --text-primary: #1c2024;
-  --text-heading: #1c2024;
-  --text-accent: #5753c6;
-  --text-accent-large: #5753c6;
-  --text-secondary: #60646c;
-  --text-muted: #60646c;
-  --text-on-accent: #fcfcfd;
+  /* --- Typography Ink (Radix Mauve 12 / 11, zero pure black) --- */
+  --text-primary: #211f26;
+  --text-heading: #402060;
+  --text-accent: #8145b5;
+  --text-accent-large: #8145b5;
+  --text-secondary: #65636d;
+  --text-muted: #65636d;
+  --text-on-accent: #fefcfe;
   --text-on-danger: #fcfcfd;
 
-  /* --- Translucent Hairline Borders (Slate-12 RGB) --- */
-  --border-subtle: rgba(28, 32, 36, 0.08);
-  --border-default: rgba(28, 32, 36, 0.14);
-  --border-strong: rgba(28, 32, 36, 0.24);
-  --border-empty: rgba(28, 32, 36, 0.19);
+  /* --- Translucent Hairline Borders (Mauve-12 RGB) --- */
+  --border-subtle: rgba(33, 31, 38, 0.09);
+  --border-default: rgba(33, 31, 38, 0.15);
+  --border-strong: rgba(33, 31, 38, 0.26);
+  --border-empty: rgba(33, 31, 38, 0.20);
 
-  /* --- Actions (Neutral ink CTA decoupled from chromatic brand tint) --- */
-  --action-primary: #1c2024;
-  --action-primary-hover: #2e3135;
-  --action-primary-text: #fcfcfd;
-  --action-secondary: #f0f0f3;
-  --action-secondary-hover: #e8e8ec;
+  /* --- Actions (Tonal primary buttons) --- */
+  --action-primary: #8145b5;
+  --action-primary-hover: #402060;
+  --action-primary-text: #fefcfe;
+  --action-secondary: #f2eff3;
+  --action-secondary-hover: #eae7ec;
 
   /* --- Semantic Status (Consistent across palettes, all >= 5.2:1) --- */
-  --status-current: #5753c6;
-  --status-current-bg: #f0f1fe;
-  --status-current-border: #b8baf8;
+  --status-current: #8145b5;
+  --status-current-bg: #f7edfe;
+  --status-current-border: #d1afec;
 
-  --status-todo: #60646c;
-  --status-todo-bg: #f0f0f3;
-  --status-todo-border: #d9d9e0;
+  --status-todo: #65636d;
+  --status-todo-bg: #f2eff3;
+  --status-todo-border: #eae7ec;
 
   --status-info: #0d4a7a;
   --status-info-bg: #e6f4fe;
@@ -98,11 +100,11 @@
   --badge-attention-text: #fcfcfd;
 
   /* --- Illustration & BrandMark Palette --- */
-  --illust-leaf: #5b5bd6;
-  --illust-deep: #5753c6;
-  --illust-cream: #fcfcfd;
-  --illust-ink: #1c2024;
-  --illust-tint: #f0f1fe;
+  --illust-leaf: #8347b9;
+  --illust-deep: #8145b5;
+  --illust-cream: #fefcfe;
+  --illust-ink: #211f26;
+  --illust-tint: #f7edfe;
   --brand-ink: var(--illust-cream);
   /* Orbital Saturn (星环母星) brand mark, hero planet shading & subtle ambient Chief aurora */
   --brand-plate: var(--illust-tint);
@@ -153,7 +155,7 @@
   --lane-active: color-mix(in srgb, var(--status-info) 54%, var(--status-info-border));
   --lane-review: color-mix(in srgb, var(--status-warn) 58%, var(--status-warn-border));
   --lane-done: color-mix(in srgb, var(--diff-add-text) 94%, var(--status-current));
-  --scrim: rgba(28, 32, 36, 0.42);
+  --scrim: rgba(33, 31, 38, 0.42);
 
   /* Edges that carry information need more contrast than decorative separators. */
   --text-placeholder: var(--text-secondary);
@@ -162,6 +164,17 @@
   --surface-record-hover: color-mix(in srgb, var(--surface-control-hover) 48%, var(--surface-raised));
   --surface-review: color-mix(in srgb, var(--status-warn) 4%, var(--surface-raised));
   --border-review: color-mix(in srgb, var(--status-warn-border) 60%, var(--border-default));
+
+  /* Keep large surfaces quiet. Derive the workbench layers from each palette, including dark mode. */
+  --surface-workspace: color-mix(in srgb, var(--surface-base) 70%, var(--surface-canvas));
+  --surface-rail: color-mix(in srgb, var(--surface-panel) 64%, var(--surface-base));
+  --surface-inset: color-mix(in srgb, var(--surface-control) 52%, var(--surface-raised));
+  --surface-tray: color-mix(in srgb, var(--surface-header-band) 62%, var(--surface-raised));
+  --border-quiet: color-mix(in srgb, var(--border-default) 66%, var(--surface-base));
+  --shadow-thumb: 0 1px 2px color-mix(in srgb, var(--scrim) 14%, transparent),
+    0 2px 5px color-mix(in srgb, var(--scrim) 7%, transparent);
+  --shadow-composer: 0 1px 3px color-mix(in srgb, var(--scrim) 12%, transparent),
+    0 6px 20px color-mix(in srgb, var(--scrim) 10%, transparent);
 
   /* --- Typography (System Stacks Only, Zero External CDN) --- */
   --font-sans: "Inter", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", system-ui, -apple-system, sans-serif;
@@ -302,62 +315,63 @@
   --ic-mono: var(--font-mono);
 }
 
-/* 星岚 · Radix Colors Slate × Iris — dark (base palette `iris`) */
+/* 暮藤 · Radix Colors Mauve × Purple — dark (base palette `iris`) */
+:root:is([data-theme="dark"], .dark) .ic-palette-preview[data-sample="iris"],
 :root[data-theme="dark"],
 :root.dark {
   color-scheme: dark;
 
   /* --- Core Dark Obsidian Surfaces (lifted by luminance, zero heavy gray outlines) --- */
-  --surface-base: #111113;
-  --surface-canvas: #111113;
-  --surface-panel: #18191b;
-  --surface-raised: #18191b;
-  --surface-row: #212225;
-  --surface-control: #212225;
-  --surface-control-hover: #272a2d;
-  --surface-code: #18191b;
-  --surface-header-band: #18191b;
+  --surface-base: #18111b;
+  --surface-canvas: #18111b;
+  --surface-panel: #1a191b;
+  --surface-raised: #232225;
+  --surface-row: #232225;
+  --surface-control: #232225;
+  --surface-control-hover: #2b292d;
+  --surface-code: #1e1523;
+  --surface-header-band: #1e1523;
 
   /* --- Dark Restrained Brand Accent --- */
-  --accent-block: #5b5bd6;
-  --accent-block-hover: #5958b1;
-  --accent-block-active: #4a4a95;
-  --accent-block-deep: #b1a9ff;
-  --accent-soft: #202248;
-  --accent-inset: rgba(237, 238, 240, 0.08);
-  --accent-border: #4a4a95;
+  --accent-block: #d19dff;
+  --accent-block-hover: #ecd9fa;
+  --accent-block-active: #8457aa;
+  --accent-block-deep: #d19dff;
+  --accent-soft: #301c3b;
+  --accent-inset: rgba(238, 238, 240, 0.08);
+  --accent-border: #664282;
 
-  /* --- Dark Typography (Radix Slate Dark 12 / 11, zero pure white) --- */
-  --text-primary: #edeef0;
-  --text-heading: #edeef0;
-  --text-accent: #b1a9ff;
-  --text-accent-large: #b1a9ff;
-  --text-secondary: #b0b4ba;
-  --text-muted: #b0b4ba;
-  --text-on-accent: #fcfcfd;
+  /* --- Dark Typography (Radix Mauve Dark 12 / 11, zero pure white) --- */
+  --text-primary: #eeeef0;
+  --text-heading: #ecd9fa;
+  --text-accent: #d19dff;
+  --text-accent-large: #d19dff;
+  --text-secondary: #b5b2bc;
+  --text-muted: #b5b2bc;
+  --text-on-accent: #1e1523;
   --text-on-danger: #fcfcfd;
 
-  /* --- Translucent Hairline Borders (Slate-Dark-12 RGB) --- */
-  --border-subtle: rgba(237, 238, 240, 0.08);
-  --border-default: rgba(237, 238, 240, 0.14);
-  --border-strong: rgba(237, 238, 240, 0.24);
-  --border-empty: rgba(237, 238, 240, 0.20);
+  /* --- Translucent Hairline Borders (Mauve-Dark-12 RGB) --- */
+  --border-subtle: rgba(238, 238, 240, 0.09);
+  --border-default: rgba(238, 238, 240, 0.15);
+  --border-strong: rgba(238, 238, 240, 0.26);
+  --border-empty: rgba(238, 238, 240, 0.20);
 
-  /* --- Dark Actions (Crisp alabaster ink primary CTA) --- */
-  --action-primary: #edeef0;
-  --action-primary-hover: #fcfcfd;
-  --action-primary-text: #111113;
-  --action-secondary: #212225;
-  --action-secondary-hover: #272a2d;
+  /* --- Dark Actions (Wisteria on ink) --- */
+  --action-primary: #d19dff;
+  --action-primary-hover: #ecd9fa;
+  --action-primary-text: #1e1523;
+  --action-secondary: #232225;
+  --action-secondary-hover: #2b292d;
 
   /* --- Dark Semantic Status (All >= 5.5:1) --- */
-  --status-current: #b1a9ff;
-  --status-current-bg: #202248;
-  --status-current-border: #4a4a95;
+  --status-current: #d19dff;
+  --status-current-bg: #301c3b;
+  --status-current-border: #664282;
 
-  --status-todo: #b0b4ba;
-  --status-todo-bg: #18191b;
-  --status-todo-border: #363a3f;
+  --status-todo: #b5b2bc;
+  --status-todo-bg: #232225;
+  --status-todo-border: #2b292d;
 
   --status-info: #8cc8ff;
   --status-info-bg: rgba(13, 116, 206, 0.18);
@@ -393,11 +407,11 @@
   --badge-attention-text: #1c2024;
 
   /* --- Dark Illustration & BrandMark Palette --- */
-  --illust-leaf: #5b5bd6;
-  --illust-deep: #b1a9ff;
-  --illust-cream: #111113;
-  --illust-ink: #edeef0;
-  --illust-tint: #202248;
+  --illust-leaf: #8e4ec6;
+  --illust-deep: #d19dff;
+  --illust-cream: #18111b;
+  --illust-ink: #eeeef0;
+  --illust-tint: #301c3b;
   --brand-ink: #edeef0;
   --brand-plate: var(--illust-tint);
   --brand-core: var(--text-accent);
@@ -446,206 +460,211 @@
   --lane-active: var(--status-info);
   --lane-review: var(--status-warn);
   --lane-done: color-mix(in srgb, var(--diff-add-text) 94%, var(--status-current));
-  --scrim: rgba(17, 17, 19, 0.68);
+  --scrim: rgba(24, 17, 27, 0.68);
 }
 
 /* Radix Colors 3.0 / Tailwind CSS 3.4.17 palette overrides. */
 
-/* 素笺 · Radix Colors Sand (neutral) × Brown (accent) — light */
+/* 杏茶 · Radix Colors Gold × Brown — light */
+.ic-palette-preview[data-sample="clay"],
 :root[data-palette="clay"] {
-  --surface-base: #fdfdfc;
-  --surface-canvas: #f1f0ef;
-  --surface-panel: #f1f0ef;
-  --surface-raised: #fdfdfc;
-  --surface-row: #e9e8e6;
-  --surface-control: #e9e8e6;
-  --surface-control-hover: #e2e1de;
-  --surface-code: #f1f0ef;
-  --surface-header-band: #f9f9f8;
+  --surface-base: #fcf9f6;
+  --surface-canvas: #faf9f2;
+  --surface-panel: #f2f0e7;
+  --surface-raised: #fefdfc;
+  --surface-row: #f6eee7;
+  --surface-control: #f2f0e7;
+  --surface-control-hover: #f0e4d9;
+  --surface-code: #f2f0e7;
+  --surface-header-band: #faf9f2;
   --accent-block: #815e46;
-  --accent-block-hover: #3e332e;
+  --accent-block-hover: #71624b;
   --accent-block-active: #3e332e;
   --accent-block-deep: #815e46;
-  --accent-soft: #f6eee7;
-  --accent-inset: rgba(33, 32, 28, 0.08);
+  --accent-soft: #f0e4d9;
+  --accent-inset: rgba(62, 51, 46, 0.08);
   --accent-border: #dcbc9f;
-  --text-primary: #21201c;
-  --text-heading: #21201c;
+  --text-primary: #3e332e;
+  --text-heading: #3b352b;
   --text-accent: #815e46;
   --text-accent-large: #815e46;
-  --text-secondary: #63635e;
-  --text-muted: #63635e;
-  --text-on-accent: #fdfdfc;
-  --border-subtle: rgba(33, 32, 28, 0.08);
-  --border-default: rgba(33, 32, 28, 0.14);
-  --border-strong: rgba(33, 32, 28, 0.24);
-  --border-empty: rgba(33, 32, 28, 0.19);
-  --action-primary: #21201c;
-  --action-primary-hover: #31312e;
-  --action-primary-text: #fdfdfc;
-  --action-secondary: #f1f0ef;
-  --action-secondary-hover: #e9e8e6;
+  --text-secondary: #71624b;
+  --text-muted: #71624b;
+  --text-on-accent: #fefdfc;
+  --border-subtle: rgba(62, 51, 46, 0.09);
+  --border-default: rgba(62, 51, 46, 0.15);
+  --border-strong: rgba(62, 51, 46, 0.26);
+  --border-empty: rgba(62, 51, 46, 0.20);
+  --action-primary: #815e46;
+  --action-primary-hover: #71624b;
+  --action-primary-text: #fefdfc;
+  --action-secondary: #f6eee7;
+  --action-secondary-hover: #f0e4d9;
   --status-current: #815e46;
-  --status-current-bg: #f6eee7;
+  --status-current-bg: #f0e4d9;
   --status-current-border: #dcbc9f;
-  --status-todo: #63635e;
-  --status-todo-bg: #f1f0ef;
-  --status-todo-border: #dad9d6;
-  --illust-leaf: #815e46;
+  --status-todo: #71624b;
+  --status-todo-bg: #f6eee7;
+  --status-todo-border: #f0e4d9;
+  --illust-leaf: #a07553;
   --illust-deep: #815e46;
-  --illust-cream: #fdfdfc;
-  --illust-ink: #21201c;
-  --illust-tint: #f6eee7;
-  --scrim: rgba(33, 32, 28, 0.42);
+  --illust-cream: #fcf9f6;
+  --illust-ink: #3e332e;
+  --illust-tint: #f0e4d9;
+  --scrim: rgba(62, 51, 46, 0.42);
 }
 
-/* 素笺 · Radix Colors Sand (neutral) × Brown (accent) — dark */
+/* 杏茶 · Radix Colors Gold × Brown — dark */
+:root:is([data-theme="dark"], .dark) .ic-palette-preview[data-sample="clay"],
 :root[data-palette="clay"][data-theme="dark"],
 :root[data-palette="clay"].dark {
-  --surface-base: #111110;
-  --surface-canvas: #111110;
-  --surface-panel: #191918;
-  --surface-raised: #191918;
-  --surface-row: #222221;
-  --surface-control: #222221;
-  --surface-control-hover: #2a2a28;
-  --surface-code: #191918;
-  --surface-header-band: #191918;
-  --accent-block: #b88c67;
-  --accent-block-hover: #dbb594;
-  --accent-block-active: #f2e1ca;
+  --surface-base: #12110f;
+  --surface-canvas: #12110f;
+  --surface-panel: #1b1a17;
+  --surface-raised: #24231f;
+  --surface-row: #28211d;
+  --surface-control: #28211d;
+  --surface-control-hover: #322922;
+  --surface-code: #1c1816;
+  --surface-header-band: #1b1a17;
+  --accent-block: #dbb594;
+  --accent-block-hover: #f2e1ca;
+  --accent-block-active: #b88c67;
   --accent-block-deep: #dbb594;
-  --accent-soft: #28211d;
-  --accent-inset: rgba(238, 238, 236, 0.08);
+  --accent-soft: #322922;
+  --accent-inset: rgba(232, 226, 217, 0.08);
   --accent-border: #614a39;
-  --text-primary: #eeeeec;
-  --text-heading: #eeeeec;
+  --text-primary: #e8e2d9;
+  --text-heading: #f2e1ca;
   --text-accent: #dbb594;
   --text-accent-large: #dbb594;
-  --text-secondary: #b5b3ad;
-  --text-muted: #b5b3ad;
-  --text-on-accent: #111110;
-  --border-subtle: rgba(238, 238, 236, 0.08);
-  --border-default: rgba(238, 238, 236, 0.14);
-  --border-strong: rgba(238, 238, 236, 0.24);
-  --border-empty: rgba(238, 238, 236, 0.20);
-  --action-primary: #eeeeec;
-  --action-primary-hover: #fdfdfc;
-  --action-primary-text: #111110;
-  --action-secondary: #222221;
-  --action-secondary-hover: #2a2a28;
+  --text-secondary: #cbb99f;
+  --text-muted: #cbb99f;
+  --text-on-accent: #1c1816;
+  --border-subtle: rgba(232, 226, 217, 0.09);
+  --border-default: rgba(232, 226, 217, 0.15);
+  --border-strong: rgba(232, 226, 217, 0.26);
+  --border-empty: rgba(232, 226, 217, 0.20);
+  --action-primary: #dbb594;
+  --action-primary-hover: #f2e1ca;
+  --action-primary-text: #1c1816;
+  --action-secondary: #28211d;
+  --action-secondary-hover: #322922;
   --status-current: #dbb594;
-  --status-current-bg: #28211d;
+  --status-current-bg: #322922;
   --status-current-border: #614a39;
-  --status-todo: #b5b3ad;
-  --status-todo-bg: #191918;
-  --status-todo-border: #3b3a37;
+  --status-todo: #cbb99f;
+  --status-todo-bg: #28211d;
+  --status-todo-border: #322922;
   --illust-leaf: #b88c67;
   --illust-deep: #dbb594;
-  --illust-cream: #111110;
-  --illust-ink: #eeeeec;
-  --illust-tint: #28211d;
-  --scrim: rgba(17, 17, 16, 0.68);
+  --illust-cream: #12110f;
+  --illust-ink: #e8e2d9;
+  --illust-tint: #322922;
+  --scrim: rgba(18, 17, 15, 0.68);
 }
 
-/* 玄墨 · Tailwind CSS Zinc 单色 — light */
+/* 墨白 · Tailwind CSS Neutral — light */
+.ic-palette-preview[data-sample="graphite"],
 :root[data-palette="graphite"] {
-  --surface-base: #fafafa;
-  --surface-canvas: #f4f4f5;
-  --surface-panel: #f4f4f5;
+  --surface-base: #f5f5f5;
+  --surface-canvas: #e5e5e5;
+  --surface-panel: #e5e5e5;
   --surface-raised: #fafafa;
-  --surface-row: #e4e4e7;
-  --surface-control: #e4e4e7;
-  --surface-control-hover: #d4d4d8;
-  --surface-code: #f4f4f5;
-  --surface-header-band: #f4f4f5;
-  --accent-block: #18181b;
-  --accent-block-hover: #27272a;
-  --accent-block-active: #09090b;
-  --accent-block-deep: #18181b;
-  --accent-soft: #e4e4e7;
-  --accent-inset: rgba(24, 24, 27, 0.08);
-  --accent-border: #d4d4d8;
-  --text-primary: #18181b;
-  --text-heading: #18181b;
-  --text-accent: #18181b;
-  --text-accent-large: #18181b;
-  --text-secondary: #52525b;
-  --text-muted: #52525b;
+  --surface-row: #f5f5f5;
+  --surface-control: #f5f5f5;
+  --surface-control-hover: #e5e5e5;
+  --surface-code: #f5f5f5;
+  --surface-header-band: #fafafa;
+  --accent-block: #171717;
+  --accent-block-hover: #262626;
+  --accent-block-active: #0a0a0a;
+  --accent-block-deep: #0a0a0a;
+  --accent-soft: #e5e5e5;
+  --accent-inset: rgba(38, 38, 38, 0.08);
+  --accent-border: #d4d4d4;
+  --text-primary: #262626;
+  --text-heading: #0a0a0a;
+  --text-accent: #0a0a0a;
+  --text-accent-large: #0a0a0a;
+  --text-secondary: #525252;
+  --text-muted: #525252;
   --text-on-accent: #fafafa;
-  --border-subtle: rgba(24, 24, 27, 0.08);
-  --border-default: rgba(24, 24, 27, 0.14);
-  --border-strong: rgba(24, 24, 27, 0.24);
-  --border-empty: rgba(24, 24, 27, 0.19);
-  --action-primary: #18181b;
-  --action-primary-hover: #27272a;
+  --border-subtle: rgba(38, 38, 38, 0.09);
+  --border-default: rgba(38, 38, 38, 0.15);
+  --border-strong: rgba(38, 38, 38, 0.26);
+  --border-empty: rgba(38, 38, 38, 0.20);
+  --action-primary: #171717;
+  --action-primary-hover: #262626;
   --action-primary-text: #fafafa;
-  --action-secondary: #f4f4f5;
-  --action-secondary-hover: #e4e4e7;
-  --status-current: #18181b;
-  --status-current-bg: #e4e4e7;
-  --status-current-border: #d4d4d8;
-  --status-todo: #52525b;
-  --status-todo-bg: #f4f4f5;
-  --status-todo-border: #e4e4e7;
-  --illust-leaf: #18181b;
-  --illust-deep: #18181b;
-  --illust-cream: #fafafa;
-  --illust-ink: #18181b;
-  --illust-tint: #e4e4e7;
-  --scrim: rgba(9, 9, 11, 0.42);
+  --action-secondary: #f5f5f5;
+  --action-secondary-hover: #e5e5e5;
+  --status-current: #0a0a0a;
+  --status-current-bg: #e5e5e5;
+  --status-current-border: #d4d4d4;
+  --status-todo: #525252;
+  --status-todo-bg: #f5f5f5;
+  --status-todo-border: #e5e5e5;
+  --illust-leaf: #171717;
+  --illust-deep: #0a0a0a;
+  --illust-cream: #f5f5f5;
+  --illust-ink: #262626;
+  --illust-tint: #e5e5e5;
+  --scrim: rgba(10, 10, 10, 0.42);
 }
 
-/* 玄墨 · Tailwind CSS Zinc 单色 — dark */
+/* 墨白 · Tailwind CSS Neutral — dark */
+:root:is([data-theme="dark"], .dark) .ic-palette-preview[data-sample="graphite"],
 :root[data-palette="graphite"][data-theme="dark"],
 :root[data-palette="graphite"].dark {
-  --surface-base: #09090b;
-  --surface-canvas: #09090b;
-  --surface-panel: #18181b;
-  --surface-raised: #18181b;
-  --surface-row: #27272a;
-  --surface-control: #27272a;
-  --surface-control-hover: #3f3f46;
-  --surface-code: #18181b;
-  --surface-header-band: #18181b;
+  --surface-base: #0a0a0a;
+  --surface-canvas: #0a0a0a;
+  --surface-panel: #171717;
+  --surface-raised: #171717;
+  --surface-row: #262626;
+  --surface-control: #262626;
+  --surface-control-hover: #404040;
+  --surface-code: #0a0a0a;
+  --surface-header-band: #171717;
   --accent-block: #fafafa;
-  --accent-block-hover: #f4f4f5;
-  --accent-block-active: #e4e4e7;
-  --accent-block-deep: #fafafa;
-  --accent-soft: #27272a;
-  --accent-inset: rgba(244, 244, 245, 0.08);
-  --accent-border: #3f3f46;
-  --text-primary: #f4f4f5;
-  --text-heading: #f4f4f5;
-  --text-accent: #fafafa;
-  --text-accent-large: #fafafa;
-  --text-secondary: #a1a1aa;
-  --text-muted: #a1a1aa;
-  --text-on-accent: #09090b;
-  --border-subtle: rgba(244, 244, 245, 0.08);
-  --border-default: rgba(244, 244, 245, 0.14);
-  --border-strong: rgba(244, 244, 245, 0.24);
-  --border-empty: rgba(244, 244, 245, 0.20);
+  --accent-block-hover: #e5e5e5;
+  --accent-block-active: #d4d4d4;
+  --accent-block-deep: #f5f5f5;
+  --accent-soft: #262626;
+  --accent-inset: rgba(245, 245, 245, 0.08);
+  --accent-border: #525252;
+  --text-primary: #f5f5f5;
+  --text-heading: #fafafa;
+  --text-accent: #f5f5f5;
+  --text-accent-large: #f5f5f5;
+  --text-secondary: #d4d4d4;
+  --text-muted: #a3a3a3;
+  --text-on-accent: #0a0a0a;
+  --border-subtle: rgba(245, 245, 245, 0.09);
+  --border-default: rgba(245, 245, 245, 0.15);
+  --border-strong: rgba(245, 245, 245, 0.26);
+  --border-empty: rgba(245, 245, 245, 0.20);
   --action-primary: #fafafa;
-  --action-primary-hover: #f4f4f5;
-  --action-primary-text: #09090b;
-  --action-secondary: #27272a;
-  --action-secondary-hover: #3f3f46;
-  --status-current: #fafafa;
-  --status-current-bg: #27272a;
-  --status-current-border: #3f3f46;
-  --status-todo: #a1a1aa;
-  --status-todo-bg: #18181b;
-  --status-todo-border: #27272a;
-  --illust-leaf: #fafafa;
-  --illust-deep: #fafafa;
-  --illust-cream: #09090b;
-  --illust-ink: #f4f4f5;
-  --illust-tint: #27272a;
-  --scrim: rgba(9, 9, 11, 0.68);
+  --action-primary-hover: #e5e5e5;
+  --action-primary-text: #0a0a0a;
+  --action-secondary: #262626;
+  --action-secondary-hover: #404040;
+  --status-current: #f5f5f5;
+  --status-current-bg: #262626;
+  --status-current-border: #525252;
+  --status-todo: #d4d4d4;
+  --status-todo-bg: #262626;
+  --status-todo-border: #404040;
+  --illust-leaf: #f5f5f5;
+  --illust-deep: #f5f5f5;
+  --illust-cream: #0a0a0a;
+  --illust-ink: #f5f5f5;
+  --illust-tint: #262626;
+  --scrim: rgba(10, 10, 10, 0.68);
 }
 
 /* 晴蓝 · Sky × Ocean Blue — light */
+.ic-palette-preview[data-sample="tide"],
 :root[data-palette="tide"] {
   --surface-base: #fffefb;
   --surface-canvas: #f5f4f1;
@@ -695,6 +714,7 @@
 }
 
 /* 晴蓝 · Charcoal × Vivid Blue — dark */
+:root:is([data-theme="dark"], .dark) .ic-palette-preview[data-sample="tide"],
 :root[data-palette="tide"][data-theme="dark"],
 :root[data-palette="tide"].dark {
   --surface-base: #1e1e1e;
@@ -744,99 +764,101 @@
   --scrim: rgba(30, 30, 30, 0.72);
 }
 
-/* 月青 · 银白 — light */
+/* 青瓷 · 釉白 — light */
+.ic-palette-preview[data-sample="moon"],
 :root[data-palette="moon"] {
-  --surface-base: #f8fbfa;
-  --surface-canvas: #eef3f2;
-  --surface-panel: #edf3f1;
-  --surface-raised: #fefffe;
-  --surface-row: #e4edeb;
-  --surface-control: #e7efed;
-  --surface-control-hover: #d8e5e2;
-  --surface-code: #eaf1ef;
-  --surface-header-band: #f2f7f5;
-  --accent-block: #136f62;
-  --accent-block-hover: #0c5e53;
-  --accent-block-active: #104a43;
-  --accent-block-deep: #09675c;
-  --accent-soft: #d7eee7;
-  --accent-inset: rgba(23, 39, 37, 0.08);
-  --accent-border: #a3d1c4;
-  --text-primary: #172725;
-  --text-heading: #0f2321;
-  --text-accent: #0c6b60;
-  --text-accent-large: #0c6b60;
-  --text-secondary: #526462;
-  --text-muted: #596966;
-  --text-on-accent: #f5fffc;
-  --border-subtle: #dfe9e6;
-  --border-default: #d3e0dd;
-  --border-strong: #a3b8b3;
-  --border-empty: #bbcfc9;
-  --action-primary: #126d61;
-  --action-primary-hover: #0b5c52;
-  --action-primary-text: #f6fffd;
-  --action-secondary: #e8f0ee;
-  --action-secondary-hover: #d8e7e3;
-  --status-current: #0c6b60;
-  --status-current-bg: #d7eee7;
-  --status-current-border: #a3d1c4;
-  --status-todo: #526462;
-  --status-todo-bg: #e4edeb;
-  --status-todo-border: #d3e0dd;
-  --illust-leaf: #136f62;
-  --illust-deep: #0c6b60;
-  --illust-cream: #f8fbfa;
-  --illust-ink: #172725;
-  --illust-tint: #d7eee7;
-  --scrim: rgba(23, 39, 37, 0.42);
+  --surface-base: #f6faf7;
+  --surface-canvas: #eaf2ed;
+  --surface-panel: #e8f0eb;
+  --surface-raised: #fdfffd;
+  --surface-row: #e0ebe3;
+  --surface-control: #e6efe9;
+  --surface-control-hover: #d6e6dc;
+  --surface-code: #eef4ef;
+  --surface-header-band: #f0f6f2;
+  --accent-block: #176349;
+  --accent-block-hover: #10553e;
+  --accent-block-active: #104633;
+  --accent-block-deep: #125b43;
+  --accent-soft: #d4ecdf;
+  --accent-inset: rgba(23, 42, 33, 0.08);
+  --accent-border: #91c8ac;
+  --text-primary: #172a21;
+  --text-heading: #0d2118;
+  --text-accent: #125b43;
+  --text-accent-large: #125b43;
+  --text-secondary: #485e52;
+  --text-muted: #506557;
+  --text-on-accent: #f4fff8;
+  --border-subtle: #dde9e1;
+  --border-default: #cdded3;
+  --border-strong: #97b1a1;
+  --border-empty: #b4c9bb;
+  --action-primary: #185e46;
+  --action-primary-hover: #104f39;
+  --action-primary-text: #f4fff8;
+  --action-secondary: #e6efe9;
+  --action-secondary-hover: #d6e6dc;
+  --status-current: #125b43;
+  --status-current-bg: #d4ecdf;
+  --status-current-border: #91c8ac;
+  --status-todo: #485e52;
+  --status-todo-bg: #e6efe9;
+  --status-todo-border: #cdded3;
+  --illust-leaf: #176349;
+  --illust-deep: #125b43;
+  --illust-cream: #f6faf7;
+  --illust-ink: #172a21;
+  --illust-tint: #d4ecdf;
+  --scrim: rgba(16, 42, 33, 0.42);
 }
 
-/* 月青 · 墨青 — dark */
+/* 青瓷 · 松烟 — dark */
+:root:is([data-theme="dark"], .dark) .ic-palette-preview[data-sample="moon"],
 :root[data-palette="moon"][data-theme="dark"],
 :root[data-palette="moon"].dark {
-  --surface-base: #12181c;
-  --surface-canvas: #10161a;
-  --surface-panel: #0d1215;
-  --surface-raised: #1c252b;
-  --surface-row: #202b31;
-  --surface-control: #202a2f;
-  --surface-control-hover: #2a373d;
-  --surface-code: #0e1518;
-  --surface-header-band: #151d22;
-  --accent-block: #96decf;
-  --accent-block-hover: #ade8dc;
-  --accent-block-active: #73c6b7;
-  --accent-block-deep: #8dd7c8;
-  --accent-soft: #193835;
-  --accent-inset: rgba(150, 222, 207, 0.08);
-  --accent-border: #375e58;
-  --text-primary: #e8eeed;
-  --text-heading: #f1f6f5;
-  --text-accent: #96decf;
-  --text-accent-large: #96decf;
-  --text-secondary: #a6b5ba;
-  --text-muted: #9facb1;
-  --text-on-accent: #0a2b28;
-  --border-subtle: #253036;
-  --border-default: #2b373d;
-  --border-strong: #516068;
-  --border-empty: #39494c;
-  --action-primary: #96decf;
-  --action-primary-hover: #ade8dc;
-  --action-primary-text: #0a2b28;
-  --action-secondary: #202b31;
-  --action-secondary-hover: #2a373d;
-  --status-current: #96decf;
-  --status-current-bg: #193835;
-  --status-current-border: #375e58;
-  --status-todo: #a6b5ba;
-  --status-todo-bg: #202b31;
-  --status-todo-border: #2b373d;
-  --illust-leaf: #208577;
-  --illust-deep: #96decf;
-  --illust-cream: #12181c;
-  --illust-ink: #e8eeed;
-  --illust-tint: #193835;
-  --scrim: rgba(13, 18, 21, 0.68);
+  --surface-base: #121b18;
+  --surface-canvas: #0e1614;
+  --surface-panel: #0a120f;
+  --surface-raised: #1b2722;
+  --surface-row: #202f29;
+  --surface-control: #203028;
+  --surface-control-hover: #2b3c34;
+  --surface-code: #0d1512;
+  --surface-header-band: #14201b;
+  --accent-block: #91dbb7;
+  --accent-block-hover: #a8eaca;
+  --accent-block-active: #78c6a1;
+  --accent-block-deep: #9ddebe;
+  --accent-soft: #183a2c;
+  --accent-inset: rgba(227, 240, 232, 0.08);
+  --accent-border: #356c50;
+  --text-primary: #e3f0e8;
+  --text-heading: #f1f9f4;
+  --text-accent: #9ddebe;
+  --text-accent-large: #9ddebe;
+  --text-secondary: #a8bfb0;
+  --text-muted: #a0b6aa;
+  --text-on-accent: #082d20;
+  --border-subtle: #25362e;
+  --border-default: #2e4238;
+  --border-strong: #536b5e;
+  --border-empty: #3c5247;
+  --action-primary: #91dbb7;
+  --action-primary-hover: #a8eaca;
+  --action-primary-text: #082d20;
+  --action-secondary: #203028;
+  --action-secondary-hover: #2b3c34;
+  --status-current: #9ddebe;
+  --status-current-bg: #183a2c;
+  --status-current-border: #356c50;
+  --status-todo: #a8bfb0;
+  --status-todo-bg: #203028;
+  --status-todo-border: #2e4238;
+  --illust-leaf: #338362;
+  --illust-deep: #9ddebe;
+  --illust-cream: #121b18;
+  --illust-ink: #e3f0e8;
+  --illust-tint: #183a2c;
+  --scrim: rgba(7, 14, 11, 0.68);
 }

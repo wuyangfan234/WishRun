@@ -1,0 +1,180 @@
+/* affectUI Clean reuses the active WishRun palette, including its dark tokens. */
+:root {
+  --aui-font: var(--font-ui);
+  --aui-radius: var(--radius-sm);
+  --aui-radius-sm: var(--radius-xs);
+  --aui-ink: var(--text-primary);
+  --aui-muted: var(--text-secondary);
+  --aui-placeholder: var(--text-placeholder);
+  --aui-primary: var(--accent-block);
+  --aui-on-primary: var(--text-on-accent);
+  --aui-blue: var(--accent-block);
+  --aui-surface: var(--surface-raised);
+  --aui-subtle: var(--surface-control);
+  --aui-border: var(--border-default);
+  --aui-border-strong: var(--border-field);
+  --aui-focus: var(--text-accent);
+  --aui-danger: var(--status-danger);
+  --aui-red: var(--status-danger-solid);
+  --ic-control-edge: inset 0 0 0 1px var(--border-field), var(--shadow-control);
+  --ic-control-active: inset 0 0 0 1px var(--text-accent), 0 0 0 2px var(--accent-soft);
+}
+
+body .ui-selc {
+  --ui-selc-shadow: var(--ic-control-edge);
+  --ui-selc-shadow-hover: var(--ic-control-active);
+  --ui-selc-shadow-open: var(--ic-control-active);
+  --ui-selc-shadow-menu: 0 0 0 1px var(--border-default), var(--shadow-floating);
+  --ui-selc-glow: var(--accent-soft);
+  --ui-selc-readonly: var(--surface-control);
+}
+
+body .ui-selc[data-size] { --fs: var(--fs-sm); --radius: var(--radius-md); }
+body .ui-selc__option-label { white-space: normal; overflow-wrap: anywhere; }
+body .ui-selc__icon { width: 23px; height: 23px; }
+body .ui-selc__option[aria-selected="true"], body .ui-selc__check { color: var(--text-accent); }
+body .ui-selc__option[aria-disabled] { color: var(--text-secondary); cursor: not-allowed; }
+body .ui-selc__option[aria-disabled] .ui-selc__option-hint { font-size: var(--fs-xs); }
+body .ui-selc__value { font-weight: 500; }
+.ic-choice-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-secondary); }
+.ic-choice-dot.accent, .ic-choice-dot.success { background: var(--text-accent); }
+.ic-choice-dot.warn { background: var(--status-warn); }
+.ic-choice-dot.info { background: var(--status-info); }
+.ic-choice-dot.danger { background: var(--status-danger); }
+
+:is(.ic-card-form .ui-segc, .ui-segc.ic-schedule-frequency)[data-size] {
+  --ui-segc-ink: var(--text-accent);
+  --ui-segc-hover-text: var(--text-primary);
+  --ui-segc-px: 5px;
+  --ui-segc-card-shadow: var(--shadow-thumb);
+}
+:is(.ic-card-form, .ic-schedule-frequency) .ui-segc__opt[data-active] { font-weight: 600; }
+.ic-card-form .ui-tagc {
+  position: relative;
+  --ui-tagc-chip: var(--accent-soft);
+  --ui-tagc-chip-edge: var(--accent-border);
+  --ui-tagc-chip-armed: var(--accent-border);
+  --ui-tagc-shadow: var(--ic-control-edge);
+  --ui-tagc-shadow-focus: var(--ic-control-active);
+  --ui-tagc-shadow-hover: var(--ic-control-active);
+}
+.ic-card-form .ui-tagc__box { min-height: 36px; padding: 5px 6px; border-radius: var(--radius-md); }
+.ic-card-form .ui-tagc__chip { color: var(--text-accent); }
+.ic-card-form .ui-tagc__count { position: absolute; inset-inline-end: 1px; bottom: calc(100% + 6px); }
+.ic-card-form .ui-tagc__foot:not(:has(.ui-tagc__message)) { display: contents; }
+.ic-card-plan { padding-top: calc(var(--fs-sm) * 1.5 + 6px); }
+.ic-card-plan .ui-chkc__row { min-height: 36px; align-items: center; }
+.ic-project-checks { display: grid; gap: var(--space-3); grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.ic-project-checks .ui-chkc__row { width: fit-content; }
+
+/* Keep the switch and its touch area in the row. Its description wraps first. */
+body .ui-swc, .ic-set-row-control:has(> .ui-swc:only-child) { flex-shrink: 0; }
+body .ui-swc {
+  --ui-swc-off: var(--border-indicator);
+  --ui-swc-off-hover: var(--text-secondary);
+  --ui-swc-on-hover: var(--accent-block-hover);
+}
+body .ui-nmic {
+  --ui-nmic-wash: var(--surface-control);
+  --ui-nmic-shadow: var(--ic-control-edge);
+  --ui-nmic-shadow-focus: var(--ic-control-active);
+  --ui-nmic-shadow-hover: var(--ic-control-active);
+}
+body .ui-nmic__input { min-width: 48px; min-height: 24px; font-variant-numeric: tabular-nums; text-align: right; }
+
+body .ui-nmic__input:placeholder-shown { text-align: start; }
+:is(.ic-modal-body, .ic-project-editor, .ic-agent-cooldown-inputs) .ui-nmic__input { text-align: left; flex: 1; }
+.ic-modal-body .ui-nmic:has(#schedule-hour, #schedule-minute) .ui-nmic__box { height: 36px; }
+.ic-agent-failover-bar .ui-chkc__row { width: fit-content; }
+
+/* Desktop display scale (lib/ui-scale.js): embedded affectUI form control styles use fixed px, so tie them to tokens and scale here. */
+@media (min-width: 861px) {
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-swc {
+    --w: 32px;
+    --h: 20px;
+    font-size: var(--fs-sm);
+    line-height: 20px;
+  }
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-swc[data-size="sm"] { --w: 26px; --h: 16px; }
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-swc__control { height: max(var(--h), 20px); }
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-swc__desc { font-size: var(--fs-xs); line-height: 16px; }
+
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-chkc { font-size: var(--fs-sm); line-height: 20px; }
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-chkc__control { width: 16px; height: 20px; }
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-chkc__box,
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-chkc__mark { width: 16px; height: 16px; }
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-chkc__desc,
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-chkc__error { font-size: var(--fs-xs); line-height: 16px; }
+
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-nmic {
+    --h: 32px;
+    --px: 10px;
+    --fs: var(--fs-sm);
+    font-size: var(--fs-sm);
+    line-height: 20px;
+  }
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-nmic[data-size="sm"] { --h: 28px; --px: 8px; }
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-nmic[data-size="lg"] { --h: 36px; --px: 12px; --fs: var(--fs-md); }
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-nmic__optional,
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-nmic__message { font-size: var(--fs-xs); line-height: 16px; }
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-nmic__step { max-width: 26px; max-height: 26px; }
+
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-segc {
+    --ui-segc-h: 28px;
+    --ui-segc-fs: var(--fs-sm);
+    --ui-segc-lh: 20px;
+    --ui-segc-icon: 16px;
+    --ui-segc-gap: 8px;
+  }
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-segc[data-size="sm"] {
+    --ui-segc-h: 24px;
+    --ui-segc-fs: var(--fs-xs);
+    --ui-segc-lh: 16px;
+    --ui-segc-icon: 14px;
+    --ui-segc-gap: 6px;
+  }
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-segc[data-size="lg"] { --ui-segc-h: 32px; --ui-segc-icon: 16px; --ui-segc-gap: 8px; }
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-segc__count,
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-segc__badge { font-size: var(--fs-xs); line-height: 16px; }
+
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-selc {
+    --h: 32px;
+    --px: 10px;
+    --fs: var(--fs-sm);
+    font-size: var(--fs-sm);
+    line-height: 20px;
+  }
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-selc[data-size="sm"] { --h: 28px; --px: 8px; }
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-selc[data-size="lg"] { --h: 36px; --px: 12px; }
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-selc__option { min-height: 32px; font-size: var(--fs-sm); line-height: 20px; }
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-selc__optional,
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-selc__detail,
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-selc__option-hint,
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-selc__message { font-size: var(--fs-xs); line-height: 16px; }
+
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-tagc {
+    --fs: var(--fs-sm);
+    font-size: var(--fs-sm);
+    line-height: 20px;
+  }
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-tagc__chip { height: 24px; font-size: var(--fs-sm); }
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-tagc__input { height: 24px; }
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-tagc__optional,
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-tagc__message,
+  :root[data-ui-scale]:not([data-ui-scale='100']) .ui-tagc__count { font-size: var(--fs-xs); line-height: 16px; }
+}
+
+@media (max-width: 700px), (pointer: coarse) {
+  body .ui-selc[data-size] { --h: 42px; --fs: 15px; }
+  body .ui-selc__option { min-height: 44px; }
+  body .ui-selc__search { font-size: 16px; }
+  :is(.ic-card-form .ui-segc, .ui-segc.ic-schedule-frequency)[data-size] { --ui-segc-h: 40px; }
+  .ic-card-form .ui-tagc__box { min-height: 42px; }
+  .ic-card-form .ui-tagc__remove { width: 26px; height: 26px; }
+  .ic-card-plan { padding-top: 0; }
+  .ic-project-checks { grid-template-columns: 1fr; gap: 0; }
+  .ic-project-checks .ui-chkc__row, .ic-card-plan .ui-chkc__row { align-items: center; min-height: 42px; }
+  body .ui-swc__row { align-items: center; min-height: 42px; }
+  body .ui-nmic[data-size] .ui-nmic__box { min-height: 42px; }
+  body .ui-nmic__step { min-width: 38px; min-height: 38px; }
+}

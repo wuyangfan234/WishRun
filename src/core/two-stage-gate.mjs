@@ -8,7 +8,7 @@ import { constants, lstatSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { MAX_SUMMARY_CHARS, clipChars, runDeterministicTestGate } from './gate-runner.mjs'
 import { readFullRunDuty, reviewBindingProblem } from './git-engine.mjs'
-import { KNOWN_SKIPS_FILE, TEST_FILTER_FLAG_RE, skipKey } from './run-manifest.mjs'
+import { KNOWN_SKIPS_FILE, TEST_FILTER_FLAG_RE, matchGlobalInfraFailure, skipKey } from './run-manifest.mjs'
 import { manifestDigest } from './test-admission.mjs'
 
 const AFFECTED_SCRIPT = 'test:affected'
@@ -20,6 +20,14 @@ const NOT_RUN_EXIT_CODES = new Set([2, 126, 127])
 // Merge candidates tested for one merge. The queue keeps the kernel's own merges apart, so the base only moves when
 // somebody outside pushes to it; a base that never holds still is not a reason to test forever.
 export const MAX_MERGE_GATE_RUNS = 3
+// #624 Stage 2 first-failure targeted rerun cap: only rerun failed files in place when at most this many files failed
+// and no global infrastructure failure occurred.
+export const MAX_RERUN_FAILED_FILES = 5
+
+const SAFE_RERUN_FILE_RE = /^test\/(?:contracts\/)?[A-Za-z0-9._-]+\.test\.mjs$/
+const isSafeRerunFile = file => typeof file === 'string' && SAFE_RERUN_FILE_RE.test(file) && !/(?:^|\/)\.\.(?:\/|$)/.test(file)
+const NODE_BIN_RE = /^(?:.*[\\/])?node(?:\.exe)?$/i
+const RUN_TESTS_SCRIPT_RE = /^(?:\.[\\/])?scripts[\\/]run-tests\.mjs$/i
 
 const short = sha => String(sha || '').slice(0, 8)
 
@@ -300,6 +308,257 @@ export async function proveFullRun({ gate, runManifest = null, repoPath, headSha
   return { digest, files: executed.length + cached.length, cached: cached.length, skipped, headSha, tree: duty.tree, node: toolchain.node }
 }
 
+const RUN_TESTS_VALUE_FLAGS = new Set([...RUNNER_VALUE_FLAGS, '--suite', '--verify-hits'])
+
+function hasRunnerPositionalOrNonAllSuite(args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const word = args[i]
+    if (word === '--') return true
+    if (word === '--suite') {
+      if (i + 1 >= args.length || args[i + 1] !== 'all') return true
+      i += 1
+      continue
+    }
+    if (word.startsWith('--suite=')) {
+      if (word.slice('--suite='.length) !== 'all') return true
+      continue
+    }
+    if (RUN_TESTS_VALUE_FLAGS.has(word)) {
+      if (i + 1 >= args.length) return true
+      i += 1
+      continue
+    }
+    if (!word.startsWith('-')) return true
+  }
+  return false
+}
+
+/**
+ * #624 Construct a targeted rerun command that runs only `files` through `scripts/run-tests.mjs` with `--no-cache`.
+ * Returns '' whenever `command` is not a clean direct or single-hop npm invocation of `scripts/run-tests.mjs`
+ * (fail-closed back to full rerun).
+ */
+export function buildTargetedRerunCommand(command, scripts = null, files = []) {
+  if (!Array.isArray(files) || files.length < 1 || files.length > MAX_RERUN_FAILED_FILES || !files.every(isSafeRerunFile)) return ''
+  const raw = String(command || '').trim()
+  if (!raw) return ''
+  const outerParsed = shellCommands(raw)
+  if (!outerParsed.simple || outerParsed.commands.length !== 1 || outerParsed.commands.some(nonFullWords)) return ''
+  const outer = outerParsed.commands[0]
+  if (!outer.length || SHELL_ENTRY_RE.test(outer[0])) return ''
+
+  const isDirectRunner = words => words.length >= 2
+    && NODE_BIN_RE.test(words[0])
+    && RUN_TESTS_SCRIPT_RE.test(words[1])
+    && !nonFullWords(words)
+    && !hasRunnerPositionalOrNonAllSuite(words.slice(2))
+
+  if (isDirectRunner(outer)) return `${raw} --no-cache -- ${files.join(' ')}`
+  if (!/^npm(?:\.cmd)?$/i.test(outer[0])) return ''
+
+  const separator = outer.indexOf('--')
+  const call = separator < 0 ? outer : outer.slice(0, separator)
+  const forwarded = separator < 0 ? [] : outer.slice(separator + 1)
+  const name = localScriptName(call)
+  if (!name) return ''
+  const body = scripts && Object.hasOwn(scripts, name) ? scripts[name] : null
+  if (typeof body !== 'string' || !body.trim()) return ''
+  const bodyParsed = shellCommands(body.trim())
+  if (!bodyParsed.simple || bodyParsed.commands.length !== 1) return ''
+  const resolved = bodyParsed.commands[0].concat(forwarded)
+  if (!isDirectRunner(resolved)) return ''
+  return separator < 0
+    ? `${raw} -- --no-cache -- ${files.join(' ')}`
+    : `${raw} --no-cache -- ${files.join(' ')}`
+}
+
+/**
+ * #624 Whether a failed Stage 2 run looks like a global infrastructure / runner fault rather than a localized test
+ * failure (timeout, abort, signal/OOM, spawn error, missing/stopped manifest, or host resource exhaustion).
+ */
+export function isGlobalInfraFailure({ gate, runManifest = null } = {}) {
+  if (!gate?.executed) return true
+  if (gate.timedOut || gate.aborted) return true
+  if (gate.infraFailure) return true
+  if (!Number.isInteger(gate.exitCode) || gate.exitCode === 0) return true
+  if (gate.exitCode === 124 || gate.exitCode === 126 || gate.exitCode === 127 || gate.exitCode >= 128) return true
+  if (!runManifest || runManifest.problem || !runManifest.manifest) return true
+  const { manifest } = runManifest
+  if (manifest.stopped || manifest.infraFailure) return true
+  if (manifest.exitCode !== gate.exitCode) return true
+  return Boolean(matchGlobalInfraFailure(`${gate.summary || ''}\n${gate.outputTail || ''}`))
+}
+
+/**
+ * #624 Decide whether a failed Stage 2 full run qualifies for an in-place rerun of only its failed files (<= 5).
+ * Fail-closed: returns `{ reason }` on any doubt so merge-train falls back to a normal full rerun.
+ */
+export function selectRerunFailedFiles({ gate, runManifest = null, command = '', scripts = null, duty = null } = {}) {
+  if (!duty) return { reason: 'no_manifest_protocol' }
+  if (isGlobalInfraFailure({ gate, runManifest })) return { reason: 'global_infra_failure' }
+  const { manifest } = runManifest
+  if (manifest.headSha !== duty.headSha || manifest.tree !== duty.tree) return { reason: 'candidate_mismatch' }
+  if (manifest.toolchain.platform !== process.platform || (gate.nodeDeclared && manifest.toolchain.node !== gate.nodeVersion)) {
+    return { reason: 'toolchain_mismatch' }
+  }
+  if (manifest.suite !== 'all' || manifest.filters.length || nonFullWords(manifest.command)) return { reason: 'non_full_run' }
+  if (manifest.skipped > manifest.skips.length) return { reason: 'skip_count_mismatch' }
+  if (duty.files.some(file => !manifest.planned.includes(file))) return { reason: 'unplanned_files' }
+
+  const failedFiles = Array.isArray(manifest.failedFiles) ? [...new Set(manifest.failedFiles)].sort() : []
+  if (!failedFiles.length) return { reason: 'no_failed_files' }
+  if (failedFiles.length > MAX_RERUN_FAILED_FILES) return { reason: 'too_many_failed_files', count: failedFiles.length }
+  if (!failedFiles.every(file => isSafeRerunFile(file) && manifest.planned.includes(file))) return { reason: 'invalid_failed_files' }
+
+  const failedSet = new Set(failedFiles)
+  if (manifest.missed.some(file => !failedSet.has(file))) return { reason: 'unexplained_missed_files' }
+
+  const executedMap = new Map(manifest.executed)
+  const cachedSet = new Set(manifest.cached)
+  const covered = new Set([...executedMap.keys(), ...cachedSet])
+  if (manifest.digest !== manifestDigest(covered)) return { reason: 'digest_mismatch' }
+
+  for (const file of manifest.planned) {
+    if (failedSet.has(file) || cachedSet.has(file)) continue
+    const tests = executedMap.get(file)
+    if (!Number.isSafeInteger(tests) || tests <= 0) return { reason: 'unproven_passing_file' }
+  }
+  if (manifest.skips.some(skip => !failedSet.has(skip.file) && !duty.knownSkips.has(skipKey(skip)))) {
+    return { reason: 'unknown_skips_in_passing_files' }
+  }
+
+  const rerunCommand = buildTargetedRerunCommand(command, scripts, failedFiles)
+  if (!rerunCommand) return { reason: 'unsupported_command' }
+
+  return {
+    files: failedFiles,
+    command: rerunCommand,
+    baseManifest: manifest,
+    headSha: duty.headSha,
+    tree: duty.tree,
+    testCommandDigest: testCommandDigest(command),
+  }
+}
+
+/**
+ * #624 Combine the sealed manifest of the first Stage 2 run (all passing files) with the sealed manifest of the
+ * targeted rerun (the <= 5 failed files, actually executed with tests > 0) and verify the combined manifest through
+ * the exact same `runManifestProblem` rules.
+ */
+export function combineRerunManifest({ baseManifest, rerunManifest, rerunFiles, gate, duty }) {
+  if (!baseManifest || !rerunManifest || !Array.isArray(rerunFiles) || !rerunFiles.length) {
+    return { problem: '重跑失败文件缺少基线或重跑清单' }
+  }
+  const rerunSet = new Set(rerunFiles)
+  if (baseManifest.headSha !== duty.headSha || baseManifest.tree !== duty.tree) {
+    return { problem: `首次清单记录的候选 ${short(baseManifest.headSha) || '未知'} 与门禁测的 ${short(duty.headSha)} 不一致` }
+  }
+  if (baseManifest.toolchain.platform !== process.platform || (gate.nodeDeclared && baseManifest.toolchain.node !== gate.nodeVersion)) {
+    return { problem: `首次运行器用的是 ${baseManifest.toolchain.platform} 上的 Node ${baseManifest.toolchain.node}，与门禁不一致` }
+  }
+  if (baseManifest.stopped) return { problem: `首次运行被中止（${baseManifest.stopped}）` }
+  if (baseManifest.suite !== 'all' || baseManifest.filters.length || nonFullWords(baseManifest.command)) {
+    return { problem: '首次运行器实际收到的是选测或筛选参数' }
+  }
+  if (baseManifest.skipped > baseManifest.skips.length) {
+    return { problem: `首次运行跳过 ${baseManifest.skipped} 条用例，只列出 ${baseManifest.skips.length} 条` }
+  }
+  const baseExecutedMap = new Map(baseManifest.executed)
+  const baseCachedSet = new Set(baseManifest.cached)
+  const baseCovered = new Set([...baseExecutedMap.keys(), ...baseCachedSet])
+  if (baseManifest.digest !== manifestDigest(baseCovered)) return { problem: '首次清单文件摘要与清单里的文件不符' }
+  if (!Array.isArray(baseManifest.failedFiles) || !baseManifest.failedFiles.length) {
+    return { problem: '首次清单未记录失败文件列表' }
+  }
+  for (const file of baseManifest.failedFiles) {
+    if (!rerunSet.has(file)) return { problem: `首次失败文件未全部纳入重跑：${file}` }
+  }
+  for (const file of baseManifest.missed) {
+    if (!rerunSet.has(file)) return { problem: `首次漏跑文件未纳入重跑：${file}` }
+  }
+
+  if (rerunManifest.headSha !== duty.headSha || rerunManifest.tree !== duty.tree) {
+    return { problem: `重跑清单记录的候选 ${short(rerunManifest.headSha) || '未知'} 与门禁测的 ${short(duty.headSha)} 不一致` }
+  }
+  if (rerunManifest.toolchain.platform !== process.platform || (gate.nodeDeclared && rerunManifest.toolchain.node !== gate.nodeVersion)) {
+    return { problem: `重跑运行器用的是 ${rerunManifest.toolchain.platform} 上的 Node ${rerunManifest.toolchain.node}，与门禁不一致` }
+  }
+  if (rerunManifest.stopped) return { problem: `重跑被中止（${rerunManifest.stopped}）` }
+  if (rerunManifest.exitCode !== gate.exitCode) {
+    return { problem: `重跑运行器退出码 ${rerunManifest.exitCode} 与门禁退出码 ${gate.exitCode} 不一致` }
+  }
+  if (rerunManifest.suite !== 'all' || rerunManifest.filters.length || nonFullWords(rerunManifest.command)) {
+    return { problem: `重跑运行器实际收到的是选测或筛选参数：${clipChars([...rerunManifest.command, ...rerunManifest.filters].join(' '), 120)}` }
+  }
+  if (rerunManifest.missed.length) return { problem: `重跑有 ${rerunManifest.missed.length} 个文件没有执行结果：${named(rerunManifest.missed)}` }
+  if (rerunManifest.cancelled) return { problem: `重跑有 ${rerunManifest.cancelled} 条用例被取消` }
+  if (rerunManifest.skipped > rerunManifest.skips.length) {
+    return { problem: `重跑跳过 ${rerunManifest.skipped} 条用例，只列出 ${rerunManifest.skips.length} 条` }
+  }
+  const rerunExecutedMap = new Map(rerunManifest.executed)
+  const rerunCovered = new Set([...rerunExecutedMap.keys(), ...rerunManifest.cached])
+  if (rerunManifest.digest !== manifestDigest(rerunCovered)) return { problem: '重跑清单文件摘要与清单里的文件不符' }
+  const missingRerun = rerunFiles.filter(file => !rerunManifest.planned.includes(file) || !rerunExecutedMap.has(file) || rerunExecutedMap.get(file) <= 0)
+  if (missingRerun.length) return { problem: `重跑未实跑全部失败文件：${named(missingRerun)}` }
+
+  const mergedExecuted = new Map()
+  for (const [file, tests] of baseManifest.executed) {
+    if (!rerunSet.has(file)) mergedExecuted.set(file, tests)
+  }
+  for (const [file, tests] of rerunManifest.executed) {
+    mergedExecuted.set(file, tests)
+  }
+  const mergedCached = baseManifest.cached.filter(file => !rerunSet.has(file) && !mergedExecuted.has(file))
+  const mergedCovered = new Set([...mergedExecuted.keys(), ...mergedCached])
+  const mergedPlanned = [...new Set([...baseManifest.planned, ...rerunManifest.planned])].sort()
+  const mergedMissed = mergedPlanned.filter(file => !mergedCovered.has(file))
+  const passingSkips = baseManifest.skips.filter(skip => !rerunSet.has(skip.file))
+  const mergedSkips = [...passingSkips, ...rerunManifest.skips]
+  const combined = {
+    version: baseManifest.version,
+    command: baseManifest.command,
+    suite: 'all',
+    filters: [],
+    headSha: rerunManifest.headSha,
+    tree: rerunManifest.tree,
+    toolchain: rerunManifest.toolchain,
+    planned: mergedPlanned,
+    executed: [...mergedExecuted.entries()],
+    cached: mergedCached,
+    missed: mergedMissed,
+    digest: manifestDigest(mergedCovered),
+    skips: mergedSkips,
+    skipped: passingSkips.length + rerunManifest.skipped,
+    cancelled: rerunManifest.cancelled,
+    stopped: '',
+    exitCode: rerunManifest.exitCode,
+  }
+  const problem = runManifestProblem({ manifest: combined, gate, duty })
+  return problem ? { problem } : { manifest: combined }
+}
+
+/** Plan an in-place failed-files-only Stage 2 rerun when the first run failed cleanly on <= 5 files. */
+export async function planFailedFilesRerun({ gate, runManifest = null, command = '', scripts = null, repoPath, headSha, baseSha }) {
+  const duty = await readFullRunDuty({ repoPath, headSha, baseSha })
+  if (!duty) return null
+  const plan = selectRerunFailedFiles({ gate, runManifest, command, scripts, duty })
+  return plan.files ? plan : null
+}
+
+/** Prove full coverage by combining the first Stage 2 run's passing files with the targeted rerun's passed files. */
+export async function proveMergedRerun({ gate, runManifest = null, baseManifest, rerunFiles, repoPath, headSha, baseSha }) {
+  const duty = await readFullRunDuty({ repoPath, headSha, baseSha })
+  if (!duty) return null
+  const combined = !runManifest
+    ? { problem: '重跑失败文件时运行器没有交出运行清单' }
+    : runManifest.problem
+      ? { problem: runManifest.problem }
+      : combineRerunManifest({ baseManifest, rerunManifest: runManifest.manifest, rerunFiles, gate, duty })
+  if (combined.problem) return { problem: clipChars(combined.problem, 300) }
+  const { digest, executed, cached, skipped, toolchain } = combined.manifest
+  return { digest, files: executed.length + cached.length, cached: cached.length, skipped, headSha, tree: duty.tree, node: toolchain.node }
+}
+
 // Write the range of a finished run into its record. `full` has to be earned: a command that can be full, really
 // executed, with an exit code, and where the project has a run manifest (`proof`, see proveFullRun) one that holds.
 // `scope` is absent on records older than #331, which were full.
@@ -373,14 +632,16 @@ function owesFullRun(gate) {
   return Boolean(gate && (gate.testCommandDigest || gate.executed || !coversAllTests(gate)))
 }
 
-// #365 Whether a full pass speaks for what would land: the branch merged with the base tip of now. With the merge
-// candidate at hand its files decide, so a base that moved without changing them costs no new run. A stored snapshot
-// has no candidate and goes by the recorded base tips. '' = it does.
+// #365 / #624 Whether a full pass speaks for what would land: the branch merged with the base tip of now. With the merge
+// candidate at hand its files decide, so a base that moved without changing them costs no new run; when S1 already ran
+// a full suite with a valid runManifest for the exact `candidate.tree`, Stage 2 is exempted. A stored snapshot has no
+// candidate and goes by the recorded base tips. '' = it does.
 function mergedResultGap({ gate, headSha, baseBranch, baseTip, candidate }) {
   const testedTip = gate?.merge?.baseSha || gate?.baseDrift?.baseTipSha
   const moved = Boolean(testedTip && baseTip && testedTip !== baseTip)
   const missed = gate?.merge || !coversAllTests(gate) ? 0 : Number(gate?.baseDrift?.behind || 0)
   if (candidate && gate?.headSha === headSha) {
+    if (provenFullRun(gate, candidate)) return ''
     if ((gate.merge?.tree || candidate.headTree) === candidate.tree) return ''
   } else if (!moved && !missed) return ''
   return moved
@@ -388,11 +649,14 @@ function mergedResultGap({ gate, headSha, baseBranch, baseTip, candidate }) {
     : `原门禁测的是分支本身，不含基准分支 ${baseBranch} ${missed ? `的 ${missed} 个` : '上的'}新提交`
 }
 
-// #573 Whether the record carries a manifest that held, for the tree it was tested as. A record from before the project was
-// bound to the run manifest has none.
-function provenFullRun(gate, candidate) {
-  const { tree, problem } = gate.manifest || {}
-  return Boolean(tree && !problem) && (!candidate || tree === (gate.merge?.tree || candidate.headTree))
+// #573 / #624 Whether the record carries a manifest that held for the exact landing tree (`candidate.tree`).
+// A record from before the project was bound to the run manifest has none.
+export function provenFullRun(gate, candidate) {
+  const { tree, problem } = gate?.manifest || {}
+  if (!tree || problem) return false
+  if (!candidate) return true
+  if (candidate.tree && tree !== candidate.tree) return false
+  return tree === (gate.merge?.tree || candidate.headTree || candidate.tree)
 }
 
 // The gate record against the commit, base tip and testCommand of now. `owed` is settled by a full run before the

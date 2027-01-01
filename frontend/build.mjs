@@ -7,6 +7,8 @@ import * as esbuild from 'esbuild'
 import { WORKBENCH_NAME, WORKBENCH_SLOGAN } from './src/lib/brand.js'
 import { WEB_BUILD_META } from '../src/shared/stream-heartbeat.mjs'
 import { DEFAULT_PALETTE, LEGACY_PALETTE_ALIASES, PALETTES, PALETTE_STORAGE_KEY } from './src/lib/theme.js'
+import { UI_SCALE_DEFAULT, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_PARAM, UI_SCALE_STEP, UI_SCALE_STORAGE_KEY } from './src/lib/ui-scale.js'
+import { uiScaleCss } from './src/lib/ui-scale-css.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const OUT_DIR = resolve(HERE, '../web/dist')
@@ -57,6 +59,17 @@ const indexHtml = build => `<!doctype html>
       } catch (_) {
         document.documentElement.dataset.palette = ${JSON.stringify(DEFAULT_PALETTE)};
       }
+      var scale = ${UI_SCALE_DEFAULT};
+      try {
+        var fit = function (raw) {
+          var n = raw && raw.trim() ? Number(raw) : NaN;
+          return isFinite(n) ? Math.max(${UI_SCALE_MIN}, Math.min(${UI_SCALE_MAX}, Math.round(n / ${UI_SCALE_STEP}) * ${UI_SCALE_STEP})) : ${UI_SCALE_DEFAULT};
+        };
+        var asked = new URLSearchParams(window.location.search).get(${JSON.stringify(UI_SCALE_PARAM)}) || '';
+        scale = /^[1-9]\\d{1,2}$/.test(asked) && fit(asked) === Number(asked) ? Number(asked) : fit(window.localStorage.getItem(${JSON.stringify(UI_SCALE_STORAGE_KEY)}));
+      } catch (_) {}
+      document.documentElement.dataset.uiScale = String(scale);
+      document.documentElement.style.setProperty('--ui-scale-pref', String(scale / 100));
     })();
   </script>
   <link rel="stylesheet" href="/dist/app.css" />
@@ -88,6 +101,9 @@ const buildOptions = {
   minify: !WATCH,
   sourcemap: false,
   legalComments: 'none',
+  plugins: [uiScaleCss],
+  // Keep the notice with the distributed component source even in minified builds.
+  banner: { js: `/*! affectUI Free – Clean\n${readFileSync(resolve(HERE, 'src/components/affectui/LICENSE'), 'utf8').trim()}\n\naffectUI Pro – licensed under https://www.affectui.com/license, not under this project's open-source license. Don't copy it out of this project.\n*/` },
   define: {
     'process.env.NODE_ENV': WATCH ? '"development"' : '"production"',
   },

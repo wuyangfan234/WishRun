@@ -94,14 +94,23 @@ export function createRunLogTap({ db, runtime, emit, owner, materializeText, clo
     if (ev === 'run.completed' || ev === 'run.failed' || ev === 'abort.completed') takeText(tap, runId)
   }
 
+  function readPersistedSeq(todoId) {
+    const fromChat = lastRunLogSeq(db.getTodo(todoId)?.buildChat)
+    const rawFloor = Number(db.getRunLogSeqFloor?.(todoId) || 0)
+    const fromFloor = Number.isSafeInteger(rawFloor) && rawFloor > 0 ? rawFloor : 0
+    return Math.max(fromChat, fromFloor)
+  }
+
   function flush(tap) {
     if (!tap.pending.length) return
     const rows = tap.pending.splice(0)
-    if (!lastSeq.has(tap.todoId)) lastSeq.set(tap.todoId, lastRunLogSeq(db.getTodo(tap.todoId)?.buildChat))
-    const seq = lastSeq.get(tap.todoId)
+    const seq = tap.seqSynced
+      ? (lastSeq.get(tap.todoId) || 0)
+      : Math.max(lastSeq.get(tap.todoId) || 0, readPersistedSeq(tap.todoId))
     const written = rows.map((row, i) => ({ role: RUN_LOG_ROLE, seq: seq + 1 + i, ...row }))
     // #187: the rows go to the run-log table; the card row (rewritten whole on every change) is not written.
     if (!db.appendTodoRunLog(tap.todoId, written)) return // card deleted mid-run
+    tap.seqSynced = true
     lastSeq.set(tap.todoId, seq + written.length)
     emit(RUN_LOG_EVENT, { todoId: tap.todoId, sessionId: tap.sessionId, src: tap.src, entries: written })
   }
@@ -128,7 +137,7 @@ export function createRunLogTap({ db, runtime, emit, owner, materializeText, clo
 
   function attach(sessionId, who) {
     if (taps.has(sessionId) || typeof runtime?.connect !== 'function') return
-    const tap = { sessionId, todoId: who.todoId, src: who.src, runId: '', text: '', textAt: 0, textOffset: 0, calls: new Map(), pending: [], handle: null, lastActivityAt: clock() }
+    const tap = { sessionId, todoId: who.todoId, src: who.src, runId: '', text: '', textAt: 0, textOffset: 0, calls: new Map(), pending: [], handle: null, lastActivityAt: clock(), seqSynced: false }
     taps.set(sessionId, tap)
     try {
       const h = runtime.connect(sessionId, frame => {

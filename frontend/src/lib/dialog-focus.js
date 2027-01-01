@@ -17,6 +17,7 @@ function isVisible(el) {
   if (!el || typeof el.getClientRects !== 'function') return true
   if (el.hidden) return false
   if (el.closest && el.closest('[hidden],[inert]')) return false
+  if (el.checkVisibility?.({ visibilityProperty: true }) === false) return false
   return el.getClientRects().length > 0
 }
 
@@ -28,9 +29,11 @@ export function focusableWithin(root) {
 
 /**
  * Where Tab / Shift+Tab should land. `null` = let the browser move focus (it stays inside the dialog);
- * 'container' = nothing tabbable, keep focus on the dialog itself.
+ * 'container' = nothing tabbable, keep focus on the dialog itself. Button-heavy
+ * pickers can explicitly cycle through every stop: WebKit's default Tab order
+ * can skip all buttons after the last text field and leave the dialog.
  */
-export function wrapFocusTarget(items, active, shift) {
+export function wrapFocusTarget(items, active, shift, cycle = false) {
   if (!items || items.length === 0) return 'container'
   const first = items[0]
   const last = items[items.length - 1]
@@ -38,7 +41,7 @@ export function wrapFocusTarget(items, active, shift) {
   if (idx === -1) return shift ? last : first
   if (shift && idx === 0) return last
   if (!shift && idx === items.length - 1) return first
-  return null
+  return cycle ? items[idx + (shift ? -1 : 1)] : null
 }
 
 /**

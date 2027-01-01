@@ -1,10 +1,10 @@
 import React, { useState } from 'react'
 import { Folder } from 'lucide-react'
+import { projectMarkFor, ProjectMark } from './ProjectMarks.jsx'
 import { projectAvatarModel } from '../lib/project-avatar.js'
 
-// #57 / #170 Project avatar: rounded block; renders a custom raster image when configured,
-// falling back to project.accent + the first letter of displayName || name (or a folder glyph) when unset or on load error.
-// Logic lives in lib/project-avatar.js so it can be unit-tested without a JSX toolchain.
+// Empty names keep the folder fallback. Broken images use the same stable
+// mark as projects without a custom image.
 export default function ProjectAvatar({
   project,
   size = 'sm',
@@ -29,6 +29,8 @@ export default function ProjectAvatar({
       data-avatar-kind={showImage ? 'image' : 'color'}
       data-testid={testId}
       aria-hidden={decorative ? 'true' : undefined}
+      role={!decorative && !showImage ? 'img' : undefined}
+      aria-label={!decorative && !showImage ? m.label : undefined}
     >
       {showImage ? (
         <img
@@ -39,7 +41,7 @@ export default function ProjectAvatar({
           onError={() => setFailedSrc(m.imageUrl)}
         />
       ) : m.initial
-        ? <span className="ic-project-avatar-glyph">{m.initial}</span>
+        ? <ProjectMark mark={projectMarkFor(project)} />
         : <Folder size={Math.round(m.size * 0.6)} strokeWidth={1.8} />}
     </span>
   )

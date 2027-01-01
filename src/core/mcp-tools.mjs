@@ -529,6 +529,8 @@ function topicProjectSummary(db, project) {
     reviewerAgentName: agentName(project.reviewerAgentId),
     testCommand: project.testCommand || '',
     autoDispatch: Boolean(project.autoDispatch),
+    autoReviewAfterGate: Boolean(project.autoReviewAfterGate),
+    autoReworkOnChangesRequested: Boolean(project.autoReworkOnChangesRequested),
     autoMergeAfterReview: Boolean(project.autoMergeAfterReview),
     requireHumanForDeploy: project.requireHumanForDeploy !== false,
     requireUiConfirm: Boolean(project.requireUiConfirm),
@@ -1461,6 +1463,10 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         buildStallHealMs: _h,
         build_stall_cooldown_ms: _i,
         buildStallCooldownMs: _j,
+        build_stall_tool_no_progress_ms: _k,
+        buildStallToolNoProgressMs: _l,
+        build_stall_tool_max_ms: _m,
+        buildStallToolMaxMs: _n,
         ...safeArgs
       } = args || {}
       return ok(await orchestrator.configureChief(safeArgs, { caller: 'chief' }))
@@ -1566,7 +1572,7 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
   // 28. configure_project
   register({
     name: 'configure_project',
-    description: '更新项目配置（仓库路径、默认分支、测试门禁命令、未绑定项目的首次主程指定与审查官、自动派工与自动合入开关；已绑定的专属主程与部署红线仅可由用户在工作台设置修改）。',
+    description: '更新项目配置（仓库路径、默认分支、测试门禁命令、未绑定项目的首次主程指定与审查官、自动派工/自动送审/自动返工/自动合入开关；已绑定的专属主程与部署红线仅可由用户在工作台设置修改）。',
     inputSchema: {
       type: 'object',
       required: ['project_id'],
@@ -1584,6 +1590,8 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         reviewer_agent_id: { type: 'string' },
         auto_dispatch: { type: 'boolean' },
         auto_answer_routine: { type: 'boolean' },
+        auto_review_after_gate: { type: 'boolean', description: 'S1 门禁通过且无红线/待拍板阻塞时自动派发独立审查（默认跟随 auto_dispatch）' },
+        auto_rework_on_changes_requested: { type: 'boolean', description: '独立审查要求返工且未达上限/无待拍板时自动回传必改清单触发返工（默认跟随 auto_dispatch）' },
         auto_merge_after_review: { type: 'boolean' },
       },
     },
@@ -1609,6 +1617,8 @@ export function registerNativeMcpTools(orchestrator, targetMap = new Map()) {
         ...(checkedAgents.reviewerAgentId !== undefined ? { reviewerAgentId: checkedAgents.reviewerAgentId } : {}),
         ...(args.auto_dispatch !== undefined ? { autoDispatch: args.auto_dispatch } : {}),
         ...(args.auto_answer_routine !== undefined ? { autoAnswerRoutine: args.auto_answer_routine } : {}),
+        ...(args.auto_review_after_gate !== undefined ? { autoReviewAfterGate: args.auto_review_after_gate } : {}),
+        ...(args.auto_rework_on_changes_requested !== undefined ? { autoReworkOnChangesRequested: args.auto_rework_on_changes_requested } : {}),
         ...(args.auto_merge_after_review !== undefined ? { autoMergeAfterReview: args.auto_merge_after_review } : {}),
       })
       return ok({ project })

@@ -8,9 +8,13 @@ import { usePresence } from '../lib/motion.js'
 import { LAYER } from '../lib/phone-nav.js'
 import useBackLayer from './useBackLayer.js'
 import useDialogFocus from './useDialogFocus.js'
+import useBackdropDismiss from './useBackdropDismiss.js'
 import useHoldPage, { isChanged } from './useHoldPage.js'
 import BusyButton from './BusyButton.jsx'
 import DirectoryPickerModal from './DirectoryPickerModal.jsx'
+import NumberField from './NumberField.jsx'
+import { AgentChoice } from './FormChoice.jsx'
+import { Checkbox } from './affectui/checkbox-clean.tsx'
 import ProjectAvatarPicker from './ProjectAvatarPicker.jsx'
 
 // #60 New-project wizard: four sources in one dialog, defaults derived, Enter all the way.
@@ -64,6 +68,8 @@ export default function ProjectModal({
   const [reviewerAgentId, setReviewerAgentId] = useState('')
   const [autoDispatch, setAutoDispatch] = useState(true)
   const [autoAnswerRoutine, setAutoAnswerRoutine] = useState(false)
+  const [autoReviewAfterGate, setAutoReviewAfterGate] = useState(true)
+  const [autoReworkOnChangesRequested, setAutoReworkOnChangesRequested] = useState(true)
   const [autoMergeAfterReview, setAutoMergeAfterReview] = useState(false)
   const [requireHumanForDeploy, setRequireHumanForDeploy] = useState(true)
   const [requireUiConfirm, setRequireUiConfirm] = useState(false)
@@ -87,7 +93,7 @@ export default function ProjectModal({
   // frontend ask the same question.
   const form = {
     name, displayName, accent, repoPath, githubRepo, cloneParentDir, defaultBranch, testCommand, testTimeoutSec, description,
-    ownerAgentId, reviewerAgentId, autoDispatch, autoAnswerRoutine, autoMergeAfterReview, requireHumanForDeploy, requireUiConfirm,
+    ownerAgentId, reviewerAgentId, autoDispatch, autoAnswerRoutine, autoReviewAfterGate, autoReworkOnChangesRequested, autoMergeAfterReview, requireHumanForDeploy, requireUiConfirm,
     selectedRepo, pendingAvatarFile, pendingAvatarReset,
   }
   const initialRef = useRef(form)
@@ -97,7 +103,8 @@ export default function ProjectModal({
   // Focus in on open, Tab trap, focus back to the trigger on close. Esc keeps its own handler below; the nested
   // directory picker registers on the same stack, so Tab there stays in the picker.
   const dialogRef = useRef(null)
-  useDialogFocus(dialogRef, { open })
+  useDialogFocus(dialogRef, { open, cycleTab: true })
+  const backdrop = useBackdropDismiss(() => dismissRef.current?.())
   useBackLayer(open, LAYER.dialog, () => dismissRef.current())
   dismissRef.current = () => {
     if (saving) return
@@ -162,6 +169,8 @@ export default function ProjectModal({
       reviewerAgentId: (project ? project.reviewerAgentId : agents.find(a => a.role === 'reviewer')?.id) || '',
       autoDispatch: project?.autoDispatch !== false,
       autoAnswerRoutine: Boolean(project?.autoAnswerRoutine),
+      autoReviewAfterGate: project ? Boolean(project.autoReviewAfterGate) : true,
+      autoReworkOnChangesRequested: project ? Boolean(project.autoReworkOnChangesRequested) : true,
       autoMergeAfterReview: Boolean(project?.autoMergeAfterReview),
       requireHumanForDeploy: project?.requireHumanForDeploy !== false,
       requireUiConfirm: Boolean(project?.requireUiConfirm),
@@ -183,6 +192,8 @@ export default function ProjectModal({
     setReviewerAgentId(initial.reviewerAgentId)
     setAutoDispatch(initial.autoDispatch)
     setAutoAnswerRoutine(initial.autoAnswerRoutine)
+    setAutoReviewAfterGate(initial.autoReviewAfterGate)
+    setAutoReworkOnChangesRequested(initial.autoReworkOnChangesRequested)
     setAutoMergeAfterReview(initial.autoMergeAfterReview)
     setRequireHumanForDeploy(initial.requireHumanForDeploy)
     setRequireUiConfirm(initial.requireUiConfirm)
@@ -239,6 +250,8 @@ export default function ProjectModal({
     reviewerAgentId,
     autoDispatch,
     autoAnswerRoutine,
+    autoReviewAfterGate,
+    autoReworkOnChangesRequested,
     autoMergeAfterReview,
     requireHumanForDeploy,
     requireUiConfirm,
@@ -444,15 +457,13 @@ export default function ProjectModal({
     : (sourceMode === 'github-list' && !ghFallback && !selectedRepo) ? translate('project.selectHighlightedRepository') : translate('project.confirmCreation')
   const busyLabel = sourceMode === 'github-list' || sourceMode === 'github' ? translate('project.cloning') : translate('common.saving')
 
-  const handleBackdropClose = () => dismissRef.current?.()
-
   return (
     <>
       <div
         className={`ic-backdrop${closing ? ' is-closing' : ''}`}
         data-presence={closing ? 'closing' : 'open'}
         inert={closing ? true : undefined}
-        onClick={handleBackdropClose}
+        {...backdrop}
       >
         <div
           ref={dialogRef}
@@ -462,7 +473,6 @@ export default function ProjectModal({
           aria-label={isEdit ? translate('project.editProject') : translate('project.create')}
           data-presence={closing ? 'closing' : 'open'}
           onAnimationEnd={onAnimationEnd}
-          onClick={e => e.stopPropagation()}
         >
           <div className="ic-modal-head">
             <div className="ic-modal-title">
@@ -583,38 +593,24 @@ export default function ProjectModal({
                 </div>
                 <div className="ic-field">
                   <label className="ic-label" htmlFor="ic-project-test-timeout">{translate('project.testTimeoutSecondsBlankForGlobal')}</label>
-                  <input
-                    id="ic-project-test-timeout"
-                    type="number"
-                    min={30}
-                    max={3600}
-                    className="ic-input ic-mono"
-                    value={testTimeoutSec}
-                    onChange={e => setTestTimeoutSec(e.target.value)}
-                    placeholder={translate('project.default300S600ForLarge')}
-                    data-testid="project-test-timeout-input"
-                  />
+                  <NumberField id="ic-project-test-timeout" label={translate('project.testTimeoutSecondsBlankForGlobal')}
+                    size="lg" min={30} max={3600} value={testTimeoutSec} onChange={setTestTimeoutSec}
+                    placeholder={translate('project.default300S600ForLarge')} allowEmpty testId="project-test-timeout-input" />
                 </div>
               </div>
 
               <div className="ic-grid-2">
                 <div className="ic-field">
                   <label className="ic-label" htmlFor="ic-project-developer">{translate('project.defaultDeveloper')}</label>
-                  <select id="ic-project-developer" className="ic-select" value={ownerAgentId} onChange={e => setOwnerAgentId(e.target.value)}>
-                    <option value="">{translate('project.chooseByRole')}</option>
-                    {agents.map(a => (
-                      <option key={a.id} value={a.id}>{a.name} ({a.harness})</option>
-                    ))}
-                  </select>
+                  <AgentChoice id="ic-project-developer" agents={agents} auto={translate('project.chooseByRole')}
+                    value={ownerAgentId} onChange={setOwnerAgentId}
+                    aria-label={translate('project.defaultDeveloper')} />
                 </div>
                 <div className="ic-field">
                   <label className="ic-label" htmlFor="ic-project-reviewer">{translate('project.defaultIndependentReviewer')}</label>
-                  <select id="ic-project-reviewer" className="ic-select" value={reviewerAgentId} onChange={e => setReviewerAgentId(e.target.value)}>
-                    <option value="">{translate('project.chooseByRole')}</option>
-                    {agents.map(a => (
-                      <option key={a.id} value={a.id}>{a.name} ({a.harness})</option>
-                    ))}
-                  </select>
+                  <AgentChoice id="ic-project-reviewer" agents={agents} auto={translate('project.chooseByRole')}
+                    value={reviewerAgentId} onChange={setReviewerAgentId}
+                    aria-label={translate('project.defaultIndependentReviewer')} />
                 </div>
               </div>
 
@@ -682,34 +678,25 @@ export default function ProjectModal({
                 />
               </div>
 
-              <div className="ic-row" style={{ gap: '16px' }}>
-                <label className="ic-switch">
-                  <input type="checkbox" checked={autoDispatch} onChange={e => setAutoDispatch(e.target.checked)} />
-                  {translate('project.allowAutomaticDispatch')}
-                </label>
-                <label className="ic-switch">
-                  <input type="checkbox" checked={autoAnswerRoutine} onChange={e => setAutoAnswerRoutine(e.target.checked)} />
-                  {translate('project.autoAnswerRoutineQuestions')}
-                </label>
+              <div className="ic-project-checks">
+                <Checkbox checked={autoDispatch} onChange={e => setAutoDispatch(e.target.checked)}
+                  label={translate('project.allowAutomaticDispatch')} />
+                <Checkbox checked={autoAnswerRoutine} onChange={e => setAutoAnswerRoutine(e.target.checked)}
+                  label={translate('project.autoAnswerRoutineQuestions')} />
                 {!isWorkspace && (
-                  <label className="ic-switch">
-                    <input type="checkbox" checked={autoMergeAfterReview} onChange={e => setAutoMergeAfterReview(e.target.checked)} />
-                    {translate('project.mergeAutomaticallyAfterApproval')}
-                  </label>
+                  <Checkbox checked={autoReviewAfterGate} onChange={e => setAutoReviewAfterGate(e.target.checked)}
+                    data-testid="project-auto-review-after-gate" label={translate('project.autoReviewAfterGate')} />
                 )}
-                <label className="ic-switch">
-                  <input type="checkbox" checked={requireHumanForDeploy} onChange={e => setRequireHumanForDeploy(e.target.checked)} />
-                  {translate('project.requireManualApprovalForDeployments')}
-                </label>
-                <label className="ic-switch">
-                  <input
-                    type="checkbox"
-                    checked={requireUiConfirm}
-                    onChange={e => setRequireUiConfirm(e.target.checked)}
-                    data-testid="project-require-ui-confirm"
-                  />
-                  {translate('project.requireUiConfirmation')}
-                </label>
+                <Checkbox checked={autoReworkOnChangesRequested} onChange={e => setAutoReworkOnChangesRequested(e.target.checked)}
+                  data-testid="project-auto-rework-on-changes" label={translate('project.autoReworkOnChangesRequested')} />
+                {!isWorkspace && (
+                  <Checkbox checked={autoMergeAfterReview} onChange={e => setAutoMergeAfterReview(e.target.checked)}
+                    label={translate('project.mergeAutomaticallyAfterApproval')} />
+                )}
+                <Checkbox checked={requireHumanForDeploy} onChange={e => setRequireHumanForDeploy(e.target.checked)}
+                  label={translate('project.requireManualApprovalForDeployments')} />
+                <Checkbox checked={requireUiConfirm} onChange={e => setRequireUiConfirm(e.target.checked)}
+                  data-testid="project-require-ui-confirm" label={translate('project.requireUiConfirmation')} />
               </div>
               <div className="ic-hint" data-testid="project-require-ui-confirm-hint">
                 {translate('project.requireUiConfirmationHint')}

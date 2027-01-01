@@ -30,13 +30,13 @@ HTTP MCP 的最低版本声明为 **1.0.46**，依据 OAR 的 `grok/options.js`�
 | `--permission-mode default` | 1 次，回复 `reject-once` | 0 |
 | `--always-approve`（仅对照） | 0 次 | 1 |
 
-审查角色只允许与内核只读白名单匹配的 MCP 请求，要求 `UseTool` 的标题与工具名一致。[实测帧](../test/fixtures/recorded/harness-frames/grok-acp.jsonl)在审查角色下回放时，`list_todos` 获准，`cp` 被拒。Grok 收到拒绝后可能以 `cancelled` 结束本轮。
+审查角色只允许与内核只读白名单匹配的 MCP 请求，要求 `UseTool` 的标题与工具名一致。实测帧在审查角色下回放时，`list_todos` 获准，`cp` 被拒。Grok 收到拒绝后可能以 `cancelled` 结束本轮。
 
 **Grok 没有工作目录只读硬锁。** 内核只能拦截收到的权限请求。[Grok 自行放行](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/22-permissions-and-safety.md)的操作、已记住的授权、用户或项目中 `.claude/settings*.json` 和 `.grok/config.toml` 的匹配放行规则，都可能跳过回调。使用前请检查这些规则。要求文件系统强制只读时，请选用支持只读硬锁的引擎。
 
 ### Pi 的版本、权限与限制
 
-**真实 Pi 会话未实测，需安装 Pi 1.4.0 或更高版本后验证。** 协议按 npm 包 `@earendil-works/pi-coding-agent` 1.4.0 的文档和代码实现，并核对了 1.11.0 的 RPC 类型定义，两版相同。清单的 `version` 记录核对过的最新版本。自动测试使用按同一协议编写的[脚本化假 Pi](../test/fixtures/fake-pi.mjs)。
+**真实 Pi 会话未实测，需安装 Pi 1.4.0 或更高版本后验证。** 协议按 npm 包 `@earendil-works/pi-coding-agent` 1.4.0 的文档和代码实现，并核对了 1.11.0 的 RPC 类型定义，两版相同。清单的 `version` 记录核对过的最新版本。自动测试使用按同一协议编写的脚本化假 Pi。
 
 最低版本是 **1.4.0**，低于它时拒绝启动并提示升级。每个会话一个进程，空闲 15 分钟后关闭，下一条消息用同一个 Pi 会话 id 重新打开。
 

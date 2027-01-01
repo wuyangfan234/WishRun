@@ -1089,6 +1089,7 @@ export function collectCardEvidence(card, liveSnapshot = null) {
       fileName,
       label: String(meta.label || ref.label || fileName || rawPath || ''),
       caption: String(meta.caption || ref.caption || ''),
+      mime: String(ref.mime || ''),
       role: String(meta.role || ref.role || ''),
       width: ref.width ?? null,
       height: ref.height ?? null,

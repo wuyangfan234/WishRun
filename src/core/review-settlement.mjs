@@ -3,6 +3,7 @@
 // question, CHANGES_REQUESTED counts against the rework ceiling, and APPROVED returns an auto-merge plan that the
 // caller runs after leaving the per-card settlement chain, serialized per repository.
 import { acpStopFailure } from '../session-runtime.mjs'
+import { evaluateAutoDispatchBaseGuard } from './build-settlement.mjs'
 import { MAX_LAST_ERROR_CHARS, clampText } from './diff-budget.mjs'
 import {
   QUOTA_COOLDOWN_CATEGORY, actualReviewModelFacts, formatConfigLabel, mergeTriedConfigIds, normalizeModelConfigs, selectNextFallbackConfig,
@@ -35,6 +36,7 @@ export function resolveReviewActive({ runId = '', sessionId = '', active = null,
     priorReviewSummary: String(active?.priorReviewSummary || payload.priorReviewSummary || ''),
     priorReviewFullChars: Number(active?.priorReviewFullChars || payload.priorReviewFullChars || 0),
     priorReviewTruncated: Boolean(active?.priorReviewTruncated ?? payload.priorReviewTruncated ?? false),
+    autoReview: Boolean(active?.autoReview ?? payload.autoReview ?? false),
   }
 }
 
@@ -143,12 +145,83 @@ export function changesRequestedNotice(nextReworkCount) {
     : '卡片已停靠在待处理（review），请结合审查意见调用 message_todo 或 run_build 安排返工。'
 }
 
+// #623: cap consecutive direct auto-reworks at 2 so the 3rd consecutive rejection ("连续第 3 次")
+// always parks for Chief strategy review / card split even if maxAutoReworks is raised above 3.
+export const MAX_CONSECUTIVE_AUTO_REWORKS = 2
+
+export function isAutoReworkOnChangesRequestedEnabled(project) {
+  if (!project) return false
+  if (project.autoReworkOnChangesRequested !== undefined && project.autoReworkOnChangesRequested !== null) {
+    return Boolean(project.autoReworkOnChangesRequested)
+  }
+  return Boolean(project.autoDispatch)
+}
+
+// Bare verdict lines without any fix list are ambiguous and must park for Chief instead of blindly reworking.
+export function hasActionableReviewFeedback(summary) {
+  const stripped = String(summary || '')
+    .replace(/VERDICT\s*:\s*(APPROVED|CHANGES_REQUESTED)\b/gi, '')
+    .trim()
+  return stripped.length > 0
+}
+
+// Pure decision gate for post-CHANGES_REQUESTED direct auto-rework (#623).
+// Shares evaluateAutoDispatchBaseGuard (incl. testGate.passed === true, deploy redline, uiConfirmPending,
+// open/put_aside decisions) and adds reworkLimit, non-consecutive-3rd ceiling, session, and actionable feedback checks.
+export function evaluateAutoReworkEligibility({
+  todo,
+  project,
+  parsed,
+  nextReworkCount,
+  maxAutoReworks,
+  reviewSnap = null,
+  uiConfirmPending = false,
+  hasOpenDecisionCard = false,
+  hasQueuedFollowUp = false,
+  hasRuntime = false,
+  allowedPhases = null,
+  expectedVerdict = '',
+  expectedReworkCount = null,
+  expectedReviewedAt = null,
+} = {}) {
+  if (Array.isArray(allowedPhases) && !allowedPhases.includes(todo?.phase)) return { eligible: false, reason: 'phase_changed' }
+  if (expectedVerdict && todo?.review?.verdict !== expectedVerdict) return { eligible: false, reason: 'verdict_changed' }
+  if (expectedReworkCount !== null && Number(todo?.reworkCount || 0) !== Number(expectedReworkCount)) return { eligible: false, reason: 'rework_count_changed' }
+  if (expectedReviewedAt !== null && Number(todo?.review?.reviewedAt || 0) !== Number(expectedReviewedAt || 0)) return { eligible: false, reason: 'review_changed' }
+  if (!isAutoReworkOnChangesRequestedEnabled(project)) return { eligible: false, reason: 'disabled' }
+  if (!hasRuntime) return { eligible: false, reason: 'no_runtime' }
+  if (!todo?.sessionId) return { eligible: false, reason: 'no_session' }
+  if (hasQueuedFollowUp) return { eligible: false, reason: 'queued_followup' }
+  if (nextReworkCount >= maxAutoReworks) return { eligible: false, reason: 'at_max_auto_reworks' }
+  if (nextReworkCount > MAX_CONSECUTIVE_AUTO_REWORKS) return { eligible: false, reason: 'consecutive_rework_ceiling' }
+  const baseCheck = evaluateAutoDispatchBaseGuard({
+    todo,
+    project,
+    snapshot: reviewSnap,
+    uiConfirmPending,
+    hasOpenDecisionCard,
+    hasQueuedFollowUp,
+    hasRuntime,
+    allowedPhases,
+  })
+  if (!baseCheck.eligible) return baseCheck
+  if (!hasActionableReviewFeedback(parsed?.summary)) return { eligible: false, reason: 'empty_feedback' }
+  return { eligible: true, reason: '' }
+}
+
+export function buildAutoReworkNote({ nextReworkCount, maxAutoReworks } = {}) {
+  if (Number(nextReworkCount) >= 2) {
+    return `独立审查已连续第 ${nextReworkCount}/${maxAutoReworks} 次要求返工（内核自动直通）。请先核查连续打回的根因并调整修复方案，严禁原样重试；对照下方「审查官意见」中的必改清单逐项修复并验证。若发现规格歧义、方案分叉或范围过大需拆卡，请立即调用 ask_user 请总管或用户拍板。`
+  }
+  return `独立审查要求返工（第 ${nextReworkCount}/${maxAutoReworks} 次，内核自动直通）。请对照下方「审查官意见」中的必改清单逐项修复、运行相关定向测试验证，并提交最新变更。`
+}
+
 export function createReviewSettlement({
   db, runtime, clock, emit, log, isDisposed, isStopping,
   git,
   activeBuilds, activeReviews, settledRuns, settlingRuns, pendingReviewNudges,
   readRunSettlement, stampSettlement, scheduleOutboxRetry, emitCollectedEvents, serializeTodoSettlement,
-  wakeManagingTopic, drainTodoQueue, runIndependentReview, mergeBuild,
+  wakeManagingTopic, drainTodoQueue, runIndependentReview, mergeBuild, autoReworkTodo, checkAutoReworkGuard,
   readTodoBaseDrift, materializeRunText, readLastAssistantReply,
   buildHostDeliverySnapshotSync, syncTodoDeliveryCard, syncTodoDeliveryCardWithSnapshot, attachUiChangeSinceConfirm,
   createQuestionCardSync,
@@ -157,6 +230,18 @@ export function createReviewSettlement({
   holdBuildForRetry, recordTodoJournal, watchStall, forgetStall, clearLiveActivity,
 }) {
   const { readReviewBinding } = git
+
+  const hasActiveDecisionOrPlanCard = todoId => {
+    if (typeof db.findActiveCard === 'function') {
+      return Boolean(db.findActiveCard({ todoId, kind: 'decision' }) || db.findActiveCard({ todoId, kind: 'plan' }))
+    }
+    return Boolean(
+      db.listCards?.({ todoId, kind: 'decision', status: 'open', limit: 1 })?.cards?.length
+      || db.listCards?.({ todoId, kind: 'decision', status: 'put_aside', limit: 1 })?.cards?.length
+      || db.listCards?.({ todoId, kind: 'plan', status: 'open', limit: 1 })?.cards?.length
+      || db.listCards?.({ todoId, kind: 'plan', status: 'put_aside', limit: 1 })?.cards?.length,
+    )
+  }
 
   // Apply one independent review terminal outbox settlement atomically to infinite-code.sqlite with run_id idempotency.
   // Preserves reviewSha binding, stale-worktree rejection, reworkCount ceiling, and the merge queue's serialization.
@@ -239,13 +324,13 @@ export function createReviewSettlement({
       parsed.summaryFullChars = summaryFullChars
       parsed.summaryTruncated = summaryTruncated
 
+      const reviewSettleDrift = await readTodoBaseDrift(todo, project)
       let binding = todo.worktreePath
         ? await readReviewBinding(todo.worktreePath, { repoPath: project?.repoPath })
         : { headSha: effectiveActive.targetHeadSha, clean: true, dirtyCount: 0, dirtyFiles: [] }
       if (todo.worktreePath && !isWorkspaceProject(project)) {
         binding = await attachUiChangeSinceConfirm(todo, project, binding)
       }
-      const reviewSettleDrift = await readTodoBaseDrift(todo, project)
       if (isDisposed()) return { skipped: true }
       const preTxTodo = db.getTodo(todoId)
       if (!isCurrentReview(preTxTodo)) {
@@ -579,6 +664,36 @@ export function createReviewSettlement({
           const nextPhase = canTransition(latestTodo.phase, 'REVIEW_CHANGES_REQUESTED')
             ? transitionPhase(latestTodo.phase, 'REVIEW_CHANGES_REQUESTED')
             : 'review'
+          const changesLiveBinding = latestTodo.worktreePath && !isWorkspaceProject(project)
+            ? {
+                headSha: boundSha || binding.headSha || '',
+                clean: Boolean(binding.clean),
+                dirtyFiles: binding.dirtyFiles || [],
+                ...(typeof binding.uiChangedSinceConfirm === 'boolean' ? { uiChangedSinceConfirm: binding.uiChangedSinceConfirm } : {}),
+              }
+            : null
+          let changesSnap = null
+          try {
+            changesSnap = buildHostDeliverySnapshotSync(
+              { ...latestTodo, phase: nextPhase, reviewSha: '', review: reviewObj, reworkCount: nextReworkCount },
+              { liveBinding: changesLiveBinding, baseDrift: reviewSettleDrift },
+            )
+          } catch (snapErr) {
+            if (isSqliteLockError(snapErr)) throw snapErr
+            log?.warn?.('[core] post-changes-requested delivery snapshot failed', { todoId, error: String(snapErr?.message || snapErr) })
+          }
+          const autoReworkCheck = evaluateAutoReworkEligibility({
+            todo: latestTodo,
+            project,
+            parsed,
+            nextReworkCount,
+            maxAutoReworks,
+            reviewSnap: changesSnap,
+            hasOpenDecisionCard: hasActiveDecisionOrPlanCard(todoId),
+            hasQueuedFollowUp: Boolean(db.getTodoQueueItem?.(todoId)),
+            hasRuntime: Boolean(runtime && typeof autoReworkTodo === 'function'),
+          })
+          const canAutoRework = Boolean(autoReworkCheck.eligible && !fromBoot)
           const parkedReview = db.updateTodo(todoId, {
             phase: nextPhase,
             reviewSha: '',
@@ -588,18 +703,41 @@ export function createReviewSettlement({
               ...(latestTodo.timeline || []),
               {
                 at: appliedAt,
-                event: `独立审查要求返工（VERDICT: CHANGES_REQUESTED，第 ${nextReworkCount}/${maxAutoReworks} 次），已停靠待处理等待总管调度返工`,
+                event: canAutoRework
+                  ? `独立审查要求返工（VERDICT: CHANGES_REQUESTED，第 ${nextReworkCount}/${maxAutoReworks} 次），已触发自动回传必改清单直通返工`
+                  : `独立审查要求返工（VERDICT: CHANGES_REQUESTED，第 ${nextReworkCount}/${maxAutoReworks} 次），已停靠待处理等待总管调度返工`,
               },
             ],
           })
           if (rid) {
             db.recordAppliedSettlement({
               runId: rid, sessionId: sid, topicId: parkedReview.topicId || '', todoId, terminalKind: 'completed',
-              result: { stage: 'review', outcome: 'changes_requested', verdict: 'CHANGES_REQUESTED', phase: nextPhase, reworkCount: nextReworkCount }, appliedAt,
+              result: {
+                stage: 'review',
+                outcome: 'changes_requested',
+                verdict: 'CHANGES_REQUESTED',
+                phase: nextPhase,
+                reworkCount: nextReworkCount,
+                ...(canAutoRework ? { canAutoRework: true } : {}),
+              },
+              appliedAt,
             })
           }
-          eventsToEmit.push({ type: 'core.todo.review.changes_requested', payload: { todo: parkedReview, review: reviewObj } })
-          return { applied: true, outcome: 'changes_requested', todo: parkedReview, reviewObj, maxAutoReworks, nextReworkCount, appliedAt }
+          eventsToEmit.push({
+            type: 'core.todo.review.changes_requested',
+            payload: { todo: parkedReview, review: reviewObj, ...(canAutoRework ? { autoRework: true } : {}) },
+          })
+          return {
+            applied: true,
+            outcome: 'changes_requested',
+            todo: parkedReview,
+            reviewObj,
+            maxAutoReworks,
+            nextReworkCount,
+            canAutoRework,
+            liveBinding: changesLiveBinding,
+            appliedAt,
+          }
         })
       } catch (err) {
         if (isSqliteLockError(err)) {
@@ -640,6 +778,22 @@ export function createReviewSettlement({
           const escalatedSummary = [parsed.summary, formatReviewSummaryTruncationNote(txResult.reviewObj, txResult.todo)].filter(Boolean).join('\n')
           await wakeManagingTopic(txResult.todo, 'rework_limit_reached', `已达自动返工上限（${txResult.maxAutoReworks} 次），请结合以下审查意见决定下一步：\n${escalatedSummary}`, { baseDrift: reviewSettleDrift })
         } else if (txResult.outcome === 'changes_requested' && !fromBoot) {
+          if (txResult.canAutoRework) {
+            return {
+              ...txResult,
+              terminalKind: 'completed',
+              autoReworkPlan: {
+                todoId,
+                project,
+                parked: txResult.todo,
+                reviewObj: txResult.reviewObj,
+                nextReworkCount: txResult.nextReworkCount,
+                maxAutoReworks: txResult.maxAutoReworks,
+                reviewSettleDrift,
+                liveBinding: txResult.liveBinding || null,
+              },
+            }
+          }
           const pivotNotice = changesRequestedNotice(txResult.nextReworkCount)
           await wakeManagingTopic(
             txResult.todo,
@@ -746,6 +900,7 @@ export function createReviewSettlement({
             configId: fallback.config.id,
             explicitConfig: true,
             triedConfigIds: tried,
+            ...(effectiveActive.autoReview ? { caller: 'kernel', autoReview: true, autoReviewFailover: true } : {}),
           })
           return { applied: true, failover: true, terminalKind: 'failed' }
         }
@@ -937,11 +1092,165 @@ export function createReviewSettlement({
     }
   }
 
-  // A live terminal event of the current review run. Auto-merge runs after the per-card chain is released.
+  // #623: Execute post-CHANGES_REQUESTED direct auto-rework outside todoOutboxInFlight / settlingRuns.
+  // Sends the mandatory fix list back to the original builder (or queues if build slots are full),
+  // notifies the managing topic asynchronously (notifyOnly: true), and falls back to waking Chief if launch fails.
+  async function executeAutoRework({
+    todoId,
+    project,
+    parked,
+    reviewObj,
+    nextReworkCount,
+    maxAutoReworks,
+    reviewSettleDrift = null,
+    liveBinding = null,
+  }) {
+    if (isStopping() || isDisposed()) return null
+    const cur = db.getTodo(todoId)
+    if (
+      !cur
+      || cur.phase !== 'review'
+      || cur.review?.verdict !== 'CHANGES_REQUESTED'
+      || cur.reworkCount !== parked.reworkCount
+      || Number(cur.review?.reviewedAt || 0) !== Number(reviewObj?.reviewedAt || 0)
+    ) {
+      return null
+    }
+    const curProject = db.getProject(cur.projectId) || project
+    const fallbackWake = async (todoRow, reason = '') => {
+      if (isStopping() || isDisposed()) return null
+      const latest = db.getTodo(todoId) || todoRow
+      if (!latest || latest.phase !== 'review') return null
+      if (reason) db.appendTodoTimeline(todoId, `独立审查要求返工，自动直通返工未启动（${clampText(reason, 200)}），已停靠待处理并唤醒总管`)
+      const pivotNotice = changesRequestedNotice(nextReworkCount)
+      const detail = [
+        reason ? `自动返工未启动：${clampText(reason, 160)}` : '',
+        pivotNotice,
+        reviewObj?.summary || '',
+        formatReviewSummaryTruncationNote(reviewObj, latest),
+      ].filter(Boolean).join('\n')
+      await wakeManagingTopic(latest, 'review_changes_requested', detail, { baseDrift: reviewSettleDrift })
+      return null
+    }
+    let effectiveBinding = liveBinding || null
+    let check
+    if (typeof checkAutoReworkGuard === 'function') {
+      check = await checkAutoReworkGuard({
+        todoId,
+        project: curProject,
+        liveBinding,
+        baseDrift: reviewSettleDrift,
+        allowedPhases: ['review'],
+        expectedReworkCount: parked.reworkCount,
+        expectedReviewedAt: Number(reviewObj?.reviewedAt || 0),
+        reviewSummary: reviewObj?.summary || '',
+      })
+      if (isStopping() || isDisposed()) return null
+      effectiveBinding = check.liveBinding ?? effectiveBinding
+    } else {
+      let freshSnap = null
+      if (cur.worktreePath && !isWorkspaceProject(curProject)) {
+        try {
+          const freshBinding = await readReviewBinding(cur.worktreePath, { repoPath: curProject.repoPath })
+          if (isStopping() || isDisposed()) return null
+          if (
+            freshBinding
+            && liveBinding
+            && freshBinding.headSha === liveBinding.headSha
+            && Boolean(freshBinding.clean) === Boolean(liveBinding.clean)
+            && typeof liveBinding.uiChangedSinceConfirm === 'boolean'
+          ) {
+            effectiveBinding = { ...freshBinding, uiChangedSinceConfirm: liveBinding.uiChangedSinceConfirm }
+          } else if (freshBinding) {
+            effectiveBinding = await attachUiChangeSinceConfirm(cur, curProject, freshBinding)
+            if (isStopping() || isDisposed()) return null
+          } else {
+            effectiveBinding = null
+          }
+        } catch {
+          effectiveBinding = null
+        }
+      }
+      try {
+        freshSnap = buildHostDeliverySnapshotSync(cur, { liveBinding: effectiveBinding, baseDrift: reviewSettleDrift })
+      } catch {
+        freshSnap = null
+      }
+      check = evaluateAutoReworkEligibility({
+        todo: cur,
+        project: curProject,
+        parsed: { summary: reviewObj?.summary || '' },
+        nextReworkCount,
+        maxAutoReworks,
+        reviewSnap: freshSnap,
+        hasOpenDecisionCard: hasActiveDecisionOrPlanCard(todoId),
+        hasQueuedFollowUp: Boolean(db.getTodoQueueItem?.(todoId)),
+        hasRuntime: Boolean(runtime && typeof autoReworkTodo === 'function'),
+        allowedPhases: ['review'],
+        expectedVerdict: 'CHANGES_REQUESTED',
+        expectedReworkCount: parked.reworkCount,
+        expectedReviewedAt: Number(reviewObj?.reviewedAt || 0),
+      })
+    }
+    if (!check.eligible) return fallbackWake(cur)
+    const note = buildAutoReworkNote({ nextReworkCount, maxAutoReworks })
+    try {
+      const reworkRes = await autoReworkTodo({
+        todoId: cur.id,
+        note,
+        expectedReworkCount: parked.reworkCount,
+        expectedReviewedAt: Number(reviewObj?.reviewedAt || 0),
+        liveBinding: effectiveBinding,
+      })
+      if (isStopping() || isDisposed()) return null
+      if (reworkRes?.guardNotified) return null
+      if (reworkRes?.cancelled) {
+        const afterCancel = db.getTodo(todoId)
+        if (
+          afterCancel
+          && afterCancel.phase === 'review'
+          && afterCancel.review?.verdict === 'CHANGES_REQUESTED'
+          && afterCancel.reworkCount === parked.reworkCount
+          && Number(afterCancel.review?.reviewedAt || 0) === Number(reviewObj?.reviewedAt || 0)
+          && !activeBuilds.has(todoId)
+          && !activeReviews.has(todoId)
+          && !db.getTodoQueueItem?.(todoId)
+        ) {
+          return fallbackWake(afterCancel)
+        }
+        return null
+      }
+      const latest = db.getTodo(todoId) || reworkRes?.todo || cur
+      const statusLine = latest.phase === 'queued'
+        ? `独立审查要求返工（第 ${nextReworkCount}/${maxAutoReworks} 次），内核已自动回传必改清单并排队等待并发槽位`
+        : `独立审查要求返工（第 ${nextReworkCount}/${maxAutoReworks} 次），内核已自动回传必改清单触发原主程返工`
+      const notifyDetail = [
+        statusLine,
+        nextReworkCount >= 2 ? changesRequestedNotice(nextReworkCount) : '',
+        reviewObj?.summary || '',
+        formatReviewSummaryTruncationNote(reviewObj, latest),
+      ].filter(Boolean).join('\n')
+      await wakeManagingTopic(latest, 'review_changes_requested', notifyDetail, {
+        baseDrift: reviewSettleDrift,
+        notifyOnly: true,
+      })
+      return reworkRes
+    } catch (err) {
+      if (isStopping() || isDisposed()) return null
+      const errMsg = String(err?.message || err)
+      log?.warn?.('[core] autoReworkOnChangesRequested failed', { todoId, nextReworkCount, error: errMsg })
+      const afterFail = db.getTodo(todoId) || parked
+      if (afterFail.phase === 'review') return fallbackWake(afterFail, errMsg)
+      return null
+    }
+  }
+
+  // A live terminal event of the current review run. Auto-merge and auto-rework run after the per-card chain is released.
   async function settleLiveReviewRun({ todoId, active, runId: effectiveRunId, sessionId, liveEvent }) {
     let reviewDeferred = false
     let reviewSkipDrain = false
     let autoMergePlan = null
+    let autoReworkPlan = null
     await serializeTodoSettlement(todoId, async () => {
       if (activeReviews.get(todoId) !== active) return
       // A real completion/failure may already be queued when rework starts.
@@ -966,6 +1275,7 @@ export function createReviewSettlement({
         reviewDeferred = Boolean(res?.deferred)
         reviewSkipDrain = Boolean(res?.skipDrain)
         if (res?.autoMergePlan) autoMergePlan = res.autoMergePlan
+        if (res?.autoReworkPlan) autoReworkPlan = res.autoReworkPlan
       } catch (err) {
         if (isDisposed()) return
         const msg = clampText(String(err?.message || err || '审查收尾异常'), MAX_LAST_ERROR_CHARS)
@@ -986,6 +1296,10 @@ export function createReviewSettlement({
         settlingRuns.delete(todoId)
       }
     })
+    // #623: dispatch direct auto-rework right away; drain queue for any remaining waiting cards.
+    if (autoReworkPlan && !isStopping()) {
+      await executeAutoRework(autoReworkPlan)
+    }
     // The finished review freed its slot: waiting cards start first, a merge may hold on for a full gate run (#331).
     if (!reviewDeferred && !reviewSkipDrain && !isStopping() && db.listTodoQueue().length > 0) await drainTodoQueue().catch(() => {})
     if (autoMergePlan && !isStopping()) {
@@ -993,5 +1307,5 @@ export function createReviewSettlement({
     }
   }
 
-  return { consumeReviewSettlement, executeApprovedAutoMerge, settleLiveReviewRun }
+  return { consumeReviewSettlement, executeApprovedAutoMerge, executeAutoRework, settleLiveReviewRun }
 }
